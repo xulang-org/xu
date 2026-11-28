@@ -353,16 +353,19 @@ static void handle_prov_write(const uint8_t *data, uint16_t len) {
     char mqtt_uri[96] = {0};
     char root[64] = {0};
     char name[32] = {0};
+    char nfc_url[96] = {0};
     extract_json_str(s_prov_rx_buf, "ssid", ssid, sizeof(ssid));
     extract_json_str(s_prov_rx_buf, "pass", pass, sizeof(pass));
     extract_json_str(s_prov_rx_buf, "mqtt_uri", mqtt_uri, sizeof(mqtt_uri));
     extract_json_str(s_prov_rx_buf, "root", root, sizeof(root));
     extract_json_str(s_prov_rx_buf, "name", name, sizeof(name));
+    extract_json_str(s_prov_rx_buf, "nfc_url", nfc_url, sizeof(nfc_url));
     s_prov_rx_len = 0;
 
     if (ssid[0] != '\0' && s_prov_cb) {
-        ESP_LOGI(TAG, "BLE prov rx: ssid=%s mqtt_uri=%s root=%s name=%s", ssid, mqtt_uri, root, name);
-        s_prov_cb(ssid, pass, mqtt_uri, root, name);
+        ESP_LOGI(TAG, "BLE prov rx: ssid=%s mqtt_uri=%s root=%s name=%s nfc_url=%s",
+                 ssid, mqtt_uri, root, name, nfc_url);
+        s_prov_cb(ssid, pass, mqtt_uri, root, name, nfc_url);
     }
 }
 
@@ -372,6 +375,9 @@ static void gap_event(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *para
         s_adv_active = (param->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS);
         if (!s_adv_active) {
             ESP_LOGW(TAG, "adv start failed %d", param->adv_start_cmpl.status);
+        } else {
+            /* The controller accepted the request and is on air now. */
+            ESP_LOGI(TAG, "advertising started as %s", s_name);
         }
         break;
     case ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT:
@@ -858,7 +864,9 @@ bool hid_abs_consumer_subscribed(void) {
 }
 
 bool hid_abs_advertising(void) {
-    return s_protocol_ok && s_want_adv && hid_abs_connected_count() < HID_ABS_MAX_PEERS;
+    /* s_adv_active mirrors the controller's own start/stop events, so this
+     * reflects the radio and not just the intent. */
+    return s_protocol_ok && s_want_adv && s_adv_active && hid_abs_connected_count() < HID_ABS_MAX_PEERS;
 }
 
 bool hid_abs_paired(void) {
