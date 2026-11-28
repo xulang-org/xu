@@ -2863,12 +2863,16 @@ fn version_inv_len_dom(f $&MFn, lp &LoopInfo, addr_taken &[]bool, gvn_w &GvnWork
     dom_len := len_temps[0]
     for ui in 1:len_temps.len {
         fail := alloc_temp(f)
-        add_instr(f, g, new_instr(MI_BIN, fail, BIN_LT, len_temps[ui], dom_len, line))
+        $fi_ins := new_instr(MI_BIN, fail, BIN_LT, len_temps[ui], dom_len, line)
+        fi_ins.sval = "ver_guard"
+        add_instr(f, g, fi_ins)
         if ui == 1 {
             bad = fail
         } else {
             nb := alloc_temp(f)
-            add_instr(f, g, new_instr(MI_BIN, nb, BIN_OR, bad, fail, line))
+            $nb_ins := new_instr(MI_BIN, nb, BIN_OR, bad, fail, line)
+            nb_ins.sval = "ver_guard"
+            add_instr(f, g, nb_ins)
             bad = nb
         }
     }
@@ -3038,6 +3042,390 @@ fn version_inv_len_dom(f $&MFn, lp &LoopInfo, addr_taken &[]bool, gvn_w &GvnWork
         }
     }
     << true
+}
+
+fn ver_extract_guard_clause(f &MFn, t int, dom_len $&int, ver_lens $&[]int, depth int) bool {
+    if depth > 16 || t < 0 { << false }
+    dl := single_def_loc(f, t)
+    if dl.ii < 0 { << false }
+    dii := dl.ii
+    ins := &f.instrs[dii]
+    if ins.kind != MI_BIN || ins.sval != "ver_guard" { << false }
+    if ins.b == BIN_OR {
+        << ver_extract_guard_clause(f, ins.c, dom_len, ver_lens, depth + 1) &&
+           ver_extract_guard_clause(f, ins.d, dom_len, ver_lens, depth + 1)
+    }
+    if ins.b == BIN_LT && ins.c >= 0 && ins.d >= 0 {
+        if *dom_len < 0 {
+            *dom_len = ins.d
+        } else if *dom_len != ins.d {
+            << false
+        }
+        $seen := false
+        for i in 0:ver_lens.len {
+            if ver_lens[i] == ins.c {
+                seen = true
+                <-
+            }
+        }
+        if !seen { ver_lens.push(ins.c) }
+        << true
+    }
+    << false
+}
+
+// Re-run MI_SELECT narrowing and loop-carried local BCE after opt_ifconv
+// collapses conditional bounds checks inside opt_version_dom_len-guarded regions.
+pub fn opt_post_ifconv_ver_bce(f $&MFn) bool {
+    nb := f.blocks.len
+    nt := f.temps.len
+    if nb < 4 || nt == 0 { << false }
+    $loops := find_loops(f, false)
+    if loops.len == 0 { << false }
+
+    $preds := [][]int{}
+    for _ in 0:nb { preds.push([]int{}) }
+    $addr_taken := []bool{}
+    for _ in 0:f.locals.len { addr_taken.push(false) }
+    $def_cnt := []int{}
+    $def_blk := []int{}
+    for _ in 0:nt {
+        def_cnt.push(0)
+        def_blk.push(-1)
+    }
+    for b in 0:nb {
+        ss := loop_succs(f, b)
+        for si in 0:ss.len {
+            s := ss[si]
+            if s >= 0 && s < nb { preds[s].push(b) }
+        }
+        $ii := f.blocks[b].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind == MI_ADDR && ins.b >= 0 && ins.b < addr_taken.len {
+                addr_taken[ins.b] = true
+            }
+            if fold_defines(ins.kind) && ins.a >= 0 && ins.a < nt {
+                def_cnt[ins.a] = def_cnt[ins.a] + 1
+                def_blk[ins.a] = b
+            }
+            ii = ins.next
+        }
+    }
+
+    $changed := false
+    $guarded_local := []bool{}
+    for _ in 0:f.locals.len { guarded_local.push(false) }
+    $c0_v := -1
+
+    for g in 0:nb {
+        gblk := ~f.blocks[g]
+        if gblk.tkind != TKIND_BRANCH || gblk.tc < 0 || gblk.tc >= nb || gblk.tb == gblk.tc { -> }
+        fast_entry := gblk.tc
+        // Every predecessor of fast_entry must be g or dominated by fast_entry.
+        $saw_g := false
+        $entry_ok := true
+        for pi in 0:preds[fast_entry].len {
+            p := preds[fast_entry][pi]
+            if p == g {
+                saw_g = true
+            } else if !block_dom(f, fast_entry, p) {
+                entry_ok = false
+                <-
+            }
+        }
+        if !saw_g || !entry_ok { -> }
+
+        $dom_len := -1
+        $ver_lens := []int{}
+        if !ver_extract_guard_clause(f, gblk.ta, $&dom_len, $&ver_lens, 0) || dom_len < 0 || ver_lens.len == 0 {
+            ->
+        }
+        ver_lens.push(dom_len)
+        $lens_ok := true
+        for vi in 0:ver_lens.len {
+            vt := ver_lens[vi]
+            if vt < 0 || vt >= nt || def_cnt[vt] != 1 || !block_dom(f, def_blk[vt], g) {
+                lens_ok = false
+                <-
+            }
+        }
+        if !lens_ok { -> }
+
+        for li in 0:loops.len {
+            lp := ~loops[li]
+            h := lp.header
+            if !(h == fast_entry || block_dom(f, fast_entry, h)) { -> }
+
+            // Pass 1: narrow MI_SELECT of two verified length temps to dom_len.
+            for bi in 0:lp.blocks.len {
+                cb := lp.blocks[bi]
+                cblk := ~f.blocks[cb]
+                if cblk.tkind != TKIND_BRANCH || cblk.tc < 0 || !in_loop(lp, cblk.tc) { -> }
+                if cblk.tb < 0 || cblk.tb >= f.blocks.len { -> }
+                phead := f.blocks[cblk.tb].head
+                if phead < 0 || !is_panic_call(&f.instrs[phead]) { -> }
+                ids := loop_ids(f, cb)
+                $ge_ii := -1
+                if ids.len >= 3 {
+                    id1 := ids[ids.len - 3]
+                    id2 := ids[ids.len - 2]
+                    id3 := ids[ids.len - 1]
+                    i1 := &f.instrs[id1]
+                    i2 := &f.instrs[id2]
+                    i3 := &f.instrs[id3]
+                    if i3.kind == MI_BIN && i3.b == BIN_OR && i3.sval == "bounds" && i3.a == cblk.ta &&
+                       i1.kind == MI_BIN && i1.b == BIN_LT && i1.d <= -2 && f.consts[0 - i1.d - 2] == 0 &&
+                       i2.kind == MI_BIN && i2.b == BIN_GE && i1.c == i2.c {
+                        ge_ii = id2
+                    }
+                }
+                if ge_ii < 0 && ids.len >= 1 {
+                    id_last := ids[ids.len - 1]
+                    last := &f.instrs[id_last]
+                    if last.kind == MI_BIN && last.b == BIN_GE && last.a == cblk.ta {
+                        ge_ii = id_last
+                    }
+                }
+                if ge_ii >= 0 {
+                    len_t := f.instrs[ge_ii].d
+                    $sel_ii := block_def(f, cb, len_t)
+                    if sel_ii < 0 && len_t >= 0 && len_t < nt && def_cnt[len_t] == 1 {
+                        dl := single_def_loc(f, len_t)
+                        if dl.ii >= 0 && in_loop(lp, dl.blk) {
+                            sel_ii = dl.ii
+                        }
+                    }
+                    if sel_ii >= 0 && f.instrs[sel_ii].kind == MI_SELECT {
+                        sc := f.instrs[sel_ii].c
+                        sd := f.instrs[sel_ii].d
+                        $sc_ok := false
+                        $sd_ok := false
+                        for ui in 0:ver_lens.len {
+                            if ver_lens[ui] == sc { sc_ok = true }
+                            if ver_lens[ui] == sd { sd_ok = true }
+                        }
+                        if sc_ok && sd_ok {
+                            f.instrs[ge_ii].d = dom_len
+                            changed = true
+                        }
+                    }
+                }
+            }
+
+            // Pass 2: loop-carried in-bounds local BCE under fast_entry.
+            $lp_def := []bool{}
+            for _ in 0:nt { lp_def.push(false) }
+            for bi in 0:lp.blocks.len {
+                $ii := f.blocks[lp.blocks[bi]].head
+                while ii >= 0 {
+                    ins := &f.instrs[ii]
+                    if fold_defines(ins.kind) && ins.a >= 0 && ins.a < nt {
+                        lp_def[ins.a] = true
+                    }
+                    ii = ins.next
+                }
+            }
+            for bi in 0:lp.blocks.len {
+                cb := lp.blocks[bi]
+                cblk := ~f.blocks[cb]
+                if cblk.tkind != TKIND_BRANCH || cblk.tc < 0 || !in_loop(lp, cblk.tc) { -> }
+                if cblk.tb < 0 || cblk.tb >= f.blocks.len { -> }
+                phead := f.blocks[cblk.tb].head
+                if phead < 0 || !is_panic_call(&f.instrs[phead]) { -> }
+                ids := loop_ids(f, cb)
+                if ids.len < 3 { -> }
+                id1 := ids[ids.len - 3]
+                id2 := ids[ids.len - 2]
+                id3 := ids[ids.len - 1]
+                i1 := ~f.instrs[id1]
+                i2 := ~f.instrs[id2]
+                i3 := ~f.instrs[id3]
+                if !(i3.kind == MI_BIN && i3.b == BIN_OR && i3.sval == "bounds" && i3.a == cblk.ta &&
+                     i1.kind == MI_BIN && i1.b == BIN_LT && i1.d <= -2 && f.consts[0 - i1.d - 2] == 0 &&
+                     i2.kind == MI_BIN && i2.b == BIN_GE && i1.c == i2.c) { -> }
+                $chk_ver := false
+                for ui in 0:ver_lens.len {
+                    if ver_lens[ui] == i2.d {
+                        chk_ver = true
+                        <-
+                    }
+                }
+                if !chk_ver { -> }
+                idx_t := i1.c
+                loc_ii := block_def(f, cb, idx_t)
+                if loc_ii < 0 || f.instrs[loc_ii].kind != MI_LOAD_LOCAL || f.instrs[loc_ii].c != 0 { -> }
+                l := f.instrs[loc_ii].b
+                if l < 0 || l >= addr_taken.len || addr_taken[l] || (l < f.locals_nslots.len && f.locals_nslots[l] > 1) { -> }
+                $re_stored := false
+                $si := f.instrs[loc_ii].next
+                while si >= 0 {
+                    if f.instrs[si].kind == MI_STORE_LOCAL && f.instrs[si].a == l {
+                        re_stored = true
+                        <-
+                    }
+                    si = f.instrs[si].next
+                }
+                if re_stored { -> }
+
+                $n_stores := 0
+                $inv_vals := []int{}
+                $all_ok := true
+                for bi2 in 0:lp.blocks.len {
+                    sb := lp.blocks[bi2]
+                    $ii := f.blocks[sb].head
+                    while ii >= 0 {
+                        ins := &f.instrs[ii]
+                        if ins.kind == MI_STORE_LOCAL && ins.a == l {
+                            if ins.c != 0 {
+                                all_ok = false
+                                <-
+                            }
+                            n_stores += 1
+                            sv := ins.b
+                            $is_inv := sv <= -2
+                            if !is_inv && sv >= 0 && sv < nt && !lp_def[sv] && def_cnt[sv] == 1 && block_dom(f, def_blk[sv], g) {
+                                is_inv = true
+                            }
+                            if is_inv {
+                                $seen_iv := false
+                                for ivi in 0:inv_vals.len {
+                                    if inv_vals[ivi] == sv {
+                                        seen_iv = true
+                                        <-
+                                    }
+                                }
+                                if !seen_iv { inv_vals.push(sv) }
+                            } else {
+                                $post_ok := true
+                                $pi2 := ins.next
+                                while pi2 >= 0 {
+                                    pins := &f.instrs[pi2]
+                                    if (pins.kind == MI_LOAD_LOCAL && pins.c == 0 && pins.b == l) ||
+                                       pins.kind == MI_CALL || pins.kind == MI_CALL_IND ||
+                                       (pins.kind == MI_STORE_LOCAL && pins.a == l) {
+                                        post_ok = false
+                                        <-
+                                    }
+                                    pi2 = pins.next
+                                }
+                                if !post_ok {
+                                    all_ok = false
+                                    <-
+                                }
+                                sblk := &f.blocks[sb]
+                                if sblk.tkind != TKIND_BRANCH || sblk.tb < 0 || sblk.tb >= f.blocks.len {
+                                    all_ok = false
+                                    <-
+                                }
+                                sphead := f.blocks[sblk.tb].head
+                                if sphead < 0 || !is_panic_call(&f.instrs[sphead]) {
+                                    all_ok = false
+                                    <-
+                                }
+                                sids := loop_ids(f, sb)
+                                if sids.len < 3 {
+                                    all_ok = false
+                                    <-
+                                }
+                                sid1 := sids[sids.len - 3]
+                                sid2 := sids[sids.len - 2]
+                                sid3 := sids[sids.len - 1]
+                                si1 := &f.instrs[sid1]
+                                si2 := &f.instrs[sid2]
+                                si3 := &f.instrs[sid3]
+                                if !(si3.kind == MI_BIN && si3.b == BIN_OR && si3.sval == "bounds" && si3.a == sblk.ta &&
+                                     si1.kind == MI_BIN && si1.b == BIN_LT && si1.d <= -2 && f.consts[0 - si1.d - 2] == 0 &&
+                                     si2.kind == MI_BIN && si2.b == BIN_GE && si1.c == sv && si2.c == sv && si2.d == dom_len) {
+                                    all_ok = false
+                                    <-
+                                }
+                            }
+                        }
+                        ii = ins.next
+                    }
+                    if !all_ok { <- }
+                }
+                if !all_ok || n_stores == 0 { -> }
+
+                // Check stores to l outside lp within fast_entry's dominated region.
+                $ext_has_store := false
+                $ext_dom_store := false
+                for eb in 0:nb {
+                    if in_loop(lp, eb) || !(eb == fast_entry || block_dom(f, fast_entry, eb)) { -> }
+                    $ii := f.blocks[eb].head
+                    while ii >= 0 {
+                        ins := &f.instrs[ii]
+                        if ins.kind == MI_STORE_LOCAL && ins.a == l {
+                            if ins.c != 0 {
+                                all_ok = false
+                                <-
+                            }
+                            ext_has_store = true
+                            sv := ins.b
+                            $is_inv := sv <= -2
+                            if !is_inv && sv >= 0 && sv < nt && !lp_def[sv] && def_cnt[sv] == 1 && block_dom(f, def_blk[sv], g) {
+                                is_inv = true
+                            }
+                            if !is_inv {
+                                all_ok = false
+                                <-
+                            }
+                            $seen_iv := false
+                            for ivi in 0:inv_vals.len {
+                                if inv_vals[ivi] == sv {
+                                    seen_iv = true
+                                    <-
+                                }
+                            }
+                            if !seen_iv { inv_vals.push(sv) }
+                            if block_dom(f, eb, h) { ext_dom_store = true }
+                        }
+                        ii = ins.next
+                    }
+                    if !all_ok { <- }
+                }
+                if !all_ok { -> }
+
+                if l < guarded_local.len && !guarded_local[l] {
+                    if c0_v == -1 { c0_v = alloc_const(f, 0) }
+                    line := f.blocks[g].line
+                    if !(ext_has_store && ext_dom_store) {
+                        init_t := alloc_temp(f)
+                        add_instr(f, g, new_instr(MI_LOAD_LOCAL, init_t, l, 0, 0, line))
+                        b1 := alloc_temp(f)
+                        add_instr(f, g, new_instr(MI_BIN, b1, BIN_LT, init_t, c0_v, line))
+                        b2 := alloc_temp(f)
+                        add_instr(f, g, new_instr(MI_BIN, b2, BIN_GE, init_t, dom_len, line))
+                        bor := alloc_temp(f)
+                        add_instr(f, g, new_instr(MI_BIN, bor, BIN_OR, b1, b2, line))
+                        nb1 := alloc_temp(f)
+                        add_instr(f, g, new_instr(MI_BIN, nb1, BIN_OR, f.blocks[g].ta, bor, line))
+                        f.blocks[g].ta = nb1
+                    }
+                    for ivi in 0:inv_vals.len {
+                        iv := inv_vals[ivi]
+                        ib1 := alloc_temp(f)
+                        add_instr(f, g, new_instr(MI_BIN, ib1, BIN_LT, iv, c0_v, line))
+                        ib2 := alloc_temp(f)
+                        add_instr(f, g, new_instr(MI_BIN, ib2, BIN_GE, iv, dom_len, line))
+                        ibor := alloc_temp(f)
+                        add_instr(f, g, new_instr(MI_BIN, ibor, BIN_OR, ib1, ib2, line))
+                        inb := alloc_temp(f)
+                        add_instr(f, g, new_instr(MI_BIN, inb, BIN_OR, f.blocks[g].ta, ibor, line))
+                        f.blocks[g].ta = inb
+                    }
+                    guarded_local[l] = true
+                }
+                f.blocks[cb].tkind = TKIND_JUMP
+                f.blocks[cb].ta = cblk.tc
+                f.blocks[cb].tb = -1
+                f.blocks[cb].tc = -1
+                changed = true
+            }
+        }
+    }
+    << changed
 }
 
 fn br_const_eq(f &MFn, t int, val int) bool {
