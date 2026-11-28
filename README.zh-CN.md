@@ -172,6 +172,8 @@ xu build main.xu -o myapp
 - [标准库与扩展包 API](https://xulang.org/zh/api/)
 - [原生模块和借用 span](https://xulang.org/zh/docs/native/)
 - [本地 LLM 推理示例](examples/llm_engine/README.md)，适用于开发版编译器
+- [安全策略](SECURITY.md) — 漏洞上报、二进制加固与 `XU-CT-CONTRACT v1` 边界说明
+- [稳定性与兼容性策略](STABILITY.md) — v1.0 SemVer 承诺、平台支持分级与 API 稳定性分级
 
 文档和 API 源码统一维护在 [xulang-org/xulang-org](https://github.com/xulang-org/xulang-org)。
 
@@ -179,7 +181,7 @@ xu build main.xu -o myapp
 
 ## Phone 应用
 
-Xu 0.12.4 可生成面向 ARM64 iOS 真机、iOS 模拟器与 Android 的应用项目。
+Xu 可生成面向 ARM64 iOS 真机、iOS 模拟器与 Android 的应用项目。
 
 ```sh
 xu build app/ --phone --target ios-simulator-arm64 --bundle-id org.example.app -o build/ios
@@ -236,12 +238,12 @@ Xu 原生支持**操作系统内核、嵌入式固件与裸机驱动开发**。�
 - [x] **操作系统内核与裸机开发支持**：Freestanding 编译配置、`#core` 纯静态子集（arch/mem/sync/task/alloc/virtio）、中断安全自旋锁、原子上下文切换、VirtIO 驱动以及一键裸机脚手架 (`xu init --baremetal`)
 - [x] **SDK 安装与自更新**：Windows 安装向导、macOS PKG、跨平台单文件 Setup 与 `xu up/update`
 - [x] **可复现模块依赖**：`init/get/install`、MVS、锁文件/vendor、代理、离线/冻结构建与固定公钥校验客户端
-- [x] **LSP 与编辑器集成**：`xu-lsp`、VS Code/Cursor 扩展；诊断、补全、定义、悬停、大纲、引用、重命名与格式化
+- [x] **LSP 与编辑器集成**：`xu-lsp`、VS Code/Cursor 扩展；诊断、成员补全、签名提示、悬停、定义、引用、文档/工作区符号、代码操作、内联提示、重命名与格式化
 - [x] **泛型与 SSA 优化基础**：泛型单态化、移除 4 类型参数限制、标量 SSA 提升、ARM64 SSA 循环内核与循环旋转
 - [x] **编译器诊断与验证**：逐 pass MIR 验证、MIR 导出、模式命中统计与具名模式开关
 - [x] **主流基础设施生态包**：独立 packages 模块提供 MySQL、Postgres、Redis、ClickHouse、Kafka、SQLite 等 29 个扩展包
 - [x] **可追溯的跨语言横测**：72 项负载、六个 ARM64/x86-64 平台，保留实际编译器版本、来源与输出校验
-- [x] **集成交互式源代码调试器**：`xu debug` 支持 DWARF 源码断点、调用栈与 LLDB/GDB 强类型局部变量检视及自动化批处理模式
+- [x] **集成交互式源代码调试器**：`xu debug` 支持 DWARF 源码断点、调用栈、LLDB/GDB 强类型局部与复合类型变量检视、自动化批处理模式及符号化 panic 回溯
 - [x] **优化器进一步扩展**：结构体 Record SSA 标量提升准入证明闭环、TVM 风格 Tile 切块规划、低比特 LUT-GEMM 与算子流水线融合
 - [ ] **完整目标机运行验收**：原生 SDK 安装门禁覆盖 macOS ARM64/x64、Linux ARM64/x64 与 Windows x64/ARM64；继续补齐各目标的库、网络、并发和桌面运行检查。LoongArch64 与 RISC-V SDK 通过交叉编译交付。
 - [ ] **公共包基础设施**：固定公钥校验、MVS 与代理/vendor 客户端已实现；公共代理/校验服务及独立见证仍需单独部署与可用性验收。

@@ -14,6 +14,10 @@ const GVN_MEM_NONE = 0
 const GVN_MEM_VID = 1
 const GVN_MEM_FRAME = 2
 const GVN_MEM_PARAM = 3
+const GVN_INT64_MAX = 9223372036854775807
+const GVN_SHL1_MAX = 4611686018427387902
+const GVN_SQ_N_MAX = 4000000000000000000
+const GVN_SQ_D_MAX = 2000000000
 
 struct GvnExpr {
     bucket int
@@ -33,6 +37,14 @@ struct GvnHdr {
     off int
     val_vid int
     epoch int
+    cb_idx int
+}
+
+struct GvnCorBounds {
+    cond_vid int
+    want bool
+    idx_vid int
+    has_nn bool
 }
 
 struct GvnExact {
@@ -100,6 +112,7 @@ struct GvnDfsFrame {
     saved_lt_len int
     saved_le_len int
     saved_neq_len int
+    saved_cb_len int
 }
 
 fn gvn_is_noreturn(label &string) bool {
@@ -109,6 +122,32 @@ fn gvn_is_noreturn(label &string) bool {
        *label == "_xu_runtime_core_intrin_assert_fail" ||
        *label == "_xu_runtime_core_intrin_fatal" ||
        *label == "_xu_runtime_core_fatal_no_memory"
+}
+
+fn gvn_is_readonly_native(label &string) bool {
+    << *label == "_xu_runtime_core_intrin_count_byte" ||
+       *label == "_xu_runtime_core_count_byte_simd" ||
+       *label == "_xu_runtime_core_mem_eq" ||
+       *label == "_xu_runtime_core_str_eq" ||
+       *label == "_xu_runtime_core_str_less" ||
+       *label == "_xu_runtime_core_intrin_find_byte" ||
+       *label == "_xu_math_bits_leading_zeros" ||
+       *label == "_xu_math_bits_trailing_zeros" ||
+       *label == "_xu_runtime_core_intrin_trailing_zeros" ||
+       *label == "_xu_math_bits_len" ||
+       *label == "_xu_math_bits_ones_count" ||
+       *label == "_xu_math_bits_reverse" ||
+       *label == "_xu_math_bits_reverse_bytes"
+}
+
+fn gvn_pure_bits_op(label &string) int {
+    if *label == "_xu_math_bits_leading_zeros" { << 1 }
+    if *label == "_xu_math_bits_trailing_zeros" || *label == "_xu_runtime_core_intrin_trailing_zeros" { << 2 }
+    if *label == "_xu_math_bits_len" { << 3 }
+    if *label == "_xu_math_bits_ones_count" { << 4 }
+    if *label == "_xu_math_bits_reverse" { << 5 }
+    if *label == "_xu_math_bits_reverse_bytes" { << 6 }
+    << 0
 }
 
 fn gvn_norm_width(w int) int {
@@ -196,8 +235,11 @@ pub struct GvnWork {
     bucket_mask int
     l_cand []bool
     l_nonneg []bool
+    l_pos []bool
     l_has_ub []bool
     l_ub []int
+    l_lt_temp []int
+    len_bounded []bool
     call_noesc LabelIndex
     l_stores []int
     l_store_blk []int
@@ -250,6 +292,8 @@ pub struct GvnWork {
     le_top int
     neq_list []GvnRel
     neq_top int
+    cbs []GvnCorBounds
+    cb_top int
     dfs_frames []GvnDfsFrame
     dfs_top int
     changed bool
@@ -310,8 +354,11 @@ pub fn gvn_work_new() GvnWork {
         bucket_mask: 63,
         l_cand: []bool{},
         l_nonneg: []bool{},
+        l_pos: []bool{},
         l_has_ub: []bool{},
         l_ub: []int{},
+        l_lt_temp: []int{},
+        len_bounded: []bool{},
         call_noesc: label_index_new(0),
         l_stores: []int{},
         l_store_blk: []int{},
@@ -364,6 +411,8 @@ pub fn gvn_work_new() GvnWork {
         le_top: 0,
         neq_list: []GvnRel{},
         neq_top: 0,
+        cbs: []GvnCorBounds{},
+        cb_top: 0,
         dfs_frames: []GvnDfsFrame{},
         dfs_top: 0,
         changed: false
@@ -604,70 +653,150 @@ fn gvn_writes_equal(a &[]GvnParamWrite, b &[]GvnParamWrite) bool {
     << true
 }
 
+fn gvn_reach_blocks(f &MFn) []bool {
+    nb := f.blocks.len
+    $reach := []bool{}
+    if nb == 0 { << reach }
+    for _ in 0:nb { reach.push(false) }
+    $q := []int{}
+    reach[0] = true
+    q.push(0)
+    $qh := 0
+    while qh < q.len {
+        bi := q[qh]
+        qh += 1
+        tk := f.blocks[bi].tkind
+        if tk == TKIND_JUMP {
+            s := f.blocks[bi].ta
+            if s >= 0 && s < nb && !reach[s] {
+                reach[s] = true
+                q.push(s)
+            }
+        } else if tk == TKIND_BRANCH {
+            tb := f.blocks[bi].tb
+            tc := f.blocks[bi].tc
+            if tb >= 0 && tb < nb && !reach[tb] {
+                reach[tb] = true
+                q.push(tb)
+            }
+            if tc >= 0 && tc < nb && !reach[tc] {
+                reach[tc] = true
+                q.push(tc)
+            }
+        }
+    }
+    << reach
+}
+
 // Collect writes visible to callers in incoming-argument coordinates.
 // An empty list on success means writes were confined to this frame.
 fn gvn_body_writes(f &MFn, effects &LabelIndex, groups &[][]GvnParamWrite, composed bool, writes $&[]GvnParamWrite) bool {
     if f.instrs.len > GVN_MAX_INSTRS { << false }
+    reach := gvn_reach_blocks(f)
+    $rpo_flag := []int{}
+    for bi in 0:f.blocks.len {
+        if reach[bi] { rpo_flag.push(0) } else { rpo_flag.push(-1) }
+    }
     $defs := []int{}
     for _ in 0:f.temps.len {
         defs.push(-1)
     }
-    for ii in 0:f.instrs.len {
-        ins := &f.instrs[ii]
-        k := ins.kind
-        if (k == MI_STORE_LOCAL && ins.a < f.nparams) ||
-           (k == MI_ADDR && ins.b < f.nparams) {
-            << false
-        }
-        if fold_defines(k) && ins.a >= 0 && ins.a < defs.len {
-            if defs[ins.a] == -1 { defs[ins.a] = ii } else { defs[ins.a] = -2 }
+    for bi in 0:f.blocks.len {
+        if !reach[bi] { -> }
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if (k == MI_STORE_LOCAL && ins.a < f.nparams) ||
+               (k == MI_ADDR && ins.b < f.nparams) {
+                << false
+            }
+            if fold_defines(k) && ins.a >= 0 && ins.a < defs.len {
+                if defs[ins.a] == -1 { defs[ins.a] = ii } else { defs[ins.a] = -2 }
+            }
+            ii = ins.next
         }
     }
     $sl_k := []int{}
     $sl_i := []int{}
     $sl_o := []int{}
     $sl_top := 0
-    $empty_rpo := []int{}
-    gvn_collect_struct_slices_all(f, &defs, &empty_rpo, true, false, $&sl_k, $&sl_i, $&sl_o, $&sl_top)
+    gvn_collect_struct_slices_all(f, &defs, &rpo_flag, false, false, $&sl_k, $&sl_i, $&sl_o, $&sl_top)
+    $direct_writes := []GvnParamWrite{}
     $budget := GVN_MAX_INSTRS
-    for ii in 0:f.instrs.len {
-        ins := &f.instrs[ii]
-        if ins.kind == MI_STORE_PTR {
-            write := gvn_describe_write(f, &defs, ins.a, ins.c, gvn_norm_width(ins.d), ii)
-            if write.param != -1 {
-                if !gvn_add_param_write(writes, write) { << false }
-            } else {
-                // Proven slice-data backing writes (including struct-element fields) qualify as buf_write.
-                if ins.c < 0 || ins.c >= 4096 { << false }
-                $trace_budget := 32
-                bt := gvn_trace_buf_ptr(f, &defs, ins.a, ii, false, &sl_k, &sl_i, &sl_o, sl_top, 0, $&trace_budget)
-                if bt.kind != GVN_MEM_PARAM { << false }
-                bw := GvnParamWrite{param: bt.id, off: bt.off, width: 8, is_buf: true}
-                if !gvn_add_param_write(writes, bw) { << false }
-            }
-        } else if composed && ins.kind == MI_CALL {
-            if gvn_is_noreturn(&ins.sval) { -> }
-            effect := effects.get(&ins.sval)
-            if effect < 0 { << false }
-            if effect == 0 { -> }
-            group := &groups[effect]
-            if group.len > budget { << false }
-            budget -= group.len
-            for wi in 0:group.len {
-                child := &group[wi]
-                arg := gvn_call_arg(f, ins.c, child.param)
-                if arg < 0 { << false }
-                if child.is_buf {
-                    tb := gvn_trace_addr(f, &defs, arg, child.off, 8, ii, false)
-                    if tb.kind != GVN_MEM_PARAM || tb.off < 0 || (tb.off & 7) != 0 || tb.off > 512 {
-                        << false
-                    }
-                    bw := GvnParamWrite{param: tb.id, off: tb.off, width: 8, is_buf: true}
-                    if !gvn_add_param_write(writes, bw) { << false }
-                } else {
-                    write := gvn_describe_write(f, &defs, arg, child.off, child.width, ii)
+    for bi in 0:f.blocks.len {
+        if !reach[bi] { -> }
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind == MI_STORE_PTR {
+                write := gvn_describe_write(f, &defs, ins.a, ins.c, gvn_norm_width(ins.d), -1)
+                if write.param != -1 {
                     if !gvn_add_param_write(writes, write) { << false }
+                    if write.param >= 0 {
+                        gvn_add_param_write($&direct_writes, write)
+                    }
+                } else {
+                    // Proven slice-data backing writes (including struct-element fields) qualify as buf_write.
+                    if ins.c < 0 || ins.c >= 4096 { << false }
+                    $trace_budget := 32
+                    bt := gvn_trace_buf_ptr(f, &defs, ins.a, -1, false, &sl_k, &sl_i, &sl_o, sl_top, 0, $&trace_budget)
+                    if bt.kind != GVN_MEM_PARAM { << false }
+                    bw := GvnParamWrite{param: bt.id, off: bt.off, width: 8, is_buf: true}
+                    if !gvn_add_param_write(writes, bw) { << false }
                 }
+            } else if composed && ins.kind == MI_CALL {
+                if !gvn_is_noreturn(&ins.sval) && !gvn_is_readonly_native(&ins.sval) {
+                    effect := effects.get(&ins.sval)
+                    if effect < 0 { << false }
+                    if effect > 0 {
+                        group := &groups[effect]
+                        if group.len > budget { << false }
+                        budget -= group.len
+                        for wi in 0:group.len {
+                            child := &group[wi]
+                            arg := gvn_call_arg(f, ins.c, child.param)
+                            if arg < 0 { << false }
+                            if child.is_buf {
+                                tb := gvn_trace_addr(f, &defs, arg, child.off, 8, -1, false)
+                                if tb.kind != GVN_MEM_PARAM || tb.off < 0 || (tb.off & 7) != 0 || tb.off > 512 {
+                                    << false
+                                }
+                                bw := GvnParamWrite{param: tb.id, off: tb.off, width: 8, is_buf: true}
+                                if !gvn_add_param_write(writes, bw) { << false }
+                            } else {
+                                write := gvn_describe_write(f, &defs, arg, child.off, child.width, -1)
+                                if !gvn_add_param_write(writes, write) { << false }
+                                if write.param >= 0 {
+                                    $is_rt_slice_hdr := false
+                                    if child.width == 24 {
+                                        for oi in 0:group.len {
+                                            other := &group[oi]
+                                            if other.is_buf && other.param == child.param && other.off == child.off {
+                                                is_rt_slice_hdr = true
+                                                <-
+                                            }
+                                        }
+                                    }
+                                    if !is_rt_slice_hdr {
+                                        gvn_add_param_write($&direct_writes, write)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ii = ins.next
+        }
+    }
+    for i in 0:writes.len {
+        w1 := &writes[i]
+        if !w1.is_buf { -> }
+        for j in 0:direct_writes.len {
+            w2 := &direct_writes[j]
+            if w2.param == w1.param && !gvn_disjoint_ranges(w1.off, 8, w2.off, w2.width) {
+                << false
             }
         }
     }
@@ -729,36 +858,45 @@ pub fn gvn_summarize_call_effects(w $&GvnWork, unit &Mir, overridden &[]bool) {
     $callers := []GvnCallEdge{}
     for fi in 0:nf {
         f := &unit.fns[fi]
+        if gvn_is_readonly_native(&f.label) {
+            ->
+        }
         if overridden[fi] || f.is_extern || f.is_naked || f.is_interrupt || f.blocks.len == 0 || f.instrs.len > GVN_MAX_INSTRS {
             bad[fi] = true
             ->
         }
-        for ii in 0:f.instrs.len {
-            ins := &f.instrs[ii]
-            k := ins.kind
-            if (k == MI_STORE_LOCAL && ins.a < f.nparams) ||
-               (k == MI_ADDR && ins.b < f.nparams) {
-                bad[fi] = true
-                <-
+        reach := gvn_reach_blocks(f)
+        for bi in 0:f.blocks.len {
+            if !reach[bi] { -> }
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                k := ins.kind
+                if (k == MI_STORE_LOCAL && ins.a < f.nparams) ||
+                   (k == MI_ADDR && ins.b < f.nparams) {
+                    bad[fi] = true
+                    <-
+                }
+                if gvn_readonly_instr(k) {
+                    // Readonly instructions do not affect call summaries.
+                } else if k == MI_STORE_PTR {
+                    local_writes[fi] = true
+                } else if k != MI_CALL {
+                    bad[fi] = true
+                    <-
+                } else if !gvn_is_noreturn(&ins.sval) && !gvn_is_readonly_native(&ins.sval) {
+                    callee := labels.get(&ins.sval)
+                    if callee < 0 || overridden[callee] || unit.fns[callee].is_extern || unit.fns[callee].is_naked || unit.fns[callee].is_interrupt || unit.fns[callee].blocks.len == 0 {
+                        bad[fi] = true
+                        <-
+                    }
+                    has_calls[fi] = true
+                    callers.push(GvnCallEdge{caller: fi, next: caller_heads[callee]})
+                    caller_heads[callee] = callers.len - 1
+                }
+                ii = ins.next
             }
-            if gvn_readonly_instr(k) { -> }
-            if k == MI_STORE_PTR {
-                local_writes[fi] = true
-                ->
-            }
-            if k != MI_CALL {
-                bad[fi] = true
-                <-
-            }
-            if gvn_is_noreturn(&ins.sval) { -> }
-            callee := labels.get(&ins.sval)
-            if callee < 0 || overridden[callee] || unit.fns[callee].is_extern || unit.fns[callee].is_naked || unit.fns[callee].is_interrupt || unit.fns[callee].blocks.len == 0 {
-                bad[fi] = true
-                <-
-            }
-            has_calls[fi] = true
-            callers.push(GvnCallEdge{caller: fi, next: caller_heads[callee]})
-            caller_heads[callee] = callers.len - 1
+            if bad[fi] { <- }
         }
     }
 
@@ -911,6 +1049,9 @@ fn gvn_seed_rt_effects(effects $&LabelIndex, writes $&[][]GvnParamWrite) LabelIn
     sum_n := "__xu_vec_sum64"
     effects.put(&sum_n, 0)
     rt.put(&sum_n, 1)
+    sum8_n := "__xu_vec_sum8"
+    effects.put(&sum8_n, 0)
+    rt.put(&sum8_n, 1)
 
     slice_names := [
         "_xu_runtime_core_slice_push",
@@ -942,7 +1083,9 @@ fn gvn_refine_rt_callers(unit &Mir, overridden &[]bool, bad $&[]bool, effects $&
             f := &unit.fns[fi]
             if f.is_extern || f.is_naked || f.is_interrupt || f.blocks.len == 0 || f.instrs.len > GVN_MAX_INSTRS { -> }
             $calls_ok := true
+            reach := gvn_reach_blocks(f)
             for bi in 0:f.blocks.len {
+                if !reach[bi] { -> }
                 $ii := f.blocks[bi].head
                 while ii >= 0 {
                     ins := &f.instrs[ii]
@@ -950,7 +1093,7 @@ fn gvn_refine_rt_callers(unit &Mir, overridden &[]bool, bad $&[]bool, effects $&
                         calls_ok = false
                         <-
                     }
-                    if ins.kind == MI_CALL && !gvn_is_noreturn(&ins.sval) {
+                    if ins.kind == MI_CALL && !gvn_is_noreturn(&ins.sval) && !gvn_is_readonly_native(&ins.sval) {
                         if rt.get(&ins.sval) != 1 {
                             cid := fn_known.get(&ins.sval) - 1
                             if cid < 0 || cid >= nf || bad[cid] || effects.get(&ins.sval) < 0 {
@@ -1137,6 +1280,21 @@ fn gvn_compute_call_noesc(w $&GvnWork, unit &Mir, bad &[]bool, effects &LabelInd
 
 pub fn gvn_call_effect_of(w &GvnWork, ins &MInstr) int {
     << gvn_call_effect(w, ins)
+}
+
+pub fn gvn_fn_has_summarized_call(f &MFn, w &GvnWork) bool {
+    if w.call_writes.len == 0 { << false }
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind == MI_CALL && !gvn_is_noreturn(&ins.sval) && gvn_call_effect(w, ins) >= 0 {
+                << true
+            }
+            ii = ins.next
+        }
+    }
+    << false
 }
 
 pub fn gvn_call_noesc_mask(w &GvnWork, label &string) int {
@@ -1704,7 +1862,7 @@ fn gvn_push_expr(w $&GvnWork, kind int, op int, a1 int, a2 int, vid int) {
 fn gvn_find_hdr(w &GvnWork, desc_vid int, off int, slot int, root_off int) int {
     $i := w.hdr_top - 1
     while i >= 0 {
-        if w.hdrs[i].epoch == w.gen_epoch &&
+        if w.hdrs[i].cb_idx < 0 && w.hdrs[i].epoch == w.gen_epoch &&
            ((w.hdrs[i].desc_vid == desc_vid && w.hdrs[i].off == off) ||
             (slot >= 0 && w.hdrs[i].frame_slot == slot && w.hdrs[i].root_off == root_off)) {
             << w.hdrs[i].val_vid
@@ -1982,7 +2140,8 @@ fn gvn_preserve_disjoint_hdrs(w $&GvnWork, f &MFn, writes &[]GvnMemWrite, old_g 
                 frame_slot: w.hdrs[hi].frame_slot,
                 off: w.hdrs[hi].off,
                 val_vid: w.hdrs[hi].val_vid,
-                epoch: w.gen_epoch
+                epoch: w.gen_epoch,
+                cb_idx: w.hdrs[hi].cb_idx
             })
         }
     }
@@ -2119,7 +2278,7 @@ fn gvn_record_call_writes(w $&GvnWork, f &MFn, head int, effect int, has_buf $&b
 fn gvn_call_effect(w &GvnWork, ins &MInstr) int {
     if w.call_writes.len == 0 { << -1 }
     if ins.kind == MI_CALL_IND { << -1 }
-    if gvn_is_noreturn(&ins.sval) { << 0 }
+    if gvn_is_noreturn(&ins.sval) || gvn_is_readonly_native(&ins.sval) { << 0 }
     << w.call_effects.get(&ins.sval)
 }
 
@@ -2404,7 +2563,8 @@ fn gvn_push_slice_len_facts(w $&GvnWork, f $&MFn, base_vid int, slot int, len_c 
             frame_slot: slot,
             off: 8,
             val_vid: lv,
-            epoch: w.gen_epoch
+            epoch: w.gen_epoch,
+            cb_idx: -1
         })
     }
 }
@@ -2428,7 +2588,41 @@ fn gvn_trace_loop_addr_local(w &GvnWork, f &MFn, blk int, v int) int {
     << -1
 }
 
-fn gvn_match_diamond_push(w &GvnWork, f &MFn, cur_b int, lh int, out_loc $&int, out_next $&int) bool {
+fn gvn_const_int(f &MFn, op int, out $&int) bool {
+    if op > -2 { << false }
+    ci := 0 - op - 2
+    if ci < 0 || ci >= f.consts.len { << false }
+    *out = f.consts[ci]
+    << true
+}
+
+fn gvn_is_len_load(w &GvnWork, f &MFn, t int) bool {
+    if t < 0 || t >= w.nt || w.ndef[t] != 1 { << false }
+    ii := w.tdef[t]
+    << f.instrs[ii].kind == MI_LOAD_PTR && f.instrs[ii].c == 8 && gvn_norm_width(f.instrs[ii].d) == 8
+}
+
+fn gvn_match_len_add(w &GvnWork, f &MFn, t int, out_len_t $&int, out_k $&int) bool {
+    if t < 0 || t >= w.nt || w.ndef[t] != 1 { << false }
+    ii := w.tdef[t]
+    if f.instrs[ii].kind != MI_BIN || f.instrs[ii].b != BIN_ADD { << false }
+    c := f.instrs[ii].c
+    d := f.instrs[ii].d
+    $kv := 0
+    if gvn_is_len_load(w, f, c) && gvn_const_int(f, d, $&kv) && kv >= 1 && kv <= 16 {
+        *out_len_t = c
+        *out_k = kv
+        << true
+    }
+    if gvn_is_len_load(w, f, d) && gvn_const_int(f, c, $&kv) && kv >= 1 && kv <= 16 {
+        *out_len_t = d
+        *out_k = kv
+        << true
+    }
+    << false
+}
+
+fn gvn_match_diamond_push(w &GvnWork, f &MFn, cur_b int, lh int, out_loc $&int, out_next $&int, out_delta $&int) bool {
     tb := f.blocks[cur_b].tb
     tc := f.blocks[cur_b].tc
     if f.blocks[cur_b].tkind != TKIND_BRANCH || tb < 0 || tc < 0 || tb == tc || tb == cur_b || tc == cur_b || tb == lh || tc == lh {
@@ -2453,7 +2647,7 @@ fn gvn_match_diamond_push(w &GvnWork, f &MFn, cur_b int, lh int, out_loc $&int, 
         }
         cii = f.instrs[cii].next
     }
-    // Expect cmp(cur_len, cap) in cur_b: tb = fast path (len += 1), tc = slow path (slice_push).
+    // Expect cmp(cur_len, cap) or cmp(cur_len + delta, cap) in cur_b: tb = fast path (len += delta), tc = slow path.
     $cdef := -1
     if f.blocks[cur_b].ta >= 0 && f.blocks[cur_b].ta < w.nt && w.ndef[f.blocks[cur_b].ta] == 1 {
         cdef = w.tdef[f.blocks[cur_b].ta]
@@ -2461,22 +2655,31 @@ fn gvn_match_diamond_push(w &GvnWork, f &MFn, cur_b int, lh int, out_loc $&int, 
     if cdef < 0 || f.instrs[cdef].kind != MI_BIN || f.instrs[cdef].b != BIN_LT {
         << false
     }
-    len_t := f.instrs[cdef].c
+    cmp_lhs := f.instrs[cdef].c
     cap_t := f.instrs[cdef].d
-    if len_t < 0 || len_t >= w.nt || w.ndef[len_t] != 1 || cap_t < 0 || cap_t >= w.nt || w.ndef[cap_t] != 1 {
+    if cap_t < 0 || cap_t >= w.nt || w.ndef[cap_t] != 1 {
+        << false
+    }
+    cap_ii := w.tdef[cap_t]
+    if f.instrs[cap_ii].kind != MI_LOAD_PTR || f.instrs[cap_ii].c != 16 || gvn_norm_width(f.instrs[cap_ii].d) != 8 {
+        << false
+    }
+    $len_t := -1
+    $delta := 1
+    $cmp_has_add := false
+    if gvn_is_len_load(w, f, cmp_lhs) {
+        len_t = cmp_lhs
+    } else if gvn_match_len_add(w, f, cmp_lhs, $&len_t, $&delta) {
+        cmp_has_add = true
+    } else {
         << false
     }
     len_ii := w.tdef[len_t]
-    cap_ii := w.tdef[cap_t]
-    if f.instrs[len_ii].kind != MI_LOAD_PTR || f.instrs[len_ii].c != 8 || gvn_norm_width(f.instrs[len_ii].d) != 8 ||
-       f.instrs[cap_ii].kind != MI_LOAD_PTR || f.instrs[cap_ii].c != 16 || gvn_norm_width(f.instrs[cap_ii].d) != 8 {
-        << false
-    }
     d_loc := gvn_trace_loop_addr_local(w, f, cur_b, f.instrs[len_ii].b)
     if d_loc < 0 || d_loc != gvn_trace_loop_addr_local(w, f, cur_b, f.instrs[cap_ii].b) {
         << false
     }
-    // Check fast_b: stores old_len + 1 to [addr(d_loc) + 8], zero calls, optional element store to [elem_buf].
+    // Check fast_b: stores old_len + delta to [addr(d_loc) + 8], zero calls, optional payload stores to [elem_buf].
     $fast_len_stored := false
     $fii := f.blocks[tb].head
     while fii >= 0 {
@@ -2488,24 +2691,27 @@ fn gvn_match_diamond_push(w &GvnWork, f &MFn, cur_b int, lh int, out_loc $&int, 
         if fk == MI_STORE_LOCAL && fins.a == d_loc {
             << false
         }
-        if fk == MI_STORE_PTR {
-            if fins.c == 8 && gvn_norm_width(fins.d) == 8 && gvn_trace_loop_addr_local(w, f, tb, fins.a) == d_loc {
-                $sv_ii := -1
-                if fins.b >= 0 && fins.b < w.nt && w.ndef[fins.b] == 1 { sv_ii = w.tdef[fins.b] }
-                if sv_ii >= 0 && f.instrs[sv_ii].kind == MI_BIN && f.instrs[sv_ii].b == BIN_ADD &&
-                   ((f.instrs[sv_ii].c == len_t && gvn_is_const_one(f, f.instrs[sv_ii].d)) ||
-                    (f.instrs[sv_ii].d == len_t && gvn_is_const_one(f, f.instrs[sv_ii].c))) {
+        if fk == MI_STORE_PTR && gvn_trace_loop_addr_local(w, f, tb, fins.a) == d_loc {
+            if fins.c == 8 && gvn_norm_width(fins.d) == 8 {
+                $sv_len_t := -1
+                $sv_k := 0
+                if (cmp_has_add && fins.b == cmp_lhs) ||
+                   (gvn_match_len_add(w, f, fins.b, $&sv_len_t, $&sv_k) && sv_len_t == len_t && sv_k == delta) {
                     fast_len_stored = true
                 } else {
                     << false
                 }
+            } else {
+                << false
             }
         }
         fii = fins.next
     }
     if !fast_len_stored { << false }
-    // Check slow_b: calls slice_push/str_push_byte on addr(d_loc), no other calls or desc-header stores.
+    // Check slow_b: calls slice_push/str_push_byte/str_push on addr(d_loc), no other calls or desc-header stores.
     $slow_pushed := false
+    $lit_loc := -1
+    $lit_len := -1
     $sii := f.blocks[tc].head
     while sii >= 0 {
         sins := &f.instrs[sii]
@@ -2513,13 +2719,40 @@ fn gvn_match_diamond_push(w &GvnWork, f &MFn, cur_b int, lh int, out_loc $&int, 
         if sk == MI_CALL_IND || sk == MI_VOLATILE_STORE || (sk == MI_STORE_LOCAL && sins.a == d_loc) {
             << false
         }
-        if sk == MI_STORE_PTR && gvn_trace_loop_addr_local(w, f, tc, sins.a) == d_loc {
-            << false
+        if sk == MI_STORE_PTR {
+            st_loc := gvn_trace_loop_addr_local(w, f, tc, sins.a)
+            if st_loc == d_loc {
+                << false
+            }
+            if st_loc >= 0 && sins.c == 8 && gvn_norm_width(sins.d) == 8 {
+                $kv := -1
+                if !gvn_const_int(f, sins.b, $&kv) {
+                    kv = -1
+                }
+                if lit_loc < 0 || lit_loc == st_loc {
+                    lit_loc = st_loc
+                    lit_len = kv
+                } else {
+                    lit_len = -1
+                }
+            }
         }
         if sk == MI_CALL {
-            if !slow_pushed && (sins.sval == "_xu_runtime_core_slice_push" || sins.sval == "_xu_runtime_core_str_push_byte") {
+            if slow_pushed {
+                << false
+            }
+            if delta == 1 && (sins.sval == "_xu_runtime_core_slice_push" || sins.sval == "_xu_runtime_core_str_push_byte") {
                 a0 := gvn_call_arg(f, sins.c, 0)
                 if gvn_trace_loop_addr_local(w, f, tc, a0) == d_loc {
+                    slow_pushed = true
+                } else {
+                    << false
+                }
+            } else if sins.sval == "_xu_runtime_core_str_push" {
+                a0 := gvn_call_arg(f, sins.c, 0)
+                a1 := gvn_call_arg(f, sins.c, 1)
+                a1_loc := gvn_trace_loop_addr_local(w, f, tc, a1)
+                if gvn_trace_loop_addr_local(w, f, tc, a0) == d_loc && a1_loc >= 0 && a1_loc != d_loc && a1_loc == lit_loc && lit_len == delta {
                     slow_pushed = true
                 } else {
                     << false
@@ -2533,13 +2766,13 @@ fn gvn_match_diamond_push(w &GvnWork, f &MFn, cur_b int, lh int, out_loc $&int, 
     if !slow_pushed { << false }
     *out_loc = d_loc
     *out_next = jb
+    *out_delta = delta
     << true
 }
 
 fn gvn_is_const_one(f &MFn, op int) bool {
-    if op > -2 { << false }
-    ci := 0 - op - 2
-    << ci >= 0 && ci < f.consts.len && f.consts[ci] == 1
+    $v := 0
+    << gvn_const_int(f, op, $&v) && v == 1
 }
 
 fn gvn_propagate_loop_push_lens(w $&GvnWork, f $&MFn, exit_b int) {
@@ -2673,18 +2906,21 @@ fn gvn_propagate_loop_push_lens(w $&GvnWork, f $&MFn, exit_b int) {
         } else if tk == TKIND_BRANCH {
             $dl := -1
             $nxt := -1
-            if !gvn_match_diamond_push(w, f, cur, lh, $&dl, $&nxt) { << }
+            $delta := 1
+            if !gvn_match_diamond_push(w, f, cur, lh, $&dl, $&nxt, $&delta) { << }
             $found_d := false
             for di in 0:push_locs.len {
                 if push_locs[di] == dl {
-                    push_cnts[di] = push_cnts[di] + 1
+                    push_cnts[di] = push_cnts[di] + delta
+                    if push_cnts[di] > 64 { << }
                     found_d = true
                     <-
                 }
             }
             if !found_d {
+                if delta > 64 { << }
                 push_locs.push(dl)
-                push_cnts.push(1)
+                push_cnts.push(delta)
             }
             cur = nxt
         } else {
@@ -2761,7 +2997,7 @@ fn gvn_propagate_loop_push_lens(w $&GvnWork, f $&MFn, exit_b int) {
     for di in 0:push_locs.len {
         l_desc := push_locs[di]
         l0 := init_len[di]
-        if l0 >= 0 && gvn_range_in_frame(f, l_desc, 8, 8) {
+        if l0 >= 0 && push_cnts[di] <= 64 && gvn_range_in_frame(f, l_desc, 8, 8) {
             gvn_push_slice_len_facts(w, f, -1, l_desc, l0 + push_cnts[di] * trips)
         }
     }
@@ -2907,8 +3143,14 @@ fn gvn_visit_block(w $&GvnWork, f $&MFn, b int) int {
             l := ib
             if ic == 0 && l >= 0 && l < w.nl && w.l_cand[l] {
                 is_nn := w.l_nonneg[l]
+                is_pos := w.l_pos[l]
                 has_ub := w.l_has_ub[l]
                 lub := w.l_ub[l]
+                sym_u := w.l_lt_temp[l]
+                $sym_uvid := -1
+                if sym_u >= 0 && sym_u < w.nt && w.tdef_blk[sym_u] >= 0 && gvn_dominates(w, w.tdef_blk[sym_u], b) {
+                    sym_uvid = gvn_vid_of(w, sym_u)
+                }
                 if w.local_vid[l] != -1 {
                     lvid := w.local_vid[l]
                     rep := gvn_rep_of_vid(w, lvid)
@@ -2928,8 +3170,14 @@ fn gvn_visit_block(w $&GvnWork, f $&MFn, b int) int {
                             if is_nn && lvid >= 0 {
                                 gvn_add_nn(w, lvid)
                             }
+                            if is_pos && lvid >= 0 {
+                                gvn_add_neq(w, lvid, gvn_get_zero(w, f))
+                            }
                             if has_ub && lvid >= 0 {
                                 gvn_add_le(w, lvid, gvn_get_const(w, f, lub))
+                            }
+                            if sym_uvid != -1 && lvid >= 0 {
+                                gvn_add_lt(w, lvid, sym_uvid)
                             }
                         } else if ia >= 0 && w.ndef[ia] == 1 {
                             gvn_bind_temp(w, ia, lvid)
@@ -2941,8 +3189,14 @@ fn gvn_visit_block(w $&GvnWork, f $&MFn, b int) int {
                                 if is_nn {
                                     gvn_add_nn(w, lvid)
                                 }
+                                if is_pos {
+                                    gvn_add_neq(w, lvid, gvn_get_zero(w, f))
+                                }
                                 if has_ub {
                                     gvn_add_le(w, lvid, gvn_get_const(w, f, lub))
+                                }
+                                if sym_uvid != -1 {
+                                    gvn_add_lt(w, lvid, sym_uvid)
                                 }
                             }
                             gvn_set_local(w, l, lvid, b)
@@ -2957,8 +3211,14 @@ fn gvn_visit_block(w $&GvnWork, f $&MFn, b int) int {
                     if is_nn {
                         gvn_add_nn(w, nv)
                     }
+                    if is_pos {
+                        gvn_add_neq(w, nv, gvn_get_zero(w, f))
+                    }
                     if has_ub {
                         gvn_add_le(w, nv, gvn_get_const(w, f, lub))
+                    }
+                    if sym_uvid != -1 {
+                        gvn_add_lt(w, nv, sym_uvid)
                     }
                 }
             } else if ia >= 0 && w.ndef[ia] == 1 {
@@ -3046,7 +3306,8 @@ fn gvn_visit_block(w $&GvnWork, f $&MFn, b int) int {
                             frame_slot: slot,
                             off: ic,
                             val_vid: nv,
-                            epoch: w.gen_epoch
+                            epoch: w.gen_epoch,
+                            cb_idx: -1
                         })
                         if data_cand {
                             gvn_set_buf_owner(w, ia, loc.base_vid, loc.off)
@@ -3127,7 +3388,8 @@ fn gvn_visit_block(w $&GvnWork, f $&MFn, b int) int {
                                 frame_slot: h_slot,
                                 off: w.hdrs[hi].off,
                                 val_vid: w.hdrs[hi].val_vid,
-                                epoch: w.gen_epoch
+                                epoch: w.gen_epoch,
+                                cb_idx: w.hdrs[hi].cb_idx
                             })
                         }
                     }
@@ -3157,7 +3419,8 @@ fn gvn_visit_block(w $&GvnWork, f $&MFn, b int) int {
                                 frame_slot: h_slot,
                                 off: w.hdrs[hi].off,
                                 val_vid: w.hdrs[hi].val_vid,
-                                epoch: w.gen_epoch
+                                epoch: w.gen_epoch,
+                                cb_idx: w.hdrs[hi].cb_idx
                             })
                         }
                     }
@@ -3224,9 +3487,9 @@ fn gvn_visit_block(w $&GvnWork, f $&MFn, b int) int {
                 id = nd
                 w.changed = true
             }
-            op := ib
-            vc := gvn_vid_of(w, ic)
-            vd := gvn_vid_of(w, id)
+            $op := ib
+            $vc := gvn_vid_of(w, ic)
+            $vd := gvn_vid_of(w, id)
             if vc != -1 && vd != -1 && ia >= 0 && w.ndef[ia] == 1 {
                 $folded_zero := false
                 $folded_one := false
@@ -3316,6 +3579,136 @@ fn gvn_visit_block(w $&GvnWork, f $&MFn, b int) int {
                         k1 = vd
                         k2 = vc
                     }
+                    // Distributes (x | c1) & c2 into (x & c2) | c1 when (c1 & c2) == c1 and
+                    // (x & c2) already exists in GVN (e.g. unrolled aligned-IV bitmasks).
+                    if op == BIN_AND && ((ic >= 0 && id <= -2) || (id >= 0 && ic <= -2)) {
+                        $vin := ic
+                        $c2_t := id
+                        if ic <= -2 {
+                            vin = id
+                            c2_t = ic
+                        }
+                        if vin >= 0 && vin < w.nt && w.ndef[vin] == 1 && w.tdef[vin] >= 0 {
+                            vdi := w.tdef[vin]
+                            vins := &f.instrs[vdi]
+                            if vins.kind == MI_BIN && vins.b == BIN_OR {
+                                $vx := -1
+                                $c1_t := -1
+                                if vins.c >= 0 && vins.d <= -2 {
+                                    vx = vins.c
+                                    c1_t = vins.d
+                                } else if vins.d >= 0 && vins.c <= -2 {
+                                    vx = vins.d
+                                    c1_t = vins.c
+                                }
+                                if vx >= 0 && c1_t <= -2 {
+                                    c1v := f.consts[0 - c1_t - 2]
+                                    c2v := f.consts[0 - c2_t - 2]
+                                    if c1v >= 0 && (c1v & c2v) == c1v {
+                                        x_vid := gvn_vid_of(w, vx)
+                                        c2_vid := gvn_vid_of(w, c2_t)
+                                        if x_vid >= 0 && c2_vid != -1 {
+                                            $ak1 := x_vid
+                                            $ak2 := c2_vid
+                                            if ak1 > ak2 {
+                                                ak1 = c2_vid
+                                                ak2 = x_vid
+                                            }
+                                            and_hit := gvn_find_expr(w, MI_BIN, BIN_AND, ak1, ak2)
+                                            if and_hit != -1 {
+                                                and_rep := gvn_rep_of_vid(w, and_hit)
+                                                if and_rep >= 0 {
+                                                    f.instrs[ii].b = BIN_OR
+                                                    f.instrs[ii].c = and_rep
+                                                    f.instrs[ii].d = c1_t
+                                                    ic = and_rep
+                                                    id = c1_t
+                                                    op = BIN_OR
+                                                    vc = and_hit
+                                                    vd = gvn_vid_of(w, c1_t)
+                                                    k1 = vc
+                                                    k2 = vd
+                                                    if k1 > k2 {
+                                                        k1 = vd
+                                                        k2 = vc
+                                                    }
+                                                    w.changed = true
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if op == BIN_XOR && ((ic >= 0 && id <= -2) || (id >= 0 && ic <= -2)) {
+                        $vin := ic
+                        $c2_t := id
+                        if ic <= -2 {
+                            vin = id
+                            c2_t = ic
+                        }
+                        if vin >= 0 && vin < w.nt && w.ndef[vin] == 1 && w.tdef[vin] >= 0 {
+                            vdi := w.tdef[vin]
+                            vins := &f.instrs[vdi]
+                            if vins.kind == MI_BIN && vins.b == BIN_OR {
+                                $vx := -1
+                                $c1_t := -1
+                                if vins.c >= 0 && vins.d <= -2 {
+                                    vx = vins.c
+                                    c1_t = vins.d
+                                } else if vins.d >= 0 && vins.c <= -2 {
+                                    vx = vins.d
+                                    c1_t = vins.c
+                                }
+                                if vx >= 0 && c1_t <= -2 {
+                                    c1v := f.consts[0 - c1_t - 2]
+                                    c2v := f.consts[0 - c2_t - 2]
+                                    $contig := false
+                                    if c1v > 0 {
+                                        low_b := c1v & (0 - c1v)
+                                        if low_b > 0 {
+                                            rem_b := c1v / low_b
+                                            contig = (rem_b & (rem_b + 1)) == 0
+                                        }
+                                    }
+                                    if c1v > 0 && (c1v & c2v) == c1v && contig {
+                                        x_vid := gvn_vid_of(w, vx)
+                                        c2_vid := gvn_vid_of(w, c2_t)
+                                        if x_vid >= 0 && c2_vid != -1 {
+                                            $xk1 := x_vid
+                                            $xk2 := c2_vid
+                                            if xk1 > xk2 {
+                                                xk1 = c2_vid
+                                                xk2 = x_vid
+                                            }
+                                            xor_hit := gvn_find_expr(w, MI_BIN, BIN_XOR, xk1, xk2)
+                                            if xor_hit != -1 {
+                                                xor_rep := gvn_rep_of_vid(w, xor_hit)
+                                                if xor_rep >= 0 {
+                                                    nc1_t := alloc_const(f, (-1) ^ c1v)
+                                                    f.instrs[ii].b = BIN_AND
+                                                    f.instrs[ii].c = xor_rep
+                                                    f.instrs[ii].d = nc1_t
+                                                    ic = xor_rep
+                                                    id = nc1_t
+                                                    op = BIN_AND
+                                                    vc = xor_hit
+                                                    vd = gvn_vid_of(w, nc1_t)
+                                                    k1 = vc
+                                                    k2 = vd
+                                                    if k1 > k2 {
+                                                        k1 = vd
+                                                        k2 = vc
+                                                    }
+                                                    w.changed = true
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     hit := gvn_find_expr(w, MI_BIN, op, k1, k2)
                     if hit != -1 {
                         rep := gvn_rep_of_vid(w, hit)
@@ -3333,6 +3726,11 @@ fn gvn_visit_block(w $&GvnWork, f $&MFn, b int) int {
                         }
                     }
                     if !rewritten {
+                        if (op == BIN_DIV || op == BIN_MOD) && f.instrs[ii].sval.len == 0 &&
+                           gvn_is_nonneg(w, f, vc) && gvn_is_nonneg(w, f, vd) {
+                            f.instrs[ii].sval = "u"
+                            w.changed = true
+                        }
                         nv := gvn_fresh_vid(w, ia)
                         gvn_bind_temp(w, ia, nv)
                         gvn_push_expr(w, MI_BIN, op, k1, k2, nv)
@@ -3348,6 +3746,30 @@ fn gvn_visit_block(w $&GvnWork, f $&MFn, b int) int {
                                 if vd <= -2 && f.consts[0 - vd - 2] > 0 {
                                     gvn_add_lt(w, nv, vc)
                                 }
+                            } else if op == BIN_ADD {
+                                $xvid := -1
+                                $cval := 0
+                                if id <= -2 && (0 - id - 2) < f.consts.len {
+                                    cval = f.consts[0 - id - 2]
+                                    xvid = vc
+                                } else if ic <= -2 && (0 - ic - 2) < f.consts.len {
+                                    cval = f.consts[0 - ic - 2]
+                                    xvid = vd
+                                }
+                                if xvid >= 0 && cval == 1 && gvn_is_nonneg(w, f, xvid) {
+                                    $added_nn := false
+                                    $li := w.lt_top - 1
+                                    while li >= 0 {
+                                        if w.lt_list[li].a == xvid {
+                                            if !added_nn {
+                                                gvn_add_nn(w, nv)
+                                                added_nn = true
+                                            }
+                                            gvn_add_le(w, nv, w.lt_list[li].b)
+                                        }
+                                        li -= 1
+                                    }
+                                }
                             }
                         } else if op == BIN_AND {
                             if vc <= -2 && f.consts[0 - vc - 2] >= 0 {
@@ -3358,9 +3780,27 @@ fn gvn_visit_block(w $&GvnWork, f $&MFn, b int) int {
                                 gvn_add_le(w, nv, vd)
                             }
                         } else if op == BIN_SHR {
-                            if vd <= -2 && f.consts[0 - vd - 2] >= 0 && f.consts[0 - vd - 2] <= 63 && gvn_is_nonneg(w, f, vc) {
-                                gvn_add_nn(w, nv)
-                                gvn_add_le(w, nv, vc)
+                            if vd <= -2 && (0 - vd - 2) < f.consts.len {
+                                sh := f.consts[0 - vd - 2]
+                                if sh >= 0 && sh <= 63 && gvn_is_nonneg(w, f, vc) {
+                                    gvn_add_nn(w, nv)
+                                    gvn_add_le(w, nv, vc)
+                                }
+                                if sh >= 1 && sh <= 63 {
+                                    sub_t := gvn_peel_copy(w, f, ic)
+                                    if sub_t >= 0 && sub_t < w.nt && w.ndef[sub_t] == 1 && w.tdef[sub_t] >= 0 {
+                                        s_ii := w.tdef[sub_t]
+                                        sins := &f.instrs[s_ii]
+                                        if sins.kind == MI_BIN && sins.b == BIN_SUB && sins.d <= -2 &&
+                                           (0 - sins.d - 2) < f.consts.len && f.consts[0 - sins.d - 2] == 1 {
+                                            vx := gvn_vid_of(w, sins.c)
+                                            if vx != -1 && (gvn_is_lt(w, f, gvn_get_zero(w, f), vx) || (gvn_is_nonneg(w, f, vx) && gvn_is_nonneg(w, f, vc))) {
+                                                gvn_add_nn(w, nv)
+                                                gvn_add_lt(w, nv, vx)
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         } else if op == BIN_MOD {
                             if gvn_is_nonneg(w, f, vc) {
@@ -3394,8 +3834,8 @@ fn gvn_visit_block(w $&GvnWork, f $&MFn, b int) int {
                 w.changed = true
             }
             vb := gvn_vid_of(w, ib)
-            vc := gvn_vid_of(w, ic)
-            vd := gvn_vid_of(w, id)
+            $vc := gvn_vid_of(w, ic)
+            $vd := gvn_vid_of(w, id)
             if vb != -1 && vc != -1 && vd != -1 && ia >= 0 && w.ndef[ia] == 1 {
                 hit := gvn_find_expr(w, MI_SELECT, vb, vc, vd)
                 if hit >= 0 {
@@ -3410,6 +3850,9 @@ fn gvn_visit_block(w $&GvnWork, f $&MFn, b int) int {
                     nv := gvn_fresh_vid(w, ia)
                     gvn_bind_temp(w, ia, nv)
                     gvn_push_expr(w, MI_SELECT, vb, vc, vd, nv)
+                    if gvn_is_nonneg(w, f, vc) && gvn_is_nonneg(w, f, vd) {
+                        gvn_add_nn(w, nv)
+                    }
                 }
             }
         } else if k == MI_CALL || k == MI_CALL_IND {
@@ -3430,92 +3873,126 @@ fn gvn_visit_block(w $&GvnWork, f $&MFn, b int) int {
                 }
                 a = f.margs[a].next
             }
-            if ia >= 0 && w.ndef[ia] == 1 {
+            $call_bound := false
+            $call_cse := false
+            if k == MI_CALL && ia >= 0 && w.ndef[ia] == 1 {
+                bop := gvn_pure_bits_op(&f.instrs[ii].sval)
+                if bop > 0 && ic >= 0 && f.margs[ic].next < 0 {
+                    av := gvn_vid_of(w, f.margs[ic].v)
+                    if av != -1 {
+                        hit := gvn_find_expr(w, MI_CALL, bop, av, 0)
+                        if hit != -1 {
+                            rep := gvn_rep_of_vid(w, hit)
+                            if rep != -1 && rep != ia {
+                                f.instrs[ii].kind = MI_COPY
+                                f.instrs[ii].b = rep
+                                f.instrs[ii].c = -1
+                                f.instrs[ii].d = -1
+                                f.instrs[ii].sval = ""
+                                w.changed = true
+                                gvn_bind_temp(w, ia, hit)
+                                call_bound = true
+                                call_cse = true
+                            }
+                        }
+                        if !call_bound {
+                            nv := gvn_fresh_vid(w, ia)
+                            gvn_bind_temp(w, ia, nv)
+                            gvn_push_expr(w, MI_CALL, bop, av, 0, nv)
+                            call_bound = true
+                        }
+                    }
+                }
+            }
+            if !call_bound && ia >= 0 && w.ndef[ia] == 1 {
                 nv := gvn_fresh_vid(w, ia)
                 gvn_bind_temp(w, ia, nv)
             }
-            $push_base := -1
-            $push_slot := -1
-            $push_next_len := -1
-            if k == MI_CALL && (f.instrs[ii].sval == "_xu_runtime_core_slice_push" || f.instrs[ii].sval == "_xu_runtime_core_str_push_byte") {
-                parg0 := gvn_call_arg(f, ic, 0)
-                push_base = gvn_vid_of(w, parg0)
-                if push_base != -1 {
-                    ploc := gvn_location(w, f, push_base, 8)
-                    push_slot = gvn_frame_slot(w, f, &ploc, 8)
-                    $ppid := -1
-                    if push_slot < 0 { ppid = gvn_param_of_vid(w, f, ploc.base_vid) }
-                    $old_lv := gvn_find_hdr(w, push_base, 8, push_slot, ploc.off)
-                    if old_lv == -1 {
-                        old_lv = gvn_find_exact(w, &ploc, 8, push_slot, ppid, -1, 0)
-                    }
-                    if old_lv <= -2 {
-                        oci := 0 - old_lv - 2
-                        if oci >= 0 && oci < f.consts.len && f.consts[oci] >= 0 && f.consts[oci] < 4611686018427387904 {
-                            push_next_len = f.consts[oci] + 1
+            if !call_cse {
+                $push_base := -1
+                $push_slot := -1
+                $push_next_len := -1
+                if k == MI_CALL && (f.instrs[ii].sval == "_xu_runtime_core_slice_push" || f.instrs[ii].sval == "_xu_runtime_core_str_push_byte") {
+                    parg0 := gvn_call_arg(f, ic, 0)
+                    push_base = gvn_vid_of(w, parg0)
+                    if push_base != -1 {
+                        ploc := gvn_location(w, f, push_base, 8)
+                        push_slot = gvn_frame_slot(w, f, &ploc, 8)
+                        $ppid := -1
+                        if push_slot < 0 { ppid = gvn_param_of_vid(w, f, ploc.base_vid) }
+                        $old_lv := gvn_find_hdr(w, push_base, 8, push_slot, ploc.off)
+                        if old_lv == -1 {
+                            old_lv = gvn_find_exact(w, &ploc, 8, push_slot, ppid, -1, 0)
+                        }
+                        if old_lv <= -2 {
+                            oci := 0 - old_lv - 2
+                            if oci >= 0 && oci < f.consts.len && f.consts[oci] >= 0 && f.consts[oci] < 4611686018427387904 {
+                                push_next_len = f.consts[oci] + 1
+                            }
                         }
                     }
                 }
-            }
-            effect := gvn_call_effect(w, &f.instrs[ii])
-            if effect != 0 {
-                old_g := w.gen_epoch
-                w.gen_epoch = old_g + 1
-                w.elem_epoch = w.elem_epoch + 1
-                $has_buf := false
-                exact_top := w.exact_top
-                if effect < 0 || !gvn_record_call_writes(w, f, ic, effect, $&has_buf) {
-                    w.exact_top = exact_top
-                    w.exact_epoch = w.exact_epoch + 1
-                } else if has_buf {
-                    w.exact_epoch = w.exact_epoch + 1
-                }
-                if effect > 0 {
-                    gvn_preserve_call_hdrs(w, f, ic, effect, old_g)
-                }
-            }
-            if push_next_len >= 0 && push_base != -1 {
-                gvn_push_slice_len_facts(w, f, push_base, push_slot, push_next_len)
-            }
-            if k == MI_CALL && (f.instrs[ii].sval == "_xu_runtime_core_intrin_make_ints" || f.instrs[ii].sval == "_xu_runtime_core_intrin_make_string") {
-                arg0 := gvn_call_arg(f, ic, 0)
-                arg1 := gvn_call_arg(f, ic, 1)
-                base := gvn_vid_of(w, arg0)
-                len_vid := gvn_vid_of(w, arg1)
-                if base != -1 && len_vid != -1 {
-                    if len_vid >= 0 {
-                        gvn_add_nn(w, len_vid)
+                effect := gvn_call_effect(w, &f.instrs[ii])
+                if effect != 0 {
+                    old_g := w.gen_epoch
+                    w.gen_epoch = old_g + 1
+                    w.elem_epoch = w.elem_epoch + 1
+                    $has_buf := false
+                    exact_top := w.exact_top
+                    if effect < 0 || !gvn_record_call_writes(w, f, ic, effect, $&has_buf) {
+                        w.exact_top = exact_top
+                        w.exact_epoch = w.exact_epoch + 1
+                    } else if has_buf {
+                        w.exact_epoch = w.exact_epoch + 1
                     }
-                    gvn_mark_slice_loc(w, f, base, 0)
-                    for step_i in 0:2 {
-                        off := 8 + step_i * 8
-                        loc := gvn_location(w, f, base, off)
-                        slot := gvn_frame_slot(w, f, &loc, 8)
-                        $pid := -1
-                        if slot < 0 {
-                            pid = gvn_param_of_vid(w, f, loc.base_vid)
+                    if effect > 0 {
+                        gvn_preserve_call_hdrs(w, f, ic, effect, old_g)
+                    }
+                }
+                if push_next_len >= 0 && push_base != -1 {
+                    gvn_push_slice_len_facts(w, f, push_base, push_slot, push_next_len)
+                }
+                if k == MI_CALL && (f.instrs[ii].sval == "_xu_runtime_core_intrin_make_ints" || f.instrs[ii].sval == "_xu_runtime_core_intrin_make_string") {
+                    arg0 := gvn_call_arg(f, ic, 0)
+                    arg1 := gvn_call_arg(f, ic, 1)
+                    base := gvn_vid_of(w, arg0)
+                    len_vid := gvn_vid_of(w, arg1)
+                    if base != -1 && len_vid != -1 {
+                        if len_vid >= 0 {
+                            gvn_add_nn(w, len_vid)
                         }
-                        gvn_push_exact(w, GvnExact{
-                            frame_slot: slot,
-                            param_id: pid,
-                            buf_owner: -1,
-                            buf_owner_off: 0,
-                            base_vid: loc.base_vid,
-                            off: loc.off,
-                            width: 8,
-                            val_vid: len_vid,
-                            epoch: w.exact_epoch,
-                            is_store: false
-                        })
-                        gvn_push_hdr(w, GvnHdr{
-                            desc_vid: base,
-                            root_vid: loc.base_vid,
-                            root_off: loc.off,
-                            frame_slot: slot,
-                            off: off,
-                            val_vid: len_vid,
-                            epoch: w.gen_epoch
-                        })
+                        gvn_mark_slice_loc(w, f, base, 0)
+                        for step_i in 0:2 {
+                            off := 8 + step_i * 8
+                            loc := gvn_location(w, f, base, off)
+                            slot := gvn_frame_slot(w, f, &loc, 8)
+                            $pid := -1
+                            if slot < 0 {
+                                pid = gvn_param_of_vid(w, f, loc.base_vid)
+                            }
+                            gvn_push_exact(w, GvnExact{
+                                frame_slot: slot,
+                                param_id: pid,
+                                buf_owner: -1,
+                                buf_owner_off: 0,
+                                base_vid: loc.base_vid,
+                                off: loc.off,
+                                width: 8,
+                                val_vid: len_vid,
+                                epoch: w.exact_epoch,
+                                is_store: false
+                            })
+                            gvn_push_hdr(w, GvnHdr{
+                                desc_vid: base,
+                                root_vid: loc.base_vid,
+                                root_off: loc.off,
+                                frame_slot: slot,
+                                off: off,
+                                val_vid: len_vid,
+                                epoch: w.gen_epoch,
+                                cb_idx: -1
+                            })
+                        }
                     }
                 }
             }
@@ -3536,7 +4013,113 @@ fn gvn_visit_block(w $&GvnWork, f $&MFn, b int) int {
             w.changed = true
         }
     }
+    if tk == TKIND_BRANCH {
+        gvn_record_cor_bounds(w, f, b)
+    }
     << tk
+}
+
+fn gvn_unwrap_arm_copy(w &GvnWork, f &MFn, t int, arm int) int {
+    $cur := t
+    for _ in 0:4 {
+        if cur < 0 || cur >= w.nt || w.ndef[cur] != 1 { << cur }
+        ii := w.tdef[cur]
+        if ii < 0 || f.instrs[ii].kind != MI_COPY { << cur }
+        if w.tdef_blk[cur] != arm && gvn_vid_of(w, cur) == -1 { << cur }
+        cur = f.instrs[ii].b
+    }
+    << cur
+}
+
+fn gvn_record_cor_bounds(w $&GvnWork, f &MFn, b int) {
+    cond_vid := gvn_vid_of(w, f.blocks[b].ta)
+    if cond_vid < 0 { << }
+    if f.blocks[b].tb == f.blocks[b].tc { << }
+    for side in 0:2 {
+        want_t := side == 0
+        $arm := f.blocks[b].tb
+        if side == 1 { arm = f.blocks[b].tc }
+        if arm < 0 || arm >= w.nb || w.is_panic[arm] || w.n_eff_preds[arm] != 1 || f.blocks[arm].tkind != TKIND_BRANCH { -> }
+        atb := f.blocks[arm].tb
+        atc := f.blocks[arm].tc
+        if atb < 0 || atb >= w.nb || atc < 0 || atc >= w.nb || !w.is_panic[atb] || w.is_panic[atc] { -> }
+        $arm_clobbers := false
+        $aii := f.blocks[arm].head
+        while aii >= 0 {
+            ak := f.instrs[aii].kind
+            if ak == MI_CALL || ak == MI_CALL_IND || ak == MI_STORE_PTR || ak == MI_VOLATILE_STORE || ak == MI_VSTORE128 ||
+               (ak == MI_STORE_LOCAL && !gvn_scalar_local_store(w, f.instrs[aii].a, f.instrs[aii].c)) {
+                arm_clobbers = true
+                <-
+            }
+            aii = f.instrs[aii].next
+        }
+        if arm_clobbers { -> }
+        bnd := gvn_unwrap_arm_copy(w, f, f.blocks[arm].ta, arm)
+        if bnd < 0 || bnd >= w.nt || w.ndef[bnd] != 1 { -> }
+        bii := w.tdef[bnd]
+        if bii < 0 || f.instrs[bii].kind != MI_BIN { -> }
+        bins := &f.instrs[bii]
+        $ge_ii := -1
+        $has_nn := false
+        if bins.b == BIN_GE {
+            ge_ii = bii
+        } else if bins.b == BIN_OR {
+            c0 := gvn_unwrap_arm_copy(w, f, bins.c, arm)
+            d0 := gvn_unwrap_arm_copy(w, f, bins.d, arm)
+            if c0 >= 0 && c0 < w.nt && w.ndef[c0] == 1 && d0 >= 0 && d0 < w.nt && w.ndef[d0] == 1 {
+                cii := w.tdef[c0]
+                dii := w.tdef[d0]
+                if cii >= 0 && dii >= 0 && f.instrs[cii].kind == MI_BIN && f.instrs[dii].kind == MI_BIN {
+                    if f.instrs[dii].b == BIN_GE && f.instrs[cii].b == BIN_LT && gvn_is_const_ge(f, gvn_vid_of(w, f.instrs[cii].d), 0) &&
+                       gvn_unwrap_arm_copy(w, f, f.instrs[cii].c, arm) == gvn_unwrap_arm_copy(w, f, f.instrs[dii].c, arm) {
+                        ge_ii = dii
+                        has_nn = true
+                    } else if f.instrs[cii].b == BIN_GE && f.instrs[dii].b == BIN_LT && gvn_is_const_ge(f, gvn_vid_of(w, f.instrs[dii].d), 0) &&
+                              gvn_unwrap_arm_copy(w, f, f.instrs[dii].c, arm) == gvn_unwrap_arm_copy(w, f, f.instrs[cii].c, arm) {
+                        ge_ii = cii
+                        has_nn = true
+                    }
+                }
+            }
+        }
+        if ge_ii < 0 { -> }
+        ge := &f.instrs[ge_ii]
+        idx_t := gvn_unwrap_arm_copy(w, f, ge.c, arm)
+        if idx_t < 0 || idx_t >= w.nt || w.tdef_blk[idx_t] < 0 || !w.in_dom[w.tdef_blk[idx_t]] { -> }
+        idx_vid := gvn_vid_of(w, idx_t)
+        if idx_vid < 0 { -> }
+        len_t := gvn_unwrap_arm_copy(w, f, ge.d, arm)
+        if len_t < 0 || len_t >= w.nt || w.ndef[len_t] != 1 { -> }
+        lii := w.tdef[len_t]
+        if lii < 0 || f.instrs[lii].kind != MI_LOAD_PTR { -> }
+        lins := &f.instrs[lii]
+        if lins.c < 8 || (lins.c & 7) != 0 || lins.c > 520 || gvn_norm_width(lins.d) != 8 { -> }
+        if lins.b < 0 || lins.b >= w.nt || w.tdef_blk[lins.b] < 0 || !w.in_dom[w.tdef_blk[lins.b]] { -> }
+        desc_vid := gvn_vid_of(w, lins.b)
+        if desc_vid < 0 { -> }
+        loc := gvn_location(w, f, desc_vid, lins.c)
+        slot := gvn_frame_slot(w, f, &loc, 8)
+        if w.tdef_blk[len_t] != arm {
+            lv := gvn_vid_of(w, len_t)
+            cur_h := gvn_find_hdr(w, desc_vid, lins.c, slot, loc.off)
+            if lv < 0 || cur_h != lv { -> }
+        }
+        cb_idx := w.cb_top
+        cb := GvnCorBounds{cond_vid: cond_vid, want: want_t, idx_vid: idx_vid, has_nn: has_nn}
+        if cb_idx < w.cbs.len { w.cbs[cb_idx] = cb } else { w.cbs.push(cb) }
+        w.cb_top = cb_idx + 1
+        gvn_push_hdr(w, GvnHdr{
+            desc_vid: desc_vid,
+            root_vid: loc.base_vid,
+            root_off: loc.off,
+            frame_slot: slot,
+            off: lins.c,
+            val_vid: -1,
+            epoch: w.gen_epoch,
+            cb_idx: cb_idx
+        })
+    }
 }
 
 fn gvn_enter_block(w $&GvnWork, f $&MFn, b int, depth int) bool {
@@ -3560,6 +4143,7 @@ fn gvn_enter_block(w $&GvnWork, f $&MFn, b int, depth int) bool {
     saved_lt_len := w.lt_top
     saved_le_len := w.le_top
     saved_neq_len := w.neq_top
+    saved_cb_len := w.cb_top
 
     tk := gvn_visit_block(w, f, b)
 
@@ -3587,7 +4171,8 @@ fn gvn_enter_block(w $&GvnWork, f $&MFn, b int, depth int) bool {
         saved_nn_len: saved_nn_len,
         saved_lt_len: saved_lt_len,
         saved_le_len: saved_le_len,
-        saved_neq_len: saved_neq_len
+        saved_neq_len: saved_neq_len,
+        saved_cb_len: saved_cb_len
     }
     if w.dfs_top < w.dfs_frames.len {
         w.dfs_frames[w.dfs_top] = ~fr
@@ -3652,6 +4237,7 @@ fn gvn_leave_block(w $&GvnWork, fi int) {
     w.lt_top = w.dfs_frames[fi].saved_lt_len
     w.le_top = w.dfs_frames[fi].saved_le_len
     w.neq_top = w.dfs_frames[fi].saved_neq_len
+    w.cb_top = w.dfs_frames[fi].saved_cb_len
     w.in_dom[b] = false
 }
 
@@ -3670,10 +4256,30 @@ fn gvn_dfs(w $&GvnWork, f $&MFn, root int) {
             if !w.is_panic[ch] && cdepth <= 512 {
                 tk := w.dfs_frames[fi].tk
                 if tk == TKIND_BRANCH && f.blocks[b].tb != f.blocks[b].tc && w.n_eff_preds[ch] == 1 {
+                    $want_t := ch == f.blocks[b].tb
                     if ch == f.blocks[b].tb {
                         gvn_assume_cond(w, f, f.blocks[b].ta, true, 0, false)
                     } else if ch == f.blocks[b].tc {
                         gvn_assume_cond(w, f, f.blocks[b].ta, false, 0, false)
+                    }
+                    c_vid := gvn_vid_of(w, f.blocks[b].ta)
+                    if c_vid >= 0 {
+                        nh := w.hdr_top
+                        for hi in 0:nh {
+                            cbi := w.hdrs[hi].cb_idx
+                            if w.hdrs[hi].epoch == w.gen_epoch && cbi >= 0 {
+                                cb := &w.cbs[cbi]
+                                if cb.cond_vid == c_vid && cb.want == want_t {
+                                    if cb.has_nn {
+                                        gvn_add_nn(w, cb.idx_vid)
+                                    }
+                                    cur_len := gvn_find_hdr(w, w.hdrs[hi].desc_vid, w.hdrs[hi].off, w.hdrs[hi].frame_slot, w.hdrs[hi].root_off)
+                                    if cur_len != -1 {
+                                        gvn_add_lt(w, cb.idx_vid, cur_len)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if !gvn_enter_block(w, f, ch, cdepth) {
@@ -3805,7 +4411,7 @@ fn gvn_peel_copy(w &GvnWork, f &MFn, init_v int) int {
 
 fn gvn_edge_proves_lb(f &MFn, cop int, lc int, ld int, is_true bool, min_k int, cmp_x_out $&int) bool {
     *cmp_x_out = -1
-    if min_k < 1 || min_k > 1024 {
+    if min_k < 0 || min_k > 1024 {
         << false
     }
     $ok := false
@@ -4030,6 +4636,509 @@ fn gvn_local_at_least_at(w &GvnWork, f &MFn, target_b int, target_store_ii int, 
     << true
 }
 
+fn gvn_dominates(w &GvnWork, a int, b int) bool {
+    if a == b { << true }
+    if a < 0 || b < 0 || a >= w.nb || b >= w.nb || w.rpo_idx[a] < 0 || w.rpo_idx[b] < 0 {
+        << false
+    }
+    if a == 0 { << true }
+    $cur := b
+    $steps := 0
+    while cur > 0 && cur != a && steps < w.nb {
+        p := w.idom[cur]
+        if p < 0 || p == cur { << false }
+        cur = p
+        steps += 1
+    }
+    << cur == a
+}
+
+fn gvn_same_local_read(w &GvnWork, f &MFn, par int, bi int, cx int, val int) bool {
+    if cx < 0 || val < 0 || cx >= w.nt || val >= w.nt || w.tdef[cx] < 0 || w.tdef[val] < 0 {
+        << false
+    }
+    cx_ii := w.tdef[cx]
+    val_ii := w.tdef[val]
+    cx_ins := &f.instrs[cx_ii]
+    val_ins := &f.instrs[val_ii]
+    if cx_ins.kind != MI_LOAD_LOCAL || cx_ins.c != 0 || val_ins.kind != MI_LOAD_LOCAL || val_ins.c != 0 || cx_ins.b != val_ins.b {
+        << false
+    }
+    m := val_ins.b
+    if m < 0 || m >= w.nl { << false }
+    if w.l_stores[m] == 0 { << true }
+    vb := w.tdef_blk[val]
+    if vb < 0 || vb == par || !gvn_dominates(w, par, vb) || !gvn_dominates(w, vb, bi) {
+        << false
+    }
+    << gvn_no_store_on_path(w, f, par, w.tdef[cx], vb, w.tdef[val], m)
+}
+
+fn gvn_edge_proves_ub_const(w &GvnWork, f &MFn, cop int, lc int, ld int, is_true bool, cmp_x_out $&int, max_k_out $&int) bool {
+    *cmp_x_out = -1
+    *max_k_out = 0
+    $cx := -1
+    $u_op := -1
+    $strict := false
+    $ok := false
+    if is_true {
+        if cop == BIN_LT { cx = lc  u_op = ld  strict = true  ok = true }
+        else if cop == BIN_GT { cx = ld  u_op = lc  strict = true  ok = true }
+        else if cop == BIN_LE { cx = lc  u_op = ld  strict = false  ok = true }
+        else if cop == BIN_GE { cx = ld  u_op = lc  strict = false  ok = true }
+    } else {
+        if cop == BIN_GE { cx = lc  u_op = ld  strict = true  ok = true }
+        else if cop == BIN_LE { cx = ld  u_op = lc  strict = true  ok = true }
+        else if cop == BIN_GT { cx = lc  u_op = ld  strict = false  ok = true }
+        else if cop == BIN_LT { cx = ld  u_op = lc  strict = false  ok = true }
+    }
+    if !ok { << false }
+    up := gvn_peel_copy(w, f, u_op)
+    if up > -2 || (0 - up - 2) >= w.nc { << false }
+    uval := f.consts[0 - up - 2]
+    if strict {
+        if uval == -9223372036854775807 - 1 { << false }
+        *max_k_out = uval - 1
+    } else {
+        *max_k_out = uval
+    }
+    *cmp_x_out = gvn_peel_copy(w, f, cx)
+    << *cmp_x_out >= 0
+}
+
+fn gvn_cond_proves_temp_ub_const(w &GvnWork, f &MFn, par int, bi int, cond_in int, is_true bool, u int, max_c int, depth int) bool {
+    if depth >= 4 { << false }
+    cond := gvn_peel_copy(w, f, cond_in)
+    if cond < 0 || cond >= w.nt || w.tdef[cond] < 0 { << false }
+    cond_ii := w.tdef[cond]
+    cins := &f.instrs[cond_ii]
+    if cins.kind != MI_BIN { << false }
+    if (!is_true && cins.b == BIN_OR) || (is_true && cins.b == BIN_AND) {
+        << gvn_cond_proves_temp_ub_const(w, f, par, bi, cins.c, is_true, u, max_c, depth + 1) ||
+           gvn_cond_proves_temp_ub_const(w, f, par, bi, cins.d, is_true, u, max_c, depth + 1)
+    }
+    $cx := -1
+    $mk := 0
+    if gvn_edge_proves_ub_const(w, f, cins.b, cins.c, cins.d, is_true, $&cx, $&mk) && mk <= max_c {
+        if cx == u || gvn_same_local_read(w, f, par, bi, cx, u) {
+            << true
+        }
+    }
+    << false
+}
+
+fn gvn_temp_ub_const_at(w &GvnWork, f &MFn, bi int, u_in int, max_c int) bool {
+    u := gvn_peel_copy(w, f, u_in)
+    if u <= -2 {
+        ci := 0 - u - 2
+        << ci >= 0 && ci < w.nc && f.consts[ci] <= max_c
+    }
+    if u < 0 || u >= w.nt { << false }
+    $child := bi
+    for _ in 0:32 {
+        if child <= 0 || child >= w.nb { <- }
+        par := w.idom[child]
+        if par < 0 || par >= w.nb || par == child { <- }
+        if w.n_eff_preds[child] == 1 && f.blocks[par].tkind == TKIND_BRANCH && f.blocks[par].tb != f.blocks[par].tc {
+            if gvn_cond_proves_temp_ub_const(w, f, par, bi, f.blocks[par].ta, child == f.blocks[par].tb, u, max_c, 0) {
+                << true
+            }
+        }
+        child = par
+    }
+    << false
+}
+
+fn gvn_cond_proves_len_bound(w &GvnWork, f &MFn, cond_in int, is_true bool, u int, depth int) bool {
+    if depth >= 4 { << false }
+    cond := gvn_peel_copy(w, f, cond_in)
+    if cond < 0 || cond >= w.nt || w.tdef[cond] < 0 { << false }
+    cond_ii := w.tdef[cond]
+    cins := &f.instrs[cond_ii]
+    if cins.kind != MI_BIN { << false }
+    cop := cins.b
+    if (!is_true && cop == BIN_OR) || (is_true && cop == BIN_AND) {
+        << gvn_cond_proves_len_bound(w, f, cins.c, is_true, u, depth + 1) ||
+           gvn_cond_proves_len_bound(w, f, cins.d, is_true, u, depth + 1)
+    }
+    $lval := -1
+    $rval := -1
+    if is_true {
+        if cop == BIN_LT || cop == BIN_LE { lval = cins.c  rval = cins.d }
+        else if cop == BIN_GT || cop == BIN_GE { lval = cins.d  rval = cins.c }
+    } else {
+        if cop == BIN_GE || cop == BIN_GT { lval = cins.c  rval = cins.d }
+        else if cop == BIN_LE || cop == BIN_LT { lval = cins.d  rval = cins.c }
+    }
+    if lval >= 0 && rval >= 0 && gvn_peel_copy(w, f, lval) == u {
+        lb := gvn_peel_copy(w, f, rval)
+        if lb >= 0 && lb < w.len_bounded.len && w.len_bounded[lb] {
+            << true
+        }
+    }
+    << false
+}
+
+fn gvn_temp_len_bounded_at(w &GvnWork, f &MFn, bi int, u int) bool {
+    if u < 0 || u >= w.nt { << false }
+    if u < w.len_bounded.len && w.len_bounded[u] { << true }
+    $child := bi
+    for _ in 0:32 {
+        if child <= 0 || child >= w.nb { <- }
+        par := w.idom[child]
+        if par < 0 || par >= w.nb || par == child { <- }
+        if w.n_eff_preds[child] == 1 && f.blocks[par].tkind == TKIND_BRANCH && f.blocks[par].tb != f.blocks[par].tc {
+            if gvn_cond_proves_len_bound(w, f, f.blocks[par].ta, child == f.blocks[par].tb, u, 0) {
+                << true
+            }
+        }
+        child = par
+    }
+    << false
+}
+
+fn gvn_cond_proves_lt_temp(w &GvnWork, f &MFn, cond_in int, is_true bool, u int, depth int, out_x $&int) bool {
+    *out_x = -1
+    if depth >= 4 { << false }
+    cond := gvn_peel_copy(w, f, cond_in)
+    if cond < 0 || cond >= w.nt || w.tdef[cond] < 0 { << false }
+    cond_ii := w.tdef[cond]
+    cins := &f.instrs[cond_ii]
+    if cins.kind != MI_BIN { << false }
+    cop := cins.b
+    if (!is_true && cop == BIN_OR) || (is_true && cop == BIN_AND) {
+        if gvn_cond_proves_lt_temp(w, f, cins.c, is_true, u, depth + 1, out_x) { << true }
+        if gvn_cond_proves_lt_temp(w, f, cins.d, is_true, u, depth + 1, out_x) { << true }
+        << false
+    }
+    $cx := -1
+    $cu := -1
+    if is_true {
+        if cop == BIN_LT { cx = cins.c  cu = cins.d }
+        else if cop == BIN_GT { cx = cins.d  cu = cins.c }
+    } else {
+        if cop == BIN_GE { cx = cins.c  cu = cins.d }
+        else if cop == BIN_LE { cx = cins.d  cu = cins.c }
+    }
+    if cu != -1 && gvn_peel_copy(w, f, cu) == u {
+        *out_x = gvn_peel_copy(w, f, cx)
+        << true
+    }
+    << false
+}
+
+fn gvn_edge_proves_lt_temp(w &GvnWork, f &MFn, cop int, cc int, cd int, is_true bool, u int, out_x $&int) bool {
+    *out_x = -1
+    if (!is_true && cop == BIN_OR) || (is_true && cop == BIN_AND) {
+        if gvn_cond_proves_lt_temp(w, f, cc, is_true, u, 1, out_x) { << true }
+        if gvn_cond_proves_lt_temp(w, f, cd, is_true, u, 1, out_x) { << true }
+        << false
+    }
+    $cx := -1
+    $cu := -1
+    if is_true {
+        if cop == BIN_LT { cx = cc  cu = cd }
+        else if cop == BIN_GT { cx = cd  cu = cc }
+    } else {
+        if cop == BIN_GE { cx = cc  cu = cd }
+        else if cop == BIN_LE { cx = cd  cu = cc }
+    }
+    if cu != -1 && gvn_peel_copy(w, f, cu) == u {
+        *out_x = gvn_peel_copy(w, f, cx)
+        << true
+    }
+    << false
+}
+
+fn gvn_cond_proves_val_lt(w &GvnWork, f &MFn, par int, bi int, cond_in int, is_true bool, val int, u int, depth int) bool {
+    if depth >= 4 { << false }
+    cond := gvn_peel_copy(w, f, cond_in)
+    if cond < 0 || cond >= w.nt || w.tdef[cond] < 0 { << false }
+    cond_ii := w.tdef[cond]
+    cins := &f.instrs[cond_ii]
+    if cins.kind != MI_BIN { << false }
+    cop := cins.b
+    if (!is_true && cop == BIN_OR) || (is_true && cop == BIN_AND) {
+        << gvn_cond_proves_val_lt(w, f, par, bi, cins.c, is_true, val, u, depth + 1) ||
+           gvn_cond_proves_val_lt(w, f, par, bi, cins.d, is_true, val, u, depth + 1)
+    }
+    $cx := -1
+    $cu := -1
+    if is_true {
+        if cop == BIN_LT { cx = cins.c  cu = cins.d }
+        else if cop == BIN_GT { cx = cins.d  cu = cins.c }
+    } else {
+        if cop == BIN_GE { cx = cins.c  cu = cins.d }
+        else if cop == BIN_LE { cx = cins.d  cu = cins.c }
+    }
+    if cu == -1 || gvn_peel_copy(w, f, cu) != u { << false }
+    pcx := gvn_peel_copy(w, f, cx)
+    if pcx == val { << true }
+    if val <= -2 && pcx <= -2 && (0 - val - 2) < w.nc && (0 - pcx - 2) < w.nc {
+        if f.consts[0 - val - 2] <= f.consts[0 - pcx - 2] { << true }
+    }
+    << gvn_same_local_read(w, f, par, bi, pcx, val)
+}
+
+fn gvn_dom_edge_proves_val_lt(w &GvnWork, f &MFn, bi int, val int, u int) bool {
+    $child := bi
+    for _ in 0:32 {
+        if child <= 0 || child >= w.nb { <- }
+        par := w.idom[child]
+        if par < 0 || par >= w.nb || par == child { <- }
+        if w.n_eff_preds[child] == 1 && f.blocks[par].tkind == TKIND_BRANCH && f.blocks[par].tb != f.blocks[par].tc {
+            if gvn_cond_proves_val_lt(w, f, par, bi, f.blocks[par].ta, child == f.blocks[par].tb, val, u, 0) {
+                << true
+            }
+        }
+        child = par
+    }
+    << false
+}
+
+fn gvn_par_end_is_local(w &GvnWork, f &MFn, par int, l int, cx int) bool {
+    $last_st := -1
+    $pi := f.blocks[par].head
+    while pi >= 0 {
+        pins := &f.instrs[pi]
+        if pins.kind == MI_STORE_LOCAL && pins.a == l {
+            last_st = pins.b
+        }
+        pi = pins.next
+    }
+    if last_st != -1 {
+        << gvn_peel_copy(w, f, last_st) == cx
+    }
+    if cx >= 0 && cx < w.nt && w.tdef[cx] >= 0 && w.tdef_blk[cx] == par {
+        cxi := w.tdef[cx]
+        cxins := &f.instrs[cxi]
+        if cxins.kind == MI_LOAD_LOCAL && cxins.c == 0 && cxins.b == l {
+            << true
+        }
+    }
+    << false
+}
+
+fn gvn_dom_local_lt_temp(w &GvnWork, f &MFn, bi int, m int, u int, depth int) bool {
+    if depth > 4 { << false }
+    $child := bi
+    for _ in 0:32 {
+        if child <= 0 || child >= w.nb { <- }
+        par := w.idom[child]
+        if par < 0 || par >= w.nb || par == child { <- }
+        if w.n_eff_preds[child] == 1 && f.blocks[par].tkind == TKIND_BRANCH && f.blocks[par].tb != f.blocks[par].tc {
+            cond := f.blocks[par].ta
+            if cond >= 0 && cond < w.nt && w.tdef[cond] >= 0 && f.instrs[w.tdef[cond]].kind == MI_BIN {
+                c_ii := w.tdef[cond]
+                cins := &f.instrs[c_ii]
+                $cx := -1
+                if gvn_edge_proves_lt_temp(w, f, cins.b, cins.c, cins.d, child == f.blocks[par].tb, u, $&cx) && cx >= 0 {
+                    if gvn_par_end_is_local(w, f, par, m, cx) {
+                        $all_ok := true
+                        for sb in 0:w.nb {
+                            if w.rpo_idx[sb] < 0 || !gvn_dominates(w, child, sb) {
+                                ->
+                            }
+                            $si := f.blocks[sb].head
+                            while si >= 0 {
+                                sins := &f.instrs[si]
+                                if sins.kind == MI_STORE_LOCAL && sins.a == m {
+                                    if !gvn_val_lt_temp_at(w, f, sb, sins.b, u, m, child, depth + 1) {
+                                        all_ok = false
+                                        <-
+                                    }
+                                }
+                                si = sins.next
+                            }
+                            if !all_ok { <- }
+                        }
+                        if all_ok { << true }
+                    }
+                }
+            }
+        }
+        child = par
+    }
+    << false
+}
+
+fn gvn_val_lt_temp_at(w &GvnWork, f &MFn, bi int, val_in int, u int, assume_l int, assume_dom int, depth int) bool {
+    if depth > 4 { << false }
+    v := gvn_peel_copy(w, f, val_in)
+    if gvn_dom_edge_proves_val_lt(w, f, bi, v, u) {
+        << true
+    }
+    if v >= 0 && v < w.nt && w.tdef[v] >= 0 {
+        vd_ii := w.tdef[v]
+        dins := &f.instrs[vd_ii]
+        if dins.kind == MI_LOAD_LOCAL && dins.c == 0 && dins.b >= 0 && dins.b < w.nl && w.l_cand[dins.b] {
+            if w.l_lt_temp[dins.b] == u { << true }
+            if dins.b == assume_l && assume_dom >= 0 && gvn_dominates(w, assume_dom, bi) { << true }
+            if gvn_dom_local_lt_temp(w, f, bi, dins.b, u, depth + 1) { << true }
+        }
+        if dins.kind == MI_SELECT {
+            << gvn_val_lt_temp_at(w, f, bi, dins.c, u, assume_l, assume_dom, depth + 1) &&
+               gvn_val_lt_temp_at(w, f, bi, dins.d, u, assume_l, assume_dom, depth + 1)
+        }
+        if dins.kind == MI_BIN && dins.b == BIN_SHR && dins.d <= -2 && (0 - dins.d - 2) < w.nc {
+            sh := f.consts[0 - dins.d - 2]
+            if sh >= 1 && sh <= 63 {
+                sub_t := gvn_peel_copy(w, f, dins.c)
+                if sub_t >= 0 && sub_t < w.nt && w.tdef[sub_t] >= 0 {
+                    s_ii := w.tdef[sub_t]
+                    sins := &f.instrs[s_ii]
+                    if sins.kind == MI_BIN && sins.b == BIN_SUB && sins.d <= -2 && (0 - sins.d - 2) < w.nc && f.consts[0 - sins.d - 2] == 1 {
+                        $chk_b := w.tdef_blk[sub_t]
+                        if chk_b < 0 { chk_b = bi }
+                        if gvn_val_lt_temp_at(w, f, chk_b, sins.c, u, assume_l, assume_dom, depth + 1) &&
+                           gvn_val_nonneg_at_depth(w, f, chk_b, assume_l, sub_t, -1, depth + 1) {
+                            << true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    << false
+}
+
+fn gvn_push_lt_cand(cands $&[]int, u int) {
+    if u < 0 || cands.len >= 4 { << }
+    for i in 0:cands.len {
+        if cands[i] == u { << }
+    }
+    cands.push(u)
+}
+
+fn gvn_collect_lt_cands_in_cond(w &GvnWork, f &MFn, par int, bi int, cond_in int, is_true bool, target int, depth int, cands $&[]int) {
+    if depth >= 4 || cands.len >= 4 { << }
+    cond := gvn_peel_copy(w, f, cond_in)
+    if cond < 0 || cond >= w.nt || w.tdef[cond] < 0 { << }
+    cond_ii := w.tdef[cond]
+    cins := &f.instrs[cond_ii]
+    if cins.kind != MI_BIN { << }
+    cop := cins.b
+    if (!is_true && cop == BIN_OR) || (is_true && cop == BIN_AND) {
+        gvn_collect_lt_cands_in_cond(w, f, par, bi, cins.c, is_true, target, depth + 1, cands)
+        gvn_collect_lt_cands_in_cond(w, f, par, bi, cins.d, is_true, target, depth + 1, cands)
+        <<
+    }
+    $lx := -1
+    $lu := -1
+    if is_true {
+        if cop == BIN_LT { lx = cins.c  lu = cins.d }
+        else if cop == BIN_GT { lx = cins.d  lu = cins.c }
+    } else {
+        if cop == BIN_GE { lx = cins.c  lu = cins.d }
+        else if cop == BIN_LE { lx = cins.d  lu = cins.c }
+    }
+    lu = gvn_peel_copy(w, f, lu)
+    if lu >= 0 && lu < w.nt && w.ndef[lu] == 1 {
+        px := gvn_peel_copy(w, f, lx)
+        if px == target ||
+           (target <= -2 && px <= -2 && (0 - target - 2) < w.nc && (0 - px - 2) < w.nc && f.consts[0 - target - 2] <= f.consts[0 - px - 2]) ||
+           gvn_same_local_read(w, f, par, bi, px, target) {
+            gvn_push_lt_cand(cands, lu)
+        }
+    }
+}
+
+fn gvn_collect_lt_cands_from_edges(w &GvnWork, f &MFn, bi int, target int, cands $&[]int) {
+    $child := bi
+    for _ in 0:16 {
+        if child <= 0 || child >= w.nb || cands.len >= 4 { <- }
+        par := w.idom[child]
+        if par < 0 || par >= w.nb || par == child { <- }
+        if w.n_eff_preds[child] == 1 && f.blocks[par].tkind == TKIND_BRANCH && f.blocks[par].tb != f.blocks[par].tc {
+            gvn_collect_lt_cands_in_cond(w, f, par, bi, f.blocks[par].ta, child == f.blocks[par].tb, target, 0, cands)
+        }
+        child = par
+    }
+}
+
+fn gvn_compute_sym_ub_locals(w $&GvnWork, f &MFn, reachable int) {
+    gvn_fill_int($&w.l_lt_temp, w.nl, -1)
+    for l in f.nparams:w.nl {
+        if !(l >= 0 && l < w.nl && w.l_cand[l] && w.l_stores[l] > 0) {
+            ->
+        }
+        $cands := []int{}
+        $s_blks := []int{}
+        $s_vals := []int{}
+        for ri in 0:reachable {
+            bi := w.rpo[ri]
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                if ins.kind == MI_STORE_LOCAL && ins.a == l {
+                    s_blks.push(bi)
+                    s_vals.push(ins.b)
+                    if cands.len < 4 {
+                        v := gvn_peel_copy(w, f, ins.b)
+                        gvn_collect_lt_cands_from_edges(w, f, bi, v, $&cands)
+                        if v >= 0 && v < w.nt && w.tdef[v] >= 0 {
+                            vd_ii := w.tdef[v]
+                            dins := &f.instrs[vd_ii]
+                            if dins.kind == MI_LOAD_LOCAL && dins.c == 0 && dins.b >= 0 && dins.b < w.nl {
+                                $child := bi
+                                for _ in 0:16 {
+                                    if child <= 0 || child >= w.nb || cands.len >= 4 { <- }
+                                    par := w.idom[child]
+                                    if par < 0 || par >= w.nb || par == child { <- }
+                                    if w.n_eff_preds[child] == 1 && f.blocks[par].tkind == TKIND_BRANCH && f.blocks[par].tb != f.blocks[par].tc {
+                                        cond := f.blocks[par].ta
+                                        if cond >= 0 && cond < w.nt && w.tdef[cond] >= 0 && f.instrs[w.tdef[cond]].kind == MI_BIN {
+                                            ci_ii := w.tdef[cond]
+                                            ci := &f.instrs[ci_ii]
+                                            $lu := -1
+                                            $is_t := child == f.blocks[par].tb
+                                            if is_t && ci.b == BIN_LT { lu = ci.d }
+                                            else if is_t && ci.b == BIN_GT { lu = ci.c }
+                                            else if !is_t && ci.b == BIN_GE { lu = ci.d }
+                                            else if !is_t && ci.b == BIN_LE { lu = ci.c }
+                                            lu = gvn_peel_copy(w, f, lu)
+                                            if lu >= 0 && lu < w.nt && w.ndef[lu] == 1 {
+                                                gvn_push_lt_cand($&cands, lu)
+                                            }
+                                        }
+                                    }
+                                    child = par
+                                }
+                            }
+                        }
+                    }
+                }
+                ii = ins.next
+            }
+        }
+        for ci in 0:cands.len {
+            u := cands[ci]
+            $ok := s_blks.len > 0
+            for si in 0:s_blks.len {
+                if !gvn_val_lt_temp_at(w, f, s_blks[si], s_vals[si], u, l, 0, 0) {
+                    ok = false
+                    <-
+                }
+            }
+            if ok {
+                w.l_lt_temp[l] = u
+                <-
+            }
+        }
+    }
+}
+
+fn gvn_is_len_bounded_nonneg_local(w &GvnWork, f &MFn, bi int, x int) bool {
+    px := gvn_peel_copy(w, f, x)
+    if px < 0 || px >= w.nt || w.tdef[px] < 0 { << false }
+    p_ii := w.tdef[px]
+    pins := &f.instrs[p_ii]
+    if pins.kind != MI_LOAD_LOCAL || pins.c != 0 || pins.b < 0 || pins.b >= w.nl { << false }
+    bl := pins.b
+    if !w.l_nonneg[bl] || w.l_lt_temp[bl] < 0 { << false }
+    << gvn_temp_len_bounded_at(w, f, bi, w.l_lt_temp[bl])
+}
+
 fn gvn_branch_ub_proves_nowrap(w &GvnWork, f &MFn, par int, bi int, l int, base_t int, base_ii int, cop int, cc int, cd int, is_true bool, step_c int) bool {
     $cmp_x := -1
     $u_op := -1
@@ -4092,21 +5201,396 @@ fn gvn_branch_ub_proves_nowrap(w &GvnWork, f &MFn, par int, bi int, l int, base_
             no_wrap = uval <= 9223372036854775807 - step_c
         }
     }
+    if !no_wrap && u_op >= 0 {
+        up := gvn_peel_copy(w, f, u_op)
+        if gvn_temp_len_bounded_at(w, f, bi, up) {
+            no_wrap = true
+        }
+    }
     if !no_wrap { << false }
     cmp_x = gvn_peel_copy(w, f, cmp_x)
     if cmp_x == base_t {
         << true
     }
+    base_blk := w.tdef_blk[base_t]
     if cmp_x >= 0 && cmp_x < w.nt && w.tdef[cmp_x] >= 0 &&
-       w.tdef_blk[cmp_x] == par && w.tdef_blk[base_t] == bi {
-        cx_ii := w.tdef[cmp_x]
-        cx_ins := &f.instrs[cx_ii]
-        if cx_ins.kind == MI_LOAD_LOCAL && cx_ins.c == 0 && cx_ins.b == l &&
-           gvn_no_store_on_path(w, f, par, cx_ii, bi, base_ii, l) {
+       base_blk >= 0 && gvn_dominates(w, par, base_blk) && gvn_dominates(w, base_blk, bi) {
+        if w.tdef_blk[cmp_x] == par {
+            cx_ii := w.tdef[cmp_x]
+            cx_ins := &f.instrs[cx_ii]
+            if cx_ins.kind == MI_LOAD_LOCAL && cx_ins.c == 0 && cx_ins.b == l &&
+               gvn_no_store_on_path(w, f, par, cx_ii, base_blk, base_ii, l) {
+                << true
+            }
+        }
+        $last_st := -1
+        $last_st_ii := -1
+        $pi := f.blocks[par].head
+        while pi >= 0 {
+            pins := &f.instrs[pi]
+            if pins.kind == MI_STORE_LOCAL && pins.a == l {
+                last_st = pins.b
+                last_st_ii = pi
+            }
+            pi = pins.next
+        }
+        if last_st != -1 && gvn_peel_copy(w, f, last_st) == cmp_x &&
+           gvn_no_store_on_path(w, f, par, last_st_ii, base_blk, base_ii, l) {
             << true
         }
     }
     << false
+}
+
+fn gvn_cond_proves_local_ub(w &GvnWork, f &MFn, par int, l int, cond_in int, is_true bool, max_k int, depth int) bool {
+    if depth >= 4 { << false }
+    cond := gvn_peel_copy(w, f, cond_in)
+    if cond < 0 || cond >= w.nt || w.tdef[cond] < 0 { << false }
+    cond_ii := w.tdef[cond]
+    cins := &f.instrs[cond_ii]
+    if cins.kind != MI_BIN { << false }
+    if (!is_true && cins.b == BIN_OR) || (is_true && cins.b == BIN_AND) {
+        << gvn_cond_proves_local_ub(w, f, par, l, cins.c, is_true, max_k, depth + 1) ||
+           gvn_cond_proves_local_ub(w, f, par, l, cins.d, is_true, max_k, depth + 1)
+    }
+    $cx := -1
+    $edge_ub := 0
+    if !gvn_edge_proves_ub_const(w, f, cins.b, cins.c, cins.d, is_true, $&cx, $&edge_ub) || edge_ub > max_k {
+        << false
+    }
+    if cx < 0 || cx >= w.nt || w.tdef[cx] < 0 { << false }
+    if w.tdef_blk[cx] == par {
+        cxi := w.tdef[cx]
+        cxins := &f.instrs[cxi]
+        if cxins.kind == MI_LOAD_LOCAL && cxins.c == 0 && cxins.b == l {
+            $ni := cxins.next
+            $stored_after := false
+            while ni >= 0 {
+                if f.instrs[ni].kind == MI_STORE_LOCAL && f.instrs[ni].a == l {
+                    stored_after = true
+                    <-
+                }
+                ni = f.instrs[ni].next
+            }
+            if !stored_after { << true }
+        }
+    }
+    $last_st := -1
+    $pi := f.blocks[par].head
+    while pi >= 0 {
+        pins := &f.instrs[pi]
+        if pins.kind == MI_STORE_LOCAL && pins.a == l {
+            last_st = pins.b
+        }
+        pi = pins.next
+    }
+    << last_st != -1 && gvn_peel_copy(w, f, last_st) == cx
+}
+
+fn gvn_edge_cond_proves_local_ub(w &GvnWork, f &MFn, par int, cur int, l int, max_k int) bool {
+    if par < 0 || par >= w.nb || f.blocks[par].tkind != TKIND_BRANCH || f.blocks[par].tb == f.blocks[par].tc {
+        << false
+    }
+    is_true := cur == f.blocks[par].tb
+    if !is_true && cur != f.blocks[par].tc { << false }
+    << gvn_cond_proves_local_ub(w, f, par, l, f.blocks[par].ta, is_true, max_k, 0)
+}
+
+fn gvn_local_at_most_at(w &GvnWork, f &MFn, target_b int, target_ii int, l int, max_k int) bool {
+    if target_b < 0 || target_b >= w.nb { << false }
+    $last_st := -1
+    $ii := f.blocks[target_b].head
+    while ii >= 0 && ii != target_ii {
+        ins := &f.instrs[ii]
+        if ins.kind == MI_STORE_LOCAL && ins.a == l {
+            last_st = ins.b
+        }
+        ii = ins.next
+    }
+    if last_st != -1 {
+        pv := gvn_peel_copy(w, f, last_st)
+        << pv <= -2 && (0 - pv - 2) < w.nc && f.consts[0 - pv - 2] <= max_k
+    }
+    if target_b == 0 { << false }
+    $vis := []bool{}
+    for _ in 0:w.nb { vis.push(false) }
+    $q := []int{}
+    vis[target_b] = true
+    q.push(target_b)
+    $qh := 0
+    while qh < q.len {
+        cur := q[qh]
+        qh += 1
+        $pe := w.pred_head[cur]
+        if pe < 0 { << false }
+        while pe >= 0 {
+            p := w.pred_from[pe]
+            if p < 0 || p >= w.nb || w.rpo_idx[p] < 0 {
+                pe = w.pred_next[pe]
+                ->
+            }
+            if !gvn_edge_cond_proves_local_ub(w, f, p, cur, l, max_k) {
+                $p_last := -1
+                $pii := f.blocks[p].head
+                while pii >= 0 {
+                    pins := &f.instrs[pii]
+                    if pins.kind == MI_STORE_LOCAL && pins.a == l {
+                        p_last = pins.b
+                    }
+                    pii = pins.next
+                }
+                if p_last != -1 {
+                    pv := gvn_peel_copy(w, f, p_last)
+                    if !(pv <= -2 && (0 - pv - 2) < w.nc && f.consts[0 - pv - 2] <= max_k) {
+                        << false
+                    }
+                } else {
+                    if p == 0 { << false }
+                    if !vis[p] {
+                        if q.len >= 64 { << false }
+                        vis[p] = true
+                        q.push(p)
+                    }
+                }
+            }
+            pe = w.pred_next[pe]
+        }
+    }
+    << true
+}
+
+fn gvn_cond_proves_ub_for_add(w &GvnWork, f &MFn, par int, bi int, l int, base_t int, base_ii int, cond_in int, is_true bool, step_c int, depth int, out_ub $&int) bool {
+    if depth >= 4 { << false }
+    cond := gvn_peel_copy(w, f, cond_in)
+    if cond < 0 || cond >= w.nt || w.tdef[cond] < 0 { << false }
+    cond_ii := w.tdef[cond]
+    cins := &f.instrs[cond_ii]
+    if cins.kind != MI_BIN { << false }
+    if (!is_true && cins.b == BIN_OR) || (is_true && cins.b == BIN_AND) {
+        << gvn_cond_proves_ub_for_add(w, f, par, bi, l, base_t, base_ii, cins.c, is_true, step_c, depth + 1, out_ub) ||
+           gvn_cond_proves_ub_for_add(w, f, par, bi, l, base_t, base_ii, cins.d, is_true, step_c, depth + 1, out_ub)
+    }
+    $cx := -1
+    $mk := 0
+    if !gvn_edge_proves_ub_const(w, f, cins.b, cins.c, cins.d, is_true, $&cx, $&mk) { << false }
+    if mk > GVN_INT64_MAX - step_c { << false }
+    base_blk := w.tdef_blk[base_t]
+    $matched := cx == base_t
+    if !matched && cx >= 0 && cx < w.nt && w.tdef[cx] >= 0 &&
+       base_blk >= 0 && base_blk != par && gvn_dominates(w, par, base_blk) && gvn_dominates(w, base_blk, bi) {
+        if w.tdef_blk[cx] == par {
+            cx_ii := w.tdef[cx]
+            cx_ins := &f.instrs[cx_ii]
+            if cx_ins.kind == MI_LOAD_LOCAL && cx_ins.c == 0 && cx_ins.b == l &&
+               gvn_no_store_on_path(w, f, par, cx_ii, base_blk, base_ii, l) {
+                matched = true
+            }
+        }
+        if !matched {
+            $last_st := -1
+            $last_st_ii := -1
+            $pi := f.blocks[par].head
+            while pi >= 0 {
+                pins := &f.instrs[pi]
+                if pins.kind == MI_STORE_LOCAL && pins.a == l {
+                    last_st = pins.b
+                    last_st_ii = pi
+                }
+                pi = pins.next
+            }
+            if last_st != -1 && gvn_peel_copy(w, f, last_st) == cx &&
+               gvn_no_store_on_path(w, f, par, last_st_ii, base_blk, base_ii, l) {
+                matched = true
+            }
+        }
+    }
+    if matched {
+        *out_ub = mk + step_c
+        << true
+    }
+    << false
+}
+
+fn gvn_collect_local_ub_cands(w &GvnWork, f &MFn, par int, l int, cond_in int, is_true bool, step_c int, depth int, cands $&[]int) {
+    if depth >= 4 || cands.len >= 4 { << }
+    cond := gvn_peel_copy(w, f, cond_in)
+    if cond < 0 || cond >= w.nt || w.tdef[cond] < 0 { << }
+    cond_ii := w.tdef[cond]
+    cins := &f.instrs[cond_ii]
+    if cins.kind != MI_BIN { << }
+    if (!is_true && cins.b == BIN_OR) || (is_true && cins.b == BIN_AND) {
+        gvn_collect_local_ub_cands(w, f, par, l, cins.c, is_true, step_c, depth + 1, cands)
+        gvn_collect_local_ub_cands(w, f, par, l, cins.d, is_true, step_c, depth + 1, cands)
+        <<
+    }
+    $cx := -1
+    $mk := 0
+    if !gvn_edge_proves_ub_const(w, f, cins.b, cins.c, cins.d, is_true, $&cx, $&mk) { << }
+    if mk > GVN_INT64_MAX - step_c { << }
+    if gvn_cond_proves_local_ub(w, f, par, l, cond_in, is_true, mk, 0) {
+        for i in 0:cands.len {
+            if cands[i] == mk { << }
+        }
+        cands.push(mk)
+    }
+}
+
+fn gvn_find_local_ub_for_add(w &GvnWork, f &MFn, bi int, base_t int, base_ii int, l int, step_c int, out_ub $&int) bool {
+    if step_c < 1 || step_c > 1000 { << false }
+    $child := bi
+    for _ in 0:32 {
+        if child <= 0 || child >= w.nb { <- }
+        par := w.idom[child]
+        if par < 0 || par >= w.nb || par == child { <- }
+        if w.n_eff_preds[child] == 1 && f.blocks[par].tkind == TKIND_BRANCH && f.blocks[par].tb != f.blocks[par].tc {
+            if gvn_cond_proves_ub_for_add(w, f, par, bi, l, base_t, base_ii, f.blocks[par].ta, child == f.blocks[par].tb, step_c, 0, out_ub) {
+                << true
+            }
+        }
+        child = par
+    }
+    base_blk := w.tdef_blk[base_t]
+    if base_blk < 0 || !gvn_dominates(w, base_blk, bi) { << false }
+    $cands := []int{}
+    for par in 0:w.nb {
+        if cands.len >= 4 { <- }
+        if w.rpo_idx[par] < 0 || w.is_panic[par] || f.blocks[par].tkind != TKIND_BRANCH || f.blocks[par].tb == f.blocks[par].tc {
+            ->
+        }
+        gvn_collect_local_ub_cands(w, f, par, l, f.blocks[par].ta, true, step_c, 0, $&cands)
+        gvn_collect_local_ub_cands(w, f, par, l, f.blocks[par].ta, false, step_c, 0, $&cands)
+    }
+    for i in 0:cands.len {
+        for j in i + 1:cands.len {
+            if cands[j] < cands[i] {
+                tmp := cands[i]
+                cands[i] = cands[j]
+                cands[j] = tmp
+            }
+        }
+    }
+    for i in 0:cands.len {
+        if gvn_local_at_most_at(w, f, base_blk, base_ii, l, cands[i]) {
+            *out_ub = cands[i] + step_c
+            << true
+        }
+    }
+    << false
+}
+
+fn gvn_cond_proves_val_nonneg(w &GvnWork, f &MFn, par int, bi int, cond_in int, is_true bool, val int, depth int) bool {
+    if depth >= 4 { << false }
+    cond := gvn_peel_copy(w, f, cond_in)
+    if cond < 0 || cond >= w.nt || w.tdef[cond] < 0 { << false }
+    cond_ii := w.tdef[cond]
+    cins := &f.instrs[cond_ii]
+    if cins.kind != MI_BIN { << false }
+    if (!is_true && cins.b == BIN_OR) || (is_true && cins.b == BIN_AND) {
+        << gvn_cond_proves_val_nonneg(w, f, par, bi, cins.c, is_true, val, depth + 1) ||
+           gvn_cond_proves_val_nonneg(w, f, par, bi, cins.d, is_true, val, depth + 1)
+    }
+    $cx := -1
+    if !gvn_edge_proves_lb(f, cins.b, cins.c, cins.d, is_true, 0, $&cx) { << false }
+    cx = gvn_peel_copy(w, f, cx)
+    << cx == val || gvn_same_local_read(w, f, par, bi, cx, val)
+}
+
+fn gvn_dom_edge_proves_val_nonneg(w &GvnWork, f &MFn, bi int, val int) bool {
+    if val < 0 || val >= w.nt { << false }
+    $child := bi
+    for _ in 0:32 {
+        if child <= 0 || child >= w.nb { <- }
+        par := w.idom[child]
+        if par < 0 || par >= w.nb || par == child { <- }
+        if w.n_eff_preds[child] == 1 && f.blocks[par].tkind == TKIND_BRANCH && f.blocks[par].tb != f.blocks[par].tc {
+            if gvn_cond_proves_val_nonneg(w, f, par, bi, f.blocks[par].ta, child == f.blocks[par].tb, val, 0) {
+                << true
+            }
+        }
+        child = par
+    }
+    << false
+}
+
+fn gvn_val_bounded_for_shl1(w &GvnWork, f &MFn, bi int, l int, x int, depth int) bool {
+    px := gvn_peel_copy(w, f, x)
+    if px <= -2 {
+        ci := 0 - px - 2
+        << ci >= 0 && ci < w.nc && f.consts[ci] >= 0 && f.consts[ci] <= GVN_SHL1_MAX
+    }
+    if gvn_is_len_bounded_nonneg_local(w, f, bi, px) {
+        << true
+    }
+    if !gvn_val_nonneg_at_depth(w, f, bi, l, px, -1, depth + 1) {
+        << false
+    }
+    if gvn_temp_ub_const_at(w, f, bi, px, GVN_SHL1_MAX) {
+        << true
+    }
+    if px >= 0 && px < w.nt && w.tdef[px] >= 0 {
+        px_ii := w.tdef[px]
+        pins := &f.instrs[px_ii]
+        if pins.kind == MI_LOAD_LOCAL && pins.c == 0 && pins.b >= 0 && pins.b < w.nl {
+            bl := pins.b
+            if bl < w.l_has_ub.len && w.l_has_ub[bl] && w.l_ub[bl] <= GVN_SHL1_MAX {
+                << true
+            }
+            if bl < w.l_lt_temp.len && w.l_lt_temp[bl] >= 0 {
+                u := w.l_lt_temp[bl]
+                if gvn_temp_len_bounded_at(w, f, bi, u) || gvn_temp_ub_const_at(w, f, bi, u, GVN_SHL1_MAX + 1) {
+                    << true
+                }
+            }
+        }
+    }
+    << false
+}
+
+fn gvn_dom_linear_ub_proves_nowrap(w &GvnWork, f &MFn, bi int, l int, base_t int, base_ii int, step_c int) bool {
+    $child := bi
+    for _ in 0:32 {
+        if child <= 0 || child >= w.nb { <- }
+        par := w.idom[child]
+        if par < 0 || par >= w.nb || par == child { <- }
+        if w.n_eff_preds[child] == 1 && f.blocks[par].tkind == TKIND_BRANCH && f.blocks[par].tb != f.blocks[par].tc {
+            cond := f.blocks[par].ta
+            if cond >= 0 && cond < w.nt && w.tdef[cond] >= 0 {
+                cond_ii := w.tdef[cond]
+                if f.instrs[cond_ii].kind == MI_BIN {
+                    cins := &f.instrs[cond_ii]
+                    cop := cins.b
+                    is_true := child == f.blocks[par].tb
+                    if !is_true && cop == BIN_OR {
+                        if cins.c >= 0 && cins.c < w.nt && w.tdef[cins.c] >= 0 {
+                            c1_ii := w.tdef[cins.c]
+                            if f.instrs[c1_ii].kind == MI_BIN {
+                                ci1 := &f.instrs[c1_ii]
+                                if gvn_branch_ub_proves_nowrap(w, f, par, bi, l, base_t, base_ii, ci1.b, ci1.c, ci1.d, false, step_c) {
+                                    << true
+                                }
+                            }
+                        }
+                        if cins.d >= 0 && cins.d < w.nt && w.tdef[cins.d] >= 0 {
+                            c2_ii := w.tdef[cins.d]
+                            if f.instrs[c2_ii].kind == MI_BIN {
+                                ci2 := &f.instrs[c2_ii]
+                                if gvn_branch_ub_proves_nowrap(w, f, par, bi, l, base_t, base_ii, ci2.b, ci2.c, ci2.d, false, step_c) {
+                                    << true
+                                }
+                            }
+                        }
+                    } else {
+                        if gvn_branch_ub_proves_nowrap(w, f, par, bi, l, base_t, base_ii, cop, cins.c, cins.d, is_true, step_c) {
+                            << true
+                        }
+                    }
+                }
+            }
+        }
+        child = par
+    }
+    $add_ub := 0
+    << step_c <= 1000 && gvn_find_local_ub_for_add(w, f, bi, base_t, base_ii, l, step_c, $&add_ub)
 }
 
 fn gvn_val_nonneg_at_depth(w &GvnWork, f &MFn, bi int, l int, init_val int, store_ii int, depth int) bool {
@@ -4140,31 +5624,21 @@ fn gvn_val_nonneg_at_depth(w &GvnWork, f &MFn, bi int, l int, init_val int, stor
         << gvn_val_nonneg_at_depth(w, f, bi, l, dins.c, -1, depth + 1) &&
            gvn_val_nonneg_at_depth(w, f, bi, l, dins.d, -1, depth + 1)
     }
-    if dk == MI_LOAD_LOCAL && dins.c == 0 && dins.b >= 0 && dins.b < w.nl && w.l_nonneg[dins.b] {
+    if dk == MI_LOAD_LOCAL && dins.c == 0 && dins.b >= 0 && dins.b < w.nl && dins.b < w.l_nonneg.len && w.l_nonneg[dins.b] {
         << true
     }
     if dk == MI_SELECT {
-        $c_ok := false
-        $d_ok := false
-        if dins.c <= -2 && (0 - dins.c - 2) < w.nc && f.consts[0 - dins.c - 2] >= 0 {
-            c_ok = true
-        } else if dins.c >= 0 && dins.c < w.nt && w.tdef[dins.c] >= 0 {
-            td_c := w.tdef[dins.c]
-            ci := &f.instrs[td_c]
-            if ci.kind == MI_LOAD_LOCAL && ci.c == 0 && ci.b >= 0 && ci.b < w.nl && w.l_nonneg[ci.b] {
-                c_ok = true
-            }
+        << gvn_val_nonneg_at_depth(w, f, bi, l, dins.c, -1, depth + 1) &&
+           gvn_val_nonneg_at_depth(w, f, bi, l, dins.d, -1, depth + 1)
+    }
+    if dk == MI_BIN && dins.b == BIN_SHR && dins.d <= -2 && (0 - dins.d - 2) < w.nc {
+        sh := f.consts[0 - dins.d - 2]
+        if sh >= 0 && sh <= 63 {
+            << gvn_val_nonneg_at_depth(w, f, bi, l, dins.c, -1, depth + 1)
         }
-        if dins.d <= -2 && (0 - dins.d - 2) < w.nc && f.consts[0 - dins.d - 2] >= 0 {
-            d_ok = true
-        } else if dins.d >= 0 && dins.d < w.nt && w.tdef[dins.d] >= 0 {
-            td_d := w.tdef[dins.d]
-            di := &f.instrs[td_d]
-            if di.kind == MI_LOAD_LOCAL && di.c == 0 && di.b >= 0 && di.b < w.nl && w.l_nonneg[di.b] {
-                d_ok = true
-            }
-        }
-        if c_ok && d_ok {
+    }
+    if dk == MI_BIN && dins.b == BIN_SHL && dins.d <= -2 && (0 - dins.d - 2) < w.nc && f.consts[0 - dins.d - 2] == 1 {
+        if gvn_val_bounded_for_shl1(w, f, bi, l, dins.c, depth) {
             << true
         }
     }
@@ -4175,12 +5649,19 @@ fn gvn_val_nonneg_at_depth(w &GvnWork, f &MFn, bi int, l int, init_val int, stor
             if base_t >= 0 && base_t < w.nt && w.tdef[base_t] >= 0 {
                 base_ii := w.tdef[base_t]
                 base_ins := &f.instrs[base_ii]
-                is_self_l := base_ins.kind == MI_LOAD_LOCAL && base_ins.c == 0 && base_ins.b == l
-                if is_self_l && store_ii >= 0 && gvn_local_at_least_at(w, f, bi, store_ii, l, step_c) {
+                base_blk := w.tdef_blk[base_t]
+                is_local_base := base_ins.kind == MI_LOAD_LOCAL && base_ins.c == 0 && base_ins.b >= 0 && base_ins.b < w.nl
+                $base_l := -1
+                if is_local_base { base_l = base_ins.b }
+                if base_l == l && store_ii >= 0 && gvn_local_at_least_at(w, f, bi, store_ii, l, step_c) {
                     << true
                 }
-                if w.tdef_blk[base_t] == bi {
-                    $child := bi
+                if is_local_base && base_blk >= 0 && gvn_dominates(w, base_blk, bi) &&
+                   gvn_local_at_least_at(w, f, base_blk, base_ii, base_l, step_c) {
+                    << true
+                }
+                if base_blk >= 0 && gvn_dominates(w, base_blk, bi) {
+                    $child := base_blk
                     for _ in 0:32 {
                         if child <= 0 || child >= w.nb { <- }
                         par := w.idom[child]
@@ -4198,11 +5679,11 @@ fn gvn_val_nonneg_at_depth(w &GvnWork, f &MFn, bi int, l int, init_val int, stor
                                         if cx == base_t {
                                             << true
                                         }
-                                        if is_self_l && cx >= 0 && cx < w.nt && w.tdef[cx] >= 0 && w.tdef_blk[cx] == par {
+                                        if is_local_base && cx >= 0 && cx < w.nt && w.tdef[cx] >= 0 && w.tdef_blk[cx] == par {
                                             cx_ii := w.tdef[cx]
                                             cx_ins := &f.instrs[cx_ii]
-                                            if cx_ins.kind == MI_LOAD_LOCAL && cx_ins.c == 0 && cx_ins.b == l &&
-                                               gvn_no_store_on_path(w, f, par, cx_ii, bi, base_ii, l) {
+                                            if cx_ins.kind == MI_LOAD_LOCAL && cx_ins.c == 0 && cx_ins.b == base_l &&
+                                               (w.l_stores[base_l] == 0 || (base_blk != par && gvn_no_store_on_path(w, f, par, cx_ii, base_blk, base_ii, base_l))) {
                                                 << true
                                             }
                                         }
@@ -4231,52 +5712,22 @@ fn gvn_val_nonneg_at_depth(w &GvnWork, f &MFn, bi int, l int, init_val int, stor
             if base_t >= 0 && base_t < w.nt && w.tdef[base_t] >= 0 {
                 base_ii := w.tdef[base_t]
                 base_ins := &f.instrs[base_ii]
-                if base_ins.kind == MI_LOAD_LOCAL && base_ins.c == 0 && base_ins.b == l {
-                    $child := bi
-                    for _ in 0:32 {
-                        if child <= 0 || child >= w.nb { <- }
-                        par := w.idom[child]
-                        if par < 0 || par >= w.nb || par == child { <- }
-                        if w.n_eff_preds[child] == 1 && f.blocks[par].tkind == TKIND_BRANCH && f.blocks[par].tb != f.blocks[par].tc {
-                            cond := f.blocks[par].ta
-                            if cond >= 0 && cond < w.nt && w.tdef[cond] >= 0 {
-                                cond_ii := w.tdef[cond]
-                                if f.instrs[cond_ii].kind == MI_BIN {
-                                    cins := &f.instrs[cond_ii]
-                                    cop := cins.b
-                                    is_true := child == f.blocks[par].tb
-                                    if !is_true && cop == BIN_OR {
-                                        if cins.c >= 0 && cins.c < w.nt && w.tdef[cins.c] >= 0 {
-                                            c1_ii := w.tdef[cins.c]
-                                            if f.instrs[c1_ii].kind == MI_BIN {
-                                                ci1 := &f.instrs[c1_ii]
-                                                if gvn_branch_ub_proves_nowrap(w, f, par, bi, l, base_t, base_ii, ci1.b, ci1.c, ci1.d, false, step_c) {
-                                                    << true
-                                                }
-                                            }
-                                        }
-                                        if cins.d >= 0 && cins.d < w.nt && w.tdef[cins.d] >= 0 {
-                                            c2_ii := w.tdef[cins.d]
-                                            if f.instrs[c2_ii].kind == MI_BIN {
-                                                ci2 := &f.instrs[c2_ii]
-                                                if gvn_branch_ub_proves_nowrap(w, f, par, bi, l, base_t, base_ii, ci2.b, ci2.c, ci2.d, false, step_c) {
-                                                    << true
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        if gvn_branch_ub_proves_nowrap(w, f, par, bi, l, base_t, base_ii, cop, cins.c, cins.d, is_true, step_c) {
-                                            << true
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        child = par
+                if step_c == 1 && base_ins.kind == MI_BIN && base_ins.b == BIN_SHL &&
+                   base_ins.d <= -2 && (0 - base_ins.d - 2) < w.nc && f.consts[0 - base_ins.d - 2] == 1 &&
+                   gvn_val_bounded_for_shl1(w, f, bi, l, base_ins.c, depth) {
+                    << true
+                }
+                if base_ins.kind == MI_LOAD_LOCAL && base_ins.c == 0 && base_ins.b == l &&
+                   l >= 0 && l < w.l_nonneg.len && w.l_nonneg[l] {
+                    if gvn_dom_linear_ub_proves_nowrap(w, f, bi, l, base_t, base_ii, step_c) {
+                        << true
                     }
                 }
             }
         }
+    }
+    if gvn_dom_edge_proves_val_nonneg(w, f, bi, val) {
+        << true
     }
     << false
 }
@@ -4287,6 +5738,21 @@ fn gvn_val_nonneg_at(w &GvnWork, f &MFn, bi int, l int, init_val int) bool {
 
 fn gvn_compute_nonneg_locals(w $&GvnWork, f &MFn, reachable int) {
     gvn_fill_bool($&w.l_nonneg, w.nl, false)
+    gvn_fill_bool($&w.len_bounded, w.nt, false)
+    for ri in 0:reachable {
+        bi := w.rpo[ri]
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind == MI_BIN && ins.b == BIN_GE && ins.sval == "bounds" {
+                ld := gvn_peel_copy(w, f, ins.d)
+                if ld >= 0 && ld < w.nt {
+                    w.len_bounded[ld] = true
+                }
+            }
+            ii = ins.next
+        }
+    }
     $any_cand := false
     for l in f.nparams:w.nl {
         if l >= 0 && l < w.nl && w.l_cand[l] && w.l_stores[l] > 0 {
@@ -4368,6 +5834,33 @@ fn gvn_val_ub_at(w &GvnWork, f &MFn, bi int, l int, init_val int, grounded &[]bo
                     }
                     *out_ub = 9223372036854775807 >> sh
                     << true
+                }
+            } else if dins.b == BIN_ADD {
+                $base_t := -1
+                $step_c := 0
+                if dins.c >= 0 && dins.d <= -2 && (0 - dins.d - 2) < w.nc {
+                    base_t = dins.c
+                    step_c = f.consts[0 - dins.d - 2]
+                } else if dins.d >= 0 && dins.c <= -2 && (0 - dins.c - 2) < w.nc {
+                    base_t = dins.d
+                    step_c = f.consts[0 - dins.c - 2]
+                }
+                if step_c >= 1 && step_c <= 1000 && base_t >= 0 {
+                    base_t = gvn_peel_copy(w, f, base_t)
+                    if base_t >= 0 && base_t < w.nt && w.tdef[base_t] >= 0 {
+                        base_ii := w.tdef[base_t]
+                        base_ins := &f.instrs[base_ii]
+                        if base_ins.kind == MI_LOAD_LOCAL && base_ins.c == 0 && base_ins.b >= 0 && base_ins.b < w.nl {
+                            if base_ins.b == l {
+                                if gvn_find_local_ub_for_add(w, f, bi, base_t, base_ii, l, step_c, out_ub) {
+                                    << true
+                                }
+                            } else if w.l_has_ub[base_ins.b] && grounded[base_ins.b] && w.l_ub[base_ins.b] <= GVN_INT64_MAX - step_c {
+                                *out_ub = w.l_ub[base_ins.b] + step_c
+                                << true
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -4456,6 +5949,213 @@ fn gvn_compute_ub_locals(w $&GvnWork, f &MFn, reachable int) {
     }
 }
 
+fn gvn_cond_proves_sq_ub(w &GvnWork, f &MFn, par int, bi int, l int, base_t int, base_ii int, cond_in int, is_true bool, depth int) bool {
+    if depth >= 4 { << false }
+    cond := gvn_peel_copy(w, f, cond_in)
+    if cond < 0 || cond >= w.nt || w.tdef[cond] < 0 { << false }
+    cond_ii := w.tdef[cond]
+    cins := &f.instrs[cond_ii]
+    if cins.kind != MI_BIN { << false }
+    cop := cins.b
+    if (!is_true && cop == BIN_OR) || (is_true && cop == BIN_AND) {
+        << gvn_cond_proves_sq_ub(w, f, par, bi, l, base_t, base_ii, cins.c, is_true, depth + 1) ||
+           gvn_cond_proves_sq_ub(w, f, par, bi, l, base_t, base_ii, cins.d, is_true, depth + 1)
+    }
+    $sq_op := -1
+    $n_op := -1
+    if is_true {
+        if cop == BIN_LE || cop == BIN_LT { sq_op = cins.c  n_op = cins.d }
+        else if cop == BIN_GE || cop == BIN_GT { sq_op = cins.d  n_op = cins.c }
+    } else {
+        if cop == BIN_GT || cop == BIN_GE { sq_op = cins.c  n_op = cins.d }
+        else if cop == BIN_LT || cop == BIN_LE { sq_op = cins.d  n_op = cins.c }
+    }
+    if sq_op == -1 || n_op == -1 { << false }
+    n_p := gvn_peel_copy(w, f, n_op)
+    $n_ok := false
+    if n_p <= -2 && (0 - n_p - 2) < w.nc {
+        n_ok = f.consts[0 - n_p - 2] <= GVN_SQ_N_MAX
+    } else if n_p >= 0 && n_p < w.nt && w.tdef[n_p] >= 0 {
+        np_ii := w.tdef[n_p]
+        nins := &f.instrs[np_ii]
+        if nins.kind == MI_LOAD_LOCAL && nins.c == 0 && nins.b >= 0 && nins.b < w.nl &&
+           nins.b < w.l_has_ub.len && w.l_has_ub[nins.b] && w.l_ub[nins.b] <= GVN_SQ_N_MAX {
+            n_ok = true
+        }
+    }
+    if !n_ok { << false }
+    sq_p := gvn_peel_copy(w, f, sq_op)
+    if sq_p < 0 || sq_p >= w.nt || w.tdef[sq_p] < 0 { << false }
+    sq_ii := w.tdef[sq_p]
+    sq_ins := &f.instrs[sq_ii]
+    if sq_ins.kind != MI_BIN || sq_ins.b != BIN_MUL { << false }
+    mc := gvn_peel_copy(w, f, sq_ins.c)
+    md := gvn_peel_copy(w, f, sq_ins.d)
+    if mc < 0 || md < 0 || mc != md || mc >= w.nt || w.tdef[mc] < 0 { << false }
+    base_blk := w.tdef_blk[base_t]
+    if base_blk < 0 || base_blk == par || !gvn_dominates(w, par, base_blk) || !gvn_dominates(w, base_blk, bi) {
+        << false
+    }
+    if w.tdef_blk[mc] == par {
+        mc_ii := w.tdef[mc]
+        mc_ins := &f.instrs[mc_ii]
+        if mc_ins.kind == MI_LOAD_LOCAL && mc_ins.c == 0 && mc_ins.b == l &&
+           gvn_no_store_on_path(w, f, par, mc_ii, base_blk, base_ii, l) {
+            << true
+        }
+    }
+    $last_st := -1
+    $last_st_ii := -1
+    $pi := f.blocks[par].head
+    while pi >= 0 {
+        pins := &f.instrs[pi]
+        if pins.kind == MI_STORE_LOCAL && pins.a == l {
+            last_st = pins.b
+            last_st_ii = pi
+        }
+        pi = pins.next
+    }
+    << last_st != -1 && gvn_peel_copy(w, f, last_st) == mc &&
+       gvn_no_store_on_path(w, f, par, last_st_ii, base_blk, base_ii, l)
+}
+
+fn gvn_dom_proves_sq_ub(w &GvnWork, f &MFn, bi int, l int, base_t int, base_ii int) bool {
+    $child := bi
+    for _ in 0:32 {
+        if child <= 0 || child >= w.nb { <- }
+        par := w.idom[child]
+        if par < 0 || par >= w.nb || par == child { <- }
+        if w.n_eff_preds[child] == 1 && f.blocks[par].tkind == TKIND_BRANCH && f.blocks[par].tb != f.blocks[par].tc {
+            if gvn_cond_proves_sq_ub(w, f, par, bi, l, base_t, base_ii, f.blocks[par].ta, child == f.blocks[par].tb, 0) {
+                << true
+            }
+        }
+        child = par
+    }
+    << false
+}
+
+fn gvn_match_self_step_add(w &GvnWork, f &MFn, dins &MInstr, l int, out_base $&int, out_step $&int) bool {
+    $bt := -1
+    $sc := 0
+    if dins.c >= 0 && dins.d <= -2 && (0 - dins.d - 2) < w.nc {
+        bt = dins.c
+        sc = f.consts[0 - dins.d - 2]
+    } else if dins.d >= 0 && dins.c <= -2 && (0 - dins.c - 2) < w.nc {
+        bt = dins.d
+        sc = f.consts[0 - dins.c - 2]
+    }
+    if sc < 1 || sc > 1000 || bt < 0 { << false }
+    bt = gvn_peel_copy(w, f, bt)
+    if bt < 0 || bt >= w.nt || w.tdef[bt] < 0 { << false }
+    bt_ii := w.tdef[bt]
+    bins := &f.instrs[bt_ii]
+    if bins.kind != MI_LOAD_LOCAL || bins.c != 0 || bins.b != l { << false }
+    *out_base = bt
+    *out_step = sc
+    << true
+}
+
+fn gvn_val_pos_at_depth(w &GvnWork, f &MFn, bi int, l int, init_val int, sq_ok bool, depth int) bool {
+    if depth > 4 { << false }
+    val := gvn_peel_copy(w, f, init_val)
+    if val <= -2 {
+        ci := 0 - val - 2
+        << ci >= 0 && ci < w.nc && f.consts[ci] >= 1
+    }
+    if val < 0 || val >= w.nt || w.tdef[val] < 0 { << false }
+    val_ii := w.tdef[val]
+    dins := &f.instrs[val_ii]
+    dk := dins.kind
+    if dk == MI_LOAD_LOCAL && dins.c == 0 && dins.b >= 0 && dins.b < w.nl && dins.b < w.l_pos.len && w.l_pos[dins.b] {
+        << true
+    }
+    if dk == MI_SELECT {
+        << gvn_val_pos_at_depth(w, f, bi, l, dins.c, sq_ok, depth + 1) &&
+           gvn_val_pos_at_depth(w, f, bi, l, dins.d, sq_ok, depth + 1)
+    }
+    if dk == MI_BIN && dins.b == BIN_ADD {
+        $base_t := -1
+        $step_c := 0
+        if gvn_match_self_step_add(w, f, dins, l, $&base_t, $&step_c) {
+            base_ii := w.tdef[base_t]
+            if gvn_dom_linear_ub_proves_nowrap(w, f, bi, l, base_t, base_ii, step_c) {
+                << true
+            }
+            if sq_ok && gvn_dom_proves_sq_ub(w, f, bi, l, base_t, base_ii) {
+                << true
+            }
+        }
+    }
+    << false
+}
+
+fn gvn_compute_pos_locals(w $&GvnWork, f &MFn, reachable int) {
+    gvn_fill_bool($&w.l_pos, w.nl, false)
+    $sq_ok := []bool{}
+    for _ in 0:w.nl { sq_ok.push(false) }
+    $any_cand := false
+    for l in f.nparams:w.nl {
+        if l >= 0 && l < w.nl && w.l_cand[l] && w.l_stores[l] > 0 {
+            w.l_pos[l] = true
+            sq_ok[l] = true
+            any_cand = true
+        }
+    }
+    if !any_cand { << }
+    for ri in 0:reachable {
+        bi := w.rpo[ri]
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind == MI_STORE_LOCAL && ins.a >= 0 && ins.a < w.nl && sq_ok[ins.a] {
+                l := ins.a
+                pv := gvn_peel_copy(w, f, ins.b)
+                if pv <= -2 {
+                    ci := 0 - pv - 2
+                    if ci < 0 || ci >= w.nc || f.consts[ci] < 1 || f.consts[ci] > GVN_SQ_D_MAX {
+                        sq_ok[l] = false
+                    }
+                } else if pv >= 0 && pv < w.nt && w.tdef[pv] >= 0 && f.instrs[w.tdef[pv]].kind == MI_BIN && f.instrs[w.tdef[pv]].b == BIN_ADD {
+                    pv_ii := w.tdef[pv]
+                    $bt := -1
+                    $sc := 0
+                    if !gvn_match_self_step_add(w, f, &f.instrs[pv_ii], l, $&bt, $&sc) ||
+                       !gvn_dom_proves_sq_ub(w, f, bi, l, bt, w.tdef[bt]) {
+                        sq_ok[l] = false
+                    }
+                } else {
+                    sq_ok[l] = false
+                }
+            }
+            ii = ins.next
+        }
+    }
+    for _ in 0:8 {
+        $shrunk := false
+        for ri in 0:reachable {
+            bi := w.rpo[ri]
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                if ins.kind == MI_STORE_LOCAL && ins.a >= 0 && ins.a < w.nl && w.l_pos[ins.a] {
+                    if !gvn_val_pos_at_depth(w, f, bi, ins.a, ins.b, sq_ok[ins.a], 0) {
+                        w.l_pos[ins.a] = false
+                        shrunk = true
+                    }
+                }
+                ii = ins.next
+            }
+        }
+        if !shrunk { <- }
+    }
+    for l in f.nparams:w.nl {
+        if w.l_pos[l] {
+            w.l_nonneg[l] = true
+        }
+    }
+}
+
 pub fn opt_gvn_with(f $&MFn, w $&GvnWork) bool {
     nb := f.blocks.len
     nt := f.temps.len
@@ -4495,6 +6195,7 @@ pub fn opt_gvn_with(f $&MFn, w $&GvnWork) bool {
     w.lt_top = 0
     w.le_top = 0
     w.neq_top = 0
+    w.cb_top = 0
     w.dfs_top = 0
     w.changed = false
 
@@ -4722,8 +6423,13 @@ pub fn opt_gvn_with(f $&MFn, w $&GvnWork) bool {
             w.tdef_blk[t] = -1
         }
     }
+    gvn_fill_bool($&w.l_nonneg, nl, false)
+    gvn_fill_bool($&w.l_pos, nl, false)
+    gvn_fill_bool($&w.l_has_ub, nl, false)
+    gvn_compute_sym_ub_locals(w, f, reachable)
     gvn_compute_nonneg_locals(w, f, reachable)
     gvn_compute_ub_locals(w, f, reachable)
+    gvn_compute_pos_locals(w, f, reachable)
     if has_multi_pred {
         gvn_prepare_memory_joins(w, f, reachable)
     }

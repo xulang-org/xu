@@ -915,6 +915,88 @@ fn main() int {
     print("Coroutine + Channel torture matrix (10x MT + XU_DEBUG_FREE + no-opt + 1T + closed-send panic) PASS")
 
 
+def test_eventset_background_drain(work: Path):
+    src = r'''@main
+#net
+#net/http
+#strconv
+
+fn handle(c http.Context) {
+    c.text(200, "ok:" + c.path()) >>> (err) { << }
+}
+
+fn serve(lfd int) {
+    http.serve_listener(lfd, handle) >>> (err) { << }
+}
+
+fn client_worker(addr string, n int, done chan int) {
+    $ok := 0
+    for i in 0:n {
+        fd := net.dial_ns(addr + "", 3000000000) >>> (err) {
+            done <- -1
+            <<
+        }
+        req := "GET /k/" + strconv.itoa(i) + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        net.conn_write(fd, &req) >>> (err) {
+            net.conn_close(fd) >>> (err) { << }
+            done <- -1
+            <<
+        }
+        $got := ""
+        while true {
+            part := net.conn_read(fd, 4096) >>> (err) { <- }
+            if part.len == 0 { <- }
+            got = got + part
+        }
+        net.conn_close(fd) >>> (err) { << }
+        if got.len > 0 { ok += 1 }
+    }
+    done <- ok
+}
+
+fn try_listen(addr string) int {
+    << net.listen(addr) >>> (err) { << -1 }
+}
+
+fn main() int {
+    $port := 19980
+    $lfd := -1
+    for _ in 0:64 {
+        addr := "127.0.0.1:" + strconv.itoa(port)
+        lfd = try_listen(addr + "")
+        if lfd >= 0 { <- }
+        port += 1
+    }
+    if lfd < 0 { << 1 }
+    addr := "127.0.0.1:" + strconv.itoa(port)
+    xu serve(lfd)
+    done := chan int{cap: 4}
+    for _ in 0:4 {
+        xu client_worker(addr + "", 10, done)
+    }
+    $total := 0
+    for _ in 0:4 {
+        v := <- done
+        if v < 0 { << 2 }
+        total += v
+    }
+    println("EVENTSET_DRAIN_OK total=" + str(total))
+    << 0
+}
+'''
+    exe = work / "eventset_drain_bin"
+    sfile = work / "eventset_drain.xu"
+    sfile.write_text(src, encoding="utf-8")
+    subprocess.run([str(XU), "build", str(sfile), "-o", str(exe)], env=xu_env(work), check=True)
+    for procs_env in [{}, {"XU_PROCS": "2"}, {"XU_PROCS": "1"}]:
+        env = xu_env(work, procs_env)
+        if not procs_env:
+            env.pop("XU_PROCS", None)
+        r = subprocess.run([str(exe)], env=env, text=True, capture_output=True, timeout=5, check=True)
+        assert "EVENTSET_DRAIN_OK total=40\n" in r.stdout, (procs_env, r.stdout, r.stderr)
+    print("M:N background EventSet server drain (default, 2T, 1T) PASS")
+
+
 def test_drain_external_poll_exits(work: Path):
     # (a) Infinite background timer-polling task must not hang task_drain().
     sleep_src = r'''@main
@@ -1070,6 +1152,7 @@ def main():
         test_mcache_alloc_scaling(work)
         test_chan_coro_correctness_matrix(work)
         test_preemption_and_drain(work)
+        test_eventset_background_drain(work)
         test_drain_external_poll_exits(work)
         test_deadlock_detection(work)
 
