@@ -185,12 +185,17 @@ def convert(xuobj_path: Path, out_path: Path) -> None:
         if (not is_x64) and lab in local and not local[lab][1] and kind in (
             FK_B,
             FK_BL,
-            FK_CBZ,
-            FK_CBNZ,
         ):
             apply_local_branch_arm64(code, kind, roff, local[lab][0])
             continue
         pending.append((kind, roff, lab))
+
+    has_ffi_state = any(lab == "__xu_ffi_state" for _, _, lab in pending) and "__xu_ffi_state" not in local
+    ffi_off = align(len(data), 8) if has_ffi_state else 0
+    if has_ffi_state:
+        if ffi_off > len(data):
+            data.extend(b"\0" * (ffi_off - len(data)))
+        data.extend(b"\0" * 8)
 
     defined: list[tuple[str, int, int]] = []  # name, shndx(1=.text 2=.data), value
     for name, off, is_data in sorted(labs, key=lambda x: (x[2], x[1], x[0])):
@@ -202,6 +207,8 @@ def convert(xuobj_path: Path, out_path: Path) -> None:
 
     undef: set[str] = set(HOST_SYMS)
     for _kind, _roff, lab in pending:
+        if lab == "__xu_ffi_state" and has_ffi_state:
+            continue
         if lab in HOST_SYMS:
             undef.add(lab)
         elif lab.startswith("_iat_"):
@@ -209,12 +216,14 @@ def convert(xuobj_path: Path, out_path: Path) -> None:
         elif lab not in local:
             undef.add(lab)
 
-    # ELF symbols: [0]=null, [1..2]=local section symbols, then global defined, then undef
+    # ELF symbols: [0]=null, [1..2]=local section symbols (+ optional __xu_ffi_state), then global defined, then undef
     # shndx: 1=.text 2=.data
     syms: list[tuple[str, int, int, int, int]] = []  # name, value, size, info, shndx
     syms.append(("", 0, 0, 0, 0))
     syms.append((".text", 0, 0, (STB_LOCAL << 4) | STT_SECTION, 1))
     syms.append((".data", 0, 0, (STB_LOCAL << 4) | STT_SECTION, 2))
+    if has_ffi_state:
+        syms.append(("__xu_ffi_state", ffi_off, 8, (STB_LOCAL << 4) | STT_OBJECT, 2))
     for name, shndx, val in defined:
         stt = STT_OBJECT if shndx == 2 else STT_FUNC
         syms.append((name, val, 0, (STB_GLOBAL << 4) | stt, shndx))
@@ -231,19 +240,21 @@ def convert(xuobj_path: Path, out_path: Path) -> None:
             sname = lab
         si = sym_index[sname]
         if is_x64:
-            if kind in (FK_REL32, FK_RIP32):
-                # PC-relative; addend -4 for typical call/jmp disp
+            if kind in (0, 1, 2):
+                # PC-relative; addend -4 for typical call/jmp/lea disp
                 relas.append((roff, si, R_X86_64_PLT32 if lab in HOST_SYMS else R_X86_64_PC32, -4))
                 struct.pack_into("<i", code, roff, 0)
             else:
                 raise SystemExit(f"unknown x64 reloc kind {kind}")
         else:
-            if kind in (FK_B, FK_BL):
-                rtype = R_AARCH64_CALL26 if kind == FK_BL else R_AARCH64_JUMP26
+            if kind in (0, 1):
+                rtype = R_AARCH64_CALL26 if kind == 1 else R_AARCH64_JUMP26
                 relas.append((roff, si, rtype, 0))
-            elif kind in (FK_CBZ, FK_CBNZ):
-                relas.append((roff, si, R_AARCH64_CONDBR19, 0))
-            elif kind == FK_ADRP_ADD:
+            elif kind == 2:
+                relas.append((roff, si, R_AARCH64_ADR_PREL_PG_HI21, 0))
+            elif kind == 3:
+                relas.append((roff, si, R_AARCH64_ADD_ABS_LO12_NC, 0))
+            elif kind == 4:
                 relas.append((roff, si, R_AARCH64_ADR_PREL_PG_HI21, 0))
                 relas.append((roff + 4, si, R_AARCH64_ADD_ABS_LO12_NC, 0))
             else:
@@ -314,8 +325,8 @@ def convert(xuobj_path: Path, out_path: Path) -> None:
     out += shdr(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 0, text_off, len(code), 0, 0, 16, 0)
     out += shdr(".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 0, data_off, len(data), 0, 0, 8, 0)
     out += shdr(".shstrtab", SHT_STRTAB, 0, 0, shstr_off, len(shstr), 0, 0, 1, 0)
-    # .symtab link=.strtab(5) info=3 (first non-local after null + 2 STB_LOCAL section syms)
-    out += shdr(".symtab", SHT_SYMTAB, 0, 0, sym_off, 24 * len(syms), 5, 3, 8, 24)
+    # .symtab link=.strtab(5) info=3+has_ffi_state (first non-local after null + 2 STB_LOCAL section syms)
+    out += shdr(".symtab", SHT_SYMTAB, 0, 0, sym_off, 24 * len(syms), 5, 4 if has_ffi_state else 3, 8, 24)
     out += shdr(".strtab", SHT_STRTAB, 0, 0, str_off, len(strtab), 0, 0, 1, 0)
     out += shdr(
         ".rela.text",

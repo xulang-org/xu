@@ -21,6 +21,7 @@ const NP_EVBUF = 88
 const NP_WAIT_COUNT = 128
 const NP_POLLING = 192
 const NP_BLOCKING_WID = 256
+const NP_TIMER_COUNT = 280
 const NP_SIZE = 320
 
 const PE_STRIDE = 32
@@ -92,6 +93,18 @@ fn netpoll_waiter_count(s int) int {
         cnt += atomic_load(c_ptr(np + NP_WAIT_COUNT))
     }
     << cnt
+}
+
+fn netpoll_timer_count(s int) int {
+    np := atomic_load(c_ptr(s + S_NETPOLL))
+    if np == 0 {
+        << 0
+    }
+    << atomic_load(c_ptr(np + NP_TIMER_COUNT))
+}
+
+fn netpoll_has_io_waiters(s int) bool {
+    << netpoll_waiter_count(s) > netpoll_timer_count(s)
 }
 
 fn netpoll_is_polling(s int, mt int) bool {
@@ -654,7 +667,13 @@ fn np_drain_expired_locked(np int, now int, out_whead $&int, out_wtail $&int) in
         top := rt_load(ld(np + NP_HEAP), 8)
         if ld(top + T_WAIT_DEADLINE) > now { <- }
         _ := np_heap_pop_locked(np)
-        if np_pe_remove_locked(np, top) {
+        if ld(top + T_WAIT_FD) < 0 {
+            st(top + T_WAIT_REVENTS, 0)
+            _ := atomic_add(c_ptr(np + NP_TIMER_COUNT), -1)
+            _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), -1)
+            np_chain_push(top, out_whead, out_wtail)
+            woken += 1
+        } else if np_pe_remove_locked(np, top) {
             st(top + T_WAIT_REVENTS, 0)
             _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), -1)
             np_chain_push(top, out_whead, out_wtail)
@@ -772,6 +791,9 @@ fn netpoll_park_waiter_mt(s int, mt int, wid int, t int) {
     np := netpoll_ensure(s)
     if ld(np + NP_KIND) == NP_KIND_POLL {
         spin_lock(G_SCHED_LOCK)
+        if ld(t + T_WAIT_FD) < 0 {
+            _ := atomic_add(c_ptr(np + NP_TIMER_COUNT), 1)
+        }
         waiter_add(s, t, ld(t + T_WAIT_FD), ld(t + T_WAIT_EVENTS), ld(t + T_WAIT_DEADLINE))
         if atomic_load(c_ptr(s + S_DRAIN)) != 0 && atomic_load(c_ptr(mt + MT_SEL_BLK_COUNT)) > 0 {
             progress_locked(s, mt)
@@ -790,7 +812,19 @@ fn netpoll_park_waiter_mt(s int, mt int, wid int, t int) {
     $need_wake := false
 
     spin_lock_addr(np + NP_LOCK)
-    if !np_ensure_fd_cap_locked(np, fd) {
+    if fd < 0 {
+        if deadline > 0 {
+            np_heap_push_locked(np, t)
+        }
+        _ := atomic_add(c_ptr(np + NP_TIMER_COUNT), 1)
+        _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), 1)
+        if atomic_load(c_ptr(np + NP_BLOCKING_WID)) >= 0 && deadline > 0 {
+            cur_dl := ld(np + NP_POLL_DEADLINE)
+            if cur_dl == 0 || deadline < cur_dl {
+                need_wake = true
+            }
+        }
+    } else if !np_ensure_fd_cap_locked(np, fd) {
         arm_err = 0 - EBADF
     } else {
         np_pe_insert_locked(np, t, fd, events)
@@ -1111,27 +1145,41 @@ fn sched_poll_waiters_mt_fallback(s int, mt int, wid int, blocking bool) bool {
     }
     $curr := ld(s + S_WAIT_HEAD)
     $i := 0
+    $poll_cnt := 0
+    $timer_head := 0
+    $timer_tail := 0
     $earliest_deadline := 0
     $now := host_now_ns()
     while curr != 0 && i < cnt {
+        nx := ld(curr + T_WAIT_NEXT)
         fd := ld(curr + T_WAIT_FD)
         events := ld(curr + T_WAIT_EVENTS)
         deadline := ld(curr + T_WAIT_DEADLINE)
-        rt_store(pfd + i * 8, 8, fd | ((events & 65535) << 32))
-        rt_store(tasks + i * 8, 8, curr)
+        if fd < 0 {
+            st(curr + T_WAIT_NEXT, 0)
+            if timer_tail == 0 {
+                timer_head = curr
+            } else {
+                st(timer_tail + T_WAIT_NEXT, curr)
+            }
+            timer_tail = curr
+        } else {
+            rt_store(pfd + poll_cnt * 8, 8, fd | ((events & 65535) << 32))
+            rt_store(tasks + poll_cnt * 8, 8, curr)
+            poll_cnt += 1
+        }
         if deadline > 0 {
             if earliest_deadline == 0 || deadline < earliest_deadline {
                 earliest_deadline = deadline
             }
         }
-        curr = ld(curr + T_WAIT_NEXT)
+        curr = nx
         i += 1
     }
-    actual_cnt := i
     st(s + S_WAIT_HEAD, 0)
     st(s + S_WAIT_TAIL, 0)
     atomic_store(c_ptr(s + S_WAIT_COUNT), 0)
-    if actual_cnt == 0 {
+    if poll_cnt == 0 && timer_head == 0 {
         atomic_store(c_ptr(mt + MT_POLLING), 0)
         spin_unlock(G_SCHED_LOCK)
         << false
@@ -1154,14 +1202,29 @@ fn sched_poll_waiters_mt_fallback(s int, mt int, wid int, blocking bool) bool {
         }
     }
     spin_unlock(G_SCHED_LOCK)
-    r := host_poll_batch(pfd, tasks, actual_cnt, timeout_ms)
+    $r := 0
+    if poll_cnt > 0 {
+        r = host_poll_batch(pfd, tasks, poll_cnt, timeout_ms)
+    } else if blocking && timeout_ms > 0 {
+        host_sleep_os(timeout_ms * 1000000)
+    }
     spin_lock(G_SCHED_LOCK)
     atomic_store(c_ptr(mt + MT_POLLING), 0)
+    np := atomic_load(c_ptr(s + S_NETPOLL))
     if r < 0 && r != 0 - EINTR {
-        for j in 0:actual_cnt {
+        for j in 0:poll_cnt {
             t := rt_load(tasks + j * 8, 8)
             st(t + T_WAIT_REVENTS, r)
             enqueue_runnable_locked(s, mt, t)
+        }
+        $tc := timer_head
+        while tc != 0 {
+            tnx := ld(tc + T_WAIT_NEXT)
+            st(tc + T_WAIT_NEXT, 0)
+            st(tc + T_WAIT_REVENTS, 0)
+            if np != 0 { _ := atomic_add(c_ptr(np + NP_TIMER_COUNT), -1) }
+            enqueue_runnable_locked(s, mt, tc)
+            tc = tnx
         }
         progress_locked(s, mt)
         spin_unlock(G_SCHED_LOCK)
@@ -1170,7 +1233,7 @@ fn sched_poll_waiters_mt_fallback(s int, mt int, wid int, blocking bool) bool {
     }
     now = host_now_ns()
     $woken := 0
-    for j in 0:actual_cnt {
+    for j in 0:poll_cnt {
         t := rt_load(tasks + j * 8, 8)
         pollfd := rt_load(pfd + j * 8, 8)
         revents := (pollfd >> 48) & 65535
@@ -1191,6 +1254,21 @@ fn sched_poll_waiters_mt_fallback(s int, mt int, wid int, blocking bool) bool {
             st(t + T_WAIT_NEXT, 0)
             waiter_add(s, t, ld(t + T_WAIT_FD), ld(t + T_WAIT_EVENTS), deadline)
         }
+    }
+    $tc := timer_head
+    while tc != 0 {
+        tnx := ld(tc + T_WAIT_NEXT)
+        st(tc + T_WAIT_NEXT, 0)
+        deadline := ld(tc + T_WAIT_DEADLINE)
+        if deadline <= 0 || now >= deadline {
+            st(tc + T_WAIT_REVENTS, 0)
+            if np != 0 { _ := atomic_add(c_ptr(np + NP_TIMER_COUNT), -1) }
+            enqueue_runnable_locked(s, mt, tc)
+            woken += 1
+        } else {
+            waiter_add(s, tc, -1, 0, deadline)
+        }
+        tc = tnx
     }
     if woken > 0 {
         progress_locked(s, mt)
@@ -1441,6 +1519,34 @@ pub fn task_poll_wait(fd int, events int, timeout_ms int) int {
 
 fn task_poll_wait_direct(fd int, events int, timeout_ms int) int {
     << task_poll_wait_inner(fd, events, timeout_ms, false)
+}
+
+fn task_wait_timer_mt(done int, deadline int) {
+    s := sched()
+    mt := sched_m_state()
+    if mt == 0 { << }
+    t := current_task_mt(s, mt)
+    if t == 0 { << }
+    if atomic_load(c_ptr(s + S_DRAIN)) != 0 && t != ld(mt + MT_MAIN_TASK) {
+        bep := atomic_load(c_ptr(s + S_EPOCH))
+        m_park_switch(mt, t, PARK_DRAIN_YIELD, bep)
+        <<
+    }
+    if done != 0 && chan_ready(done) { << }
+    now := host_now_ns()
+    $eff_dl := deadline
+    if done != 0 {
+        slice_dl := now + 1000000
+        if eff_dl <= 0 || slice_dl < eff_dl {
+            eff_dl = slice_dl
+        }
+    }
+    if eff_dl <= now { << }
+    st(t + T_WAIT_FD, -1)
+    st(t + T_WAIT_EVENTS, 0)
+    st(t + T_WAIT_REVENTS, 0)
+    st(t + T_WAIT_DEADLINE, eff_dl)
+    m_park_switch(mt, t, PARK_WAIT_IO, 0)
 }
 
 fn task_io_yield_kind(from_es bool) bool {
