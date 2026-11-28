@@ -23,17 +23,34 @@ extern "C" {
     fn c_sched_yield() c_int = "sched_yield"
 }
 
+extern "C" link "kernel32" {
+    fn c_win_get_system_info(si c_ptr) = "GetSystemInfo"
+    fn c_win_create_thread(sa c_ptr, stack c_size, start c_ptr, arg c_ptr, flags u32, tid c_ptr) c_ptr = "CreateThread"
+    fn c_win_wait_single(h c_ptr, ms u32) u32 = "WaitForSingleObject"
+    fn c_win_close_handle(h c_ptr) c_int = "CloseHandle"
+    fn c_win_init_srw_lock(lock c_ptr) = "InitializeSRWLock"
+    fn c_win_acquire_srw_lock(lock c_ptr) = "AcquireSRWLockExclusive"
+    fn c_win_release_srw_lock(lock c_ptr) = "ReleaseSRWLockExclusive"
+    fn c_win_init_cv(cv c_ptr) = "InitializeConditionVariable"
+    fn c_win_sleep_cv_srw(cv c_ptr, lock c_ptr, ms u32, flags u32) c_int = "SleepConditionVariableSRW"
+    fn c_win_wake_all_cv(cv c_ptr) = "WakeAllConditionVariable"
+    fn c_win_switch_to_thread() c_int = "SwitchToThread"
+}
+
 extern "C" {
     fn c_dyn_mutex_lock(fp c_ptr, mu c_ptr) c_int = dynamic
     fn c_dyn_mutex_unlock(fp c_ptr, mu c_ptr) c_int = dynamic
     fn c_dyn_cond_wait(fp c_ptr, cv c_ptr, mu c_ptr) c_int = dynamic
     fn c_dyn_yield(fp c_ptr) c_int = dynamic
+    fn c_dyn_acquire_srw_lock(fp c_ptr, lock c_ptr) = dynamic
+    fn c_dyn_release_srw_lock(fp c_ptr, lock c_ptr) = dynamic
+    fn c_dyn_sleep_cv_srw(fp c_ptr, cv c_ptr, lock c_ptr, ms u32, flags u32) c_int = dynamic
+    fn c_dyn_switch_to_thread(fp c_ptr) c_int = dynamic
     fn c_dyn_work_fn(fp c_ptr, ctx c_ptr, r0 int, r1 int) = dynamic
 }
 
 const OFF_MUTEX = 0
 const OFF_CV = 128
-const OFF_CALL_MU = 256
 const OFF_GEN = 384
 const OFF_DONE = 448
 const OFF_STOP = 512
@@ -47,6 +64,8 @@ const OFF_FP_LOCK = 680
 const OFF_FP_UNLOCK = 688
 const OFF_FP_COND_WAIT = 696
 const OFF_FP_YIELD = 704
+const OFF_BUSY = 712
+const OFF_OS_WIN = 720
 const OFF_SCRATCH = 768
 const OFF_THREADS = 1280
 const OFF_WARGS = 1792
@@ -66,6 +85,20 @@ pub struct ThreadPool {
 // Query online OS hardware threads (clamped to [1, 256]); 1 on unsupported OS.
 pub fn cpu_count() int {
     os := xu_target_os()
+    if os == 2 {
+        $n := 1
+        unsafe {
+            si := ffi.calloc(64)
+            if !ffi.is_null(si) {
+                c_win_get_system_info(si)
+                n = int(ffi.read_u32(si, 32))
+                ffi.free(si)
+            }
+        }
+        if n < 1 { << 1 }
+        if n > 256 { << 256 }
+        << n
+    }
     if os != 0 && os != 1 { << 1 }
     // macOS _SC_NPROCESSORS_ONLN = 58; Linux _SC_NPROCESSORS_ONLN = 84.
     $sc := 84
@@ -114,6 +147,7 @@ fn pool_worker_main(arg c_ptr) c_ptr {
         fp_wait := ffi.read_ptr(state, OFF_FP_COND_WAIT)
         fp_yield := ffi.read_ptr(state, OFF_FP_YIELD)
         n_threads := ffi.read_i64(state, OFF_NTHREADS)
+        is_win := ffi.read_i64(state, OFF_OS_WIN) != 0
 
         $last_gen := 0
         $spin := 0
@@ -140,13 +174,23 @@ fn pool_worker_main(arg c_ptr) c_ptr {
                     _ := c_dyn_yield(fp_yield)
                 }
             } else {
-                _ := c_dyn_mutex_lock(fp_lock, mu)
-                _ := atomic_add(p_sleep, 1)
-                while atomic_load(p_gen) == last_gen && atomic_load(p_stop) == 0 {
-                    _ := c_dyn_cond_wait(fp_wait, cv, mu)
+                if is_win {
+                    c_dyn_acquire_srw_lock(fp_lock, mu)
+                    _ := atomic_add(p_sleep, 1)
+                    while atomic_load(p_gen) == last_gen && atomic_load(p_stop) == 0 {
+                        _ := c_dyn_sleep_cv_srw(fp_wait, cv, mu, u32(0xffffffff), u32(0))
+                    }
+                    _ := atomic_add(p_sleep, -1)
+                    c_dyn_release_srw_lock(fp_unlock, mu)
+                } else {
+                    _ := c_dyn_mutex_lock(fp_lock, mu)
+                    _ := atomic_add(p_sleep, 1)
+                    while atomic_load(p_gen) == last_gen && atomic_load(p_stop) == 0 {
+                        _ := c_dyn_cond_wait(fp_wait, cv, mu)
+                    }
+                    _ := atomic_add(p_sleep, -1)
+                    _ := c_dyn_mutex_unlock(fp_unlock, mu)
                 }
-                _ := atomic_add(p_sleep, -1)
-                _ := c_dyn_mutex_unlock(fp_unlock, mu)
                 spin = 0
             }
         }
@@ -159,7 +203,7 @@ pub fn new_thread_pool(num_threads int) ThreadPool {
     if n <= 0 { n = cpu_count() }
     if n > MAX_THREADS { n = MAX_THREADS }
     os := xu_target_os()
-    if n <= 1 || (os != 0 && os != 1) {
+    if n <= 1 || (os != 0 && os != 1 && os != 2) {
         << empty_thread_pool()
     }
     core.rt_mt_enable()
@@ -168,40 +212,55 @@ pub fn new_thread_pool(num_threads int) ThreadPool {
         if ffi.is_null(st) { << empty_thread_pool() }
         mu := ffi.offset(st, OFF_MUTEX)
         cv := ffi.offset(st, OFF_CV)
-        call_mu := ffi.offset(st, OFF_CALL_MU)
-        if c_pthread_mutex_init(mu, ffi.null()) != 0 {
-            ffi.free(st)
-            << empty_thread_pool()
-        }
-        if c_pthread_cond_init(cv, ffi.null()) != 0 {
-            _ := c_pthread_mutex_destroy(mu)
-            ffi.free(st)
-            << empty_thread_pool()
-        }
-        if c_pthread_mutex_init(call_mu, ffi.null()) != 0 {
-            _ := c_pthread_cond_destroy(cv)
-            _ := c_pthread_mutex_destroy(mu)
-            ffi.free(st)
-            << empty_thread_pool()
-        }
+        $fp_lock := ffi.null()
+        $fp_unlock := ffi.null()
+        $fp_wait := ffi.null()
+        $fp_yield := ffi.null()
 
-        // Resolve C symbols on the main thread before spawning workers so
-        // runtime FFI symbol tables are never touched from background threads.
-        fp_lock := ffi.dlsym_default(&"pthread_mutex_lock")
-        fp_unlock := ffi.dlsym_default(&"pthread_mutex_unlock")
-        fp_wait := ffi.dlsym_default(&"pthread_cond_wait")
-        fp_yield := ffi.dlsym_default(&"sched_yield")
-        if ffi.is_null(fp_lock) || ffi.is_null(fp_unlock) || ffi.is_null(fp_wait) || ffi.is_null(fp_yield) {
-            _ := c_pthread_mutex_destroy(call_mu)
-            _ := c_pthread_cond_destroy(cv)
-            _ := c_pthread_mutex_destroy(mu)
-            ffi.free(st)
-            << empty_thread_pool()
+        if os == 2 {
+            ffi.write_i64(st, OFF_OS_WIN, 1)
+            c_win_init_srw_lock(mu)
+            c_win_init_cv(cv)
+            fp_lock = ffi.dlsym_default(&"AcquireSRWLockExclusive")
+            fp_unlock = ffi.dlsym_default(&"ReleaseSRWLockExclusive")
+            fp_wait = ffi.dlsym_default(&"SleepConditionVariableSRW")
+            fp_yield = ffi.dlsym_default(&"SwitchToThread")
+            if ffi.is_null(fp_lock) || ffi.is_null(fp_unlock) || ffi.is_null(fp_wait) || ffi.is_null(fp_yield) {
+                ffi.free(st)
+                << empty_thread_pool()
+            }
+            c_win_acquire_srw_lock(mu)
+            c_win_wake_all_cv(cv)
+            c_win_release_srw_lock(mu)
+            _ := c_win_switch_to_thread()
+        } else {
+            if c_pthread_mutex_init(mu, ffi.null()) != 0 {
+                ffi.free(st)
+                << empty_thread_pool()
+            }
+            if c_pthread_cond_init(cv, ffi.null()) != 0 {
+                _ := c_pthread_mutex_destroy(mu)
+                ffi.free(st)
+                << empty_thread_pool()
+            }
+
+            // Resolve C symbols on the main thread before spawning workers so
+            // runtime FFI symbol tables are never touched from background threads.
+            fp_lock = ffi.dlsym_default(&"pthread_mutex_lock")
+            fp_unlock = ffi.dlsym_default(&"pthread_mutex_unlock")
+            fp_wait = ffi.dlsym_default(&"pthread_cond_wait")
+            fp_yield = ffi.dlsym_default(&"sched_yield")
+            if ffi.is_null(fp_lock) || ffi.is_null(fp_unlock) || ffi.is_null(fp_wait) || ffi.is_null(fp_yield) {
+                _ := c_pthread_cond_destroy(cv)
+                _ := c_pthread_mutex_destroy(mu)
+                ffi.free(st)
+                << empty_thread_pool()
+            }
+            _ := c_pthread_mutex_lock(mu)
+            _ := c_pthread_cond_broadcast(cv)
+            _ := c_pthread_mutex_unlock(mu)
+            _ := c_sched_yield()
         }
-        _ := c_pthread_mutex_lock(mu)
-        _ := c_pthread_cond_broadcast(cv)
-        _ := c_pthread_mutex_unlock(mu)
-        _ := c_sched_yield()
 
         ffi.write_ptr(st, OFF_FP_LOCK, fp_lock)
         ffi.write_ptr(st, OFF_FP_UNLOCK, fp_unlock)
@@ -216,24 +275,42 @@ pub fn new_thread_pool(num_threads int) ThreadPool {
             ffi.write_ptr(warg, 0, st)
             ffi.write_i64(warg, 8, wid)
             th := ffi.offset(st, OFF_THREADS + (wid - 1) * 8)
-            if c_pthread_create(th, ffi.null(), worker_entry, warg) != 0 {
-                <-
+            if os == 2 {
+                h := c_win_create_thread(ffi.null(), u64(0), worker_entry, warg, u32(0), ffi.null())
+                if ffi.is_null(h) {
+                    <-
+                }
+                ffi.write_ptr(th, 0, h)
+            } else {
+                if c_pthread_create(th, ffi.null(), worker_entry, warg) != 0 {
+                    <-
+                }
             }
             created += 1
         }
         if created != n - 1 {
             atomic_store(ffi.offset(st, OFF_STOP), 1)
             _ := atomic_add(ffi.offset(st, OFF_GEN), 1)
-            _ := c_pthread_mutex_lock(mu)
-            _ := c_pthread_cond_broadcast(cv)
-            _ := c_pthread_mutex_unlock(mu)
-            for j in 0:created {
-                th := ffi.read_ptr(st, OFF_THREADS + j * 8)
-                _ := c_pthread_join(th, ffi.null())
+            if os == 2 {
+                c_win_acquire_srw_lock(mu)
+                c_win_wake_all_cv(cv)
+                c_win_release_srw_lock(mu)
+                for j in 0:created {
+                    th := ffi.read_ptr(st, OFF_THREADS + j * 8)
+                    _ := c_win_wait_single(th, u32(0xffffffff))
+                    _ := c_win_close_handle(th)
+                }
+            } else {
+                _ := c_pthread_mutex_lock(mu)
+                _ := c_pthread_cond_broadcast(cv)
+                _ := c_pthread_mutex_unlock(mu)
+                for j in 0:created {
+                    th := ffi.read_ptr(st, OFF_THREADS + j * 8)
+                    _ := c_pthread_join(th, ffi.null())
+                }
+                _ := c_pthread_cond_destroy(cv)
+                _ := c_pthread_mutex_destroy(mu)
             }
-            _ := c_pthread_mutex_destroy(call_mu)
-            _ := c_pthread_cond_destroy(cv)
-            _ := c_pthread_mutex_destroy(mu)
             ffi.free(st)
             << empty_thread_pool()
         }
@@ -259,8 +336,11 @@ pub unsafe fn (p &ThreadPool) parallel_for_raw(total int, grain int, ctx c_ptr, 
         <<
     }
     st := p.state
-    call_mu := ffi.offset(st, OFF_CALL_MU)
-    _ := c_pthread_mutex_lock(call_mu)
+    p_busy := ffi.offset(st, OFF_BUSY)
+    if !atomic_cas(p_busy, 0, 1) {
+        c_dyn_work_fn(work_fn, ctx, 0, total)
+        <<
+    }
     workers := p.n_threads - 1
     ffi.write_i64(st, OFF_TOTAL, total)
     ffi.write_i64(st, OFF_GRAIN, g)
@@ -270,12 +350,19 @@ pub unsafe fn (p &ThreadPool) parallel_for_raw(total int, grain int, ctx c_ptr, 
     atomic_store(p_done, 0)
     _ := atomic_add(ffi.offset(st, OFF_GEN), 1)
 
+    os := xu_target_os()
     if atomic_load(ffi.offset(st, OFF_SLEEPING)) > 0 {
         mu := ffi.offset(st, OFF_MUTEX)
         cv := ffi.offset(st, OFF_CV)
-        _ := c_pthread_mutex_lock(mu)
-        _ := c_pthread_cond_broadcast(cv)
-        _ := c_pthread_mutex_unlock(mu)
+        if os == 2 {
+            c_win_acquire_srw_lock(mu)
+            c_win_wake_all_cv(cv)
+            c_win_release_srw_lock(mu)
+        } else {
+            _ := c_pthread_mutex_lock(mu)
+            _ := c_pthread_cond_broadcast(cv)
+            _ := c_pthread_mutex_unlock(mu)
+        }
     }
 
     rng0 := chunk_range(total, g, p.n_threads, 0)
@@ -285,11 +372,15 @@ pub unsafe fn (p &ThreadPool) parallel_for_raw(total int, grain int, ctx c_ptr, 
     $spins := 0
     while atomic_load(p_done) < workers {
         spins += 1
-        if (spins & 1023) == 0 {
-            _ := c_sched_yield()
+        if spins > 500000 && (spins & 16383) == 0 {
+            if os == 2 {
+                _ := c_win_switch_to_thread()
+            } else {
+                _ := c_sched_yield()
+            }
         }
     }
-    _ := c_pthread_mutex_unlock(call_mu)
+    atomic_store(p_busy, 0)
 }
 
 pub fn (p $&ThreadPool) close() {
@@ -301,24 +392,32 @@ pub fn (p $&ThreadPool) close() {
     workers := p.n_threads - 1
     p.state = ffi.null()
     p.n_threads = 1
+    os := xu_target_os()
     unsafe {
         mu := ffi.offset(st, OFF_MUTEX)
         cv := ffi.offset(st, OFF_CV)
-        call_mu := ffi.offset(st, OFF_CALL_MU)
-        _ := c_pthread_mutex_lock(call_mu)
         atomic_store(ffi.offset(st, OFF_STOP), 1)
         _ := atomic_add(ffi.offset(st, OFF_GEN), 1)
-        _ := c_pthread_mutex_lock(mu)
-        _ := c_pthread_cond_broadcast(cv)
-        _ := c_pthread_mutex_unlock(mu)
-        for i in 0:workers {
-            th := ffi.read_ptr(st, OFF_THREADS + i * 8)
-            _ := c_pthread_join(th, ffi.null())
+        if os == 2 {
+            c_win_acquire_srw_lock(mu)
+            c_win_wake_all_cv(cv)
+            c_win_release_srw_lock(mu)
+            for i in 0:workers {
+                th := ffi.read_ptr(st, OFF_THREADS + i * 8)
+                _ := c_win_wait_single(th, u32(0xffffffff))
+                _ := c_win_close_handle(th)
+            }
+        } else {
+            _ := c_pthread_mutex_lock(mu)
+            _ := c_pthread_cond_broadcast(cv)
+            _ := c_pthread_mutex_unlock(mu)
+            for i in 0:workers {
+                th := ffi.read_ptr(st, OFF_THREADS + i * 8)
+                _ := c_pthread_join(th, ffi.null())
+            }
+            _ := c_pthread_cond_destroy(cv)
+            _ := c_pthread_mutex_destroy(mu)
         }
-        _ := c_pthread_mutex_unlock(call_mu)
-        _ := c_pthread_mutex_destroy(call_mu)
-        _ := c_pthread_cond_destroy(cv)
-        _ := c_pthread_mutex_destroy(mu)
         ffi.free(st)
     }
 }

@@ -1,0 +1,311 @@
+@gpu
+
+driver #internal/sdl
+#errors
+#ffi
+#ffi/dl
+#gpu/layout
+#gpu/video
+
+const SLOT_GPU_VIDEO_IMPORT = 3
+const OFF_INIT = 0
+const OFF_LOCK = 8
+const OFF_UNLOCK = 16
+const OFF_PLANE_COUNT = 24
+const OFF_BASE_PLANE = 32
+const OFF_BASE = 40
+const OFF_BPR_PLANE = 48
+const OFF_BPR = 56
+const OFF_LIB = 64
+const BLOB_SIZE = 72
+
+const IOSURFACE_LOCK_READ_ONLY = 1
+const MMAP_PROT_READ = 1
+const MMAP_MAP_SHARED = 1
+const MMAP_PAGE_SIZE = 4096
+
+extern "C" {
+    fn c_iosurface_lock(fn_ptr c_ptr, surface c_ptr, options u32, seed c_ptr) c_int = dynamic
+    fn c_iosurface_unlock(fn_ptr c_ptr, surface c_ptr, options u32, seed c_ptr) c_int = dynamic
+    fn c_iosurface_get_plane_count(fn_ptr c_ptr, surface c_ptr) c_size = dynamic
+    fn c_iosurface_get_base_address_of_plane(fn_ptr c_ptr, surface c_ptr, plane c_size) c_ptr = dynamic
+    fn c_iosurface_get_base_address(fn_ptr c_ptr, surface c_ptr) c_ptr = dynamic
+    fn c_iosurface_get_bytes_per_row_of_plane(fn_ptr c_ptr, surface c_ptr, plane c_size) c_size = dynamic
+    fn c_iosurface_get_bytes_per_row(fn_ptr c_ptr, surface c_ptr) c_size = dynamic
+    fn c_mmap(addr c_ptr, length c_size, prot c_int, flags c_int, fd c_int, offset i64) c_ptr = "mmap"
+    fn c_munmap(addr c_ptr, length c_size) c_int = "munmap"
+}
+
+pub struct ExternalImportCaps {
+    pub backend int
+    pub native_kind int
+    pub supports_iosurface bool
+    pub supports_dmabuf bool
+    pub supports_d3d12 bool
+    pub zero_copy_native bool
+    pub staged_import bool
+}
+
+pub struct ExportedExternalFence {
+    pub kind int
+    pub timeline_value u64
+    owner int
+    handle int
+}
+
+pub fn (fence &ExportedExternalFence) ready() bool {
+    status := checked(driver.ready(fence.owner, fence.handle)) >>>
+    << status != 0
+}
+
+pub fn (fence &ExportedExternalFence) wait() int {
+    << checked(driver.wait(fence.owner, fence.handle)) >>>
+}
+
+pub fn (fence $&ExportedExternalFence) close() int {
+    if fence.handle == 0 { << 0 }
+    checked(driver.transfer_close(fence.owner, fence.handle)) >>>
+    fence.handle = 0
+    << 0
+}
+
+fn (fence $&ExportedExternalFence) drop() {
+    if fence.handle > 0 {
+        driver.transfer_close(fence.owner, fence.handle)
+        fence.handle = 0
+    }
+}
+
+pub fn (device &Device) external_surface_caps() ExternalImportCaps {
+    backend := device.backend() >>>
+    os_id := xu_target_os()
+    $native_kind := video.EXT_NONE
+    if backend == METAL {
+        native_kind = video.EXT_IOSURFACE
+    } else if backend == VULKAN && os_id == 1 {
+        native_kind = video.EXT_DMABUF
+    } else if backend == D3D12 {
+        native_kind = video.EXT_D3D12_RESOURCE
+    }
+    << ExternalImportCaps{
+        backend: backend,
+        native_kind: native_kind,
+        supports_iosurface: backend == METAL && os_id == 0,
+        supports_dmabuf: backend == VULKAN && os_id == 1,
+        supports_d3d12: backend == D3D12 && os_id == 2,
+        zero_copy_native: false,
+        staged_import: true
+    }
+}
+
+pub fn (device &Device) supports_video_surface(desc &video.VideoSurfaceDesc, usage int) bool {
+    _ := device.backend() >>>
+    if desc.planes.len == 0 { << false }
+    for i in 0:desc.planes.len {
+        p := desc.planes[i]
+        ok := device.supports_texture_2d(p.gpu_format, usage) >>>
+        if !ok { << false }
+    }
+    << true
+}
+
+pub fn (device &Device) create_video_planes(desc &video.VideoSurfaceDesc, usage int) []Texture {
+    _ := device.backend() >>>
+    if desc.planes.len == 0 {
+        >> errors.new("gpu: video surface has no planes")
+    }
+    $planes := []Texture{}
+    for i in 0:desc.planes.len {
+        p := desc.planes[i]
+        tex := device.texture_2d(Texture2DDesc{
+            format: p.gpu_format,
+            width: p.width,
+            height: p.height,
+            levels: 1,
+            usage: usage
+        }) >>>
+        planes.push(tex)
+    }
+    << planes
+}
+
+unsafe fn ensure_iosurface_syms() c_ptr {
+    blob := dl.atomic_get_or_alloc_ptr(ffi.process_ptr(SLOT_GPU_VIDEO_IMPORT), BLOB_SIZE)
+    if ffi.is_null(blob) {
+        >> errors.new("gpu: failed to allocate IOSurface symbol table")
+    }
+    if atomic_load(ffi.offset(blob, OFF_INIT)) != 0 {
+        << blob
+    }
+    candidates := [
+        "/System/Library/Frameworks/IOSurface.framework/IOSurface",
+        "/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface"
+    ]
+    $lib := dl.open_any(&candidates, false)
+    if !lib.is_valid() {
+        >> errors.new("gpu: failed to load IOSurface.framework")
+    }
+    names := [
+        "IOSurfaceLock",
+        "IOSurfaceUnlock",
+        "IOSurfaceGetPlaneCount",
+        "IOSurfaceGetBaseAddressOfPlane",
+        "IOSurfaceGetBaseAddress",
+        "IOSurfaceGetBytesPerRowOfPlane",
+        "IOSurfaceGetBytesPerRow"
+    ]
+    syms := lib.resolve_all(&names) >>> (err) {
+        lib.close()
+        >> err
+    }
+    ffi.write_ptr(blob, OFF_LIB, lib.raw())
+    ffi.write_ptr(blob, OFF_LOCK, syms[0])
+    ffi.write_ptr(blob, OFF_UNLOCK, syms[1])
+    ffi.write_ptr(blob, OFF_PLANE_COUNT, syms[2])
+    ffi.write_ptr(blob, OFF_BASE_PLANE, syms[3])
+    ffi.write_ptr(blob, OFF_BASE, syms[4])
+    ffi.write_ptr(blob, OFF_BPR_PLANE, syms[5])
+    ffi.write_ptr(blob, OFF_BPR, syms[6])
+    atomic_store(ffi.offset(blob, OFF_INIT), 1)
+    << blob
+}
+
+fn upload_ptr_and_wait(device &Device, tex $&Texture, src_ptr c_ptr, stride int, row_bytes int, height int) int {
+    fence_id := driver.texture_upload_ptr(device.handle, tex.handle, 0, src_ptr, stride, row_bytes, height)
+    if fence_id < 0 {
+        << fence_id
+    }
+    wait_rc := driver.wait(device.handle, fence_id)
+    _ := driver.transfer_close(device.handle, fence_id)
+    << wait_rc
+}
+
+fn import_iosurface_plane(device &Device, tex $&Texture, plane &video.PlaneDesc, ext &video.ExternalPlaneHandle, row_bytes int) int {
+    unsafe {
+        blob := ensure_iosurface_syms() >>> (err) {
+            _ := tex.close()
+            >> err
+        }
+        fn_lock := ffi.read_ptr(blob, OFF_LOCK)
+        fn_unlock := ffi.read_ptr(blob, OFF_UNLOCK)
+        fn_plane_count := ffi.read_ptr(blob, OFF_PLANE_COUNT)
+        fn_base_plane := ffi.read_ptr(blob, OFF_BASE_PLANE)
+        fn_base := ffi.read_ptr(blob, OFF_BASE)
+        fn_bpr_plane := ffi.read_ptr(blob, OFF_BPR_PLANE)
+        fn_bpr := ffi.read_ptr(blob, OFF_BPR)
+
+        lock_rc := int(c_iosurface_lock(fn_lock, ext.native_handle, u32(IOSURFACE_LOCK_READ_ONLY), ffi.null()))
+        if lock_rc != 0 {
+            _ := tex.close()
+            >> errors.new("gpu: IOSurfaceLock failed")
+        }
+
+        plane_count := int(c_iosurface_get_plane_count(fn_plane_count, ext.native_handle))
+        $base_ptr := ffi.null()
+        $stride := 0
+        if plane_count > 0 {
+            if ext.plane_index < 0 || ext.plane_index >= plane_count {
+                _ := c_iosurface_unlock(fn_unlock, ext.native_handle, u32(IOSURFACE_LOCK_READ_ONLY), ffi.null())
+                _ := tex.close()
+                >> errors.new("gpu: IOSurface plane index out of range")
+            }
+            base_ptr = c_iosurface_get_base_address_of_plane(fn_base_plane, ext.native_handle, u64(ext.plane_index))
+            stride = int(c_iosurface_get_bytes_per_row_of_plane(fn_bpr_plane, ext.native_handle, u64(ext.plane_index)))
+        } else {
+            if ext.plane_index != 0 {
+                _ := c_iosurface_unlock(fn_unlock, ext.native_handle, u32(IOSURFACE_LOCK_READ_ONLY), ffi.null())
+                _ := tex.close()
+                >> errors.new("gpu: non-planar IOSurface requires plane_index 0")
+            }
+            base_ptr = c_iosurface_get_base_address(fn_base, ext.native_handle)
+            stride = int(c_iosurface_get_bytes_per_row(fn_bpr, ext.native_handle))
+        }
+
+        if ffi.is_null(base_ptr) || stride < row_bytes {
+            _ := c_iosurface_unlock(fn_unlock, ext.native_handle, u32(IOSURFACE_LOCK_READ_ONLY), ffi.null())
+            _ := tex.close()
+            >> errors.new("gpu: invalid IOSurface base pointer or stride")
+        }
+
+        src_ptr := ffi.offset(base_ptr, ext.offset_bytes)
+        rc := upload_ptr_and_wait(device, tex, src_ptr, stride, row_bytes, plane.height)
+        _ := c_iosurface_unlock(fn_unlock, ext.native_handle, u32(IOSURFACE_LOCK_READ_ONLY), ffi.null())
+        if rc < 0 {
+            _ := tex.close()
+            checked(rc) >>>
+        }
+    }
+    << 0
+}
+
+fn import_dmabuf_plane(device &Device, tex $&Texture, plane &video.PlaneDesc, ext &video.ExternalPlaneHandle, row_bytes int) int {
+    unsafe {
+        page_off := ext.offset_bytes % MMAP_PAGE_SIZE
+        aligned_off := ext.offset_bytes - page_off
+        map_len := page_off + ext.stride_bytes * (plane.height - 1) + row_bytes
+        mapped := c_mmap(ffi.null(), u64(map_len), i32(MMAP_PROT_READ), i32(MMAP_MAP_SHARED), i32(ext.fd), i64(aligned_off))
+        if ffi.addr(mapped) == -1 {
+            _ := tex.close()
+            >> errors.new("gpu: dmabuf mmap failed")
+        }
+        src_ptr := ffi.offset(mapped, page_off)
+        rc := upload_ptr_and_wait(device, tex, src_ptr, ext.stride_bytes, row_bytes, plane.height)
+        _ := c_munmap(mapped, u64(map_len))
+        if rc < 0 {
+            _ := tex.close()
+            checked(rc) >>>
+        }
+    }
+    << 0
+}
+
+pub fn (device &Device) import_external_video_plane(plane &video.PlaneDesc, ext &video.ExternalPlaneHandle, usage int) Texture {
+    video.validate_external_plane(plane, ext) >>>
+    backend := device.backend() >>>
+    os_id := xu_target_os()
+    if ext.kind == video.EXT_IOSURFACE {
+        if os_id != 0 || backend != METAL {
+            >> errors.new("gpu: IOSurface import requires Metal on macOS")
+        }
+    } else if ext.kind == video.EXT_DMABUF {
+        if os_id != 1 || backend != VULKAN {
+            >> errors.new("gpu: DMA-BUF import requires Vulkan on Linux")
+        }
+    } else if ext.kind == video.EXT_D3D12_RESOURCE {
+        >> errors.new("gpu: D3D12 external video surface import is unsupported")
+    } else {
+        >> errors.new("gpu: unsupported external video surface kind")
+    }
+
+    $tex := device.texture_2d(Texture2DDesc{
+        format: plane.gpu_format,
+        width: plane.width,
+        height: plane.height,
+        levels: 1,
+        usage: usage
+    }) >>>
+    row_bytes := plane.width * plane.bytes_per_pixel
+    if ext.kind == video.EXT_IOSURFACE {
+        import_iosurface_plane(device, $&tex, plane, ext, row_bytes) >>>
+        << tex
+    }
+    import_dmabuf_plane(device, $&tex, plane, ext, row_bytes) >>>
+    << tex
+}
+
+pub fn (device &Device) export_external_fence(fence $&Fence, kind int, timeline_value u64) ExportedExternalFence {
+    if device.handle <= 0 || fence.owner != device.handle || fence.handle <= 0 {
+        >> errors.new("gpu: closed or foreign fence")
+    }
+    if kind != video.EXT_IOSURFACE && kind != video.EXT_DMABUF && kind != video.EXT_D3D12_RESOURCE {
+        >> errors.new("gpu: unsupported external fence kind")
+    }
+    h := fence.handle
+    fence.handle = 0
+    << ExportedExternalFence{
+        kind: kind,
+        timeline_value: timeline_value,
+        owner: device.handle,
+        handle: h
+    }
+}
