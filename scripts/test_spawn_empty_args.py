@@ -70,7 +70,7 @@ def main():
             build = subprocess.run([args.compiler.resolve(), "build", *options, src, "-o", program],
                                    capture_output=True, text=True, env=env, check=True)
             calls = build.stdout
-            for name, count in (("task_spawn_word(", 5), ("alloc(128)", 1), ("alloc(152)", 2)):
+            for name, count in (("task_spawn_word(", 5), ("task_spawn_inline(", 1), ("alloc(128)", 0), ("alloc(152)", 2)):
                 if calls.count("call _xu_runtime_core_" + name) != count:
                     raise AssertionError(f"unexpected number of calls to {name}\n{calls}")
             word_calls = [line for line in calls.splitlines() if "call _xu_runtime_core_task_spawn_word(" in line]

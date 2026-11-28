@@ -1,0 +1,1601 @@
+@runtime/core
+// Persistent netpoller for cooperative socket/pipe/fd waiting:
+//   - macOS: kqueue(2) with EV_ONESHOT per direction and EVFILT_USER wakeup
+//   - Linux: epoll(7) with EPOLLONESHOT and eventfd(2) wakeup
+//   - Windows / WASI / bare-metal fallback: host_poll_batch(2) on S_WAIT_HEAD
+//
+// Lock discipline: never nest NP_LOCK and G_SCHED_LOCK.
+
+const NP_KIND = 0
+const NP_FD = 8
+const NP_WAKE_FD = 16
+const NP_LOCK = 24
+const NP_ENTRIES = 32
+const NP_ENTRIES_CAP = 40
+const NP_HEAP = 48
+const NP_HEAP_LEN = 56
+const NP_HEAP_CAP = 64
+const NP_POLL_DEADLINE = 72
+const NP_WAKE_PENDING = 80
+const NP_EVBUF = 88
+const NP_WAIT_COUNT = 128
+const NP_POLLING = 192
+const NP_BLOCKING_WID = 256
+const NP_TIMER_COUNT = 280
+const NP_SIZE = 320
+
+const PE_STRIDE = 32
+const PE_RWAITER = 0
+const PE_WWAITER = 8
+const PE_FLAGS = 16
+const PE_EXTRA_HEAD = 24
+
+const NP_KIND_POLL = 0
+const NP_KIND_KQUEUE = 1
+const NP_KIND_EPOLL = 2
+
+const NP_EVBUF_CAP = 64
+const NP_INIT_ENTRIES = 64
+const NP_INIT_HEAP = 64
+const NP_MAX_FD_TABLE = 1048576
+const NP_MAX_TIMEOUT_MS = 86400000000
+
+const NP_DIR_READ = 1
+const NP_DIR_WRITE = 2
+const NP_DIR_EXTRA = 3
+
+const NP_KEV_ONESHOT = 21
+const NP_KEV_TRIGGER = 16777216
+const NP_EPOLL_ONESHOT = 1073741824
+const NP_EPOLL_CTL_ADD = 1
+const NP_EPOLL_CTL_MOD = 3
+const NP_EEXIST = 17
+const NP_ENOENT = 2
+const NP_EAGAIN = 11
+
+struct NpKev1 {
+    f0 int
+    f1 int
+    f2 int
+    f3 int
+}
+
+struct NpKev2 {
+    a0 int
+    a1 int
+    a2 int
+    a3 int
+    b0 int
+    b1 int
+    b2 int
+    b3 int
+}
+
+struct NpEpEv {
+    f0 int
+    f1 int
+}
+
+// ===== Public / scheduler queries =====
+
+fn netpoll_has_waiters(s int) bool {
+    if atomic_load(c_ptr(s + S_WAIT_COUNT)) > 0 {
+        << true
+    }
+    np := atomic_load(c_ptr(s + S_NETPOLL))
+    << np != 0 && atomic_load(c_ptr(np + NP_WAIT_COUNT)) > 0
+}
+
+fn netpoll_waiter_count(s int) int {
+    $cnt := atomic_load(c_ptr(s + S_WAIT_COUNT))
+    np := atomic_load(c_ptr(s + S_NETPOLL))
+    if np != 0 {
+        cnt += atomic_load(c_ptr(np + NP_WAIT_COUNT))
+    }
+    << cnt
+}
+
+fn netpoll_timer_count(s int) int {
+    np := atomic_load(c_ptr(s + S_NETPOLL))
+    if np == 0 {
+        << 0
+    }
+    << atomic_load(c_ptr(np + NP_TIMER_COUNT))
+}
+
+fn netpoll_has_io_waiters(s int) bool {
+    << netpoll_waiter_count(s) > netpoll_timer_count(s)
+}
+
+fn netpoll_is_polling(s int, mt int) bool {
+    if mt != 0 && atomic_load(c_ptr(mt + MT_POLLING)) != 0 {
+        << true
+    }
+    np := atomic_load(c_ptr(s + S_NETPOLL))
+    << np != 0 && atomic_load(c_ptr(np + NP_POLLING)) != 0
+}
+
+fn netpoll_blocking_wid(s int) int {
+    np := atomic_load(c_ptr(s + S_NETPOLL))
+    if np == 0 {
+        << -1
+    }
+    << atomic_load(c_ptr(np + NP_BLOCKING_WID))
+}
+
+// ===== Initialization & wakeup =====
+
+fn netpoll_destroy(np int) {
+    kind := ld(np + NP_KIND)
+    if kind != NP_KIND_POLL {
+        fd := ld(np + NP_FD)
+        if fd >= 0 { _ := es_close_fd(fd) }
+        wfd := ld(np + NP_WAKE_FD)
+        if wfd >= 0 { _ := es_close_fd(wfd) }
+    }
+    entries := ld(np + NP_ENTRIES)
+    if entries != 0 { free(entries) }
+    heap := ld(np + NP_HEAP)
+    if heap != 0 { free(heap) }
+    evbuf := ld(np + NP_EVBUF)
+    if evbuf != 0 { free(evbuf) }
+    free(np)
+}
+
+fn netpoll_ensure(s int) int {
+    existing := atomic_load(c_ptr(s + S_NETPOLL))
+    if existing != 0 {
+        << existing
+    }
+    np := alloc(NP_SIZE)
+    st(np + NP_FD, -1)
+    st(np + NP_WAKE_FD, -1)
+    atomic_store(c_ptr(np + NP_BLOCKING_WID), -1)
+
+    // Guard native kqueue/epoll strictly by xu_target_os() so WASI/OS_NONE use poll fallback.
+    os := xu_target_os()
+    if os == OS_MACOS {
+        q := rt_syscall(362, 0, 0, 0, 0, 0, 0)
+        if q >= 0 {
+            _ := rt_syscall(92, q, 2, 1, 0, 0, 0)
+            $kev := NpKev1{f0: 0, f1: 0, f2: 0, f3: 0}
+            ch := rt_addr($&kev)
+            es_kev(ch, 0, -10, 33, 0, -1)
+            r := es_kevent(q, ch, 1, 0, 0, 0)
+            if r >= 0 {
+                st(np + NP_KIND, NP_KIND_KQUEUE)
+                st(np + NP_FD, q)
+                st(np + NP_ENTRIES, alloc(NP_INIT_ENTRIES * PE_STRIDE))
+                st(np + NP_ENTRIES_CAP, NP_INIT_ENTRIES)
+                st(np + NP_HEAP, alloc(NP_INIT_HEAP * 8))
+                st(np + NP_HEAP_CAP, NP_INIT_HEAP)
+                st(np + NP_EVBUF, alloc(NP_EVBUF_CAP * 32))
+            } else {
+                _ := es_close_fd(q)
+            }
+        }
+    } else if os == OS_LINUX {
+        q := rt_syscall(20, 524288, 0, 0, 0, 0, 0)
+        if q >= 0 {
+            w := rt_syscall(19, 0, 526336, 0, 0, 0, 0)
+            if w >= 0 {
+                $evv := NpEpEv{f0: 0, f1: 0}
+                ev := rt_addr($&evv)
+                rt_store(ev, 4, 1)
+                rt_store(ev + ep_data_off(), 8, -1)
+                r := rt_syscall(21, q, NP_EPOLL_CTL_ADD, w, ev, 0, 0)
+                if r >= 0 {
+                    st(np + NP_KIND, NP_KIND_EPOLL)
+                    st(np + NP_FD, q)
+                    st(np + NP_WAKE_FD, w)
+                    st(np + NP_ENTRIES, alloc(NP_INIT_ENTRIES * PE_STRIDE))
+                    st(np + NP_ENTRIES_CAP, NP_INIT_ENTRIES)
+                    st(np + NP_HEAP, alloc(NP_INIT_HEAP * 8))
+                    st(np + NP_HEAP_CAP, NP_INIT_HEAP)
+                    st(np + NP_EVBUF, alloc(NP_EVBUF_CAP * 32))
+                } else {
+                    _ := es_close_fd(q)
+                    _ := es_close_fd(w)
+                }
+            } else {
+                _ := es_close_fd(q)
+            }
+        }
+    }
+
+    if !atomic_cas(c_ptr(s + S_NETPOLL), 0, np) {
+        netpoll_destroy(np)
+        << atomic_load(c_ptr(s + S_NETPOLL))
+    }
+    << np
+}
+
+fn netpoll_wake(s int) {
+    np := atomic_load(c_ptr(s + S_NETPOLL))
+    if np == 0 { << }
+    kind := ld(np + NP_KIND)
+    if kind == NP_KIND_POLL { << }
+    if !atomic_cas(c_ptr(np + NP_WAKE_PENDING), 0, 1) {
+        <<
+    }
+    if kind == NP_KIND_KQUEUE {
+        kq := ld(np + NP_FD)
+        $kev := NpKev1{f0: 0, f1: 0, f2: 0, f3: 0}
+        ch := rt_addr($&kev)
+        es_kev(ch, 0, -10, 0, NP_KEV_TRIGGER, -1)
+        while true {
+            r := es_kevent(kq, ch, 1, 0, 0, 0)
+            if r != 0 - EINTR { << }
+        }
+        <<
+    }
+    wfd := ld(np + NP_WAKE_FD)
+    $one := 1
+    onep := rt_addr($&one)
+    while true {
+        r := rt_syscall(64, wfd, onep, 8, 0, 0, 0)
+        if r != 0 - EINTR { << }
+    }
+}
+
+// ===== Indexed timer min-heap (1-based T_TIMER_IDX: 0 = not in heap) =====
+
+fn np_heap_set(heap int, idx int, t int) {
+    rt_store(heap + idx * 8, 8, t)
+    st(t + T_TIMER_IDX, idx + 1)
+}
+
+fn np_heap_sift_up(heap int, start_idx int) {
+    $i := start_idx
+    t := rt_load(heap + i * 8, 8)
+    dl := ld(t + T_WAIT_DEADLINE)
+    while i > 0 {
+        p := (i - 1) / 2
+        pt := rt_load(heap + p * 8, 8)
+        if ld(pt + T_WAIT_DEADLINE) <= dl { <- }
+        np_heap_set(heap, i, pt)
+        i = p
+    }
+    np_heap_set(heap, i, t)
+}
+
+fn np_heap_sift_down(heap int, len int, start_idx int) {
+    $i := start_idx
+    t := rt_load(heap + i * 8, 8)
+    dl := ld(t + T_WAIT_DEADLINE)
+    while true {
+        l := i * 2 + 1
+        if l >= len { <- }
+        $best := l
+        $best_t := rt_load(heap + l * 8, 8)
+        $best_dl := ld(best_t + T_WAIT_DEADLINE)
+        r := l + 1
+        if r < len {
+            rt := rt_load(heap + r * 8, 8)
+            rdl := ld(rt + T_WAIT_DEADLINE)
+            if rdl < best_dl {
+                best = r
+                best_t = rt
+                best_dl = rdl
+            }
+        }
+        if dl <= best_dl { <- }
+        np_heap_set(heap, i, best_t)
+        i = best
+    }
+    np_heap_set(heap, i, t)
+}
+
+fn np_heap_push_locked(np int, t int) {
+    if ld(t + T_WAIT_DEADLINE) <= 0 { << }
+    len := ld(np + NP_HEAP_LEN)
+    cap := ld(np + NP_HEAP_CAP)
+    $heap := ld(np + NP_HEAP)
+    if len >= cap {
+        ncap := max_int(cap * 2, NP_INIT_HEAP)
+        nheap := alloc(ncap * 8)
+        if len > 0 {
+            mem_copy(nheap, heap, len * 8)
+        }
+        if heap != 0 { free(heap) }
+        heap = nheap
+        st(np + NP_HEAP, heap)
+        st(np + NP_HEAP_CAP, ncap)
+    }
+    np_heap_set(heap, len, t)
+    st(np + NP_HEAP_LEN, len + 1)
+    np_heap_sift_up(heap, len)
+}
+
+fn np_heap_remove_locked(np int, t int) {
+    tidx := ld(t + T_TIMER_IDX)
+    if tidx <= 0 { << }
+    idx := tidx - 1
+    st(t + T_TIMER_IDX, 0)
+    len := ld(np + NP_HEAP_LEN)
+    if idx >= len { << }
+    nlen := len - 1
+    st(np + NP_HEAP_LEN, nlen)
+    if idx < nlen {
+        heap := ld(np + NP_HEAP)
+        last := rt_load(heap + nlen * 8, 8)
+        old_dl := ld(t + T_WAIT_DEADLINE)
+        new_dl := ld(last + T_WAIT_DEADLINE)
+        np_heap_set(heap, idx, last)
+        if new_dl < old_dl {
+            np_heap_sift_up(heap, idx)
+        } else if new_dl > old_dl {
+            np_heap_sift_down(heap, nlen, idx)
+        }
+    }
+}
+
+fn np_heap_peek_deadline_locked(np int) int {
+    if ld(np + NP_HEAP_LEN) <= 0 { << 0 }
+    t := rt_load(ld(np + NP_HEAP), 8)
+    << ld(t + T_WAIT_DEADLINE)
+}
+
+fn np_heap_pop_locked(np int) int {
+    len := ld(np + NP_HEAP_LEN)
+    if len <= 0 { << 0 }
+    heap := ld(np + NP_HEAP)
+    top := rt_load(heap, 8)
+    st(top + T_TIMER_IDX, 0)
+    nlen := len - 1
+    st(np + NP_HEAP_LEN, nlen)
+    if nlen > 0 {
+        last := rt_load(heap + nlen * 8, 8)
+        np_heap_set(heap, 0, last)
+        np_heap_sift_down(heap, nlen, 0)
+    }
+    << top
+}
+
+// ===== PollEntry table, task lists & kernel arming =====
+
+fn np_chain_push(t int, out_head $&int, out_tail $&int) {
+    st(t + T_NEXT, 0)
+    if *out_tail == 0 {
+        *out_head = t
+    } else {
+        st(*out_tail + T_NEXT, t)
+    }
+    *out_tail = t
+}
+
+fn np_ensure_fd_cap_locked(np int, fd int) bool {
+    if fd < 0 || fd >= NP_MAX_FD_TABLE {
+        << false
+    }
+    $cap := ld(np + NP_ENTRIES_CAP)
+    if fd < cap {
+        << true
+    }
+    $ncap := max_int(cap, NP_INIT_ENTRIES)
+    while ncap <= fd {
+        ncap = ncap * 2
+    }
+    old_entries := ld(np + NP_ENTRIES)
+    nentries := alloc(ncap * PE_STRIDE)
+    if old_entries != 0 && cap > 0 {
+        mem_copy(nentries, old_entries, cap * PE_STRIDE)
+        free(old_entries)
+    }
+    st(np + NP_ENTRIES, nentries)
+    st(np + NP_ENTRIES_CAP, ncap)
+    << true
+}
+
+fn np_pe_insert_locked(np int, t int, fd int, events int) {
+    pe := ld(np + NP_ENTRIES) + fd * PE_STRIDE
+    want_r := (events & 1) != 0
+    want_w := (events & 4) != 0
+    if want_r && !want_w && ld(pe + PE_RWAITER) == 0 {
+        st(pe + PE_RWAITER, t)
+        st(t + T_WAIT_DIR, NP_DIR_READ)
+        st(t + T_WAIT_NEXT, 0)
+        <<
+    }
+    if want_w && !want_r && ld(pe + PE_WWAITER) == 0 {
+        st(pe + PE_WWAITER, t)
+        st(t + T_WAIT_DIR, NP_DIR_WRITE)
+        st(t + T_WAIT_NEXT, 0)
+        <<
+    }
+    st(t + T_WAIT_NEXT, ld(pe + PE_EXTRA_HEAD))
+    st(pe + PE_EXTRA_HEAD, t)
+    st(t + T_WAIT_DIR, NP_DIR_EXTRA)
+}
+
+fn np_pe_promote_locked(pe int) {
+    $need_r := ld(pe + PE_RWAITER) == 0
+    $need_w := ld(pe + PE_WWAITER) == 0
+    if !need_r && !need_w { << }
+    $prev := 0
+    $cur := ld(pe + PE_EXTRA_HEAD)
+    while cur != 0 && (need_r || need_w) {
+        nx := ld(cur + T_WAIT_NEXT)
+        ev := ld(cur + T_WAIT_EVENTS) & 5
+        if need_r && ev == 1 {
+            if prev == 0 {
+                st(pe + PE_EXTRA_HEAD, nx)
+            } else {
+                st(prev + T_WAIT_NEXT, nx)
+            }
+            st(cur + T_WAIT_NEXT, 0)
+            st(pe + PE_RWAITER, cur)
+            st(cur + T_WAIT_DIR, NP_DIR_READ)
+            need_r = false
+        } else if need_w && ev == 4 {
+            if prev == 0 {
+                st(pe + PE_EXTRA_HEAD, nx)
+            } else {
+                st(prev + T_WAIT_NEXT, nx)
+            }
+            st(cur + T_WAIT_NEXT, 0)
+            st(pe + PE_WWAITER, cur)
+            st(cur + T_WAIT_DIR, NP_DIR_WRITE)
+            need_w = false
+        } else {
+            prev = cur
+        }
+        cur = nx
+    }
+}
+
+fn np_pe_remove_locked(np int, t int) bool {
+    dir := ld(t + T_WAIT_DIR)
+    if dir == 0 { << false }
+    fd := ld(t + T_WAIT_FD)
+    if fd < 0 || fd >= ld(np + NP_ENTRIES_CAP) {
+        st(t + T_WAIT_DIR, 0)
+        << false
+    }
+    pe := ld(np + NP_ENTRIES) + fd * PE_STRIDE
+    st(t + T_WAIT_DIR, 0)
+    if dir == NP_DIR_READ {
+        if ld(pe + PE_RWAITER) == t {
+            st(pe + PE_RWAITER, 0)
+        }
+    } else if dir == NP_DIR_WRITE {
+        if ld(pe + PE_WWAITER) == t {
+            st(pe + PE_WWAITER, 0)
+        }
+    } else {
+        $prev := 0
+        $cur := ld(pe + PE_EXTRA_HEAD)
+        while cur != 0 {
+            nx := ld(cur + T_WAIT_NEXT)
+            if cur == t {
+                if prev == 0 {
+                    st(pe + PE_EXTRA_HEAD, nx)
+                } else {
+                    st(prev + T_WAIT_NEXT, nx)
+                }
+                st(t + T_WAIT_NEXT, 0)
+                <-
+            }
+            prev = cur
+            cur = nx
+        }
+    }
+    np_pe_promote_locked(pe)
+    << true
+}
+
+fn np_pe_interest_locked(pe int) int {
+    $mask := 0
+    if ld(pe + PE_RWAITER) != 0 { mask = mask | 1 }
+    if ld(pe + PE_WWAITER) != 0 { mask = mask | 4 }
+    $cur := ld(pe + PE_EXTRA_HEAD)
+    while cur != 0 {
+        mask = mask | ld(cur + T_WAIT_EVENTS)
+        cur = ld(cur + T_WAIT_NEXT)
+    }
+    << mask
+}
+
+fn np_arm_fd_locked(np int, fd int, want_mask int) int {
+    kind := ld(np + NP_KIND)
+    if kind == NP_KIND_KQUEUE {
+        kq := ld(np + NP_FD)
+        $kev2 := NpKev2{a0: 0, a1: 0, a2: 0, a3: 0, b0: 0, b1: 0, b2: 0, b3: 0}
+        ch := rt_addr($&kev2)
+        $nch := 0
+        if (want_mask & 1) != 0 {
+            es_kev(ch, fd, -1, NP_KEV_ONESHOT, 0, fd)
+            nch += 1
+        }
+        if (want_mask & 4) != 0 {
+            es_kev(ch + nch * 32, fd, -2, NP_KEV_ONESHOT, 0, fd)
+            nch += 1
+        }
+        if nch == 0 { << 0 }
+        $r := es_kevent(kq, ch, nch, 0, 0, 0)
+        while r == 0 - EINTR {
+            r = es_kevent(kq, ch, nch, 0, 0, 0)
+        }
+        << r
+    }
+    ep := ld(np + NP_FD)
+    pe := ld(np + NP_ENTRIES) + fd * PE_STRIDE
+    $ep_events := NP_EPOLL_ONESHOT
+    if (want_mask & 1) != 0 { ep_events = ep_events | 1 }
+    if (want_mask & 4) != 0 { ep_events = ep_events | 4 }
+    if ep_events == NP_EPOLL_ONESHOT { << 0 }
+    $evv := NpEpEv{f0: 0, f1: 0}
+    evp := rt_addr($&evv)
+    rt_store(evp, 4, ep_events)
+    rt_store(evp + ep_data_off(), 8, fd)
+    pflags := ld(pe + PE_FLAGS)
+    $ctl := NP_EPOLL_CTL_ADD
+    if (pflags & 1) != 0 {
+        ctl = NP_EPOLL_CTL_MOD
+    }
+    $r := rt_syscall(21, ep, ctl, fd, evp, 0, 0)
+    if ctl == NP_EPOLL_CTL_ADD && r == 0 - NP_EEXIST {
+        r = rt_syscall(21, ep, NP_EPOLL_CTL_MOD, fd, evp, 0, 0)
+    } else if ctl == NP_EPOLL_CTL_MOD && (r == 0 - NP_ENOENT || r == 0 - EBADF) {
+        r = rt_syscall(21, ep, NP_EPOLL_CTL_ADD, fd, evp, 0, 0)
+    }
+    if r == 0 {
+        st(pe + PE_FLAGS, pflags | 1)
+    }
+    << r
+}
+
+fn np_wake_all_on_pe_locked(np int, pe int, err_rev int, out_whead $&int, out_wtail $&int) int {
+    $woken := 0
+    rw := ld(pe + PE_RWAITER)
+    if rw != 0 {
+        st(pe + PE_RWAITER, 0)
+        st(rw + T_WAIT_DIR, 0)
+        np_heap_remove_locked(np, rw)
+        st(rw + T_WAIT_REVENTS, err_rev)
+        _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), -1)
+        np_chain_push(rw, out_whead, out_wtail)
+        woken += 1
+    }
+    ww := ld(pe + PE_WWAITER)
+    if ww != 0 {
+        st(pe + PE_WWAITER, 0)
+        st(ww + T_WAIT_DIR, 0)
+        np_heap_remove_locked(np, ww)
+        st(ww + T_WAIT_REVENTS, err_rev)
+        _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), -1)
+        np_chain_push(ww, out_whead, out_wtail)
+        woken += 1
+    }
+    $cur := ld(pe + PE_EXTRA_HEAD)
+    st(pe + PE_EXTRA_HEAD, 0)
+    while cur != 0 {
+        nx := ld(cur + T_WAIT_NEXT)
+        st(cur + T_WAIT_NEXT, 0)
+        st(cur + T_WAIT_DIR, 0)
+        np_heap_remove_locked(np, cur)
+        st(cur + T_WAIT_REVENTS, err_rev)
+        _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), -1)
+        np_chain_push(cur, out_whead, out_wtail)
+        woken += 1
+        cur = nx
+    }
+    << woken
+}
+
+fn np_dispatch_fd_event_locked(np int, fd int, revents int, out_whead $&int, out_wtail $&int) int {
+    if fd < 0 || fd >= ld(np + NP_ENTRIES_CAP) {
+        << 0
+    }
+    pe := ld(np + NP_ENTRIES) + fd * PE_STRIDE
+    wake_all := revents < 0 || (revents & 24) != 0
+    $woken := 0
+
+    rw := ld(pe + PE_RWAITER)
+    if rw != 0 && (wake_all || (revents & 1) != 0) {
+        st(pe + PE_RWAITER, 0)
+        st(rw + T_WAIT_DIR, 0)
+        np_heap_remove_locked(np, rw)
+        if revents < 0 {
+            st(rw + T_WAIT_REVENTS, revents)
+        } else {
+            st(rw + T_WAIT_REVENTS, revents & (ld(rw + T_WAIT_EVENTS) | 24))
+        }
+        _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), -1)
+        np_chain_push(rw, out_whead, out_wtail)
+        woken += 1
+    }
+
+    ww := ld(pe + PE_WWAITER)
+    if ww != 0 && (wake_all || (revents & 4) != 0) {
+        st(pe + PE_WWAITER, 0)
+        st(ww + T_WAIT_DIR, 0)
+        np_heap_remove_locked(np, ww)
+        if revents < 0 {
+            st(ww + T_WAIT_REVENTS, revents)
+        } else {
+            st(ww + T_WAIT_REVENTS, revents & (ld(ww + T_WAIT_EVENTS) | 24))
+        }
+        _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), -1)
+        np_chain_push(ww, out_whead, out_wtail)
+        woken += 1
+    }
+
+    $prev := 0
+    $cur := ld(pe + PE_EXTRA_HEAD)
+    while cur != 0 {
+        nx := ld(cur + T_WAIT_NEXT)
+        ev := ld(cur + T_WAIT_EVENTS)
+        if wake_all || (revents & ev) != 0 {
+            if prev == 0 {
+                st(pe + PE_EXTRA_HEAD, nx)
+            } else {
+                st(prev + T_WAIT_NEXT, nx)
+            }
+            st(cur + T_WAIT_NEXT, 0)
+            st(cur + T_WAIT_DIR, 0)
+            np_heap_remove_locked(np, cur)
+            if revents < 0 {
+                st(cur + T_WAIT_REVENTS, revents)
+            } else {
+                st(cur + T_WAIT_REVENTS, revents & (ev | 24))
+            }
+            _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), -1)
+            np_chain_push(cur, out_whead, out_wtail)
+            woken += 1
+        } else {
+            prev = cur
+        }
+        cur = nx
+    }
+
+    np_pe_promote_locked(pe)
+    rem_mask := np_pe_interest_locked(pe)
+    if rem_mask != 0 && ld(np + NP_KIND) == NP_KIND_EPOLL {
+        // EPOLLONESHOT disables the entire fd after any event; re-arm remaining direction(s).
+        arm_err := np_arm_fd_locked(np, fd, rem_mask)
+        if arm_err < 0 {
+            woken += np_wake_all_on_pe_locked(np, pe, arm_err, out_whead, out_wtail)
+        }
+    }
+    << woken
+}
+
+fn np_drain_expired_locked(np int, now int, out_whead $&int, out_wtail $&int) int {
+    $woken := 0
+    while ld(np + NP_HEAP_LEN) > 0 {
+        top := rt_load(ld(np + NP_HEAP), 8)
+        if ld(top + T_WAIT_DEADLINE) > now { <- }
+        _ := np_heap_pop_locked(np)
+        if ld(top + T_WAIT_FD) < 0 {
+            st(top + T_WAIT_REVENTS, 0)
+            _ := atomic_add(c_ptr(np + NP_TIMER_COUNT), -1)
+            _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), -1)
+            np_chain_push(top, out_whead, out_wtail)
+            woken += 1
+        } else if np_pe_remove_locked(np, top) {
+            st(top + T_WAIT_REVENTS, 0)
+            _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), -1)
+            np_chain_push(top, out_whead, out_wtail)
+            woken += 1
+        }
+    }
+    << woken
+}
+
+fn np_os_wait(kind int, fd int, evbuf int, max_ev int, timeout_ns int) int {
+    if kind == NP_KIND_KQUEUE {
+        $tsv := HostTimespec{sec: 0, nsec: 0}
+        $tsp := 0
+        if timeout_ns >= 0 {
+            tsp = rt_addr($&tsv)
+            if timeout_ns > 0 {
+                tsv.sec = timeout_ns / 1000000000
+                tsv.nsec = timeout_ns % 1000000000
+            }
+        }
+        << es_kevent(fd, 0, 0, evbuf, max_ev, tsp)
+    }
+    $ms := -1
+    if timeout_ns == 0 {
+        ms = 0
+    } else if timeout_ns > 0 {
+        ms = min_int((timeout_ns + 999999) / 1000000, 2147483647)
+    }
+    << rt_syscall(22, fd, evbuf, max_ev, ms, 0, 0)
+}
+
+fn np_process_events_locked(np int, kind int, wfd int, evbuf int, n int, out_whead $&int, out_wtail $&int) int {
+    $woken := 0
+    if kind == NP_KIND_KQUEUE {
+        for i in 0:n {
+            e := evbuf + i * 32
+            udata := rt_load(e + 24, 8)
+            filter_lo := rt_load(e + 8, 1)
+            if filter_lo == 246 || udata == -1 {
+                atomic_store(c_ptr(np + NP_WAKE_PENDING), 0)
+            } else {
+                hi := rt_load(e + 11, 1)
+                $revents := 0
+                if (hi & 64) != 0 {
+                    kerr := rt_load(e + 16, 8)
+                    if kerr == EBADF {
+                        revents = 0 - EBADF
+                    } else {
+                        revents = 8
+                    }
+                } else {
+                    if filter_lo == 255 {
+                        revents = 1
+                    } else if filter_lo == 254 {
+                        revents = 4
+                    }
+                    if (hi & 128) != 0 {
+                        revents = revents | 16
+                    }
+                }
+                woken += np_dispatch_fd_event_locked(np, udata, revents, out_whead, out_wtail)
+            }
+        }
+        << woken
+    }
+    esz := ep_event_size()
+    doff := ep_data_off()
+    for i in 0:n {
+        e := evbuf + i * esz
+        tok := rt_load(e + doff, 8)
+        if tok == -1 {
+            $drain := 0
+            _ := rt_syscall(63, wfd, rt_addr($&drain), 8, 0, 0, 0)
+            atomic_store(c_ptr(np + NP_WAKE_PENDING), 0)
+        } else {
+            kbits := rt_load(e, 4)
+            $revents := kbits & 29
+            if (kbits & 8192) != 0 { revents = revents | 16 }
+            if (kbits & 2) != 0 { revents = revents | 1 }
+            if revents == 0 && kbits != 0 {
+                revents = 8
+            }
+            woken += np_dispatch_fd_event_locked(np, tok, revents, out_whead, out_wtail)
+        }
+    }
+    << woken
+}
+
+fn np_wake_list_mt(s int, mt int, wid int, whead int) {
+    $cur := whead
+    while cur != 0 {
+        nx := ld(cur + T_NEXT)
+        st(cur + T_NEXT, 0)
+        local_push(s, mt, wid, cur, false)
+        cur = nx
+    }
+    chan_notify_epoch_mt(s, mt, wid)
+    mt_maybe_spawn_worker(s, mt, wid)
+}
+
+fn np_wake_list_st(s int, whead int) {
+    $cur := whead
+    while cur != 0 {
+        nx := ld(cur + T_NEXT)
+        st(cur + T_NEXT, 0)
+        queue_push(s, cur)
+        cur = nx
+    }
+    progress()
+}
+
+// ===== Netpoll park / poll / close entry points =====
+
+fn netpoll_park_waiter_mt(s int, mt int, wid int, t int) {
+    np := netpoll_ensure(s)
+    if ld(np + NP_KIND) == NP_KIND_POLL {
+        spin_lock(G_SCHED_LOCK)
+        if ld(t + T_WAIT_FD) < 0 {
+            _ := atomic_add(c_ptr(np + NP_TIMER_COUNT), 1)
+        }
+        waiter_add(s, t, ld(t + T_WAIT_FD), ld(t + T_WAIT_EVENTS), ld(t + T_WAIT_DEADLINE))
+        if atomic_load(c_ptr(s + S_DRAIN)) != 0 && atomic_load(c_ptr(mt + MT_SEL_BLK_COUNT)) > 0 {
+            progress_locked(s, mt)
+            spin_unlock(G_SCHED_LOCK)
+            mt_wake_all(mt, wid)
+            <<
+        }
+        spin_unlock(G_SCHED_LOCK)
+        <<
+    }
+
+    fd := ld(t + T_WAIT_FD)
+    events := ld(t + T_WAIT_EVENTS)
+    deadline := ld(t + T_WAIT_DEADLINE)
+    $arm_err := 0
+    $need_wake := false
+
+    spin_lock_addr(np + NP_LOCK)
+    if fd < 0 {
+        if deadline > 0 {
+            np_heap_push_locked(np, t)
+        }
+        _ := atomic_add(c_ptr(np + NP_TIMER_COUNT), 1)
+        _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), 1)
+        if atomic_load(c_ptr(np + NP_BLOCKING_WID)) >= 0 && deadline > 0 {
+            cur_dl := ld(np + NP_POLL_DEADLINE)
+            if cur_dl == 0 || deadline < cur_dl {
+                need_wake = true
+            }
+        }
+    } else if !np_ensure_fd_cap_locked(np, fd) {
+        arm_err = 0 - EBADF
+    } else {
+        np_pe_insert_locked(np, t, fd, events)
+        pe := ld(np + NP_ENTRIES) + fd * PE_STRIDE
+        want_mask := np_pe_interest_locked(pe)
+        arm_err = np_arm_fd_locked(np, fd, want_mask)
+        if arm_err < 0 {
+            _ := np_pe_remove_locked(np, t)
+        } else {
+            if deadline > 0 {
+                np_heap_push_locked(np, t)
+            }
+            _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), 1)
+            if atomic_load(c_ptr(np + NP_BLOCKING_WID)) >= 0 && deadline > 0 {
+                cur_dl := ld(np + NP_POLL_DEADLINE)
+                if cur_dl == 0 || deadline < cur_dl {
+                    need_wake = true
+                }
+            }
+        }
+    }
+    spin_unlock_addr(np + NP_LOCK)
+
+    if arm_err < 0 {
+        st(t + T_WAIT_REVENTS, arm_err)
+        local_push(s, mt, wid, t, false)
+    } else if need_wake {
+        netpoll_wake(s)
+    }
+    if atomic_load(c_ptr(s + S_DRAIN)) != 0 && atomic_load(c_ptr(mt + MT_SEL_BLK_COUNT)) > 0 {
+        progress()
+    }
+}
+
+fn netpoll_poll_mt(s int, mt int, wid int, blocking bool) bool {
+    np := netpoll_ensure(s)
+    if ld(np + NP_KIND) == NP_KIND_POLL {
+        << sched_poll_waiters_mt_fallback(s, mt, wid, blocking)
+    }
+    if atomic_load(c_ptr(np + NP_WAIT_COUNT)) <= 0 || atomic_load(c_ptr(np + NP_POLLING)) != 0 {
+        << false
+    }
+
+    $whead := 0
+    $wtail := 0
+    $woken := 0
+
+    spin_lock_addr(np + NP_LOCK)
+    if atomic_load(c_ptr(np + NP_WAIT_COUNT)) <= 0 || atomic_load(c_ptr(np + NP_POLLING)) != 0 {
+        spin_unlock_addr(np + NP_LOCK)
+        << false
+    }
+    atomic_store(c_ptr(np + NP_POLLING), 1)
+    $now := host_now_ns()
+    woken = np_drain_expired_locked(np, now, $&whead, $&wtail)
+    if woken > 0 {
+        atomic_store(c_ptr(np + NP_POLLING), 0)
+        spin_unlock_addr(np + NP_LOCK)
+        np_wake_list_mt(s, mt, wid, whead)
+        << true
+    }
+    if atomic_load(c_ptr(np + NP_WAIT_COUNT)) <= 0 {
+        atomic_store(c_ptr(np + NP_POLLING), 0)
+        spin_unlock_addr(np + NP_LOCK)
+        << false
+    }
+
+    min_dl := np_heap_peek_deadline_locked(np)
+    $timeout_ns := 0
+    if blocking {
+        st(np + NP_POLL_DEADLINE, min_dl)
+        atomic_store(c_ptr(np + NP_BLOCKING_WID), wid)
+        if atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) > 0 || atomic_load(c_ptr(mt + MT_STOP)) != 0 || (wid == 0 && atomic_load(c_ptr(mt + MT_MAIN_READY)) != 0 && atomic_load(c_ptr(mt + MT_DRAIN_WAITER)) == 0) {
+            atomic_store(c_ptr(np + NP_BLOCKING_WID), -1)
+            st(np + NP_POLL_DEADLINE, 0)
+            timeout_ns = 0
+        } else if min_dl > 0 {
+            rem := min_dl - now
+            if rem <= 0 {
+                atomic_store(c_ptr(np + NP_BLOCKING_WID), -1)
+                st(np + NP_POLL_DEADLINE, 0)
+                timeout_ns = 0
+            } else {
+                timeout_ns = rem
+            }
+        } else {
+            timeout_ns = -1
+        }
+    }
+    evbuf := ld(np + NP_EVBUF)
+    kind := ld(np + NP_KIND)
+    kq_or_ep := ld(np + NP_FD)
+    wfd := ld(np + NP_WAKE_FD)
+    spin_unlock_addr(np + NP_LOCK)
+
+    n := np_os_wait(kind, kq_or_ep, evbuf, NP_EVBUF_CAP, timeout_ns)
+
+    spin_lock_addr(np + NP_LOCK)
+    atomic_store(c_ptr(np + NP_BLOCKING_WID), -1)
+    st(np + NP_POLL_DEADLINE, 0)
+    if n > 0 {
+        woken += np_process_events_locked(np, kind, wfd, evbuf, n, $&whead, $&wtail)
+    }
+    now = host_now_ns()
+    woken += np_drain_expired_locked(np, now, $&whead, $&wtail)
+    atomic_store(c_ptr(np + NP_POLLING), 0)
+    spin_unlock_addr(np + NP_LOCK)
+
+    if woken > 0 {
+        np_wake_list_mt(s, mt, wid, whead)
+        << true
+    }
+    << false
+}
+
+fn netpoll_poll_st(s int, blocking bool) {
+    np := netpoll_ensure(s)
+    if ld(np + NP_KIND) == NP_KIND_POLL {
+        sched_poll_waiters_st_fallback(s, blocking)
+        <<
+    }
+    kind := ld(np + NP_KIND)
+    kq_or_ep := ld(np + NP_FD)
+    wfd := ld(np + NP_WAKE_FD)
+    evbuf := ld(np + NP_EVBUF)
+
+    while true {
+        if ld(np + NP_WAIT_COUNT) <= 0 {
+            <<
+        }
+        $whead := 0
+        $wtail := 0
+        $woken := 0
+        $now := host_now_ns()
+        woken = np_drain_expired_locked(np, now, $&whead, $&wtail)
+        if woken > 0 {
+            np_wake_list_st(s, whead)
+            <<
+        }
+        min_dl := np_heap_peek_deadline_locked(np)
+        $timeout_ns := 0
+        if blocking {
+            if min_dl > 0 {
+                rem := min_dl - now
+                if rem <= 0 {
+                    timeout_ns = 0
+                } else {
+                    timeout_ns = rem
+                }
+            } else {
+                timeout_ns = -1
+            }
+        }
+        n := np_os_wait(kind, kq_or_ep, evbuf, NP_EVBUF_CAP, timeout_ns)
+        rt_signal_poll(0)
+        if n > 0 {
+            woken += np_process_events_locked(np, kind, wfd, evbuf, n, $&whead, $&wtail)
+        }
+        now = host_now_ns()
+        woken += np_drain_expired_locked(np, now, $&whead, $&wtail)
+        if woken > 0 {
+            np_wake_list_st(s, whead)
+            <<
+        }
+        if !blocking || ld(np + NP_WAIT_COUNT) <= 0 {
+            <<
+        }
+    }
+}
+
+fn np_fallback_fd_close(s int, fd int) {
+    if atomic_load(c_ptr(s + S_WAIT_COUNT)) <= 0 { << }
+    mt := sched_m_state()
+    if mt != 0 {
+        wid := current_m_strict(mt)
+        $woken := 0
+        spin_lock(G_SCHED_LOCK)
+        $new_head := 0
+        $new_tail := 0
+        $new_cnt := 0
+        $cur := ld(s + S_WAIT_HEAD)
+        while cur != 0 {
+            nx := ld(cur + T_WAIT_NEXT)
+            st(cur + T_WAIT_NEXT, 0)
+            if ld(cur + T_WAIT_FD) == fd {
+                st(cur + T_WAIT_REVENTS, 0 - EBADF)
+                enqueue_runnable_locked(s, mt, cur)
+                woken += 1
+            } else {
+                if new_tail == 0 {
+                    new_head = cur
+                } else {
+                    st(new_tail + T_WAIT_NEXT, cur)
+                }
+                new_tail = cur
+                new_cnt += 1
+            }
+            cur = nx
+        }
+        st(s + S_WAIT_HEAD, new_head)
+        st(s + S_WAIT_TAIL, new_tail)
+        atomic_store(c_ptr(s + S_WAIT_COUNT), new_cnt)
+        if woken > 0 {
+            progress_locked(s, mt)
+        }
+        spin_unlock(G_SCHED_LOCK)
+        if woken > 0 {
+            mt_wake_all(mt, wid)
+        }
+        <<
+    }
+    $new_head := 0
+    $new_tail := 0
+    $new_cnt := 0
+    $woken := 0
+    $cur := ld(s + S_WAIT_HEAD)
+    while cur != 0 {
+        nx := ld(cur + T_WAIT_NEXT)
+        st(cur + T_WAIT_NEXT, 0)
+        if ld(cur + T_WAIT_FD) == fd {
+            st(cur + T_WAIT_REVENTS, 0 - EBADF)
+            queue_push(s, cur)
+            woken += 1
+        } else {
+            if new_tail == 0 {
+                new_head = cur
+            } else {
+                st(new_tail + T_WAIT_NEXT, cur)
+            }
+            new_tail = cur
+            new_cnt += 1
+        }
+        cur = nx
+    }
+    st(s + S_WAIT_HEAD, new_head)
+    st(s + S_WAIT_TAIL, new_tail)
+    st(s + S_WAIT_COUNT, new_cnt)
+    if woken > 0 {
+        progress()
+    }
+}
+
+fn netpoll_fd_close(fd int) {
+    if !host_fd_in_range(fd) { << }
+    s := gword(G_SCHED)
+    if s == 0 { << }
+    np := atomic_load(c_ptr(s + S_NETPOLL))
+    if np == 0 { << }
+    if ld(np + NP_KIND) == NP_KIND_POLL {
+        np_fallback_fd_close(s, fd)
+        <<
+    }
+
+    $whead := 0
+    $wtail := 0
+    spin_lock_addr(np + NP_LOCK)
+    if fd >= 0 && fd < ld(np + NP_ENTRIES_CAP) {
+        pe := ld(np + NP_ENTRIES) + fd * PE_STRIDE
+        // Reset epoll registration state without touching kernel kqueue/epoll; OS close removes fd.
+        st(pe + PE_FLAGS, 0)
+        _ := np_wake_all_on_pe_locked(np, pe, 0 - EBADF, $&whead, $&wtail)
+    }
+    spin_unlock_addr(np + NP_LOCK)
+
+    if whead != 0 {
+        mt := sched_m_state()
+        if mt != 0 {
+            wid := current_m_strict(mt)
+            np_wake_list_mt(s, mt, wid, whead)
+            if atomic_load(c_ptr(np + NP_BLOCKING_WID)) >= 0 {
+                netpoll_wake(s)
+            }
+        } else {
+            np_wake_list_st(s, whead)
+        }
+    }
+}
+
+// ===== Fallback poll(2) implementation =====
+
+fn waiter_add(s int, t int, fd int, events int, deadline int) {
+    st(t + T_WAIT_FD, fd)
+    st(t + T_WAIT_EVENTS, events)
+    st(t + T_WAIT_REVENTS, 0)
+    st(t + T_WAIT_DEADLINE, deadline)
+    st(t + T_WAIT_NEXT, 0)
+    tail := ld(s + S_WAIT_TAIL)
+    if tail == 0 {
+        st(s + S_WAIT_HEAD, t)
+    } else {
+        st(tail + T_WAIT_NEXT, t)
+    }
+    st(s + S_WAIT_TAIL, t)
+    atomic_store(c_ptr(s + S_WAIT_COUNT), ld(s + S_WAIT_COUNT) + 1)
+}
+
+fn sched_poll_waiters_mt_fallback(s int, mt int, wid int, blocking bool) bool {
+    $res := false
+    spin_lock(G_SCHED_LOCK)
+    cnt := atomic_load(c_ptr(s + S_WAIT_COUNT))
+    if cnt <= 0 || atomic_load(c_ptr(mt + MT_POLLING)) != 0 {
+        spin_unlock(G_SCHED_LOCK)
+        << false
+    }
+    atomic_store(c_ptr(mt + MT_POLLING), 1)
+    $cap := ld(s + S_POLL_CAP)
+    $pfd := ld(s + S_POLL_PFD)
+    $tasks := ld(s + S_POLL_TASKS)
+    if cnt > cap {
+        ncap := max_int(cnt, 32)
+        if pfd != 0 { free(pfd) }
+        if tasks != 0 { free(tasks) }
+        pfd = alloc(ncap * 8)
+        tasks = alloc(ncap * 8)
+        st(s + S_POLL_PFD, pfd)
+        st(s + S_POLL_TASKS, tasks)
+        st(s + S_POLL_CAP, ncap)
+    }
+    $curr := ld(s + S_WAIT_HEAD)
+    $i := 0
+    $poll_cnt := 0
+    $timer_head := 0
+    $timer_tail := 0
+    $earliest_deadline := 0
+    $now := host_now_ns()
+    while curr != 0 && i < cnt {
+        nx := ld(curr + T_WAIT_NEXT)
+        fd := ld(curr + T_WAIT_FD)
+        events := ld(curr + T_WAIT_EVENTS)
+        deadline := ld(curr + T_WAIT_DEADLINE)
+        if fd < 0 {
+            st(curr + T_WAIT_NEXT, 0)
+            if timer_tail == 0 {
+                timer_head = curr
+            } else {
+                st(timer_tail + T_WAIT_NEXT, curr)
+            }
+            timer_tail = curr
+        } else {
+            rt_store(pfd + poll_cnt * 8, 8, fd | ((events & 65535) << 32))
+            rt_store(tasks + poll_cnt * 8, 8, curr)
+            poll_cnt += 1
+        }
+        if deadline > 0 {
+            if earliest_deadline == 0 || deadline < earliest_deadline {
+                earliest_deadline = deadline
+            }
+        }
+        curr = nx
+        i += 1
+    }
+    st(s + S_WAIT_HEAD, 0)
+    st(s + S_WAIT_TAIL, 0)
+    atomic_store(c_ptr(s + S_WAIT_COUNT), 0)
+    if poll_cnt == 0 && timer_head == 0 {
+        atomic_store(c_ptr(mt + MT_POLLING), 0)
+        spin_unlock(G_SCHED_LOCK)
+        << false
+    }
+    $timeout_ms := 0
+    if blocking {
+        if earliest_deadline > 0 {
+            rem_ns := earliest_deadline - now
+            if rem_ns <= 0 {
+                timeout_ms = 0
+            } else {
+                timeout_ms = min_int((rem_ns + 999999) / 1000000, 2147483647)
+            }
+        } else {
+            timeout_ms = -1
+        }
+        // Fallback poll(2) cannot be woken by netpoll_wake, so keep bounded 5ms clamp.
+        if atomic_load(c_ptr(mt + MT_ACTIVE_M)) > 0 || wid > 0 || atomic_load(c_ptr(s + S_DRAIN)) != 0 {
+            if timeout_ms < 0 || timeout_ms > 5 { timeout_ms = 5 }
+        }
+    }
+    spin_unlock(G_SCHED_LOCK)
+    $r := 0
+    if poll_cnt > 0 {
+        r = host_poll_batch(pfd, tasks, poll_cnt, timeout_ms)
+    } else if blocking && timeout_ms > 0 {
+        host_sleep_os(timeout_ms * 1000000)
+    }
+    spin_lock(G_SCHED_LOCK)
+    atomic_store(c_ptr(mt + MT_POLLING), 0)
+    np := atomic_load(c_ptr(s + S_NETPOLL))
+    if r < 0 && r != 0 - EINTR {
+        for j in 0:poll_cnt {
+            t := rt_load(tasks + j * 8, 8)
+            st(t + T_WAIT_REVENTS, r)
+            enqueue_runnable_locked(s, mt, t)
+        }
+        $tc := timer_head
+        while tc != 0 {
+            tnx := ld(tc + T_WAIT_NEXT)
+            st(tc + T_WAIT_NEXT, 0)
+            st(tc + T_WAIT_REVENTS, 0)
+            if np != 0 { _ := atomic_add(c_ptr(np + NP_TIMER_COUNT), -1) }
+            enqueue_runnable_locked(s, mt, tc)
+            tc = tnx
+        }
+        progress_locked(s, mt)
+        spin_unlock(G_SCHED_LOCK)
+        mt_wake_all(mt, wid)
+        << true
+    }
+    now = host_now_ns()
+    $woken := 0
+    for j in 0:poll_cnt {
+        t := rt_load(tasks + j * 8, 8)
+        pollfd := rt_load(pfd + j * 8, 8)
+        revents := (pollfd >> 48) & 65535
+        deadline := ld(t + T_WAIT_DEADLINE)
+        $ready := -1
+        if (revents & 32) != 0 {
+            ready = 0 - EBADF
+        } else if revents != 0 {
+            ready = revents
+        } else if deadline > 0 && now >= deadline {
+            ready = 0
+        }
+        if ready != -1 {
+            st(t + T_WAIT_REVENTS, ready)
+            enqueue_runnable_locked(s, mt, t)
+            woken += 1
+        } else {
+            st(t + T_WAIT_NEXT, 0)
+            waiter_add(s, t, ld(t + T_WAIT_FD), ld(t + T_WAIT_EVENTS), deadline)
+        }
+    }
+    $tc := timer_head
+    while tc != 0 {
+        tnx := ld(tc + T_WAIT_NEXT)
+        st(tc + T_WAIT_NEXT, 0)
+        deadline := ld(tc + T_WAIT_DEADLINE)
+        if deadline <= 0 || now >= deadline {
+            st(tc + T_WAIT_REVENTS, 0)
+            if np != 0 { _ := atomic_add(c_ptr(np + NP_TIMER_COUNT), -1) }
+            enqueue_runnable_locked(s, mt, tc)
+            woken += 1
+        } else {
+            waiter_add(s, tc, -1, 0, deadline)
+        }
+        tc = tnx
+    }
+    if woken > 0 {
+        progress_locked(s, mt)
+        res = true
+    }
+    spin_unlock(G_SCHED_LOCK)
+    if res {
+        mt_wake_all(mt, wid)
+    }
+    << res
+}
+
+fn sched_poll_waiters_st_fallback(s int, blocking bool) {
+    while true {
+        cnt := ld(s + S_WAIT_COUNT)
+        if cnt <= 0 {
+            <<
+        }
+        $cap := ld(s + S_POLL_CAP)
+        $pfd := ld(s + S_POLL_PFD)
+        $tasks := ld(s + S_POLL_TASKS)
+        if cnt > cap {
+            ncap := max_int(cnt, 32)
+            if pfd != 0 { free(pfd) }
+            if tasks != 0 { free(tasks) }
+            pfd = alloc(ncap * 8)
+            tasks = alloc(ncap * 8)
+            st(s + S_POLL_PFD, pfd)
+            st(s + S_POLL_TASKS, tasks)
+            st(s + S_POLL_CAP, ncap)
+        }
+        $curr := ld(s + S_WAIT_HEAD)
+        $i := 0
+        $earliest_deadline := 0
+        $now := host_now_ns()
+
+        while curr != 0 && i < cnt {
+            fd := ld(curr + T_WAIT_FD)
+            events := ld(curr + T_WAIT_EVENTS)
+            deadline := ld(curr + T_WAIT_DEADLINE)
+
+            rt_store(pfd + i * 8, 8, fd | ((events & 65535) << 32))
+            rt_store(tasks + i * 8, 8, curr)
+
+            if deadline > 0 {
+                if earliest_deadline == 0 || deadline < earliest_deadline {
+                    earliest_deadline = deadline
+                }
+            }
+            curr = ld(curr + T_WAIT_NEXT)
+            i += 1
+        }
+        actual_cnt := i
+        if actual_cnt == 0 {
+            <<
+        }
+
+        $timeout_ms := 0
+        if blocking {
+            if earliest_deadline > 0 {
+                rem_ns := earliest_deadline - now
+                if rem_ns <= 0 {
+                    timeout_ms = 0
+                } else {
+                    timeout_ms = min_int((rem_ns + 999999) / 1000000, 2147483647)
+                }
+            } else {
+                timeout_ms = -1
+            }
+        }
+
+        r := host_poll_batch(pfd, tasks, actual_cnt, timeout_ms)
+        rt_signal_poll(0)
+
+        if r < 0 && r != 0 - EINTR {
+            for j in 0:actual_cnt {
+                t := rt_load(tasks + j * 8, 8)
+                st(t + T_WAIT_REVENTS, r)
+                st(t + T_WAIT_NEXT, 0)
+                queue_push(s, t)
+            }
+            st(s + S_WAIT_HEAD, 0)
+            st(s + S_WAIT_TAIL, 0)
+            st(s + S_WAIT_COUNT, 0)
+            <<
+        }
+
+        now = host_now_ns()
+        $new_head := 0
+        $new_tail := 0
+        $new_count := 0
+        $woken := 0
+
+        for j in 0:actual_cnt {
+            t := rt_load(tasks + j * 8, 8)
+            pollfd := rt_load(pfd + j * 8, 8)
+            revents := (pollfd >> 48) & 65535
+            deadline := ld(t + T_WAIT_DEADLINE)
+            $ready := -1
+
+            if (revents & 32) != 0 {
+                ready = 0 - EBADF
+            } else if revents != 0 {
+                ready = revents
+            } else if deadline > 0 && now >= deadline {
+                ready = 0
+            }
+
+            if ready != -1 {
+                st(t + T_WAIT_REVENTS, ready)
+                st(t + T_WAIT_NEXT, 0)
+                queue_push(s, t)
+                woken += 1
+            } else {
+                st(t + T_WAIT_NEXT, 0)
+                if new_tail == 0 {
+                    new_head = t
+                } else {
+                    st(new_tail + T_WAIT_NEXT, t)
+                }
+                new_tail = t
+                new_count += 1
+            }
+        }
+
+        st(s + S_WAIT_HEAD, new_head)
+        st(s + S_WAIT_TAIL, new_tail)
+        st(s + S_WAIT_COUNT, new_count)
+
+        if woken > 0 {
+            task_io_progress()
+            <<
+        }
+        if !blocking || new_count == 0 {
+            <<
+        }
+    }
+}
+
+// ===== Task I/O wait & yield entry points =====
+
+fn np_park_st(np int, t int, fd int, events int, deadline int) int {
+    if !np_ensure_fd_cap_locked(np, fd) {
+        << 0 - EBADF
+    }
+    np_pe_insert_locked(np, t, fd, events)
+    pe := ld(np + NP_ENTRIES) + fd * PE_STRIDE
+    want_mask := np_pe_interest_locked(pe)
+    arm_err := np_arm_fd_locked(np, fd, want_mask)
+    if arm_err < 0 {
+        _ := np_pe_remove_locked(np, t)
+        << arm_err
+    }
+    if deadline > 0 {
+        np_heap_push_locked(np, t)
+    }
+    st(np + NP_WAIT_COUNT, ld(np + NP_WAIT_COUNT) + 1)
+    << 0
+}
+
+fn task_poll_wait_inner(fd int, events int, timeout_ms int, probe_first bool) int {
+    if !host_fd_in_range(fd) {
+        << 0 - EBADF
+    }
+    if probe_first {
+        r := host_poll_ms(fd, events, 0)
+        if r != 0 {
+            if r > 0 { task_io_progress() }
+            << r
+        }
+    }
+    if timeout_ms == 0 {
+        << 0
+    }
+    s := sched()
+    if !task_others() {
+        << host_poll_ms(fd, events, timeout_ms)
+    }
+
+    $deadline := 0
+    if timeout_ms > 0 {
+        $ms := timeout_ms
+        if ms > NP_MAX_TIMEOUT_MS { ms = NP_MAX_TIMEOUT_MS }
+        deadline = host_now_ns() + ms * 1000000
+    }
+
+    mt := sched_m_state()
+    if mt != 0 {
+        t := current_task_mt(s, mt)
+        st(t + T_WAIT_FD, fd)
+        st(t + T_WAIT_EVENTS, events)
+        st(t + T_WAIT_REVENTS, 0)
+        st(t + T_WAIT_DEADLINE, deadline)
+        m_park_switch(mt, t, PARK_WAIT_IO, 0)
+        rev := ld(t + T_WAIT_REVENTS)
+        if rev > 0 { task_io_progress() }
+        << rev
+    }
+
+    t := ld(s + S_CUR)
+    np := netpoll_ensure(s)
+    if ld(np + NP_KIND) == NP_KIND_POLL {
+        waiter_add(s, t, fd, events, deadline)
+        $nx := sched_pop_next(s)
+        if nx == 0 {
+            sched_poll_waiters_st_fallback(s, true)
+            nx = sched_pop_next(s)
+        }
+        if nx != 0 {
+            switch_to(t, nx)
+        }
+        rev := ld(t + T_WAIT_REVENTS)
+        if rev > 0 { task_io_progress() }
+        << rev
+    }
+
+    st(t + T_WAIT_FD, fd)
+    st(t + T_WAIT_EVENTS, events)
+    st(t + T_WAIT_REVENTS, 0)
+    st(t + T_WAIT_DEADLINE, deadline)
+    arm_err := np_park_st(np, t, fd, events, deadline)
+    if arm_err < 0 {
+        << arm_err
+    }
+
+    $nx := sched_pop_next(s)
+    while nx == 0 {
+        netpoll_poll_st(s, true)
+        nx = sched_pop_next(s)
+        if nx == 0 && !netpoll_has_waiters(s) {
+            <-
+        }
+    }
+    if nx != 0 {
+        switch_to(t, nx)
+    }
+
+    rev := ld(t + T_WAIT_REVENTS)
+    if rev > 0 {
+        task_io_progress()
+    }
+    << rev
+}
+
+pub fn task_poll_wait(fd int, events int, timeout_ms int) int {
+    << task_poll_wait_inner(fd, events, timeout_ms, true)
+}
+
+fn task_poll_wait_direct(fd int, events int, timeout_ms int) int {
+    << task_poll_wait_inner(fd, events, timeout_ms, false)
+}
+
+fn task_wait_timer_mt(done int, deadline int) {
+    s := sched()
+    mt := sched_m_state()
+    if mt == 0 { << }
+    t := current_task_mt(s, mt)
+    if t == 0 { << }
+    if atomic_load(c_ptr(s + S_DRAIN)) != 0 && t != ld(mt + MT_MAIN_TASK) {
+        bep := atomic_load(c_ptr(s + S_EPOCH))
+        m_park_switch(mt, t, PARK_DRAIN_YIELD, bep)
+        <<
+    }
+    if done != 0 && chan_ready(done) { << }
+    now := host_now_ns()
+    $eff_dl := deadline
+    if done != 0 {
+        slice_dl := now + 1000000
+        if eff_dl <= 0 || slice_dl < eff_dl {
+            eff_dl = slice_dl
+        }
+    }
+    if eff_dl <= now { << }
+    st(t + T_WAIT_FD, -1)
+    st(t + T_WAIT_EVENTS, 0)
+    st(t + T_WAIT_REVENTS, 0)
+    st(t + T_WAIT_DEADLINE, eff_dl)
+    m_park_switch(mt, t, PARK_WAIT_IO, 0)
+}
+
+fn task_io_yield_kind(from_es bool) bool {
+    s := sched()
+    mt := sched_m_state()
+    if mt != 0 {
+        if from_es && atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) == 0 &&
+           atomic_load(c_ptr(mt + MT_MAIN_READY)) == 0 &&
+           atomic_load(c_ptr(s + S_DRAIN)) == 0 {
+            << true
+        }
+        epoch := atomic_load(c_ptr(s + S_EPOCH))
+        task_yield()
+        if atomic_load(c_ptr(s + S_EPOCH)) != epoch {
+            << false
+        }
+        if from_es && atomic_load(c_ptr(s + S_DRAIN)) != 0 &&
+           atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) == 0 &&
+           !netpoll_has_waiters(s) &&
+           !netpoll_is_polling(s, mt) &&
+           atomic_load(c_ptr(mt + MT_ACTIVE_M)) <= atomic_load(c_ptr(s + S_ES_DEPTH)) {
+            task_es_leave()
+            task_block()
+            task_es_enter()
+            << false
+        }
+        << true
+    }
+    if ld(s + S_IO_PROBE) != 0 {
+        task_yield()
+        << false
+    }
+    if !from_es && ld(s + S_ES_DEPTH) > 0 {
+        task_yield()
+        << false
+    }
+    st(s + S_IO_PROBE, 1)
+    epoch := ld(s + S_EPOCH)
+    task_yield()
+    st(s + S_IO_PROBE, 0)
+    if ld(s + S_EPOCH) != epoch {
+        st(s + S_IO_IDLE, 0)
+        << false
+    }
+    idle := ld(s + S_IO_IDLE) + 1
+    st(s + S_IO_IDLE, idle)
+    << idle >= 2
+}
+
+fn task_io_yield() bool {
+    << task_io_yield_kind(false)
+}

@@ -16,7 +16,7 @@ from xacp_screen_marshal_smoke import Attached, checked, example_path, run_scree
 from xacp_screen_marshal_smoke import frame as screen_frame, hello as screen_hello
 from companion_repos import project_root
 from xacp_frame import encode, split, read_frame, fd_reader
-from xacp_frame_fuzz import run_frame_fuzz
+from xacp_frame_fuzz import run_frame_fuzz, xun_scalar
 
 ROOT = Path(__file__).resolve().parents[1]
 XU = Path(os.environ.get("XU", ROOT / "bin/xu")).resolve()
@@ -562,9 +562,11 @@ with tempfile.TemporaryDirectory(prefix="xu-xacp-smoke-") as tmp:
     granted(stdio(hello(), ""), 1)
     granted(stdio(hello(token="smoke-host-token"), "smoke-host-token"), 15)
     # XUN encoding must preserve quoting and prevent nonce response injection.
+    # XUN v0.2.0-dev quoted strings only decode \" and \\, and multiline blocks
+    # normalize CR and forbid tabs, so use xun_scalar for single/multiline values.
     for nonce in ('quote" and \\ slash', ' leading: value ',
-                  'line\n===\ntrailer\r\t', '|\n|\n', "123", "!s tagged", "会话 nonce", "relative/path", "https://example.test/control", "n" * 65536):
-        response = stdio(hello(nonce=json.dumps(nonce, ensure_ascii=False)))
+                  'line\n===\ntrailer', '|\n|\n', "123", "!s tagged", "会话 nonce", "relative/path", "https://example.test/control", "n" * 65536):
+        response = stdio(hello(nonce=xun_scalar(nonce, "  ")))
         # Body may contain a literal \n===\n: length prefix keeps it one frame.
         assert nframes(response) == 1, response
         granted(response, 1, nonce)
@@ -582,7 +584,7 @@ with tempfile.TemporaryDirectory(prefix="xu-xacp-smoke-") as tmp:
     out = stdio(frame(4, "unknown"))
     assert split(out)[0].startswith("id: !i 4\nok: !b false\nerror:\n  code: schema_error\n  msg: "), out
     # Literal envelope bytes inside a body round-trip as data, not framing.
-    out = stdio(hello(nonce=json.dumps("a\n===\n--- !xacp\nid: !i 9\n===\nx", ensure_ascii=False)) + frame(2, "proc.status"))
+    out = stdio(hello(nonce=xun_scalar("a\n===\n--- !xacp\nid: !i 9\n===\nx", "  ")) + frame(2, "proc.status"))
     assert nframes(out) == 2 and "pid: !i " in out, out
 
     fatal = [

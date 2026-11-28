@@ -1,0 +1,418 @@
+@core/xhci
+$freestanding
+
+// Freestanding xHCI (USB 3.x Extensible Host Controller Interface) driver.
+
+#core/arch
+#core/mem
+#core/pci
+
+// PCI Class/Subclass/ProgIF for xHCI
+pub const XHCI_PCI_CLASS = 0x0C
+pub const XHCI_PCI_SUBCLASS = 0x03
+pub const XHCI_PCI_PROGIF = 0x30
+
+// USBCMD Register Bits
+pub const XHCI_USBCMD_RS = 0x1
+pub const XHCI_USBCMD_HCRST = 0x2
+pub const XHCI_USBCMD_INTE = 0x4
+
+// USBSTS Register Bits
+pub const XHCI_USBSTS_HCH = 0x1
+pub const XHCI_USBSTS_CNR = 0x800
+
+// TRB Control & Type Constants
+pub const XHCI_TRB_TYPE_SHIFT = 10
+pub const XHCI_TRB_LINK = 6
+pub const XHCI_TRB_ENABLE_SLOT = 9
+pub const XHCI_TRB_DISABLE_SLOT = 10
+pub const XHCI_TRB_ADDRESS_DEVICE = 11
+pub const XHCI_TRB_NOOP_CMD = 23
+pub const XHCI_TRB_CMD_COMPLETION = 33
+pub const XHCI_TRB_PORT_STATUS_CHANGE = 34
+
+// Completion Codes
+pub const XHCI_CC_SUCCESS = 1
+
+// PORTSC Register Bits
+pub const XHCI_PORTSC_CCS = 0x1
+pub const XHCI_PORTSC_PED = 0x2
+
+// Ring sizes (each 64 * 16 = 1024 bytes, fitting comfortably in a 4 KiB page)
+pub const XHCI_CMD_RING_TRBS = 64
+pub const XHCI_EVT_RING_TRBS = 64
+pub const XHCI_DMA_MIN_BYTES = 16384
+
+@repr("C", align: 16)
+pub struct XhciTrb {
+    pub param u64
+    pub status u32
+    pub control u32
+}
+
+static_assert(sizeof(XhciTrb) == 16, "XhciTrb ABI mismatch")
+
+@repr("C", align: 16)
+pub struct XhciErstEntry {
+    pub ring_base u64
+    pub ring_size u32
+    pub reserved u32
+}
+
+static_assert(sizeof(XhciErstEntry) == 16, "XhciErstEntry ABI mismatch")
+
+@repr("C")
+pub struct XhciController {
+    pub mmio_base u64
+    pub op_base u64
+    pub rt_base u64
+    pub db_base u64
+    pub hci_version u16
+    pub max_slots u8
+    pub max_ports u8
+    pub dcbaa_pa u64
+    pub cmd_ring_pa u64
+    pub evt_ring_pa u64
+    pub erst_pa u64
+    pub cmd_enq u32
+    pub cmd_cycle u8
+    pub evt_deq u32
+    pub evt_cycle u8
+}
+
+fn xhci_read32(base u64, off u64) u32 {
+    unsafe { << volatile_read((base + off) as *raw u32) }
+}
+
+fn xhci_write32(base u64, off u64, val u32) {
+    unsafe { volatile_write((base + off) as *raw u32, val) }
+}
+
+fn xhci_write64(base u64, off u64, val u64) {
+    lo := u32(val & u64(0xFFFFFFFF))
+    hi := u32(val >> u64(32))
+    unsafe {
+        volatile_write((base + off) as *raw u32, lo)
+        volatile_write((base + off + u64(4)) as *raw u32, hi)
+    }
+}
+
+fn xhci_write_trb(trb_pa u64, trb XhciTrb) {
+    unsafe {
+        volatile_write((trb_pa + u64(0)) as *raw u32, u32(trb.param & u64(0xFFFFFFFF)))
+        volatile_write((trb_pa + u64(4)) as *raw u32, u32(trb.param >> u64(32)))
+        volatile_write((trb_pa + u64(8)) as *raw u32, trb.status)
+        arch.wmb()
+        volatile_write((trb_pa + u64(12)) as *raw u32, trb.control)
+    }
+}
+
+pub fn xhci_trb_make(param u64, status u32, trb_type u32, slot_id u8, cycle bool) XhciTrb {
+    $ctrl := ((trb_type & u32(0x3F)) << u32(XHCI_TRB_TYPE_SHIFT)) | (u32(slot_id) << u32(24))
+    if cycle {
+        ctrl = ctrl | u32(1)
+    }
+    << XhciTrb{
+        param: param,
+        status: status,
+        control: ctrl
+    }
+}
+
+pub fn xhci_trb_type(ctrl u32) u32 {
+    << (ctrl >> u32(XHCI_TRB_TYPE_SHIFT)) & u32(0x3F)
+}
+
+pub fn xhci_trb_cc(status u32) u8 {
+    << u8((status >> u32(24)) & u32(0xFF))
+}
+
+pub fn xhci_trb_slot(ctrl u32) u8 {
+    << u8((ctrl >> u32(24)) & u32(0xFF))
+}
+
+pub fn xhci_find_pci(out *raw pci.PciDevice) bool {
+    $devs := [64]pci.PciDevice{}
+    unsafe {
+        cnt := pci.pci_scan_all(($&devs[0]) as *raw pci.PciDevice, 64)
+        $limit := cnt
+        if limit > 64 {
+            limit = 64
+        }
+        $i := 0
+        while i < limit {
+            d := devs[i]
+            if d.class_code == u8(XHCI_PCI_CLASS) &&
+               d.subclass == u8(XHCI_PCI_SUBCLASS) &&
+               d.prog_if == u8(XHCI_PCI_PROGIF) {
+                if (out as usize) != usize(0) {
+                    *out = d
+                }
+                << true
+            }
+            i += 1
+        }
+    }
+    << false
+}
+
+fn xhci_wait_reg_mask(base u64, off u64, mask u32, want_set bool) bool {
+    $spins := 0
+    while spins < 10000000 {
+        val := xhci_read32(base, off)
+        is_set := (val & mask) != u32(0)
+        if is_set == want_set {
+            << true
+        }
+        arch.pause()
+        spins += 1
+    }
+    << false
+}
+
+pub fn xhci_controller_init(ctrl *raw XhciController, mmio_base u64, dma_base u64, dma_bytes u64) bool {
+    if (ctrl as usize) == usize(0) || mmio_base == u64(0) || dma_base == u64(0) {
+        << false
+    }
+    if dma_bytes < u64(XHCI_DMA_MIN_BYTES) {
+        << false
+    }
+
+    cap0 := xhci_read32(mmio_base, u64(0x00))
+    if cap0 == u32(0) || cap0 == u32(0xFFFFFFFF) {
+        << false
+    }
+    caplength := u64(cap0 & u32(0xFF))
+    if caplength < u64(0x20) {
+        << false
+    }
+    hci_version := u16((cap0 >> u32(16)) & u32(0xFFFF))
+    hcsparams1 := xhci_read32(mmio_base, u64(0x04))
+    max_slots := u8(hcsparams1 & u32(0xFF))
+    max_ports := u8((hcsparams1 >> u32(24)) & u32(0xFF))
+    dboff := xhci_read32(mmio_base, u64(0x14))
+    rtsoff := xhci_read32(mmio_base, u64(0x18))
+
+    op_base := mmio_base + caplength
+    db_base := mmio_base + u64(dboff & u32(0xFFFFFFFC))
+    rt_base := mmio_base + u64(rtsoff & u32(0xFFFFFFE0))
+
+    // Halt controller before resetting if RS is currently set
+    cur_cmd := xhci_read32(op_base, u64(0x00))
+    if (cur_cmd & u32(XHCI_USBCMD_RS)) != u32(0) {
+        xhci_write32(op_base, u64(0x00), cur_cmd & (u32(0xFFFFFFFF) ^ u32(XHCI_USBCMD_RS)))
+        if !xhci_wait_reg_mask(op_base, u64(0x04), u32(XHCI_USBSTS_HCH), true) {
+            << false
+        }
+    }
+
+    // Issue Host Controller Reset (HCRST) and wait for reset + Controller Not Ready (CNR) to clear
+    cmd_rst := xhci_read32(op_base, u64(0x00)) | u32(XHCI_USBCMD_HCRST)
+    xhci_write32(op_base, u64(0x00), cmd_rst)
+    if !xhci_wait_reg_mask(op_base, u64(0x00), u32(XHCI_USBCMD_HCRST), false) {
+        << false
+    }
+    if !xhci_wait_reg_mask(op_base, u64(0x04), u32(XHCI_USBSTS_CNR), false) {
+        << false
+    }
+
+    // Partition 16 KiB DMA region: DCBAA (4K), Command Ring (4K), Event Ring (4K), ERST (4K)
+    mem.memset(usize(dma_base) as *raw u8, u8(0), XHCI_DMA_MIN_BYTES)
+    dcbaa_pa := dma_base
+    cmd_ring_pa := dma_base + u64(4096)
+    evt_ring_pa := dma_base + u64(8192)
+    erst_pa := dma_base + u64(12288)
+
+    // Operational registers: CONFIG (MaxSlotsEn), DCBAAP, CRCR (RCS=1)
+    xhci_write32(op_base, u64(0x38), u32(max_slots))
+    xhci_write64(op_base, u64(0x30), dcbaa_pa)
+    xhci_write64(op_base, u64(0x18), cmd_ring_pa | u64(1))
+
+    // Initialize ERST entry 0
+    unsafe {
+        erst_ptr := usize(erst_pa) as *raw XhciErstEntry
+        *erst_ptr = XhciErstEntry{
+            ring_base: evt_ring_pa,
+            ring_size: u32(XHCI_EVT_RING_TRBS),
+            reserved: u32(0)
+        }
+    }
+    arch.wmb()
+
+    // Runtime Interrupter 0: ERSTSZ=1, ERDP=evt_ring_pa|EHB, ERSTBA=erst_pa, IMAN=2 (IE=1)
+    xhci_write32(rt_base, u64(0x28), u32(1))
+    xhci_write64(rt_base, u64(0x38), evt_ring_pa | u64(0x8))
+    xhci_write64(rt_base, u64(0x30), erst_pa)
+    xhci_write32(rt_base, u64(0x20), u32(2))
+
+    unsafe {
+        *ctrl = XhciController{
+            mmio_base: mmio_base,
+            op_base: op_base,
+            rt_base: rt_base,
+            db_base: db_base,
+            hci_version: hci_version,
+            max_slots: max_slots,
+            max_ports: max_ports,
+            dcbaa_pa: dcbaa_pa,
+            cmd_ring_pa: cmd_ring_pa,
+            evt_ring_pa: evt_ring_pa,
+            erst_pa: erst_pa,
+            cmd_enq: u32(0),
+            cmd_cycle: u8(1),
+            evt_deq: u32(0),
+            evt_cycle: u8(1)
+        }
+    }
+
+    // Start controller (RS | INTE) and wait for HCH to clear
+    xhci_write32(op_base, u64(0x00), u32(XHCI_USBCMD_RS | XHCI_USBCMD_INTE))
+    if !xhci_wait_reg_mask(op_base, u64(0x04), u32(XHCI_USBSTS_HCH), false) {
+        << false
+    }
+
+    << true
+}
+
+// Wrap command ring enqueue pointer via Link TRB (with TC) when at the Link TRB slot.
+fn xhci_wrap_cmd_ring_if_needed(ctrl *raw XhciController) {
+    if (ctrl as usize) == usize(0) {
+        <<
+    }
+    unsafe {
+        if (*ctrl).cmd_enq >= u32(XHCI_CMD_RING_TRBS - 1) {
+            link_pa := (*ctrl).cmd_ring_pa + u64(XHCI_CMD_RING_TRBS - 1) * u64(16)
+            $link_trb := xhci_trb_make((*ctrl).cmd_ring_pa, u32(0), u32(XHCI_TRB_LINK), u8(0), (*ctrl).cmd_cycle != u8(0))
+            link_trb.control = link_trb.control | u32(0x2) // Toggle Cycle (TC)
+            xhci_write_trb(link_pa, link_trb)
+            (*ctrl).cmd_cycle = (*ctrl).cmd_cycle ^ u8(1)
+            (*ctrl).cmd_enq = u32(0)
+        }
+    }
+}
+
+pub fn xhci_submit_cmd(
+    ctrl *raw XhciController,
+    trb_type u32,
+    param u64,
+    slot_id u8,
+    out_cc *raw u8,
+    out_slot *raw u8
+) bool {
+    if (ctrl as usize) == usize(0) {
+        << false
+    }
+    unsafe {
+        if (*ctrl).op_base == u64(0) || (*ctrl).rt_base == u64(0) || (*ctrl).db_base == u64(0) ||
+           (*ctrl).cmd_ring_pa == u64(0) || (*ctrl).evt_ring_pa == u64(0) {
+            << false
+        }
+
+        // If enqueue pointer is at the Link TRB slot, wrap before writing command
+        xhci_wrap_cmd_ring_if_needed(ctrl)
+
+        submitted_pa := (*ctrl).cmd_ring_pa + u64((*ctrl).cmd_enq) * u64(16)
+        cmd_trb := xhci_trb_make(param, u32(0), trb_type, slot_id, (*ctrl).cmd_cycle != u8(0))
+        xhci_write_trb(submitted_pa, cmd_trb)
+
+        (*ctrl).cmd_enq = (*ctrl).cmd_enq + u32(1)
+        xhci_wrap_cmd_ring_if_needed(ctrl)
+
+        arch.wmb()
+        // Ring Doorbell 0 (Host Controller Command Doorbell)
+        xhci_write32((*ctrl).db_base, u64(0), u32(0))
+
+        $spins := 0
+        while spins < 10000000 {
+            ev_pa := (*ctrl).evt_ring_pa + u64((*ctrl).evt_deq) * u64(16)
+            ev_ctrl := volatile_read((ev_pa + u64(12)) as *raw u32)
+            ev_cycle := u8(ev_ctrl & u32(1))
+            if ev_cycle == (*ctrl).evt_cycle {
+                arch.rmb()
+                ev_lo := u64(volatile_read((ev_pa + u64(0)) as *raw u32))
+                ev_hi := u64(volatile_read((ev_pa + u64(4)) as *raw u32))
+                ev_param := ev_lo | (ev_hi << u64(32))
+                ev_status := volatile_read((ev_pa + u64(8)) as *raw u32)
+
+                $next_deq := (*ctrl).evt_deq + u32(1)
+                if next_deq >= u32(XHCI_EVT_RING_TRBS) {
+                    next_deq = u32(0)
+                    (*ctrl).evt_cycle = (*ctrl).evt_cycle ^ u8(1)
+                }
+                (*ctrl).evt_deq = next_deq
+
+                new_erdp := (*ctrl).evt_ring_pa + u64(next_deq) * u64(16)
+                xhci_write64((*ctrl).rt_base, u64(0x38), new_erdp | u64(0x8))
+
+                ev_type := xhci_trb_type(ev_ctrl)
+                if ev_type == u32(XHCI_TRB_PORT_STATUS_CHANGE) {
+                    ->
+                }
+                if ev_type == u32(XHCI_TRB_CMD_COMPLETION) && ev_param == submitted_pa {
+                    cc := xhci_trb_cc(ev_status)
+                    slot := xhci_trb_slot(ev_ctrl)
+                    if (out_cc as usize) != usize(0) {
+                        *out_cc = cc
+                    }
+                    if (out_slot as usize) != usize(0) {
+                        *out_slot = slot
+                    }
+                    << cc == u8(XHCI_CC_SUCCESS)
+                }
+                ->
+            }
+            arch.pause()
+            spins += 1
+        }
+    }
+    << false
+}
+
+pub fn xhci_noop(ctrl *raw XhciController) bool {
+    $cc := u8(0)
+    $slot := u8(0)
+    unsafe {
+        if !xhci_submit_cmd(ctrl, u32(XHCI_TRB_NOOP_CMD), u64(0), u8(0), (&cc) as *raw u8, (&slot) as *raw u8) {
+            << false
+        }
+    }
+    << cc == u8(XHCI_CC_SUCCESS)
+}
+
+pub fn xhci_enable_slot(ctrl *raw XhciController, out_slot *raw u8) bool {
+    $cc := u8(0)
+    $slot := u8(0)
+    unsafe {
+        if !xhci_submit_cmd(ctrl, u32(XHCI_TRB_ENABLE_SLOT), u64(0), u8(0), (&cc) as *raw u8, (&slot) as *raw u8) {
+            << false
+        }
+        if cc != u8(XHCI_CC_SUCCESS) || slot == u8(0) {
+            << false
+        }
+        if (out_slot as usize) != usize(0) {
+            *out_slot = slot
+        }
+    }
+    << true
+}
+
+pub fn xhci_port_sc(ctrl *raw XhciController, port_1based u32) u32 {
+    if (ctrl as usize) == usize(0) {
+        << u32(0)
+    }
+    unsafe {
+        if (*ctrl).op_base == u64(0) || port_1based == u32(0) || port_1based > u32((*ctrl).max_ports) {
+            << u32(0)
+        }
+        off := u64(0x400) + u64(port_1based - u32(1)) * u64(0x10)
+        << xhci_read32((*ctrl).op_base, off)
+    }
+}
+
+pub fn xhci_port_connected(ctrl *raw XhciController, port_1based u32) bool {
+    << (xhci_port_sc(ctrl, port_1based) & u32(XHCI_PORTSC_CCS)) != u32(0)
+}
+
+pub fn xhci_port_speed(ctrl *raw XhciController, port_1based u32) u8 {
+    << u8((xhci_port_sc(ctrl, port_1based) >> u32(10)) & u32(0x0F))
+}

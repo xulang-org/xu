@@ -29,9 +29,21 @@ def request(request_id, op, args="{}"):
     return encode(f"id: !i {request_id}\nop: {op}\nargs: {args}\n")
 
 
+def xun_scalar(value, indent="  "):
+    if "\n" in value:
+        if value.endswith("\n"):
+            lines = value[:-1].split("\n")
+            body = "\n".join(indent + "  " + line for line in lines)
+            return "|BLK+\n" + body + "\n" + indent + "BLK"
+        body = "\n".join(indent + "  " + line for line in value.split("\n"))
+        return "|BLK-\n" + body + "\n" + indent + "BLK"
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return '"' + escaped + '"'
+
+
 def hello(nonce="frame-fuzz"):
     return request(1, "xacp.hello", "\n  ver: !ver 1.0.0\n  nonce: " +
-                   json.dumps(nonce, ensure_ascii=False))
+                   xun_scalar(nonce, "  "))
 
 
 def exchange(app, env, chunks, keep_open=False, delay=0):
