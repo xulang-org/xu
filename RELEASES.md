@@ -6,6 +6,23 @@
 
 ---
 
+## Xu 0.15.0
+
+- **Breaking Language Change — Legacy `or` Error Syntax Removed**:
+  - Removed `"or"` from compiler and LSP keywords (freeing `or` as a regular identifier) and replaced legacy `or (err) { }` / `or >>` error handlers with hard parser diagnostics directing users to `>>> (err) { }` / `>>>` (and `>> expr` to throw errors) (PR #306).
+  - Updated the self-hosted compiler, CLI tools, formatter, standard library, localized `README.*.md` docs (PR #308), and companion repositories (`packages`, `examples`, `vscode-xu`).
+- **Compiler, MIR, Codegen & Runtime Optimizations (Batches A–P)**:
+  - Landed comprehensive MIR/codegen optimizations across x86-64 and ARM64: IPA ModRef refinement, cold-call and `.okp` inlining, multi-push reserve, full loop unrolling, correlated/positive-div/heap BCE, ARM64 LFTR/post-index/NZCV reuse, x86-64 SSE2 `mem_copy`/`mem_zero`/hex decode/SHA-NI/FP memops/`MULH`/two-address RA/`cmov`/`fcmp-jcc`, inline atomics/TLS, and a strict MIR verifier (PR #307).
+  - Fixed M:N `EventSet` drain livelocks, optimized buffered channels, added M cache-line isolation, and expanded NEON/SSE2 string primitives (PR #307).
+- **v1.0 Readiness, Tooling & Diagnostics**:
+  - Added symbolized panic backtraces, DWARF compound type emission, enhanced `xu-lsp` (workspace symbols and quick-fix code actions including deprecated `or` -> `>>>`), differential compiler fuzzing (`scripts/test_compiler_diff_fuzz.py`), v1.0 language conformance gate (`scripts/test_conformance_v1.py`), and updated `SECURITY.md`/`STABILITY.md` (PR #307).
+- **Standard Library (`#encoding/xun`)**:
+  - Rebuilt `#encoding/xun` with a zero-slice span arena parser, fast encoder, and XUN v0.2.0-dev specification parity (PR #305).
+- **Freestanding & OS Kernel Primitives (`#core`)**:
+  - Added `#core/mmu`, `#core/backtrace`, `#core/net` (VirtIO PCI-Net, DHCP/TCP), `#core/disk`, `#core/sync` (`Semaphore`), GICv3, PSCI/SBI, PIE/RELRO helpers in `#core/elf`, BAR size/MSI-X decoding in `#core/pci`, and expanded `mem`/`crc`/`ds`/`alloc`/`fdt`/`uart`/`uefi`.
+  - Gated x86-64/ARM64 `popcnt`/crypto instructions by target CPU features, fixed ARM64 `sti`, and added ARM64/RV64 MMU+IRQ bare-metal demos.
+- **Platforms & Upgrade**: Upgrade the compiler, standard library, and SDK tools together. Any remaining code using legacy `or (err) { }` / `or >>` must migrate to `>>> (err) { }` / `>>>` (and use `>> expr` to throw errors). See also [Chinese release notes](https://github.com/xulang-org/xu/blob/v0.15.0/RELEASES.zh-CN.md#xu-0150).
+
 ## Xu 0.14.4
 
 - **Runtime & Multi-Core Scheduler**:
