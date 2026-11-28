@@ -259,8 +259,20 @@ pub fn host_wall_time_ns() int {
     << host_now_wall()
 }
 
+fn host_deadline_after(ns int) int {
+    now := host_now_ns()
+    max_i64 := 9223372036854775807
+    if now >= 0 && ns > max_i64 - now {
+        << max_i64
+    }
+    << now + ns
+}
+
 pub fn host_sleep_ns(ns int) {
-    host_wait_until(0, host_now_ns() + ns)
+    if ns <= 0 {
+        <<
+    }
+    host_wait_until(0, host_deadline_after(ns))
 }
 
 // Waits until the deadline, or until channel done (if not 0) is ready.
@@ -342,8 +354,13 @@ fn host_sleep_os(ns int) {
         }
         <<
     }
-    $us := (ns + 999) / 1000
-    deadline := host_now_ns() + ns
+    $us := 0
+    if ns > 9223372036854774808 {
+        us = ns / 1000
+    } else {
+        us = (ns + 999) / 1000
+    }
+    deadline := host_deadline_after(ns)
     while us > 0 {
         rt_store(t, 8, us / 1000000)
         rt_store(t + 8, 8, us % 1000000)
@@ -351,7 +368,15 @@ fn host_sleep_os(ns int) {
         if r != 0 - EINTR {
             <<
         }
-        us = (deadline - host_now_ns() + 999) / 1000
+        rem := deadline - host_now_ns()
+        if rem <= 0 {
+            <<
+        }
+        if rem > 9223372036854774808 {
+            us = rem / 1000
+        } else {
+            us = (rem + 999) / 1000
+        }
     }
 }
 
@@ -360,7 +385,7 @@ pub fn host_wait_cancel(done int, ns int) bool {
     if ns <= 0 {
         << done != 0 && chan_ready(done)
     }
-    << host_wait_until(done, host_now_ns() + ns)
+    << host_wait_until(done, host_deadline_after(ns))
 }
 
 // ===== processes =====
@@ -522,6 +547,53 @@ pub fn rt_signal_ignore(sig int) {
     if mt { spin_unlock(G_IO_LOCK) }
 }
 
+fn signal_try_send_nonclosed(ch int, src int) bool {
+    if ch == 0 {
+        << false
+    }
+    mt := sched_m_state()
+    if mt != 0 {
+        s := sched()
+        ep := atomic_load(c_ptr(s + S_EPOCH))
+        chan_lock(ch)
+        if ld(ch + C_CLOSED) != 0 {
+            chan_unlock(ch)
+            << false
+        }
+        count := ld(ch + C_COUNT)
+        if ld(ch + C_CAP) == 0 {
+            if count != 0 || ld(ch + C_RWAIT) == 0 {
+                st(ch + C_SEL_FLAG, 1)
+                chan_unlock(ch)
+                chan_record_epoch(s, mt, ep)
+                << true
+            }
+        } else if count >= ld(ch + C_CAP) {
+            st(ch + C_SEL_FLAG, 1)
+            chan_unlock(ch)
+            chan_record_epoch(s, mt, ep)
+            << true
+        }
+        chan_put_ring(ch, src, 8)
+        w := chan_pop_rwait_locked(ch)
+        had_sel := ld(ch + C_SEL_FLAG)
+        if had_sel != 0 { st(ch + C_SEL_FLAG, 0) }
+        chan_unlock(ch)
+        wid := current_m_strict(mt)
+        chan_clear_epoch(s, mt)
+        chan_wake_one(s, mt, wid, w, true)
+        if chan_need_epoch_mt(mt, had_sel) {
+            chan_notify_epoch_mt(s, mt, wid)
+        }
+        << true
+    }
+    if ld(ch + C_CLOSED) != 0 {
+        << false
+    }
+    chan_try_send(ch, src, 8)
+    << true
+}
+
 pub fn rt_signal_dispatch(sig int) bool {
     mt := rt_mt_active()
     if mt { spin_lock(G_IO_LOCK) }
@@ -531,7 +603,7 @@ pub fn rt_signal_dispatch(sig int) bool {
         << false
     }
     ignored := rt_load(st + 16, 8)
-    if (ignored & (1 << sig)) != 0 {
+    if sig >= 0 && sig < 64 && (ignored & (1 << sig)) != 0 {
         if mt { spin_unlock(G_IO_LOCK) }
         << true
     }
@@ -557,8 +629,7 @@ pub fn rt_signal_dispatch(sig int) bool {
     for i in 0:nch {
         ch := chs[i]
         $v := sig
-        if chan_ready_not_closed(ch) {
-            chan_try_send(ch, rt_addr(&v), 8)
+        if signal_try_send_nonclosed(ch, rt_addr(&v)) {
             delivered = true
         }
         if chan_release(ch) != 0 {
@@ -657,7 +728,10 @@ fn host_wait4(pid int, st int, options int) int {
 // os_system(cmd): wait(2) status of `/bin/sh -c cmd`.
 pub fn host_system(cmd int) int {
     if host_win() {
-        << win_exec(0, host_cstr(cmd), 0, -1, -1, -1, 0, false, false, 0)
+        cmdz := host_cstr(cmd)
+        r := win_exec(0, cmdz, 0, -1, -1, -1, 0, false, false, 0)
+        free(cmdz)
+        << r
     }
     $sh := "/bin/sh"
     $dash := "-c"
@@ -710,6 +784,39 @@ pub fn host_exec(path int, blob int, redir int, has_deadline bool, deadline int)
     free(pathz)
     free(bz)
     << r
+}
+
+fn child_open(path int, flags int, mode int) int {
+    if host_linux() {
+        << rt_syscall(56, AT_FDCWD, path, flags, mode, 0, 0)
+    }
+    << rt_syscall(5, path, flags, mode, 0, 0, 0)
+}
+
+fn child_close(fd int) {
+    rt_syscall(host_nr(6, 57), fd, 0, 0, 0, 0, 0)
+}
+
+fn child_dup2(from int, to int) int {
+    if from == to {
+        // Clear FD_CLOEXEC (F_SETFD=2, arg=0) so inherited stdio survives execve.
+        << rt_syscall(host_nr(92, 25), to, 2, 0, 0, 0, 0)
+    }
+    if host_linux() {
+        while true {
+            r := rt_syscall(24, from, to, 0, 0, 0, 0)
+            if r != 0 - EINTR {
+                << r
+            }
+        }
+    }
+    while true {
+        r := rt_syscall(90, from, to, 0, 0, 0, 0)
+        if r != 0 - EINTR {
+            << r
+        }
+    }
+    << 0
 }
 
 fn host_exec_run(path int, pathz int, blob int, bz int, redir int, has_deadline bool, deadline int) int {
@@ -828,29 +935,64 @@ fn host_exec_run(path int, pathz int, blob int, bz int, redir int, has_deadline 
     pid := host_fork()
     if pid == 0 {
         if dir != 0 {
-            rt_syscall(host_nr(12, 49), dir, 0, 0, 0, 0, 0)
-        }
-        if in_fd >= 0 {
-            host_dup2(in_fd, 0)
-            host_close(in_fd)
-        }
-        if out_fd >= 0 {
-            host_dup2(out_fd, 1)
-            host_close(out_fd)
-        } else if file != 0 {
-            fd := host_open(file, host_o_trunc_write(), 438)
-            if fd < 0 {
+            if rt_syscall(host_nr(12, 49), dir, 0, 0, 0, 0, 0) < 0 {
                 exit_process(127)
             }
-            host_dup2(fd, 1)
-            if both {
-                host_dup2(fd, 2)
-            }
-            host_close(fd)
         }
-        if err_fd >= 0 {
-            host_dup2(err_fd, 2)
-            host_close(err_fd)
+        $c_in := in_fd
+        $c_out := out_fd
+        $c_err := err_fd
+        if c_out < 0 && file != 0 {
+            $ffd := child_open(file, host_o_trunc_write(), 420)
+            if ffd < 0 {
+                exit_process(127)
+            }
+            if ffd < 3 {
+                nffd := rt_syscall(host_nr(92, 25), ffd, 0, 3, 0, 0, 0)
+                child_close(ffd)
+                if nffd < 0 {
+                    exit_process(127)
+                }
+                ffd = nffd
+            }
+            c_out = ffd
+            if both {
+                c_err = ffd
+            }
+        }
+        $src := [3]int{c_in, c_out, c_err}
+        // Move any source fd in 0..2 out of the way before duping onto 0..2.
+        for t in 0:3 {
+            if src[t] >= 0 && src[t] < 3 && src[t] != t {
+                old := src[t]
+                nfd := rt_syscall(host_nr(92, 25), old, 0, 3, 0, 0, 0)
+                if nfd < 0 {
+                    exit_process(127)
+                }
+                for k in 0:3 {
+                    if src[k] == old {
+                        src[k] = nfd
+                    }
+                }
+            }
+        }
+        for t in 0:3 {
+            if src[t] >= 0 {
+                if child_dup2(src[t], t) < 0 {
+                    exit_process(127)
+                }
+            }
+        }
+        for t in 0:3 {
+            fd := src[t]
+            if fd >= 3 {
+                child_close(fd)
+                for k in t:3 {
+                    if src[k] == fd {
+                        src[k] = -1
+                    }
+                }
+            }
         }
         host_execve(pathz, argv)
         exit_process(127)
