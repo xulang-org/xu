@@ -89,38 +89,48 @@ const S_NTASKS = 448
 const S_RUNQ_LEN = 512
 const S_SIZE = 576
 
-// Channel record.
-// Cache line 0 (0..63): read-mostly metadata during steady-state MT buffered ops.
+// Channel record (512 bytes = 4 x 128B Apple Silicon cache lines).
+// Cache line 0 (0..127): read-mostly metadata & ST/unbuffered fields.
 const C_CAP = 0
 const C_ESIZE = 8
 const C_BUF = 16
-const C_CLOSED = 24
+const C_LF_BUF = 24
+const C_LF_MASK = 32
 // Holders beyond the first (alloc zeroes it). Every copy of a channel
 // value adds a holder and every drop removes one; the last drop frees the
 // unread elements, the buffer and the record.
-const C_RC = 32
-const C_RWAIT = 40
-const C_SENT = 48
-const C_RECVD = 56
-// Cache line 1 (64..127): hot MT lock, ring indices, waiter lists, and select flag.
-const C_LOCK = 64
-const C_HEAD = 72
-const C_COUNT = 80
-const C_SWAIT_HEAD = 88
-const C_SWAIT_TAIL = 96
-const C_RWAIT_HEAD = 104
-const C_RWAIT_TAIL = 112
-const C_SEL_FLAG = 120
-// Cache line 2 (128..167): single-threaded and unbuffered-only fields.
-const C_WAITER = 128
-const C_RDST = 136
-const C_DIRECT = 144
+const C_RC = 40
+const C_WAITER = 48
+const C_RDST = 56
+const C_DIRECT = 64
 // Dedicated MT slot for the single in-flight unbuffered sender (isolated from
 // single-threaded C_WAITER so pre-MT select/default never leaves a stale pointer).
-const C_UNBUF_WAITER = 152
+const C_UNBUF_WAITER = 72
 // Dedicated ST slot recording the exact receiver task that registered C_RDST.
-const C_RDST_TASK = 160
-const C_SIZE = 168
+const C_RDST_TASK = 80
+const C_RWAIT = 88
+const C_SENT = 96
+const C_RECVD = 104
+// Cache line 1 (128..255): producer-exclusive lock-free tail sequence.
+const C_LF_TAIL = 128
+// Cache line 2 (256..383): consumer-exclusive lock-free head sequence.
+const C_LF_HEAD = 256
+// Cache line 3 (384..511): slow-path lock, ring indices, waiter lists, and wake flags.
+const C_LOCK = 384
+const C_CLOSED = 392
+const C_HEAD = 400
+const C_COUNT = 408
+const C_SWAIT_HEAD = 416
+const C_SWAIT_TAIL = 424
+const C_RWAIT_HEAD = 432
+const C_RWAIT_TAIL = 440
+const C_SEL_FLAG = 448
+const C_RWAKE_NEED = 456
+const C_SWAKE_NEED = 464
+const C_SIZE = 512
+const C_LF_CLOSED_BIT = 4611686018427387904
+const C_LF_POS_MASK = 4611686018427387903
+const CHAN_LF_FAST_SPIN = 32
 const CHAN_BUF_SPIN_ITERS = 512
 
 // M:N multi-core scheduler state (initialized lazily on first `xu` spawn or
@@ -1219,7 +1229,7 @@ fn steal_work(s int, mt int, wid int) int {
     << 0
 }
 
-fn chan_push_swait_locked(ch int, t int) {
+fn chan_link_swait_locked(ch int, t int) {
     st(t + T_WAIT_CH_NEXT, 0)
     tail := ld(ch + C_SWAIT_TAIL)
     if tail == 0 {
@@ -1230,6 +1240,11 @@ fn chan_push_swait_locked(ch int, t int) {
     st(ch + C_SWAIT_TAIL, t)
 }
 
+fn chan_push_swait_locked(ch int, t int) {
+    chan_link_swait_locked(ch, t)
+    atomic_store(c_ptr(ch + C_SWAKE_NEED), ld(ch + C_SWAKE_NEED) + 1)
+}
+
 fn chan_pop_swait_locked(ch int) int {
     t := ld(ch + C_SWAIT_HEAD)
     if t != 0 {
@@ -1237,11 +1252,12 @@ fn chan_pop_swait_locked(ch int) int {
         st(ch + C_SWAIT_HEAD, nx)
         if nx == 0 { st(ch + C_SWAIT_TAIL, 0) }
         st(t + T_WAIT_CH_NEXT, 0)
+        atomic_store(c_ptr(ch + C_SWAKE_NEED), ld(ch + C_SWAKE_NEED) - 1)
     }
     << t
 }
 
-fn chan_push_rwait_locked(ch int, t int) {
+fn chan_link_rwait_locked(ch int, t int) {
     st(t + T_WAIT_CH_NEXT, 0)
     tail := ld(ch + C_RWAIT_TAIL)
     if tail == 0 {
@@ -1252,6 +1268,11 @@ fn chan_push_rwait_locked(ch int, t int) {
     st(ch + C_RWAIT_TAIL, t)
 }
 
+fn chan_push_rwait_locked(ch int, t int) {
+    chan_link_rwait_locked(ch, t)
+    atomic_store(c_ptr(ch + C_RWAKE_NEED), ld(ch + C_RWAKE_NEED) + 1)
+}
+
 fn chan_pop_rwait_locked(ch int) int {
     t := ld(ch + C_RWAIT_HEAD)
     if t != 0 {
@@ -1259,8 +1280,37 @@ fn chan_pop_rwait_locked(ch int) int {
         st(ch + C_RWAIT_HEAD, nx)
         if nx == 0 { st(ch + C_RWAIT_TAIL, 0) }
         st(t + T_WAIT_CH_NEXT, 0)
+        atomic_store(c_ptr(ch + C_RWAKE_NEED), ld(ch + C_RWAKE_NEED) - 1)
     }
     << t
+}
+
+fn chan_set_sel_locked(ch int) {
+    if ld(ch + C_SEL_FLAG) == 0 {
+        st(ch + C_SEL_FLAG, 1)
+        atomic_store(c_ptr(ch + C_RWAKE_NEED), ld(ch + C_RWAKE_NEED) + 1)
+        atomic_store(c_ptr(ch + C_SWAKE_NEED), ld(ch + C_SWAKE_NEED) + 1)
+    }
+}
+
+fn chan_clear_sel_locked(ch int) int {
+    had := ld(ch + C_SEL_FLAG)
+    if had != 0 {
+        st(ch + C_SEL_FLAG, 0)
+        atomic_store(c_ptr(ch + C_RWAKE_NEED), ld(ch + C_RWAKE_NEED) - 1)
+        atomic_store(c_ptr(ch + C_SWAKE_NEED), ld(ch + C_SWAKE_NEED) - 1)
+    }
+    << had
+}
+
+fn chan_lf_slot(buf int, pos int, cap int, mask int) int {
+    if mask >= 0 {
+        << buf + (pos & mask) * 16
+    }
+    if cap > 0 {
+        << buf + (pos % cap) * 16
+    }
+    << buf
 }
 
 fn chan_wake_one(s int, mt int, wid int, t int, as_next bool) {
@@ -1459,7 +1509,32 @@ fn sched_m_loop(wid int) {
                 ch := ld(ms + MT_M_PARK_ARG)
                 $requeue := false
                 chan_lock(ch)
-                if pm == PARK_CHAN_SEND {
+                if (pm == PARK_CHAN_SEND || pm == PARK_CHAN_RECV) && ld(ch + C_LF_BUF) != 0 {
+                    cap := ld(ch + C_CAP)
+                    mask := ld(ch + C_LF_MASK)
+                    buf := ld(ch + C_LF_BUF)
+                    if pm == PARK_CHAN_SEND {
+                        atomic_store(c_ptr(ch + C_SWAKE_NEED), ld(ch + C_SWAKE_NEED) + 1)
+                        tw := atomic_load(c_ptr(ch + C_LF_TAIL))
+                        if (tw & C_LF_CLOSED_BIT) != 0 || atomic_load(c_ptr(chan_lf_slot(buf, tw, cap, mask))) - tw * 2 >= 0 {
+                            atomic_store(c_ptr(ch + C_SWAKE_NEED), ld(ch + C_SWAKE_NEED) - 1)
+                            requeue = true
+                        } else {
+                            chan_link_swait_locked(ch, pt)
+                            _ := atomic_add(c_ptr(mt + MT_BLK_COUNT), 1)
+                        }
+                    } else {
+                        atomic_store(c_ptr(ch + C_RWAKE_NEED), ld(ch + C_RWAKE_NEED) + 1)
+                        h := atomic_load(c_ptr(ch + C_LF_HEAD))
+                        if (atomic_load(c_ptr(ch + C_LF_TAIL)) & C_LF_CLOSED_BIT) != 0 || atomic_load(c_ptr(chan_lf_slot(buf, h, cap, mask))) - (h * 2 + 1) >= 0 {
+                            atomic_store(c_ptr(ch + C_RWAKE_NEED), ld(ch + C_RWAKE_NEED) - 1)
+                            requeue = true
+                        } else {
+                            chan_link_rwait_locked(ch, pt)
+                            _ := atomic_add(c_ptr(mt + MT_BLK_COUNT), 1)
+                        }
+                    }
+                } else if pm == PARK_CHAN_SEND {
                     if ld(ch + C_CLOSED) != 0 || ld(ch + C_COUNT) < chan_slots(ch) {
                         requeue = true
                     } else {
@@ -2634,9 +2709,34 @@ pub fn task_poll() {
 pub fn chan_ready(ch int) bool {
     if ch == 0 { << false }
     if rt_mt_active() {
-        << atomic_load(c_ptr(ch + C_COUNT)) > 0 || atomic_load(c_ptr(ch + C_CLOSED)) != 0
+        if atomic_load(c_ptr(ch + C_CLOSED)) != 0 || (atomic_load(c_ptr(ch + C_LF_TAIL)) & C_LF_CLOSED_BIT) != 0 {
+            << true
+        }
+        buf := atomic_load(c_ptr(ch + C_LF_BUF))
+        if buf != 0 {
+            cap := ld(ch + C_CAP)
+            mask := ld(ch + C_LF_MASK)
+            while true {
+                pos := atomic_load(c_ptr(ch + C_LF_HEAD))
+                slot := chan_lf_slot(buf, pos, cap, mask)
+                seq := atomic_load(c_ptr(slot))
+                if atomic_load(c_ptr(ch + C_LF_HEAD)) == pos {
+                    << seq - (pos * 2 + 1) >= 0
+                }
+            }
+        }
+        << atomic_load(c_ptr(ch + C_COUNT)) > 0
     }
-    << ld(ch + C_COUNT) > 0 || ld(ch + C_CLOSED) != 0
+    if ld(ch + C_CLOSED) != 0 || (ld(ch + C_LF_TAIL) & C_LF_CLOSED_BIT) != 0 { << true }
+    buf := ld(ch + C_LF_BUF)
+    if buf != 0 {
+        cap := ld(ch + C_CAP)
+        mask := ld(ch + C_LF_MASK)
+        pos := ld(ch + C_LF_HEAD)
+        slot := chan_lf_slot(buf, pos, cap, mask)
+        << ld(slot) - (pos * 2 + 1) >= 0
+    }
+    << ld(ch + C_COUNT) > 0
 }
 
 fn chan_ready_not_closed(ch int) bool {
@@ -2809,6 +2909,20 @@ pub fn chan_release(ch int) int {
 // Move the oldest unread element of ch to dst; 0 when none is left.
 // Only called by the last holder during channel drop (no waiters exist).
 pub fn chan_take_unread(ch int, dst int, esize int) int {
+    buf := ld(ch + C_LF_BUF)
+    if buf != 0 {
+        cap := ld(ch + C_CAP)
+        mask := ld(ch + C_LF_MASK)
+        pos := ld(ch + C_LF_HEAD)
+        slot := chan_lf_slot(buf, pos, cap, mask)
+        if ld(slot) - (pos * 2 + 1) == 0 {
+            rt_store(dst, 8, rt_load(slot + 8, 8))
+            st(slot, (pos + cap) * 2)
+            st(ch + C_LF_HEAD, pos + 1)
+            << 1
+        }
+        << 0
+    }
     if ld(ch + C_COUNT) > 0 {
         chan_take_ring(ch, dst, esize)
         << 1
@@ -2827,6 +2941,49 @@ fn chan_slots(ch int) int {
         << 1
     }
     << c
+}
+
+fn chan_lf_ensure_buf(ch int, use_lock bool) int {
+    $b := atomic_load(c_ptr(ch + C_LF_BUF))
+    if b != 0 { << b }
+    if use_lock { chan_lock(ch) }
+    b = ld(ch + C_LF_BUF)
+    if b == 0 {
+        cap := ld(ch + C_CAP)
+        if cap > (9223372036854775807 - 16399) / 16 {
+            if use_lock { chan_unlock(ch) }
+            fatal_no_memory()
+        }
+        b = alloc(cap * 16)
+        for i in 0:cap {
+            st(b + i * 16, i * 2)
+        }
+        $mask := -1
+        if (cap & (cap - 1)) == 0 {
+            mask = cap - 1
+        }
+        st(ch + C_LF_MASK, mask)
+        st(ch + C_ESIZE, 8)
+        st(ch + C_BUF, b)
+        atomic_store(c_ptr(ch + C_LF_BUF), b)
+    }
+    if use_lock { chan_unlock(ch) }
+    << b
+}
+
+fn chan_wake_st_waiter(ch int) {
+    waiter := ld(ch + C_WAITER)
+    if waiter != 0 {
+        st(ch + C_WAITER, 0)
+        s := sched()
+        streak := ld(s + S_AFFINITY_TICKS)
+        if streak < 8 && ld(s + S_AFFINITY) == 0 {
+            if queue_unlink(s, waiter) {
+                st(s + S_AFFINITY_TICKS, streak + 1)
+                st(s + S_AFFINITY, waiter)
+            }
+        }
+    }
 }
 
 fn chan_buf(ch int, esize int) int {
@@ -2972,29 +3129,78 @@ pub fn chan_try_send(ch int, src int, esize int) int {
     if mt != 0 {
         s := sched()
         ep := atomic_load(c_ptr(s + S_EPOCH))
+        cap := ld(ch + C_CAP)
+        if cap > 0 && esize == 8 {
+            buf := chan_lf_ensure_buf(ch, true)
+            mask := ld(ch + C_LF_MASK)
+            val := rt_load(src, 8)
+            $retried := false
+            while true {
+                while true {
+                    pos := atomic_load(c_ptr(ch + C_LF_TAIL))
+                    if (pos & C_LF_CLOSED_BIT) != 0 {
+                        panic_send_closed()
+                    }
+                    slot := chan_lf_slot(buf, pos, cap, mask)
+                    seq := atomic_load(c_ptr(slot))
+                    diff := seq - pos * 2
+                    if diff == 0 {
+                        if atomic_cas(c_ptr(ch + C_LF_TAIL), pos, pos + 1) {
+                            rt_store(slot + 8, 8, val)
+                            atomic_store(c_ptr(slot), pos * 2 + 1)
+                            chan_clear_epoch(s, mt)
+                            if atomic_load(c_ptr(ch + C_RWAKE_NEED)) != 0 || atomic_load(c_ptr(mt + MT_EPOCH_NEED)) != 0 {
+                                chan_lf_send_wake(s, mt, ch)
+                            }
+                            << 1
+                        }
+                    } else if diff < 0 {
+                        <-
+                    }
+                }
+                if retried {
+                    chan_record_epoch(s, mt, ep)
+                    << 0
+                }
+                chan_lock(ch)
+                chan_set_sel_locked(ch)
+                pos := atomic_load(c_ptr(ch + C_LF_TAIL))
+                if (pos & C_LF_CLOSED_BIT) != 0 {
+                    chan_unlock(ch)
+                    panic_send_closed()
+                }
+                if atomic_load(c_ptr(chan_lf_slot(buf, pos, cap, mask))) - pos * 2 >= 0 {
+                    chan_unlock(ch)
+                    retried = true
+                    ->
+                }
+                chan_unlock(ch)
+                chan_record_epoch(s, mt, ep)
+                << 0
+            }
+        }
         chan_lock(ch)
         if ld(ch + C_CLOSED) != 0 {
             chan_unlock(ch)
             panic_send_closed()
         }
         count := ld(ch + C_COUNT)
-        if ld(ch + C_CAP) == 0 {
+        if cap == 0 {
             if count != 0 || ld(ch + C_RWAIT) == 0 {
-                st(ch + C_SEL_FLAG, 1)
+                chan_set_sel_locked(ch)
                 chan_unlock(ch)
                 chan_record_epoch(s, mt, ep)
                 << 0
             }
-        } else if count >= ld(ch + C_CAP) {
-            st(ch + C_SEL_FLAG, 1)
+        } else if count >= cap {
+            chan_set_sel_locked(ch)
             chan_unlock(ch)
             chan_record_epoch(s, mt, ep)
             << 0
         }
         chan_put_ring(ch, src, esize)
         w := chan_pop_rwait_locked(ch)
-        had_sel := ld(ch + C_SEL_FLAG)
-        if had_sel != 0 { st(ch + C_SEL_FLAG, 0) }
+        had_sel := chan_clear_sel_locked(ch)
         chan_unlock(ch)
         wid := current_m_strict(mt)
         chan_clear_epoch(s, mt)
@@ -3004,8 +3210,25 @@ pub fn chan_try_send(ch int, src int, esize int) int {
         }
         << 1
     }
-    if ld(ch + C_CLOSED) != 0 {
+    if ld(ch + C_CLOSED) != 0 || (ld(ch + C_LF_TAIL) & C_LF_CLOSED_BIT) != 0 {
         panic_send_closed()
+    }
+    if ld(ch + C_CAP) > 0 && esize == 8 {
+        buf := chan_lf_ensure_buf(ch, false)
+        cap := ld(ch + C_CAP)
+        mask := ld(ch + C_LF_MASK)
+        pos := ld(ch + C_LF_TAIL)
+        slot := chan_lf_slot(buf, pos, cap, mask)
+        if ld(slot) - pos * 2 == 0 {
+            rt_store(slot + 8, 8, rt_load(src, 8))
+            st(slot, pos * 2 + 1)
+            st(ch + C_LF_TAIL, pos + 1)
+            st(ch + C_SENT, ld(ch + C_SENT) + 1)
+            chan_wake_st_waiter(ch)
+            progress()
+            << 1
+        }
+        << 0
     }
     count := ld(ch + C_COUNT)
     if ld(ch + C_CAP) == 0 {
@@ -3053,17 +3276,81 @@ pub fn chan_try_recv(ch int, dst int, esize int) int {
     if mt != 0 {
         s := sched()
         ep := atomic_load(c_ptr(s + S_EPOCH))
+        cap := ld(ch + C_CAP)
+        if cap > 0 && esize == 8 {
+            buf := chan_lf_ensure_buf(ch, true)
+            mask := ld(ch + C_LF_MASK)
+            $retried := false
+            while true {
+                while true {
+                    pos := atomic_load(c_ptr(ch + C_LF_HEAD))
+                    slot := chan_lf_slot(buf, pos, cap, mask)
+                    seq := atomic_load(c_ptr(slot))
+                    diff := seq - (pos * 2 + 1)
+                    if diff == 0 {
+                        if atomic_cas(c_ptr(ch + C_LF_HEAD), pos, pos + 1) {
+                            rt_store(dst, 8, rt_load(slot + 8, 8))
+                            atomic_store(c_ptr(slot), (pos + cap) * 2)
+                            chan_clear_epoch(s, mt)
+                            if atomic_load(c_ptr(ch + C_SWAKE_NEED)) != 0 || atomic_load(c_ptr(mt + MT_EPOCH_NEED)) != 0 {
+                                _ := chan_lf_recv_wake(s, mt, ch)
+                            }
+                            << 1
+                        }
+                    } else if diff < 0 {
+                        tw := atomic_load(c_ptr(ch + C_LF_TAIL))
+                        if (tw & C_LF_CLOSED_BIT) != 0 {
+                            if pos >= (tw & C_LF_POS_MASK) {
+                                rt_store(dst, 8, 0)
+                                chan_clear_epoch(s, mt)
+                                << 2
+                            } else {
+                                rt_syscall(SYS_CPU_PAUSE, 0, 0, 0, 0, 0, 0)
+                                ->
+                            }
+                        }
+                        <-
+                    }
+                }
+                if retried {
+                    chan_record_epoch(s, mt, ep)
+                    << 0
+                }
+                chan_lock(ch)
+                chan_set_sel_locked(ch)
+                pos := atomic_load(c_ptr(ch + C_LF_HEAD))
+                tw := atomic_load(c_ptr(ch + C_LF_TAIL))
+                if (tw & C_LF_CLOSED_BIT) != 0 {
+                    if pos >= (tw & C_LF_POS_MASK) {
+                        chan_unlock(ch)
+                        rt_store(dst, 8, 0)
+                        chan_clear_epoch(s, mt)
+                        << 2
+                    }
+                    chan_unlock(ch)
+                    retried = true
+                    ->
+                }
+                if atomic_load(c_ptr(chan_lf_slot(buf, pos, cap, mask))) - (pos * 2 + 1) >= 0 {
+                    chan_unlock(ch)
+                    retried = true
+                    ->
+                }
+                chan_unlock(ch)
+                chan_record_epoch(s, mt, ep)
+                << 0
+            }
+        }
         chan_lock(ch)
         if ld(ch + C_COUNT) > 0 {
             chan_take_ring(ch, dst, esize)
             $wu := 0
-            if ld(ch + C_CAP) == 0 {
+            if cap == 0 {
                 wu = ld(ch + C_UNBUF_WAITER)
                 st(ch + C_UNBUF_WAITER, 0)
             }
             ws := chan_pop_swait_locked(ch)
-            had_sel := ld(ch + C_SEL_FLAG)
-            if had_sel != 0 { st(ch + C_SEL_FLAG, 0) }
+            had_sel := chan_clear_sel_locked(ch)
             chan_unlock(ch)
             wid := current_m_strict(mt)
             chan_clear_epoch(s, mt)
@@ -3080,7 +3367,7 @@ pub fn chan_try_recv(ch int, dst int, esize int) int {
             chan_clear_epoch(s, mt)
             << 2
         }
-        st(ch + C_SEL_FLAG, 1)
+        chan_set_sel_locked(ch)
         chan_unlock(ch)
         chan_record_epoch(s, mt, ep)
         << 0
@@ -3094,19 +3381,30 @@ pub fn chan_try_recv(ch int, dst int, esize int) int {
         st(ch + C_DIRECT, 0)
         st(ch + C_COUNT, 0)
         st(ch + C_RECVD, ld(ch + C_RECVD) + 1)
-        waiter := ld(ch + C_WAITER)
-        if waiter != 0 {
-            st(ch + C_WAITER, 0)
-            streak := ld(s + S_AFFINITY_TICKS)
-            if streak < 8 && ld(s + S_AFFINITY) == 0 {
-                if queue_unlink(s, waiter) {
-                    st(s + S_AFFINITY_TICKS, streak + 1)
-                    st(s + S_AFFINITY, waiter)
-                }
-            }
-        }
+        chan_wake_st_waiter(ch)
         progress()
         << 1
+    }
+    if ld(ch + C_CAP) > 0 && esize == 8 {
+        buf := chan_lf_ensure_buf(ch, false)
+        cap := ld(ch + C_CAP)
+        mask := ld(ch + C_LF_MASK)
+        pos := ld(ch + C_LF_HEAD)
+        slot := chan_lf_slot(buf, pos, cap, mask)
+        if ld(slot) - (pos * 2 + 1) == 0 {
+            rt_store(dst, 8, rt_load(slot + 8, 8))
+            st(slot, (pos + cap) * 2)
+            st(ch + C_LF_HEAD, pos + 1)
+            st(ch + C_RECVD, ld(ch + C_RECVD) + 1)
+            chan_wake_st_waiter(ch)
+            progress()
+            << 1
+        }
+        if ld(ch + C_CLOSED) != 0 || (ld(ch + C_LF_TAIL) & C_LF_CLOSED_BIT) != 0 {
+            rt_store(dst, 8, 0)
+            << 2
+        }
+        << 0
     }
     if ld(ch + C_COUNT) > 0 {
         chan_take(ch, dst, esize)
@@ -3127,11 +3425,94 @@ fn chan_send_wake(s int, mt int, w int, had_sel int) {
     if chan_need_epoch_mt(mt, had_sel) { chan_notify_epoch_mt(s, mt, wid) }
 }
 
+fn chan_lf_send_wake(s int, mt int, ch int) {
+    chan_lock(ch)
+    w := chan_pop_rwait_locked(ch)
+    $extra_head := 0
+    $extra_tail := 0
+    if w != 0 && ld(ch + C_RWAIT_HEAD) != 0 {
+        avail := (atomic_load(c_ptr(ch + C_LF_TAIL)) & C_LF_POS_MASK) - atomic_load(c_ptr(ch + C_LF_HEAD))
+        $rem := avail - 1
+        while rem > 0 {
+            wn := chan_pop_rwait_locked(ch)
+            if wn == 0 { <- }
+            st(wn + T_WAIT_CH_NEXT, 0)
+            if extra_tail == 0 {
+                extra_head = wn
+            } else {
+                st(extra_tail + T_WAIT_CH_NEXT, wn)
+            }
+            extra_tail = wn
+            rem -= 1
+        }
+    }
+    had_sel := chan_clear_sel_locked(ch)
+    chan_unlock(ch)
+    wid := current_m_strict(mt)
+    if w != 0 { chan_wake_one(s, mt, wid, w, true) }
+    if extra_head != 0 { chan_wake_list(s, mt, wid, extra_head) }
+    if chan_need_epoch_mt(mt, had_sel) { chan_notify_epoch_mt(s, mt, wid) }
+}
+
 fn chan_send_slow(ch int, src int, esize int) {
     mt := sched_m_state()
     if mt != 0 {
         if ch == 0 {
             while true { task_block() }
+            <<
+        }
+        cap0 := ld(ch + C_CAP)
+        if cap0 > 0 && esize == 8 {
+            buf := chan_lf_ensure_buf(ch, true)
+            mask := ld(ch + C_LF_MASK)
+            val := rt_load(src, 8)
+            $spun := false
+            while true {
+                while true {
+                    pos := atomic_load(c_ptr(ch + C_LF_TAIL))
+                    if (pos & C_LF_CLOSED_BIT) != 0 {
+                        panic_send_closed()
+                    }
+                    slot := chan_lf_slot(buf, pos, cap0, mask)
+                    seq := atomic_load(c_ptr(slot))
+                    diff := seq - pos * 2
+                    if diff == 0 {
+                        if atomic_cas(c_ptr(ch + C_LF_TAIL), pos, pos + 1) {
+                            rt_store(slot + 8, 8, val)
+                            atomic_store(c_ptr(slot), pos * 2 + 1)
+                            if atomic_load(c_ptr(ch + C_RWAKE_NEED)) == 0 && atomic_load(c_ptr(mt + MT_EPOCH_NEED)) == 0 {
+                                <<
+                            }
+                            chan_lf_send_wake(sched(), mt, ch)
+                            <<
+                        }
+                    } else if diff < 0 {
+                        <-
+                    }
+                }
+                if !spun && atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) == 0 && atomic_load(c_ptr(mt + MT_ACTIVE_M)) > 1 {
+                    spun = true
+                    $sp := 0
+                    while sp < CHAN_BUF_SPIN_ITERS {
+                        pos := atomic_load(c_ptr(ch + C_LF_TAIL))
+                        if (pos & C_LF_CLOSED_BIT) != 0 || atomic_load(c_ptr(chan_lf_slot(buf, pos, cap0, mask))) - pos * 2 >= 0 {
+                            <-
+                        }
+                        if (sp & 3) == 0 {
+                            rt_syscall(SYS_CPU_PAUSE, 0, 0, 0, 0, 0, 0)
+                        }
+                        sp += 1
+                    }
+                    pos := atomic_load(c_ptr(ch + C_LF_TAIL))
+                    if (pos & C_LF_CLOSED_BIT) != 0 || atomic_load(c_ptr(chan_lf_slot(buf, pos, cap0, mask))) - pos * 2 >= 0 {
+                        ->
+                    }
+                }
+                spun = false
+                s := sched()
+                t := current_task_mt(s, mt)
+                m_park_switch(mt, t, PARK_CHAN_SEND, ch)
+            }
             <<
         }
         $spun := false
@@ -3145,20 +3526,11 @@ fn chan_send_slow(ch int, src int, esize int) {
             count := ld(ch + C_COUNT)
             if cap > 0 {
                 if count < cap {
-                    buf := ld(ch + C_BUF)
-                    if buf != 0 && esize == 8 {
-                        $at := ld(ch + C_HEAD) + count
-                        if at >= cap { at -= cap }
-                        rt_store(buf + at * 8, 8, rt_load(src, 8))
-                        st(ch + C_COUNT, count + 1)
-                    } else {
-                        chan_put_ring(ch, src, esize)
-                    }
+                    chan_put_ring(ch, src, esize)
                     rhead := ld(ch + C_RWAIT_HEAD)
-                    had_sel := ld(ch + C_SEL_FLAG)
                     $w := 0
                     if rhead != 0 { w = chan_pop_rwait_locked(ch) }
-                    if had_sel != 0 { st(ch + C_SEL_FLAG, 0) }
+                    had_sel := chan_clear_sel_locked(ch)
                     atomic_store(c_ptr(ch + C_LOCK), 0)
                     if w == 0 && had_sel == 0 && atomic_load(c_ptr(mt + MT_EPOCH_NEED)) == 0 {
                         <<
@@ -3170,8 +3542,7 @@ fn chan_send_slow(ch int, src int, esize int) {
                 chan_put_ring(ch, src, esize)
                 mine := ld(ch + C_SENT)
                 w := chan_pop_rwait_locked(ch)
-                had_sel := ld(ch + C_SEL_FLAG)
-                if had_sel != 0 { st(ch + C_SEL_FLAG, 0) }
+                had_sel := chan_clear_sel_locked(ch)
                 atomic_store(c_ptr(ch + C_LOCK), 0)
                 need_epoch := chan_need_epoch_mt(mt, had_sel)
                 s := sched()
@@ -3235,8 +3606,16 @@ fn chan_send_slow(ch int, src int, esize int) {
     }
     while true {
         if ch != 0 {
-            if ld(ch + C_CLOSED) != 0 {
+            if ld(ch + C_CLOSED) != 0 || (ld(ch + C_LF_TAIL) & C_LF_CLOSED_BIT) != 0 {
                 panic_send_closed()
+            }
+            if ld(ch + C_CAP) > 0 && esize == 8 {
+                if chan_try_send(ch, src, esize) != 0 {
+                    <<
+                }
+                st(ch + C_WAITER, ld(sched() + S_CUR))
+                task_block()
+                ->
             }
             if ld(ch + C_CAP) == 0 && ld(ch + C_COUNT) == 0 && ld(ch + C_DIRECT) == 0 && ld(ch + C_RWAIT) > 0 {
                 rdst := ld(ch + C_RDST)
@@ -3298,28 +3677,41 @@ pub fn chan_send(ch int, src int, esize int) {
         s := gword(G_SCHED)
         if s != 0 {
             mt := ld(s + S_MT_STATE)
-            if mt != 0 && atomic_cas(c_ptr(ch + C_LOCK), 0, 1) {
+            buf := atomic_load(c_ptr(ch + C_LF_BUF))
+            if mt != 0 && buf != 0 {
                 cap := ld(ch + C_CAP)
-                count := ld(ch + C_COUNT)
-                buf := ld(ch + C_BUF)
-                if ld(ch + C_CLOSED) == 0 && cap > 0 && count < cap && buf != 0 {
-                    $at := ld(ch + C_HEAD) + count
-                    if at >= cap { at -= cap }
-                    rt_store(buf + at * 8, 8, rt_load(src, 8))
-                    st(ch + C_COUNT, count + 1)
-                    rhead := ld(ch + C_RWAIT_HEAD)
-                    had_sel := ld(ch + C_SEL_FLAG)
-                    $w := 0
-                    if rhead != 0 { w = chan_pop_rwait_locked(ch) }
-                    if had_sel != 0 { st(ch + C_SEL_FLAG, 0) }
-                    atomic_store(c_ptr(ch + C_LOCK), 0)
-                    if w == 0 && had_sel == 0 && atomic_load(c_ptr(mt + MT_EPOCH_NEED)) == 0 {
-                        <<
+                mask := ld(ch + C_LF_MASK)
+                val := rt_load(src, 8)
+                $full_spins := 0
+                while true {
+                    pos := atomic_load(c_ptr(ch + C_LF_TAIL))
+                    if (pos & C_LF_CLOSED_BIT) != 0 {
+                        panic_send_closed()
                     }
-                    chan_send_wake(s, mt, w, had_sel)
-                    <<
+                    slot := chan_lf_slot(buf, pos, cap, mask)
+                    seq := atomic_load(c_ptr(slot))
+                    diff := seq - pos * 2
+                    if diff == 0 {
+                        if atomic_cas(c_ptr(ch + C_LF_TAIL), pos, pos + 1) {
+                            rt_store(slot + 8, 8, val)
+                            atomic_store(c_ptr(slot), pos * 2 + 1)
+                            if atomic_load(c_ptr(ch + C_RWAKE_NEED)) == 0 && atomic_load(c_ptr(mt + MT_EPOCH_NEED)) == 0 {
+                                <<
+                            }
+                            chan_lf_send_wake(s, mt, ch)
+                            <<
+                        }
+                    } else if diff < 0 {
+                        if full_spins < CHAN_LF_FAST_SPIN {
+                            if (full_spins & 3) == 0 {
+                                rt_syscall(SYS_CPU_PAUSE, 0, 0, 0, 0, 0, 0)
+                            }
+                            full_spins += 1
+                        } else {
+                            <-
+                        }
+                    }
                 }
-                atomic_store(c_ptr(ch + C_LOCK), 0)
             }
         }
     }
@@ -3333,11 +3725,101 @@ fn chan_recv_wake(s int, mt int, ws int, had_sel int) bool {
     << true
 }
 
+fn chan_lf_recv_wake(s int, mt int, ch int) bool {
+    chan_lock(ch)
+    ws := chan_pop_swait_locked(ch)
+    $extra_head := 0
+    $extra_tail := 0
+    if ws != 0 && ld(ch + C_SWAIT_HEAD) != 0 {
+        cap := ld(ch + C_CAP)
+        used := (atomic_load(c_ptr(ch + C_LF_TAIL)) & C_LF_POS_MASK) - atomic_load(c_ptr(ch + C_LF_HEAD))
+        $rem := cap - used - 1
+        while rem > 0 {
+            wn := chan_pop_swait_locked(ch)
+            if wn == 0 { <- }
+            st(wn + T_WAIT_CH_NEXT, 0)
+            if extra_tail == 0 {
+                extra_head = wn
+            } else {
+                st(extra_tail + T_WAIT_CH_NEXT, wn)
+            }
+            extra_tail = wn
+            rem -= 1
+        }
+    }
+    had_sel := chan_clear_sel_locked(ch)
+    chan_unlock(ch)
+    wid := current_m_strict(mt)
+    if ws != 0 { chan_wake_one(s, mt, wid, ws, true) }
+    if extra_head != 0 { chan_wake_list(s, mt, wid, extra_head) }
+    if chan_need_epoch_mt(mt, had_sel) { chan_notify_epoch_mt(s, mt, wid) }
+    << true
+}
+
 fn chan_recv_slow(ch int, dst int, esize int) bool {
     mt := sched_m_state()
     if mt != 0 {
         if ch == 0 {
             while true { task_block() }
+            << false
+        }
+        cap0 := ld(ch + C_CAP)
+        if cap0 > 0 && esize == 8 {
+            buf := chan_lf_ensure_buf(ch, true)
+            mask := ld(ch + C_LF_MASK)
+            $spun := false
+            while true {
+                while true {
+                    pos := atomic_load(c_ptr(ch + C_LF_HEAD))
+                    slot := chan_lf_slot(buf, pos, cap0, mask)
+                    seq := atomic_load(c_ptr(slot))
+                    diff := seq - (pos * 2 + 1)
+                    if diff == 0 {
+                        if atomic_cas(c_ptr(ch + C_LF_HEAD), pos, pos + 1) {
+                            rt_store(dst, 8, rt_load(slot + 8, 8))
+                            atomic_store(c_ptr(slot), (pos + cap0) * 2)
+                            if atomic_load(c_ptr(ch + C_SWAKE_NEED)) == 0 && atomic_load(c_ptr(mt + MT_EPOCH_NEED)) == 0 {
+                                << true
+                            }
+                            << chan_lf_recv_wake(sched(), mt, ch)
+                        }
+                    } else if diff < 0 {
+                        tw := atomic_load(c_ptr(ch + C_LF_TAIL))
+                        if (tw & C_LF_CLOSED_BIT) != 0 {
+                            if pos >= (tw & C_LF_POS_MASK) {
+                                rt_store(dst, 8, 0)
+                                << false
+                            } else {
+                                rt_syscall(SYS_CPU_PAUSE, 0, 0, 0, 0, 0, 0)
+                                ->
+                            }
+                        }
+                        <-
+                    }
+                }
+                if !spun && atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) == 0 && atomic_load(c_ptr(mt + MT_ACTIVE_M)) > 1 {
+                    spun = true
+                    $sp := 0
+                    while sp < CHAN_BUF_SPIN_ITERS {
+                        pos := atomic_load(c_ptr(ch + C_LF_HEAD))
+                        if (atomic_load(c_ptr(ch + C_LF_TAIL)) & C_LF_CLOSED_BIT) != 0 || atomic_load(c_ptr(chan_lf_slot(buf, pos, cap0, mask))) - (pos * 2 + 1) >= 0 {
+                            <-
+                        }
+                        if (sp & 3) == 0 {
+                            rt_syscall(SYS_CPU_PAUSE, 0, 0, 0, 0, 0, 0)
+                        }
+                        sp += 1
+                    }
+                    pos := atomic_load(c_ptr(ch + C_LF_HEAD))
+                    if (atomic_load(c_ptr(ch + C_LF_TAIL)) & C_LF_CLOSED_BIT) != 0 || atomic_load(c_ptr(chan_lf_slot(buf, pos, cap0, mask))) - (pos * 2 + 1) >= 0 {
+                        ->
+                    }
+                }
+                spun = false
+                s := sched()
+                t := current_task_mt(s, mt)
+                m_park_switch(mt, t, PARK_CHAN_RECV, ch)
+            }
             << false
         }
         $spun := false
@@ -3347,17 +3829,7 @@ fn chan_recv_slow(ch int, dst int, esize int) bool {
             count := ld(ch + C_COUNT)
             if count > 0 {
                 cap := ld(ch + C_CAP)
-                buf := ld(ch + C_BUF)
-                if cap > 0 && esize == 8 && buf != 0 {
-                    head := ld(ch + C_HEAD)
-                    rt_store(dst, 8, rt_load(buf + head * 8, 8))
-                    $nh := head + 1
-                    if nh >= cap { nh = 0 }
-                    st(ch + C_HEAD, nh)
-                    st(ch + C_COUNT, count - 1)
-                } else {
-                    chan_take_ring(ch, dst, esize)
-                }
+                chan_take_ring(ch, dst, esize)
                 if waiting {
                     st(ch + C_RWAIT, ld(ch + C_RWAIT) - 1)
                 }
@@ -3370,8 +3842,7 @@ fn chan_recv_slow(ch int, dst int, esize int) bool {
                 if ld(ch + C_SWAIT_HEAD) != 0 {
                     ws = chan_pop_swait_locked(ch)
                 }
-                had_sel := ld(ch + C_SEL_FLAG)
-                if had_sel != 0 { st(ch + C_SEL_FLAG, 0) }
+                had_sel := chan_clear_sel_locked(ch)
                 atomic_store(c_ptr(ch + C_LOCK), 0)
                 if wu == 0 && ws == 0 && had_sel == 0 && atomic_load(c_ptr(mt + MT_EPOCH_NEED)) == 0 {
                     << true
@@ -3465,30 +3936,46 @@ pub fn chan_recv(ch int, dst int, esize int) bool {
         s := gword(G_SCHED)
         if s != 0 {
             mt := ld(s + S_MT_STATE)
-            if mt != 0 && atomic_cas(c_ptr(ch + C_LOCK), 0, 1) {
-                count := ld(ch + C_COUNT)
+            buf := atomic_load(c_ptr(ch + C_LF_BUF))
+            if mt != 0 && buf != 0 {
                 cap := ld(ch + C_CAP)
-                buf := ld(ch + C_BUF)
-                if count > 0 && cap > 0 && buf != 0 {
-                    head := ld(ch + C_HEAD)
-                    rt_store(dst, 8, rt_load(buf + head * 8, 8))
-                    $nh := head + 1
-                    if nh >= cap { nh = 0 }
-                    st(ch + C_HEAD, nh)
-                    st(ch + C_COUNT, count - 1)
-                    $ws := 0
-                    if ld(ch + C_SWAIT_HEAD) != 0 {
-                        ws = chan_pop_swait_locked(ch)
+                mask := ld(ch + C_LF_MASK)
+                $empty_spins := 0
+                while true {
+                    pos := atomic_load(c_ptr(ch + C_LF_HEAD))
+                    slot := chan_lf_slot(buf, pos, cap, mask)
+                    seq := atomic_load(c_ptr(slot))
+                    diff := seq - (pos * 2 + 1)
+                    if diff == 0 {
+                        if atomic_cas(c_ptr(ch + C_LF_HEAD), pos, pos + 1) {
+                            rt_store(dst, 8, rt_load(slot + 8, 8))
+                            atomic_store(c_ptr(slot), (pos + cap) * 2)
+                            if atomic_load(c_ptr(ch + C_SWAKE_NEED)) == 0 && atomic_load(c_ptr(mt + MT_EPOCH_NEED)) == 0 {
+                                << true
+                            }
+                            << chan_lf_recv_wake(s, mt, ch)
+                        }
+                    } else if diff < 0 {
+                        tw := atomic_load(c_ptr(ch + C_LF_TAIL))
+                        if (tw & C_LF_CLOSED_BIT) != 0 {
+                            if pos >= (tw & C_LF_POS_MASK) {
+                                rt_store(dst, 8, 0)
+                                << false
+                            } else {
+                                rt_syscall(SYS_CPU_PAUSE, 0, 0, 0, 0, 0, 0)
+                                ->
+                            }
+                        }
+                        if empty_spins < CHAN_LF_FAST_SPIN {
+                            if (empty_spins & 3) == 0 {
+                                rt_syscall(SYS_CPU_PAUSE, 0, 0, 0, 0, 0, 0)
+                            }
+                            empty_spins += 1
+                        } else {
+                            <-
+                        }
                     }
-                    had_sel := ld(ch + C_SEL_FLAG)
-                    if had_sel != 0 { st(ch + C_SEL_FLAG, 0) }
-                    atomic_store(c_ptr(ch + C_LOCK), 0)
-                    if ws == 0 && had_sel == 0 && atomic_load(c_ptr(mt + MT_EPOCH_NEED)) == 0 {
-                        << true
-                    }
-                    << chan_recv_wake(s, mt, ws, had_sel)
                 }
-                atomic_store(c_ptr(ch + C_LOCK), 0)
             }
         }
     }
@@ -3504,7 +3991,14 @@ pub fn chan_close(ch int) {
         s := sched()
         chan_lock(ch)
         st(ch + C_CLOSED, 1)
+        while true {
+            tw := atomic_load(c_ptr(ch + C_LF_TAIL))
+            if (tw & C_LF_CLOSED_BIT) != 0 { <- }
+            if atomic_cas(c_ptr(ch + C_LF_TAIL), tw, tw | C_LF_CLOSED_BIT) { <- }
+        }
         st(ch + C_SEL_FLAG, 0)
+        atomic_store(c_ptr(ch + C_RWAKE_NEED), 0)
+        atomic_store(c_ptr(ch + C_SWAKE_NEED), 0)
         st(ch + C_RDST, 0)
         st(ch + C_RDST_TASK, 0)
         wu := ld(ch + C_UNBUF_WAITER)
@@ -3524,6 +4018,7 @@ pub fn chan_close(ch int) {
         <<
     }
     st(ch + C_CLOSED, 1)
+    st(ch + C_LF_TAIL, ld(ch + C_LF_TAIL) | C_LF_CLOSED_BIT)
     st(ch + C_RDST, 0)
     st(ch + C_RDST_TASK, 0)
     if host_win() && gword(G_SIGNAL_EVENT) != 0 {
