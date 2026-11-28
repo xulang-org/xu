@@ -36,7 +36,7 @@ X86_64_RELOC_SIGNED = 1
 X86_64_RELOC_BRANCH = 2
 FK_REL32 = 0
 FK_RIP32 = 1
-FK_B, FK_BL, FK_CBZ, FK_CBNZ, FK_ADRP_ADD = 0, 1, 2, 3, 4
+FK_B, FK_BL, FK_DATA_PC32, FK_ADD_LO12, FK_ADRP_ADD = 0, 1, 2, 3, 4
 # Provided by Swift/C host at final link — never keep Xu's weak stub.
 HOST_SYMS = frozenset(
     {
@@ -137,11 +137,8 @@ def apply_local_branch_arm64(code: bytearray, kind: int, roff: int, target_off: 
         imm26 = delta & 0x3FFFFFF
         opcode = 0x94000000 if kind == FK_BL else 0x14000000
         patch32(code, roff, opcode | imm26)
-    elif kind in (FK_CBZ, FK_CBNZ):
-        imm19 = delta & 0x7FFFF
-        rt = code[roff] & 31
-        opcode = 0xB4000000 if kind == FK_CBZ else 0xB5000000
-        patch32(code, roff, opcode | (imm19 << 5) | rt)
+    elif kind in (2, 3) and False:  # pragma: no cover (dead branch placeholder)
+        pass
     else:
         raise AssertionError(kind)
 
@@ -186,18 +183,27 @@ def convert(xuobj_path: Path, out_path: Path) -> None:
                 continue
             pending.append((kind, roff, lab))
         else:
-            if lab in local and not local[lab][1] and kind in (FK_B, FK_BL, FK_CBZ, FK_CBNZ):
+            if lab in local and not local[lab][1] and kind in (FK_B, FK_BL):
                 apply_local_branch_arm64(code, kind, roff, local[lab][0])
             else:
                 pending.append((kind, roff, lab))
 
+    has_ffi_state = any(lab == "__xu_ffi_state" for _, _, lab in pending) and "__xu_ffi_state" not in local
     undef: set[str] = set()
     for _kind, _roff, lab in pending:
+        if lab == "__xu_ffi_state" and has_ffi_state:
+            continue
         if lab not in local or lab in HOST_SYMS:
             undef.add(lab)
     for name, _off, is_data in labs:
         if is_data and name.startswith("_iat_"):
             undef.add(iat_target(name))
+
+    ffi_off = align(len(data), 8) if has_ffi_state else 0
+    if has_ffi_state:
+        if ffi_off > len(data):
+            data.extend(b"\0" * (ffi_off - len(data)))
+        data.extend(b"\0" * 8)
 
     data_addr = align(len(code), 8)
     defined: list[tuple[str, int, int, int]] = []
@@ -210,6 +216,10 @@ def convert(xuobj_path: Path, out_path: Path) -> None:
 
     undef_list = sorted(undef - {n for n, *_ in defined})
     syms: list[tuple[str, int, int, int, int]] = []
+    nlocals = 0
+    if has_ffi_state:
+        syms.append(("__xu_ffi_state", N_SECT, 2, 0, data_addr + ffi_off))
+        nlocals = 1
     for name, sect, desc, val in defined:
         syms.append((name, N_SECT | N_EXT, sect, desc, val))
     for name in undef_list:
@@ -227,8 +237,8 @@ def convert(xuobj_path: Path, out_path: Path) -> None:
                 # call/jmp disp32
                 text_relocs.append(pack_reloc(roff, sym, 1, 2, 1, X86_64_RELOC_BRANCH))
                 struct.pack_into("<i", code, roff, 0)
-            elif kind == FK_RIP32:
-                # RIP-relative load/lea (incl. local _iat_* slots)
+            elif kind in (FK_RIP32, FK_DATA_PC32):
+                # RIP-relative load/lea (incl. local _iat_* slots and __xu_ffi_state)
                 text_relocs.append(pack_reloc(roff, sym, 1, 2, 1, X86_64_RELOC_SIGNED))
                 struct.pack_into("<i", code, roff, 0)
             else:
@@ -236,8 +246,10 @@ def convert(xuobj_path: Path, out_path: Path) -> None:
         else:
             if kind in (FK_B, FK_BL):
                 text_relocs.append(pack_reloc(roff, sym, 1, 2, 1, ARM64_RELOC_BRANCH26))
-            elif kind in (FK_CBZ, FK_CBNZ):
-                text_relocs.append(pack_reloc(roff, sym, 1, 2, 1, ARM64_RELOC_BRANCH19))
+            elif kind == FK_DATA_PC32:
+                text_relocs.append(pack_reloc(roff, sym, 1, 2, 1, ARM64_RELOC_PAGE21))
+            elif kind == FK_ADD_LO12:
+                text_relocs.append(pack_reloc(roff, sym, 0, 2, 1, ARM64_RELOC_PAGEOFF12))
             elif kind == FK_ADRP_ADD:
                 text_relocs.append(pack_reloc(roff, sym, 1, 2, 1, ARM64_RELOC_PAGE21))
                 text_relocs.append(pack_reloc(roff + 4, sym, 0, 2, 1, ARM64_RELOC_PAGEOFF12))
@@ -333,10 +345,10 @@ def convert(xuobj_path: Path, out_path: Path) -> None:
     buf += struct.pack(
         "<18I",
         0,
-        0,
-        0,
+        nlocals,
+        nlocals,
         nextdef,
-        nextdef,
+        nlocals + nextdef,
         nundef,
         0,
         0,
