@@ -101,7 +101,7 @@ Bei der Entwicklung hochleistungsfähiger Systeme und Dienste müssen Softwareen
 | **Laufzeit-Overhead** | Zero-Cost-Abstraktionen | Hoch (GC-Engine + Scheduler) | Zero-Cost-Abstraktionen | **Zero-Cost (Keine GC-Engine / Reiner nativer Maschinencode)** |
 | **Kognitive Last** | Anfällig für UB & Race Conditions | Einfach, aber `nil`-Panics bleiben | Steile Lernkurve (Borrow-Checker-Kämpfe) | **Minimal (Keine Lifetime-Annotationen / Klarer Symbolfluss)** |
 | **Nebenläufigkeit** | OS-Threads / Externe Bibliotheken | CSP-Koroutinen (`go`) + Kanäle (`chan`) | Threads / Async-Runtimes (Funktionsfärbung) | **Native leichtgewichtige Koroutinen (`xu`) + typisierte `chan`** |
-| **Fehlerbehandlung** | Fehlercodes / Exceptions *(Implizit)* | `if err != nil` *(Langer Boilerplate)* | `Result<T, E>` + `?`-Operator | **Symbolfluss: `>>` werfen + verpflichtendes `or`** |
+| **Fehlerbehandlung** | Fehlercodes / Exceptions *(Implizit)* | `if err != nil` *(Langer Boilerplate)* | `Result<T, E>` + `?`-Operator | **Symbolfluss: `>>` werfen + verpflichtendes `>>> (err)`** |
 | **Kontrollfluss** | `return` / `break` / `continue` | `return` / `break` / `continue` | `return` / Endausdrücke | **Symbolfluss: `<<` zurück / `>>` Fehler / `<-` Abbruch** |
 | **Toolchain-Kohäsion** | Fragmentiert (CMake/Make/Conan) | Out-of-the-box integriert | Integriert (Cargo) | **Einzel-Binary-Kreislauf (Build/Test/Fmt/Doc integriert)** |
 | **Plattformübergreifendes Setup** | Komplexe Toolchain- & Linker-Abhängigkeiten | Offizieller Installer / manuelles PATH | Benötigt rustup & externe Netzskripte | **Eigenständige GUI-Assistenten / Ein-Klick-Setup** |
