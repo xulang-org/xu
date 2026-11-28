@@ -36,15 +36,53 @@ static const char *TAG = "xu";
 extern void xu_rt_init(void *heap);
 extern int _rom_cb_xu_main_xu_app_main(int arg);
 
+/* Bare-heap counters published by the Xu compiler's bare-metal allocator.
+ * They are the leak canary: `live` has to settle once the dashboard and the
+ * MQTT client reach steady state, and `error` must stay at zero. */
+extern uint32_t _rt_bare_heap_live;
+extern uint32_t _rt_bare_heap_peak;
+extern uint32_t _rt_bare_heap_allocs;
+extern uint32_t _rt_bare_heap_frees;
+extern uint32_t _rt_bare_heap_error;
+
 #define XU_HEAP_BYTES 65536
+/* The panel driver runs on this task's stack: the Xu frames, the FreeRTOS
+ * call chain and the SPI/LCD driver all share it. Measured peak is about
+ * 12 KB with the panel active, so 16 KB left no margin and the hardware
+ * stack guard fired. */
+#define XU_TASK_STACK 24576
 #define RX_CAP 1024
 
 static uint8_t s_rx[RX_CAP];
 static int s_rx_len;
 static int s_sock = -1;
+static TaskHandle_t s_task;
 
 int xu_host_now_ms(void) {
+    /* Cheap liveness probe: the dashboard path runs the panel driver on this
+     * task's stack, so the stack high-water mark and the free heap have to be
+     * visible when the task starts eating CPU. */
+    static int ticks;
+    if (++ticks >= 500) {
+        ticks = 0;
+        ESP_LOGI(TAG, "stack free %u words, heap free %u",
+                 (unsigned)uxTaskGetStackHighWaterMark(s_task),
+                 (unsigned)esp_get_free_heap_size());
+    }
     return (int)((esp_timer_get_time() / 1000) & 0x7FFFFFFF);
+}
+
+/* Called by the Xu compiler when its call scratch area was damaged: the
+ * reference copy of the stack pointer no longer matches, or the stack
+ * pointer lost its 16-byte alignment. The compiler restores the frame
+ * arithmetically either way, so the call itself survives; this is the
+ * report that says the frame was scribbled on. `want` is the expected
+ * stack pointer, or 0 for a pure misalignment report. */
+void xu_host_sp_anomaly(unsigned got, unsigned want) {
+    static uint32_t count;
+    count++;
+    ESP_LOGE(TAG, "Xu scratch anomaly #%u: got %08x want %08x",
+             (unsigned)count, got, want);
 }
 
 int xu_host_sleep_ms(int ms) {
@@ -59,27 +97,172 @@ int xu_host_log(const char *text, int len) {
 }
 
 /* Config strings: 0 MQTT topic root, 1 HID name, 2 Wi-Fi SSID, 3 current IP
- * (snapshotted by xu_host_config_len so the bytes stay consistent). */
+ * (snapshotted by xu_host_config_len so the bytes stay consistent),
+ * 4 BT MAC, 5 NFC base URL, 6 canonical NFC NDEF URI, 7 node id. */
 static char s_ip_snap[16];
 static char s_rt_mqtt_uri[96] = CONFIG_XU_MQTT_URI;
 static char s_rt_mqtt_root[64] = CONFIG_XU_MQTT_ROOT;
 static char s_rt_hid_name[32] = CONFIG_XU_HID_NAME;
 static char s_rt_wifi_ssid[64] = CONFIG_XU_WIFI_SSID;
+static char s_rt_bt_mac[18] = "";
+static char s_rt_nfc_url[96] = CONFIG_XU_NFC_URL;
+static char s_rt_node_id[32] = "cyd";
+static char s_rt_nfc_uri[192] = "";
+
+static int ndef_uri_prefix_len(const char *uri) {
+    if (!uri) {
+        return 0;
+    }
+    if (strncmp(uri, "https://www.", 12) == 0) {
+        return 12;
+    }
+    if (strncmp(uri, "http://www.", 11) == 0) {
+        return 11;
+    }
+    if (strncmp(uri, "https://", 8) == 0) {
+        return 8;
+    }
+    if (strncmp(uri, "http://", 7) == 0) {
+        return 7;
+    }
+    return 0;
+}
+
+static int calc_ndef_uri_tlv_bytes(const char *uri) {
+    if (!uri || !uri[0]) {
+        return 0;
+    }
+    size_t ulen = strlen(uri);
+    int strip = ndef_uri_prefix_len(uri);
+    int payload_len = 1 + (int)(ulen - (size_t)strip);
+    if (payload_len > 255) {
+        return 9999;
+    }
+    int ndef_len = 4 + payload_len;
+    int tlv_hdr = (ndef_len < 255) ? 2 : 4;
+    return tlv_hdr + ndef_len + 1;
+}
+
+static void append_raw(char *dst, size_t cap, size_t *pos, const char *s) {
+    while (*s && *pos + 1 < cap) {
+        dst[(*pos)++] = *s++;
+    }
+    dst[*pos] = '\0';
+}
+
+static void append_url_enc(char *dst, size_t cap, size_t *pos, const char *s) {
+    static const char hex[] = "0123456789ABCDEF";
+    while (*s && *pos + 1 < cap) {
+        unsigned char c = (unsigned char)*s++;
+        bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                          (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+                          c == '.' || c == '~';
+        if (unreserved) {
+            dst[(*pos)++] = (char)c;
+        } else if (*pos + 3 < cap) {
+            dst[(*pos)++] = '%';
+            dst[(*pos)++] = hex[(c >> 4) & 0xF];
+            dst[(*pos)++] = hex[c & 0xF];
+        } else {
+            break;
+        }
+    }
+    dst[*pos] = '\0';
+}
+
+static void rebuild_nfc_identity(void) {
+    const char *slash = strrchr(s_rt_mqtt_root, '/');
+    const char *tail = (slash && slash[1]) ? (slash + 1) : s_rt_mqtt_root;
+    if (!tail || !tail[0]) {
+        tail = "cyd";
+    }
+    size_t tlen = strlen(tail);
+    if (tlen >= sizeof(s_rt_node_id)) {
+        tlen = sizeof(s_rt_node_id) - 1;
+    }
+    memcpy(s_rt_node_id, tail, tlen);
+    s_rt_node_id[tlen] = '\0';
+
+    if (!s_rt_nfc_url[0]) {
+        s_rt_nfc_uri[0] = '\0';
+        return;
+    }
+
+    char mac_hex[13] = {0};
+    size_t mh = 0;
+    for (const char *p = s_rt_bt_mac; *p && mh + 1 < sizeof(mac_hex); p++) {
+        if (*p != ':') {
+            mac_hex[mh++] = *p;
+        }
+    }
+    mac_hex[mh] = '\0';
+
+    char base_uri[192] = {0};
+    size_t pos = 0;
+    append_raw(base_uri, sizeof(base_uri), &pos, s_rt_nfc_url);
+    append_raw(base_uri, sizeof(base_uri), &pos, strchr(s_rt_nfc_url, '?') ? "&" : "?");
+    append_raw(base_uri, sizeof(base_uri), &pos, "id=");
+    append_url_enc(base_uri, sizeof(base_uri), &pos, s_rt_node_id);
+    append_raw(base_uri, sizeof(base_uri), &pos, "&ble=");
+    append_url_enc(base_uri, sizeof(base_uri), &pos, s_rt_hid_name);
+    if (mac_hex[0]) {
+        append_raw(base_uri, sizeof(base_uri), &pos, "&mac=");
+        append_raw(base_uri, sizeof(base_uri), &pos, mac_hex);
+    }
+
+    char full_uri[192] = {0};
+    size_t fpos = 0;
+    append_raw(full_uri, sizeof(full_uri), &fpos, base_uri);
+    append_raw(full_uri, sizeof(full_uri), &fpos, "&root=");
+    append_url_enc(full_uri, sizeof(full_uri), &fpos, s_rt_mqtt_root);
+
+    /* NTAG213 has 144 bytes of user memory (pages 4..39). Keep &root when it fits. */
+    if (calc_ndef_uri_tlv_bytes(full_uri) <= 144) {
+        snprintf(s_rt_nfc_uri, sizeof(s_rt_nfc_uri), "%s", full_uri);
+    } else {
+        snprintf(s_rt_nfc_uri, sizeof(s_rt_nfc_uri), "%s", base_uri);
+    }
+}
 
 void xu_host_set_runtime_config(const char *mqtt_uri, const char *mqtt_root,
                                 const char *hid_name, const char *wifi_ssid) {
     if (mqtt_uri && mqtt_uri[0]) {
         strncpy(s_rt_mqtt_uri, mqtt_uri, sizeof(s_rt_mqtt_uri) - 1);
+        s_rt_mqtt_uri[sizeof(s_rt_mqtt_uri) - 1] = '\0';
     }
     if (mqtt_root && mqtt_root[0]) {
         strncpy(s_rt_mqtt_root, mqtt_root, sizeof(s_rt_mqtt_root) - 1);
+        s_rt_mqtt_root[sizeof(s_rt_mqtt_root) - 1] = '\0';
     }
     if (hid_name && hid_name[0]) {
         strncpy(s_rt_hid_name, hid_name, sizeof(s_rt_hid_name) - 1);
+        s_rt_hid_name[sizeof(s_rt_hid_name) - 1] = '\0';
     }
     if (wifi_ssid && wifi_ssid[0]) {
         strncpy(s_rt_wifi_ssid, wifi_ssid, sizeof(s_rt_wifi_ssid) - 1);
+        s_rt_wifi_ssid[sizeof(s_rt_wifi_ssid) - 1] = '\0';
     }
+    rebuild_nfc_identity();
+}
+
+void xu_host_set_nfc_config(const char *bt_mac, const char *nfc_url) {
+    if (bt_mac && bt_mac[0]) {
+        strncpy(s_rt_bt_mac, bt_mac, sizeof(s_rt_bt_mac) - 1);
+        s_rt_bt_mac[sizeof(s_rt_bt_mac) - 1] = '\0';
+    }
+    if (nfc_url && nfc_url[0]) {
+        strncpy(s_rt_nfc_url, nfc_url, sizeof(s_rt_nfc_url) - 1);
+        s_rt_nfc_url[sizeof(s_rt_nfc_url) - 1] = '\0';
+    }
+    rebuild_nfc_identity();
+}
+
+const char *xu_host_nfc_uri(void) {
+    return s_rt_nfc_uri;
+}
+
+int xu_host_nfc_tlv_bytes(void) {
+    return calc_ndef_uri_tlv_bytes(s_rt_nfc_uri);
 }
 
 static const char *config_text(int key) {
@@ -88,6 +271,10 @@ static const char *config_text(int key) {
     case 1: return s_rt_hid_name;
     case 2: return s_rt_wifi_ssid;
     case 3: return s_ip_snap;
+    case 4: return s_rt_bt_mac;
+    case 5: return s_rt_nfc_url;
+    case 6: return s_rt_nfc_uri;
+    case 7: return s_rt_node_id;
     default: return "";
     }
 }
@@ -272,6 +459,7 @@ int xu_host_wifi_reset(void) {
         nvs_erase_key(h, "pass");
         nvs_erase_key(h, "mqtt_uri");
         nvs_erase_key(h, "mqtt_root");
+        nvs_erase_key(h, "build_uri");
         nvs_commit(h);
         nvs_close(h);
     }
@@ -327,6 +515,7 @@ int xu_host_wifi_rssi(void) {
 #define SPAN_CAP 64
 
 int xu_host_lcd_write(int x, int y, const int32_t *pixels, int offset, int count) {
+    static int probed;
     uint16_t row[SPAN_CAP];
     if (count <= 0 || count > SPAN_CAP || offset < 0) {
         return 0;
@@ -334,11 +523,34 @@ int xu_host_lcd_write(int x, int y, const int32_t *pixels, int offset, int count
     for (int i = 0; i < count; i++) {
         row[i] = (uint16_t)pixels[(offset + i) * 2];
     }
-    return status_lcd_span(x, y, row, count);
+    int ok = status_lcd_span(x, y, row, count);
+    if (!probed) {
+        probed = 1;
+        ESP_LOGI(TAG, "stack free after the first panel span: %u words",
+                 (unsigned)uxTaskGetStackHighWaterMark(s_task));
+    }
+    return ok;
 }
 
 int xu_host_lcd_flush(void) {
     return status_lcd_flush();
+}
+
+/* Panel geometry as the board mounts it. The Xu side sizes its surface from
+ * these instead of assuming a fixed panel: the CYD is 320x240 landscape, the
+ * FoloToy AI Passport is 240x320 portrait. */
+int xu_host_lcd_width(void) {
+    return STATUS_LCD_W;
+}
+
+int xu_host_lcd_height(void) {
+    return STATUS_LCD_H;
+}
+
+/* The dashboard only ticks while the panel really answers, so a headless or
+ * broken panel costs nothing in the MQTT and HID loop. */
+int xu_host_screen_enabled(void) {
+    return status_lcd_active() ? 1 : 0;
 }
 
 int xu_host_lcd_fill(int x, int y, int w, int h, int color) {
@@ -347,9 +559,26 @@ int xu_host_lcd_fill(int x, int y, int w, int h, int color) {
 
 static void xu_task(void *arg) {
     (void)arg;
+    ESP_LOGI(TAG, "stack free at task start: %u words",
+             (unsigned)uxTaskGetStackHighWaterMark(s_task));
     int rc = _rom_cb_xu_main_xu_app_main(0);
     ESP_LOGE(TAG, "Xu app returned %d", rc);
     vTaskDelete(NULL);
+}
+
+/* Independent heartbeat for the Xu heap.  It runs in the esp_timer task, so
+ * it keeps reporting even when the Xu task is stuck — which is exactly the
+ * window where a leak or an allocator failure has to be visible.  `live` has
+ * to settle once the dashboard and the MQTT client reach steady state, and
+ * `err` must stay at zero. */
+static void xu_heap_watch_timer(void *arg) {
+    (void)arg;
+    ESP_LOGI(TAG, "xu heap live %u peak %u alloc %u free %u err %u",
+             (unsigned)_rt_bare_heap_live,
+             (unsigned)_rt_bare_heap_peak,
+             (unsigned)_rt_bare_heap_allocs,
+             (unsigned)_rt_bare_heap_frees,
+             (unsigned)_rt_bare_heap_error);
 }
 
 bool xu_host_init(void) {
@@ -360,9 +589,21 @@ bool xu_host_init(void) {
         return false;
     }
     xu_rt_init(heap);
+
+    esp_timer_handle_t watch;
+    esp_timer_create_args_t args;
+    memset(&args, 0, sizeof(args));
+    args.callback = xu_heap_watch_timer;
+    args.name = "xu_heap_watch";
+    /* ESP-IDF v5 takes the arguments first and the handle second. */
+    if (esp_timer_create(&args, &watch) == ESP_OK) {
+        esp_timer_start_periodic(watch, 10000000);
+    } else {
+        ESP_LOGE(TAG, "cannot create the Xu heap heartbeat timer");
+    }
     return true;
 }
 
 bool xu_host_start(void) {
-    return xTaskCreate(xu_task, "xu_app", 16384, NULL, 5, NULL) == pdPASS;
+    return xTaskCreate(xu_task, "xu_app", XU_TASK_STACK, NULL, 5, &s_task) == pdPASS;
 }
