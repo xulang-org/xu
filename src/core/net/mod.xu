@@ -56,8 +56,11 @@ pub const TCP_ACTION_NONE = 0
 pub const TCP_ACTION_SEND_ACK = 1
 pub const TCP_ACTION_CLOSED = 2
 pub const TCP_ACTION_SEND_SYN_ACK = 3
+pub const TCP_ACTION_SEND_RST = 4
 
 const TCP_DEFAULT_WIN = 8192
+pub const TCP_DEFAULT_RTO_MS = 200
+pub const TCP_MAX_RETRANSMITS = 5
 
 pub const DNS_PORT = 53
 pub const DNS_TYPE_A = 1
@@ -152,6 +155,11 @@ pub struct TcpConn {
     pub rcv_nxt u32
     pub peer_win u16
     pub pad u16
+    pub rto_ms u32
+    pub retransmit_count u8
+    pub last_flags u8
+    pub last_payload_len u16
+    pub last_sent_ms u64
 }
 
 @repr("C")
@@ -902,6 +910,55 @@ pub fn tcp_parse_segment(buf *raw u8, len int, out_ip *raw Ipv4Header, out_tcp *
 
 // ===== TCPv4 Connection State Machine =====
 
+pub fn tcp_seq_lt(a u32, b u32) bool {
+    << i32(a - b) < i32(0)
+}
+
+pub fn tcp_seq_le(a u32, b u32) bool {
+    << a == b || tcp_seq_lt(a, b)
+}
+
+pub fn tcp_seq_between_inc(seq u32, lo u32, hi u32) bool {
+    << tcp_seq_le(lo, seq) && tcp_seq_le(seq, hi)
+}
+
+pub fn tcp_build_rst_reply(buf *raw u8, cap int, dst_mac &MacAddr, src_mac &MacAddr,
+                           ip &Ipv4Header, tcp &TcpHeader, payload_len int) int {
+    if (buf as usize) == usize(0) || payload_len < 0 {
+        << -1
+    }
+    in_flags := u8(tcp.data_off_flags & u16(0x3F))
+    has_ack := (in_flags & u8(TCP_ACK)) != u8(0)
+    has_syn := (in_flags & u8(TCP_SYN)) != u8(0)
+    has_fin := (in_flags & u8(TCP_FIN)) != u8(0)
+    $flags := u8(TCP_RST | TCP_ACK)
+    $seq := u32(0)
+    $ack := u32(0)
+    if has_ack {
+        flags = u8(TCP_RST)
+        seq = tcp.ack
+        ack = u32(0)
+    } else {
+        $seg_len := u32(payload_len)
+        if has_syn {
+            seg_len += u32(1)
+        }
+        if has_fin {
+            seg_len += u32(1)
+        }
+        flags = u8(TCP_RST | TCP_ACK)
+        seq = u32(0)
+        ack = tcp.seq + seg_len
+    }
+    << tcp_build_segment(
+        buf, cap, dst_mac, src_mac,
+        ip.dst_ip, ip.src_ip,
+        tcp.dst_port, tcp.src_port,
+        seq, ack, flags, u16(0),
+        0 as *raw u8, 0
+    )
+}
+
 pub fn tcp_conn_new(local_mac MacAddr, remote_mac MacAddr, local_ip u32, remote_ip u32,
                     local_port u16, remote_port u16, isn u32) TcpConn {
     << TcpConn{
@@ -916,7 +973,12 @@ pub fn tcp_conn_new(local_mac MacAddr, remote_mac MacAddr, local_ip u32, remote_
         snd_una: isn,
         rcv_nxt: u32(0),
         peer_win: u16(0),
-        pad: u16(0)
+        pad: u16(0),
+        rto_ms: u32(TCP_DEFAULT_RTO_MS),
+        retransmit_count: u8(0),
+        last_flags: u8(0),
+        last_payload_len: u16(0),
+        last_sent_ms: u64(0)
     }
 }
 
@@ -933,12 +995,17 @@ pub fn tcp_conn_listen(local_mac MacAddr, local_ip u32, local_port u16, iss u32)
         snd_una: iss,
         rcv_nxt: u32(0),
         peer_win: u16(0),
-        pad: u16(0)
+        pad: u16(0),
+        rto_ms: u32(TCP_DEFAULT_RTO_MS),
+        retransmit_count: u8(0),
+        last_flags: u8(0),
+        last_payload_len: u16(0),
+        last_sent_ms: u64(0)
     }
 }
 
-fn tcp_conn_send_segment(conn *raw TcpConn, buf *raw u8, cap int,
-                         flags u8, payload *raw u8, payload_len int) int {
+fn tcp_conn_send_segment_seq(conn *raw TcpConn, buf *raw u8, cap int, seq u32,
+                             flags u8, payload *raw u8, payload_len int) int {
     if (conn as usize) == usize(0) {
         << -1
     }
@@ -949,9 +1016,19 @@ fn tcp_conn_send_segment(conn *raw TcpConn, buf *raw u8, cap int,
             buf, cap, &rmac, &lmac,
             (*conn).local_ip, (*conn).remote_ip,
             (*conn).local_port, (*conn).remote_port,
-            (*conn).snd_nxt, (*conn).rcv_nxt,
+            seq, (*conn).rcv_nxt,
             flags, u16(TCP_DEFAULT_WIN), payload, payload_len
         )
+    }
+}
+
+fn tcp_conn_send_segment(conn *raw TcpConn, buf *raw u8, cap int,
+                         flags u8, payload *raw u8, payload_len int) int {
+    if (conn as usize) == usize(0) {
+        << -1
+    }
+    unsafe {
+        << tcp_conn_send_segment_seq(conn, buf, cap, (*conn).snd_nxt, flags, payload, payload_len)
     }
 }
 
@@ -969,6 +1046,8 @@ pub fn tcp_conn_build_syn(conn *raw TcpConn, buf *raw u8, cap int) int {
         }
         (*conn).snd_nxt += u32(1)
         (*conn).state = TCP_STATE_SYN_SENT
+        (*conn).last_flags = u8(TCP_SYN)
+        (*conn).last_payload_len = u16(0)
         << n
     }
 }
@@ -986,6 +1065,8 @@ pub fn tcp_conn_build_syn_ack(conn *raw TcpConn, buf *raw u8, cap int) int {
             << -1
         }
         (*conn).snd_nxt += u32(1)
+        (*conn).last_flags = u8(TCP_SYN | TCP_ACK)
+        (*conn).last_payload_len = u16(0)
         << n
     }
 }
@@ -1001,7 +1082,8 @@ pub fn tcp_conn_on_syn(conn *raw TcpConn, remote_mac &MacAddr, ip &Ipv4Header,
             << false
         }
         if ((*conn).local_ip != u32(0) && ip.dst_ip != (*conn).local_ip) ||
-           tcp.dst_port != (*conn).local_port {
+           tcp.dst_port != (*conn).local_port ||
+           tcp.src_port == u16(0) {
             << false
         }
         flags := u8(tcp.data_off_flags & u16(0x3F))
@@ -1037,6 +1119,24 @@ pub fn tcp_conn_build_ack(conn *raw TcpConn, buf *raw u8, cap int) int {
     << tcp_conn_send_segment(conn, buf, cap, u8(TCP_ACK), 0 as *raw u8, 0)
 }
 
+pub fn tcp_conn_build_rst(conn *raw TcpConn, buf *raw u8, cap int) int {
+    if (conn as usize) == usize(0) {
+        << -1
+    }
+    unsafe {
+        $flags := u8(TCP_RST | TCP_ACK)
+        if (*conn).rcv_nxt == u32(0) {
+            flags = u8(TCP_RST)
+        }
+        n := tcp_conn_send_segment(conn, buf, cap, flags, 0 as *raw u8, 0)
+        if n < 0 {
+            << -1
+        }
+        (*conn).state = TCP_STATE_CLOSED
+        << n
+    }
+}
+
 pub fn tcp_conn_build_data(conn *raw TcpConn, buf *raw u8, cap int,
                            payload *raw u8, payload_len int) int {
     if (conn as usize) == usize(0) || payload_len < 0 {
@@ -1051,6 +1151,8 @@ pub fn tcp_conn_build_data(conn *raw TcpConn, buf *raw u8, cap int,
             << -1
         }
         (*conn).snd_nxt += u32(payload_len)
+        (*conn).last_flags = u8(TCP_PSH | TCP_ACK)
+        (*conn).last_payload_len = u16(payload_len)
         << n
     }
 }
@@ -1074,17 +1176,75 @@ pub fn tcp_conn_build_fin(conn *raw TcpConn, buf *raw u8, cap int) int {
         } else {
             (*conn).state = TCP_STATE_TIME_WAIT
         }
+        (*conn).last_flags = u8(TCP_FIN | TCP_ACK)
+        (*conn).last_payload_len = u16(0)
         << n
     }
 }
 
-fn tcp_conn_advance_una(conn *raw TcpConn, ack u32) {
+pub fn tcp_conn_mark_sent(conn *raw TcpConn, now_ms u64, flags u8, payload_len u16) {
+    if (conn as usize) == usize(0) {
+        <<
+    }
     unsafe {
-        ack_adv := ack - (*conn).snd_una
-        unacked := (*conn).snd_nxt - (*conn).snd_una
-        if ack_adv <= unacked {
-            (*conn).snd_una = ack
+        (*conn).last_sent_ms = now_ms
+        (*conn).last_flags = flags
+        (*conn).last_payload_len = payload_len
+    }
+}
+
+pub fn tcp_conn_needs_retransmit(conn &TcpConn, now_ms u64) bool {
+    if conn.state == TCP_STATE_CLOSED || conn.state == TCP_STATE_LISTEN {
+        << false
+    }
+    if conn.snd_una == conn.snd_nxt {
+        << false
+    }
+    if conn.retransmit_count >= u8(TCP_MAX_RETRANSMITS) {
+        << false
+    }
+    backoff := u64(conn.rto_ms) << u64(conn.retransmit_count)
+    << now_ms >= conn.last_sent_ms + backoff
+}
+
+pub fn tcp_conn_build_retransmit(conn *raw TcpConn, buf *raw u8, cap int,
+                                 payload *raw u8, payload_len int, now_ms u64) int {
+    if (conn as usize) == usize(0) || payload_len < 0 {
+        << -1
+    }
+    unsafe {
+        st := (*conn).state
+        if st == TCP_STATE_CLOSED || st == TCP_STATE_LISTEN {
+            << -1
         }
+        if (*conn).snd_una == (*conn).snd_nxt {
+            << -1
+        }
+        if (*conn).retransmit_count >= u8(TCP_MAX_RETRANSMITS) || (*conn).last_flags == u8(0) {
+            << -1
+        }
+        n := tcp_conn_send_segment_seq(
+            conn, buf, cap, (*conn).snd_una, (*conn).last_flags, payload, payload_len
+        )
+        if n < 0 {
+            << -1
+        }
+        (*conn).retransmit_count += u8(1)
+        (*conn).last_sent_ms = now_ms
+        << n
+    }
+}
+
+fn tcp_conn_advance_una(conn *raw TcpConn, ack u32) bool {
+    unsafe {
+        if !tcp_seq_between_inc(ack, (*conn).snd_una, (*conn).snd_nxt) {
+            << false
+        }
+        if ack != (*conn).snd_una {
+            (*conn).snd_una = ack
+            (*conn).retransmit_count = u8(0)
+        }
+        << true
     }
 }
 
@@ -1097,6 +1257,11 @@ pub fn tcp_conn_on_segment(conn *raw TcpConn, ip &Ipv4Header, tcp &TcpHeader,
         *out_action = TCP_ACTION_NONE
         if ip.src_ip != (*conn).remote_ip || ip.dst_ip != (*conn).local_ip ||
            tcp.src_port != (*conn).remote_port || tcp.dst_port != (*conn).local_port {
+            << false
+        }
+
+        $st := (*conn).state
+        if st == TCP_STATE_CLOSED || st == TCP_STATE_LISTEN {
             << false
         }
 
@@ -1113,15 +1278,13 @@ pub fn tcp_conn_on_segment(conn *raw TcpConn, ip &Ipv4Header, tcp &TcpHeader,
         }
 
         (*conn).peer_win = tcp.window
-        $st := (*conn).state
-
-        if st == TCP_STATE_CLOSED || st == TCP_STATE_LISTEN {
-            << false
-        }
 
         if st == TCP_STATE_SYN_SENT {
             if !has_syn || !has_ack || tcp.ack != (*conn).snd_nxt {
                 << false
+            }
+            if (*conn).snd_una != tcp.ack {
+                (*conn).retransmit_count = u8(0)
             }
             (*conn).snd_una = tcp.ack
             (*conn).rcv_nxt = tcp.seq + u32(1)
@@ -1131,25 +1294,51 @@ pub fn tcp_conn_on_segment(conn *raw TcpConn, ip &Ipv4Header, tcp &TcpHeader,
         }
 
         if st == TCP_STATE_SYN_RECEIVED {
-            if !has_ack || tcp.ack != (*conn).snd_nxt {
+            if !has_ack {
                 << false
+            }
+            if tcp.ack != (*conn).snd_nxt {
+                *out_action = TCP_ACTION_SEND_RST
+                << true
+            }
+            if (*conn).snd_una != tcp.ack {
+                (*conn).retransmit_count = u8(0)
             }
             (*conn).snd_una = tcp.ack
             (*conn).state = TCP_STATE_ESTABLISHED
             st = TCP_STATE_ESTABLISHED
         }
 
-        if has_ack {
-            tcp_conn_advance_una(conn, tcp.ack)
+        win_hi := (*conn).rcv_nxt + u32(TCP_DEFAULT_WIN)
+        if !tcp_seq_between_inc(tcp.seq, (*conn).rcv_nxt, win_hi) && (payload_len > 0 || has_fin) {
+            *out_action = TCP_ACTION_SEND_ACK
+            << true
         }
 
         $action := TCP_ACTION_NONE
-        if payload_len > 0 && tcp.seq == (*conn).rcv_nxt {
-            (*conn).rcv_nxt += u32(payload_len)
+        if has_ack {
+            if !tcp_conn_advance_una(conn, tcp.ack) {
+                if st == TCP_STATE_ESTABLISHED || st == TCP_STATE_FIN_WAIT_1 || st == TCP_STATE_FIN_WAIT_2 {
+                    action = TCP_ACTION_SEND_ACK
+                    if tcp_seq_lt((*conn).snd_nxt, tcp.ack) {
+                        *out_action = TCP_ACTION_SEND_ACK
+                        << true
+                    }
+                }
+            }
+        }
+
+        if payload_len > 0 {
+            if tcp.seq == (*conn).rcv_nxt {
+                (*conn).rcv_nxt += u32(payload_len)
+            }
             action = TCP_ACTION_SEND_ACK
         }
 
         in_order_fin := has_fin && (tcp.seq + u32(payload_len) == (*conn).rcv_nxt)
+        if has_fin && !in_order_fin {
+            action = TCP_ACTION_SEND_ACK
+        }
 
         if st == TCP_STATE_ESTABLISHED {
             if in_order_fin {
