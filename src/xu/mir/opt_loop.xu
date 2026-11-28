@@ -6132,6 +6132,7 @@ fn unroll_emit_loop(f $&MFn, lp &LoopInfo, spec &UnrollSpec, fwds &[]UnrollFwd, 
         }
     }
     if ext_preds.len == 0 { << }
+    iv_starts_zero := mb_iv_const_zero(f, &ext_preds, spec.iv)
     static_hi := spec.hi.kind == 0 && lp_is_const(f, spec.hi.v1)
     static_step := spec.step.kind == 0 && lp_is_const(f, spec.step.v1)
 
@@ -6352,7 +6353,126 @@ fn unroll_emit_loop(f $&MFn, lp &LoopInfo, spec &UnrollSpec, fwds &[]UnrollFwd, 
         }
     }
 
-    need_guard := !static_hi || !static_step || (can_pair_batch && ovl_a.len > 0)
+    $need_guard := !static_hi || !static_step || (can_pair_batch && ovl_a.len > 0)
+
+    // Linear Function Test Replacement (LFTR) eligibility for pointer-strided 2x/4x loops:
+    // when spec.iv starts at 0 with step +1, is unused in body, and some pointer fwd IV
+    // has power-of-2 constant byte stride in 1..16 and is dereferenced inside the body,
+    // terminate ub with `p_next != p_end` instead of reloading/bumping/testing spec.iv.
+    $do_lftr := false
+    $lftr_pfi := -1
+    $lftr_step_sh := 0
+    $lftr_sh_k := 1
+    if k == 4 { lftr_sh_k = 2 }
+    $lftr_cop := -1
+    if (k == 2 || k == 4) && iv_starts_zero && static_step && !spec.neg_sub &&
+       lp_cval(f, spec.step.v1) == 1 && !spec.is_ne && !spec.hv_side_is_c &&
+       !spec.flip_cond && spec.cdef >= 0 && fwds.len >= 2 {
+        $cop0 := f.instrs[spec.cdef].b
+        if cop0 == BIN_LT || cop0 == BIN_LE {
+            lftr_cop = cop0
+            // Confirm fwds[0] (spec.iv) loaded temps have zero reads in body or header compute.
+            $iv_unused := true
+            $iv_temps := []int{}
+            for si in 0:seq_ii.len {
+                if seq_role[si] == 2 && seq_idx[si] == 0 {
+                    oa := f.instrs[seq_ii[si]].a
+                    if oa >= 0 { iv_temps.push(oa) }
+                }
+            }
+            if iv_temps.len > 0 {
+                for si in 0:seq_ii.len {
+                    sii := seq_ii[si]
+                    if seq_role[si] == 1 || sii == fwds[0].st_ii || (fwds[0].skip_st_val && sii == fwds[0].st_val_ii) { -> }
+                    for ti in 0:iv_temps.len {
+                        if unroll_reads_temp_inv(f, &f.instrs[sii], iv_temps[ti]) {
+                            iv_unused = false
+                            <-
+                        }
+                    }
+                    if !iv_unused { <- }
+                }
+            }
+            if iv_unused && !spec.is_one_blk {
+                $h_chk := f.blocks[h].head
+                while h_chk >= 0 {
+                    hins := &f.instrs[h_chk]
+                    if h_chk != spec.cdef && hins.kind != MI_NOP && hins.kind != MI_LOAD_LOCAL {
+                        iv_unused = false
+                        <-
+                    }
+                    if h_chk != spec.cdef && h_chk != spec.post_iv_ld_ii {
+                        if !(hins.kind == MI_LOAD_LOCAL && hins.b == spec.iv) {
+                            for ti in 0:iv_temps.len {
+                                if unroll_reads_temp_inv(f, hins, iv_temps[ti]) {
+                                    iv_unused = false
+                                    <-
+                                }
+                            }
+                        }
+                    }
+                    if !iv_unused { <- }
+                    h_chk = f.instrs[h_chk].next
+                }
+            }
+            if iv_unused {
+                for fi in 1:fwds.len {
+                    df := &fwds[fi]
+                    if df.neg_sub || df.delta.kind != 0 || !lp_is_const(f, df.delta.v1) { -> }
+                    sv := lp_cval(f, df.delta.v1)
+                    $sh := -1
+                    if sv == 1 { sh = 0 }
+                    else if sv == 2 { sh = 1 }
+                    else if sv == 4 { sh = 2 }
+                    else if sv == 8 { sh = 3 }
+                    else if sv == 16 { sh = 4 }
+                    if sh < 0 { -> }
+                    // Require pointer IV to actually be dereferenced in seq_ii (valid buffer ptr).
+                    $ptr_ts := []int{}
+                    for si in 0:seq_ii.len {
+                        if seq_role[si] == 2 && seq_idx[si] == fi {
+                            oa := f.instrs[seq_ii[si]].a
+                            if oa >= 0 { ptr_ts.push(oa) }
+                        }
+                    }
+                    $deref := false
+                    for si in 0:seq_ii.len {
+                        if seq_role[si] != 0 { -> }
+                        msii := seq_ii[si]
+                        mins := &f.instrs[msii]
+                        if mins.kind == MI_LOAD_PTR {
+                            for pi in 0:ptr_ts.len {
+                                if mins.b == ptr_ts[pi] { deref = true  <- }
+                            }
+                        } else if mins.kind == MI_STORE_PTR {
+                            for pi in 0:ptr_ts.len {
+                                if mins.a == ptr_ts[pi] { deref = true  <- }
+                            }
+                        }
+                        if deref { <- }
+                    }
+                    if deref {
+                        lftr_pfi = fi
+                        lftr_step_sh = sh
+                        do_lftr = true
+                        <-
+                    }
+                }
+            }
+        }
+    }
+    if do_lftr && static_hi {
+        $scv := lp_cval(f, spec.step.v1)
+        if spec.neg_sub { scv = 0 - scv }
+        lim_c := lp_cval(f, spec.hi.v1) - (k - 1) * scv
+        if !((lftr_cop == BIN_LT && lim_c > 0 && lim_c <= 281474976710656) ||
+             (lftr_cop == BIN_LE && lim_c >= 0 && lim_c <= 281474976710656)) {
+            do_lftr = false
+        }
+    }
+    if do_lftr && !static_hi {
+        need_guard = true
+    }
 
     uh := f.blocks.len
     f.blocks.push(mblock_new())
@@ -6393,8 +6513,10 @@ fn unroll_emit_loop(f $&MFn, lp &LoopInfo, spec &UnrollSpec, fwds &[]UnrollFwd, 
             h_val = lp_emit_inv(f, g, &spec.hi, line)
             hlo := alloc_temp(f)
             add_instr(f, g, new_instr(MI_BIN, hlo, BIN_LT, h_val, alloc_const(f, -4611686018427387904), line))
+            $hi_bound := 4611686018427387904
+            if do_lftr { hi_bound = 4503599627370496 }
             hhi := alloc_temp(f)
-            add_instr(f, g, new_instr(MI_BIN, hhi, BIN_GT, h_val, alloc_const(f, 4611686018427387904), line))
+            add_instr(f, g, new_instr(MI_BIN, hhi, BIN_GT, h_val, alloc_const(f, hi_bound), line))
             hb2 := alloc_temp(f)
             add_instr(f, g, new_instr(MI_BIN, hb2, BIN_OR, hlo, hhi, line))
             if bad < 0 {
@@ -6520,9 +6642,85 @@ fn unroll_emit_loop(f $&MFn, lp &LoopInfo, spec &UnrollSpec, fwds &[]UnrollFwd, 
         }
     }
 
+    $lftr_u_exit := -1
+    $lftr_delta_j := -1
+    $lftr_p_end := -1
+    if do_lftr {
+        lftr_u_exit = f.blocks.len
+        f.blocks.push(mblock_new())
+        $tail_tgt := h
+        if spec.is_one_blk {
+            tail_hdr := f.blocks.len
+            f.blocks.push(mblock_new())
+            th_iv := alloc_temp(f)
+            add_instr(f, tail_hdr, new_instr(MI_LOAD_LOCAL, th_iv, spec.iv, 0, 0, line))
+            th_cmp := alloc_temp(f)
+            add_instr(f, tail_hdr, new_instr(MI_BIN, th_cmp, lftr_cop, th_iv, h_val, line))
+            f.blocks[tail_hdr].tkind = TKIND_BRANCH
+            f.blocks[tail_hdr].ta = th_cmp
+            f.blocks[tail_hdr].line = line
+            f.blocks[tail_hdr].tb = h
+            f.blocks[tail_hdr].tc = spec.exit_b
+            tail_tgt = tail_hdr
+        }
+        if static_hi {
+            lim_c := lp_cval(f, limit_u)
+            $n_m1 := lim_c
+            if lftr_cop == BIN_LT { n_m1 = lim_c - 1 }
+            n_unroll := (n_m1 >> lftr_sh_k) + 1
+            delta_j_c := n_unroll << lftr_sh_k
+            delta_b_c := delta_j_c << lftr_step_sh
+            lftr_delta_j = alloc_const(f, delta_j_c)
+            p0 := alloc_temp(f)
+            add_instr(f, uph, new_instr(MI_LOAD_LOCAL, p0, fwds[lftr_pfi].loc, 0, 0, line))
+            lftr_p_end = alloc_temp(f)
+            add_instr(f, uph, new_instr(MI_BIN, lftr_p_end, BIN_ADD, p0, alloc_const(f, delta_b_c), line))
+            f.blocks[uph].tkind = TKIND_JUMP
+            f.blocks[uph].ta = ub
+            f.blocks[uh].tkind = TKIND_JUMP
+            f.blocks[uh].ta = ub
+            f.blocks[uh].line = line
+        } else {
+            enter_ok := alloc_temp(f)
+            add_instr(f, uph, new_instr(MI_BIN, enter_ok, lftr_cop, alloc_const(f, 0), limit_u, line))
+            f.blocks[uph].tkind = TKIND_BRANCH
+            f.blocks[uph].ta = enter_ok
+            f.blocks[uph].tb = uh
+            f.blocks[uph].tc = tail_tgt
+            $n_m1 := limit_u
+            if lftr_cop == BIN_LT {
+                n_m1 = alloc_temp(f)
+                add_instr(f, uh, new_instr(MI_BIN, n_m1, BIN_SUB, limit_u, alloc_const(f, 1), line))
+            }
+            q := alloc_temp(f)
+            add_instr(f, uh, new_instr(MI_BIN, q, BIN_SHR, n_m1, alloc_const(f, lftr_sh_k), line))
+            n_u := alloc_temp(f)
+            add_instr(f, uh, new_instr(MI_BIN, n_u, BIN_ADD, q, alloc_const(f, 1), line))
+            lftr_delta_j = alloc_temp(f)
+            add_instr(f, uh, new_instr(MI_BIN, lftr_delta_j, BIN_SHL, n_u, alloc_const(f, lftr_sh_k), line))
+            $delta_b := lftr_delta_j
+            if lftr_step_sh > 0 {
+                delta_b = alloc_temp(f)
+                add_instr(f, uh, new_instr(MI_BIN, delta_b, BIN_SHL, lftr_delta_j, alloc_const(f, lftr_step_sh), line))
+            }
+            p0 := alloc_temp(f)
+            add_instr(f, uh, new_instr(MI_LOAD_LOCAL, p0, fwds[lftr_pfi].loc, 0, 0, line))
+            lftr_p_end = alloc_temp(f)
+            add_instr(f, uh, new_instr(MI_BIN, lftr_p_end, BIN_ADD, p0, delta_b, line))
+            f.blocks[uh].tkind = TKIND_JUMP
+            f.blocks[uh].ta = ub
+            f.blocks[uh].line = line
+        }
+        add_instr(f, lftr_u_exit, new_instr(MI_STORE_LOCAL, spec.iv, lftr_delta_j, 0, 0, line))
+        f.blocks[lftr_u_exit].tkind = TKIND_JUMP
+        f.blocks[lftr_u_exit].ta = tail_tgt
+        f.blocks[lftr_u_exit].line = line
+    }
+
     $tmap := []int{}
     for _ in 0:nt0 { tmap.push(-1) }
-    if spec.is_one_blk {
+    if do_lftr {
+    } else if spec.is_one_blk {
         // 1-block bottom-tested loop: synthesize pre-tested uh (vs limit_u) -> tail_hdr (vs h_val) -> h / exit_b.
         tail_hdr := f.blocks.len
         f.blocks.push(mblock_new())
@@ -6672,6 +6870,7 @@ fn unroll_emit_loop(f $&MFn, lp &LoopInfo, spec &UnrollSpec, fwds &[]UnrollFwd, 
             for si in 0:seq_ii.len {
                 if seq_role[si] != 2 { -> }
                 fi := seq_idx[si]
+                if do_lftr && fi == 0 { -> }
                 orig_a := f.instrs[seq_ii[si]].a
                 iline := f.instrs[seq_ii[si]].line
                 if u0 == 0 {
@@ -6807,6 +7006,7 @@ fn unroll_emit_loop(f $&MFn, lp &LoopInfo, spec &UnrollSpec, fwds &[]UnrollFwd, 
             orig_a := ins.a
             if role == 2 {
                 fi := ridx
+                if do_lftr && fi == 0 { -> }
                 if u == 0 {
                     if fwd_v0[fi] < 0 {
                         nt := alloc_temp(f)
@@ -6897,7 +7097,9 @@ fn unroll_emit_loop(f $&MFn, lp &LoopInfo, spec &UnrollSpec, fwds &[]UnrollFwd, 
         add_instr(f, ub, new_instr(MI_STORE_LOCAL, reds[ri].loc, fin, 0, 0, line))
     }
     // Emit single K*delta update per forwarded local.
+    $lftr_p_next := -1
     for fi in 0:fwds.len {
+        if do_lftr && fi == 0 { -> }
         $v0 := fwd_v0[fi]
         if v0 < 0 {
             v0 = alloc_temp(f)
@@ -6906,10 +7108,23 @@ fn unroll_emit_loop(f $&MFn, lp &LoopInfo, spec &UnrollSpec, fwds &[]UnrollFwd, 
         vf := alloc_temp(f)
         add_instr(f, ub, new_instr(MI_BIN, vf, BIN_ADD, v0, fwd_deltas[fi * 5 + k], line))
         add_instr(f, ub, new_instr(MI_STORE_LOCAL, fwds[fi].loc, vf, 0, 0, line))
+        if do_lftr && fi == lftr_pfi {
+            lftr_p_next = vf
+        }
     }
-    f.blocks[ub].tkind = TKIND_JUMP
-    f.blocks[ub].ta = uh
-    f.blocks[ub].line = line
+    if do_lftr {
+        cont := alloc_temp(f)
+        add_instr(f, ub, new_instr(MI_BIN, cont, BIN_NE, lftr_p_next, lftr_p_end, line))
+        f.blocks[ub].tkind = TKIND_BRANCH
+        f.blocks[ub].ta = cont
+        f.blocks[ub].tb = ub
+        f.blocks[ub].tc = lftr_u_exit
+        f.blocks[ub].line = line
+    } else {
+        f.blocks[ub].tkind = TKIND_JUMP
+        f.blocks[ub].ta = uh
+        f.blocks[ub].line = line
+    }
 }
 
 // Collect temp operands read by a body instruction (excluding MI_CALL margs).
@@ -6961,6 +7176,8 @@ fn mb_iv_aligned_for(f &MFn, ext_preds &[]int, iv int, factor int) bool {
             ins := &f.instrs[ii]
             if ins.kind == MI_STORE_LOCAL && ins.a == iv && ins.c == 0 {
                 last_st = ins.b
+            } else if last_st != -1 && (ins.kind == MI_CALL || ins.kind == MI_CALL_IND) {
+                // Keep exact parity only when no clobber call happens after store, though scalar locals are safe.
             }
             ii = ins.next
         }
@@ -6969,6 +7186,69 @@ fn mb_iv_aligned_for(f &MFn, ext_preds &[]int, iv int, factor int) bool {
         if !lp_is_const(f, init_v) { << false }
         v0 := lp_cval(f, init_v)
         if v0 < 0 || (v0 & (factor - 1)) != 0 { << false }
+    }
+    << true
+}
+
+fn mb_iv_const_zero(f &MFn, ext_preds &[]int, iv int) bool {
+    if ext_preds.len == 0 { << false }
+    nb := f.blocks.len
+    $pred_cnt := []int{}
+    $pred_blk := []int{}
+    for _ in 0:nb {
+        pred_cnt.push(0)
+        pred_blk.push(-1)
+    }
+    for bi in 0:nb {
+        tk := f.blocks[bi].tkind
+        if tk == TKIND_JUMP {
+            s := f.blocks[bi].ta
+            if s >= 0 && s < nb {
+                pred_cnt[s] = pred_cnt[s] + 1
+                pred_blk[s] = bi
+            }
+        } else if tk == TKIND_BRANCH {
+            sb := f.blocks[bi].tb
+            if sb >= 0 && sb < nb {
+                pred_cnt[sb] = pred_cnt[sb] + 1
+                pred_blk[sb] = bi
+            }
+            sc := f.blocks[bi].tc
+            if sc >= 0 && sc < nb {
+                pred_cnt[sc] = pred_cnt[sc] + 1
+                pred_blk[sc] = bi
+            }
+        }
+    }
+    for pi in 0:ext_preds.len {
+        $cur := ext_preds[pi]
+        $found := false
+        for _ in 0:6 {
+            if cur < 0 || cur >= nb { <- }
+            $last_st := -1
+            $had_call_after := false
+            $ii := f.blocks[cur].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                if ins.kind == MI_STORE_LOCAL && ins.a == iv && ins.c == 0 {
+                    last_st = ins.b
+                    had_call_after = false
+                } else if ins.kind == MI_CALL || ins.kind == MI_CALL_IND {
+                    had_call_after = true
+                }
+                ii = ins.next
+            }
+            if had_call_after { << false }
+            if last_st != -1 {
+                init_v := push_unwrap_copy_in_blk(f, cur, last_st)
+                if !lp_is_const(f, init_v) || lp_cval(f, init_v) != 0 { << false }
+                found = true
+                <-
+            }
+            if pred_cnt[cur] != 1 || pred_blk[cur] < 0 || pred_blk[cur] == cur { <- }
+            cur = pred_blk[cur]
+        }
+        if !found { << false }
     }
     << true
 }
@@ -7507,8 +7787,8 @@ fn unroll_mb_2x(f $&MFn, lp &LoopInfo, addr_taken &[]bool, def_cnt &[]int, def_b
         }
     }
 
-    // Upgrade to factor-4 for compact bit-shift loops with power-of-2 aligned IV start.
-    $has_iv_shr2 := false
+    // Upgrade to factor-4 / factor-8 for compact bit-shift loops with power-of-2 aligned IV start.
+    $max_iv_shr := 0
     for bi in 0:body_blks.len {
         b := body_blks[bi]
         $ii := f.blocks[b].head
@@ -7517,16 +7797,17 @@ fn unroll_mb_2x(f $&MFn, lp &LoopInfo, addr_taken &[]bool, def_cnt &[]int, def_b
             if ins.kind == MI_BIN && ins.b == BIN_SHR && lp_is_const(f, ins.d) {
                 sh := lp_cval(f, ins.d)
                 if sh >= 2 && sh <= 62 && mb_is_iv_load(f, &in_body, def_cnt, def_blk, def_ii, nt0, iv, ins.c) {
-                    has_iv_shr2 = true
-                    <-
+                    if sh > max_iv_shr { max_iv_shr = sh }
                 }
             }
             ii = ins.next
         }
-        if has_iv_shr2 { <- }
     }
     $factor := 2
-    if has_iv_shr2 && non_panic_blks <= 8 && non_panic_instrs <= 48 && sub_lp.blocks.len <= 14 &&
+    if max_iv_shr >= 3 && non_panic_blks <= 8 && non_panic_instrs <= 48 && sub_lp.blocks.len <= 14 &&
+       mb_iv_aligned_for(f, &ext_preds, iv, 8) && (!hi_is_const || hi_const > -9223372036854775801) {
+        factor = 8
+    } else if max_iv_shr >= 2 && non_panic_blks <= 8 && non_panic_instrs <= 48 && sub_lp.blocks.len <= 14 &&
        mb_iv_aligned_for(f, &ext_preds, iv, 4) && (!hi_is_const || hi_const > -9223372036854775805) {
         factor = 4
     }
@@ -7646,14 +7927,27 @@ fn unroll_mb_2x(f $&MFn, lp &LoopInfo, addr_taken &[]bool, def_cnt &[]int, def_b
     f.blocks[uh].line = line
 
     // Clone body_blks into factor passes; chain latch of pass i to entry of pass i+1 (last to uh).
+    $lane_ivs := []int{}
     for pass_i in 0:factor {
         pbase := pass_i * nb
         $lane_iv := uh_iv
         if defer_iv && pass_i > 0 {
             lane_iv = alloc_temp(f)
             entry_b := maps[pbase + body_entry]
-            add_instr(f, entry_b, new_instr(MI_BIN, lane_iv, BIN_OR, uh_iv, alloc_const(f, pass_i), line))
+            low_b := pass_i & (0 - pass_i)
+            $contig_iv := false
+            if low_b > 0 {
+                rem_b := pass_i / low_b
+                contig_iv = (rem_b & (rem_b + 1)) == 0
+            }
+            if contig_iv {
+                add_instr(f, entry_b, new_instr(MI_BIN, lane_iv, BIN_OR, uh_iv, alloc_const(f, pass_i), line))
+            } else {
+                parent_i := pass_i & (pass_i - 1)
+                add_instr(f, entry_b, new_instr(MI_BIN, lane_iv, BIN_OR, lane_ivs[parent_i], alloc_const(f, low_b), line))
+            }
         }
+        lane_ivs.push(lane_iv)
         $tmap := []int{}
         for _ in 0:nt0 { tmap.push(-1) }
         for bi in 0:body_blks.len {
