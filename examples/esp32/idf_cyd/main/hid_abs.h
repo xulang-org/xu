@@ -10,7 +10,8 @@ extern "C" {
 #define HID_ABS_MAX_PEERS 4
 
 typedef void (*hid_prov_cb_t)(const char *ssid, const char *pass, const char *mqtt_uri,
-                              const char *mqtt_root, const char *hid_name);
+                              const char *mqtt_root, const char *hid_name,
+                              const char *nfc_url);
 
 /* Stage 1 (Before Wi-Fi is connected): BLE Wi-Fi Provisioning GATT Service (0xFF00). */
 bool hid_prov_start(const char *setup_name, hid_prov_cb_t cb);

@@ -132,7 +132,7 @@ def prepare(source: Path, destination: Path) -> dict:
 
     atomic_calls = 0
     atomic_pat = re.compile(r'\batomic_(load|store|add|cas)\(')
-    for rel in ('src/runtime/core/core.xu', 'src/runtime/core/chan.xu'):
+    for rel in ('src/runtime/core/core.xu', 'src/runtime/core/chan.xu', 'src/runtime/core/sched.xu', 'src/runtime/core/sched_os.xu', 'src/runtime/core/sched_netpoll.xu'):
         p = destination / rel
         if p.is_file():
             txt = p.read_text(encoding='utf-8')

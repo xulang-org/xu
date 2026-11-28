@@ -40,8 +40,8 @@ def hello(nonce="write-smoke"):
 
 # A 64 KiB decoded nonce expands to over 128 KiB on the wire. This leaves
 # enough pending output for the partial-progress check even with a 64 KiB pipe.
-# Use the supported tab escape (XUN quoted strings do not decode \xHH).
-LARGE_HELLO = hello('"' + r"\t" * 65536 + '"')
+# Use the supported double-quote escape (XUN v0.2.0-dev quoted strings decode \" and \\, and \\ is path-redacted).
+LARGE_HELLO = hello('"' + r'\"' * 65536 + '"')
 STATUS = encode("id: !i 2\nop: proc.status\nargs: {}\n")
 
 

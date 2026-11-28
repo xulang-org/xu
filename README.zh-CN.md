@@ -261,6 +261,64 @@ Xu 是一门开放透明、面向未来的现代系统编程语言。如果你�
 
 ---
 
+## 📚 参考论文与致谢
+
+Xu 的编译器优化器、代码生成器、Tile 与张量算子内核、运行时、标准库以及纯 Xu LLM 引擎中的多项实现，均参考并借鉴了以下学术论文与技术设计，在此进行独立参考实现。衷心感谢各位作者与研究者的开源精神与卓越贡献，推动了编译器、系统软件与机器学习基础设施的持续演进。
+
+### 编译器优化与代码生成
+
+- **SLP 自动向量化**（`src/xu/mir/opt_slp.xu`）：Samuel Larsen & Saman Amarasinghe, [*Exploiting Superword Level Parallelism with Multimedia Instruction Sets*](https://doi.org/10.1145/349299.349320), PLDI 2000 — 128 位基本块内 SLP 自动向量化参考实现。
+- **Ext-TSP 基本块布局**（`src/xu/mir/opt_cfg.xu`）：Andy Newell & Sergey Pupyrev, [*Improved Basic Block Reordering*](https://arxiv.org/abs/1809.04676), IEEE Transactions on Computers 2020（[DOI](https://doi.org/10.1109/TC.2020.2982888)）— Extended-TSP 热链合并基本块重排参考实现。
+- **PGO 二进制函数布局重排**（`src/xu/driver/driver.xu`、`src/xu/driver/pgo.xu`、`src/xu/mir/opt_cfg.xu`）：Maksim Panchenko, Rafael Auler, Bill Nell & Guilherme Ottoni, [*BOLT: A Practical Binary Optimizer for Data Centers and Beyond*](https://arxiv.org/abs/1807.06735), CGO 2019（[DOI](https://doi.org/10.1109/CGO.2019.8661201)）— 基于 Profile 的函数聚类与冷块外置布局参考设计。
+- **静态分支频率与边权估算**（`src/xu/mir/opt_cfg.xu`）：Youfeng Wu & James R. Larus, [*Static Branch Frequency and Program Profile Analysis*](https://doi.org/10.1145/192724.192725), MICRO 1994 — CFG 静态边权估算参考实现。
+- **静态分支预测与调用点加权**（`src/xu/codegen/regalloc.xu`）：Thomas Ball & James R. Larus, [*Branch Prediction For Free*](https://doi.org/10.1145/155090.155119), PLDI 1993 — 寄存器分配调用点加权启发式参考实现。
+- **关联跳跃线程化**（`src/xu/mir/opt_jump_thread.xu`）：Rastislav Bodík, Rajiv Gupta & Mary Lou Soffa, [*Interprocedural Conditional Branch Elimination*](https://doi.org/10.1145/258915.258929), PLDI 1997 — 基于支配关系与值域的关联跳跃线程化参考实现。
+- **循环不变地址寄存器提升**（`src/xu/mir/opt_licm.xu`）：John Lu & Keith D. Cooper, [*Register Promotion in C Programs*](https://doi.org/10.1145/258915.258943), PLDI 1997 — 循环不变地址寄存器提升参考实现。
+- **迭代式快速支配树算法**（`src/xu/mir/opt_gvn.xu`、`src/xu/mir/opt_jump_thread.xu`）：Keith D. Cooper, Timothy J. Harvey & Ken Kennedy, [*A Simple, Fast Dominance Algorithm*](https://scholarship.rice.edu/handle/1911/96345), Rice University TR-06-33870 (2001/2006) — 直接支配树计算参考实现。
+- **支配树全局值编号（GVN）**（`src/xu/mir/opt_gvn.xu`）：Preston Briggs, Keith D. Cooper & L. Taylor Simpson, [*Value Numbering*](https://doi.org/10.1002/%28SICI%291097-024X%28199706%2927:6%3C701::AID-SPE104%3E3.0.CO;2-0), Software—Practice & Experience 1997 — 作用域支配树 GVN 参考实现。
+- **线性扫描寄存器分配与生命周期空洞**（`src/xu/codegen/regalloc.xu`）：Massimiliano Poletto & Vivek Sarkar, [*Linear Scan Register Allocation*](https://doi.org/10.1145/330249.330250), ACM TOPLAS 1999；Christian Wimmer & Hanspeter Mössenböck, [*Optimized Interval Splitting in a Linear Scan Register Allocator*](https://doi.org/10.1145/1064979.1064998), VEE 2005 — 带生命周期空洞的线性扫描寄存器分配参考实现。
+- **常量整数除法与取余优化**（`src/xu/mir/opt_divc.xu`）：Torbjörn Granlund & Peter L. Montgomery, [*Division by Invariant Integers using Multiplication*](https://doi.org/10.1145/773473.178249), PLDI 1994（配合 Henry S. Warren Jr., *Hacker's Delight* 第 10 章）— 有符号常量整数除余降级参考实现。
+
+### Tile 编译、张量内核与 LLM 推理 / 后训练
+
+- **张量编译与 Tile 切块规划**（`src/tile/mod.xu`、`src/tile/dlpack.xu`）：Tianqi Chen et al., [*TVM: An Automated End-to-End Optimizing Compiler for Deep Learning*](https://arxiv.org/abs/1802.04799), OSDI 2018 — Tile 切块规划与 DLPack 零拷贝张量互操作参考借鉴。
+- **微架构感知的 Tile 调优画像**（`src/tile/profile.xu`）：Junru Shao et al., [*Tensor Program Optimization with Probabilistic Programs*](https://arxiv.org/abs/2205.13603)（MetaSchedule）, NeurIPS 2022；Perry Gibson & José Cano, [*Transfer-Tuning: Reusing Auto-Schedules for Efficient Tensor Program Code Generation*](https://arxiv.org/abs/2201.05587), PACT 2022 — 将缓存层次 Tile 参数与微内核发射解耦的参考设计。
+- **低比特查表矩阵乘法（LUT-GEMM）**（`src/tile/lut.xu`）：Jianyu Wei et al., [*T-MAC: CPU Renaissance via Table Lookup for Low-Bit LLM Deployment on Edge*](https://arxiv.org/abs/2407.00088), EuroSys 2025 — 4-bit / 2-bit 查表矩阵乘法参考实现。
+- **算子流水线融合与在线 Softmax 归约**（`src/tile/pipe.xu`、`examples/llm_engine/main.xu`）：Yifan Zhao, Egan Johnson, Prasanth Chatarasi, Vikram Adve & Sasa Misailovic, [*Neptune: Advanced ML Operator Fusion for Locality and Parallelism on GPUs*](https://arxiv.org/abs/2510.08726), arXiv 2025；Maxim Milakov & Natalia Gimelshein, [*Online normalizer calculation for softmax*](https://arxiv.org/abs/1805.02867), arXiv 2018 — 算子链融合与单遍在线 Softmax 归一化参考实现。
+- **PagedAttention 分页 KV 缓存**（`examples/llm_engine/main.xu`、`src/xu/mir/lower_tensor_attn.xu`、`src/xu/mir/ai/attention.xu`）：Woosuk Kwon et al., [*Efficient Memory Management for Large Language Model Serving with PagedAttention*](https://arxiv.org/abs/2309.06180), SOSP 2023 — 分页 KV 缓存与 SIMD 分页注意力内核参考实现。
+- **Transformer、状态空间模型与低精度量化基础算子**（`src/tensor/ops.xu`、`src/tensor/float.xu`、`examples/llm_engine/main.xu`）：
+  - Jianlin Su et al., [*RoFormer: Enhanced Transformer with Rotary Position Embedding*](https://arxiv.org/abs/2104.09864)（RoPE）, Neurocomputing 2024。
+  - Bowen Peng et al., [*YaRN: Efficient Context Window Extension of Large Language Models*](https://arxiv.org/abs/2309.00071), ICLR 2024。
+  - Biao Zhang & Rico Sennrich, [*Root Mean Square Layer Normalization*](https://arxiv.org/abs/1910.07467)（RMSNorm）, NeurIPS 2019。
+  - Noam Shazeer, [*GLU Variants Improve Transformer*](https://arxiv.org/abs/2002.05202)（SwiGLU / GeGLU）, arXiv 2020。
+  - Albert Gu & Tri Dao, [*Mamba: Linear-Time Sequence Modeling with Selective State Spaces*](https://arxiv.org/abs/2312.00752), COLM 2024。
+  - DeepSeek-AI, [*DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model*](https://arxiv.org/abs/2405.04434)（多头潜在注意力 MLA）, arXiv 2024。
+  - Yaniv Leviathan, Matan Kalman & Yossi Matias, [*Fast Inference from Transformers via Speculative Decoding*](https://arxiv.org/abs/2211.17192)（投机解码）, ICML 2023。
+  - Paulius Micikevicius et al., [*FP8 Formats for Deep Learning*](https://arxiv.org/abs/2209.05433)（E4M3 / E5M2）, arXiv 2022。
+- **微调、对齐与优化器算法**（`src/tensor/ops.xu`、`examples/llm_engine/main.xu`）：
+  - Edward J. Hu et al., [*LoRA: Low-Rank Adaptation of Large Language Models*](https://arxiv.org/abs/2106.09685), ICLR 2022。
+  - Rafael Rafailov et al., [*Direct Preference Optimization: Your Language Model is Secretly a Reward Model*](https://arxiv.org/abs/2305.18290)（DPO）, NeurIPS 2023。
+  - Zhihong Shao et al., [*DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models*](https://arxiv.org/abs/2402.03300)（GRPO）, arXiv 2024。
+  - John Schulman et al., [*Proximal Policy Optimization Algorithms*](https://arxiv.org/abs/1707.06347)（PPO 裁剪）, arXiv 2017。
+  - Ilya Loshchilov & Frank Hutter, [*Decoupled Weight Decay Regularization*](https://arxiv.org/abs/1711.05101)（AdamW）, ICLR 2019。
+
+### 标准库、密码学与经典算法
+
+- **排序算法**（`src/sort/mod.xu`）：David R. Musser, [*Introspective Sorting and Selection Algorithms*](https://doi.org/10.1002/%28SICI%291097-024X%28199708%2927:8%3C983::AID-SPE117%3E3.0.CO;2-%23)（Introsort）, Software—Practice & Experience 1997；Jon L. Bentley & M. Douglas McIlroy, [*Engineering a Sort Function*](https://doi.org/10.1002/spe.4380231105)（Tukey Ninther 枢轴选择）, Software—Practice & Experience 1993。
+- **后缀数组构建**（`src/index/suffixarray/mod.xu`）：Udi Manber & Gene Myers, [*Suffix Arrays: A New Method for On-Line String Searches*](https://doi.org/10.1137/0222058), SIAM Journal on Computing 1993。
+- **字符串搜索**（`src/strings/mod.xu`）：R. Nigel Horspool, [*Practical Fast Searching in Strings*](https://doi.org/10.1002/spe.4380100608)（Boyer–Moore–Horspool）, Software—Practice & Experience 1980。
+- **图像 Alpha 合成**（`src/image/draw/mod.xu`）：Thomas Porter & Tom Duff, [*Compositing Digital Images*](https://doi.org/10.1145/800031.808606), ACM SIGGRAPH 1984。
+- **伪随机数生成**（`src/math/rand/mod.xu`）：Sebastiano Vigna, [*An Experimental Exploration of Marsaglia's Xorshift Generators, Scrambled*](https://arxiv.org/abs/1402.6246)（`xorshift64*`）, ACM TOMS 2016（[DOI](https://doi.org/10.1145/2845077)）。
+- **Galois/Counter Mode（GCM）**（`src/crypto/cipher/gcm.xu`）：David A. McGrew & John Viega, [*The Security and Performance of the Galois/Counter Mode (GCM) of Operation*](https://eprint.iacr.org/2004/193), INDOCRYPT 2004（[DOI](https://doi.org/10.1007/978-3-540-30556-9_27)）。
+
+### 运行时数据结构、并发与依赖解析（技术设计与方案）
+
+- **SwissTable 哈希表**（`src/runtime/core/map.xu`）：Matt Kulukundis（Google Abseil）, [*SwissTable — Designing a Fast, Efficient, Cache-friendly Hash Table*](https://abseil.io/about/design/swisstables), CppCon 2017 — 8 槽 SWAR 控制字节探测参考实现。
+- **无锁有界通道环形队列**（`src/runtime/core/chan.xu`）：Dmitry Vyukov, [*Bounded MPMC Queue*](https://www.1024cores.net/home/lock-free-algorithms/queues/bounded-mpmc-queue), 1024cores — 无锁有界通道环形队列参考实现。
+- **最小版本选择（MVS）**（`src/xu/driver/dep_graph.xu`）：Russ Cox, [*Minimal Version Selection (MVS)*](https://research.swtch.com/vgo-mvs), 2018 — 可复现模块依赖版本解析参考实现。
+
+---
+
 ## 开源协议
 
 Xu 编程语言基于 [MIT 许可证](LICENSE) 开源。

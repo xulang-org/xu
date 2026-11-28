@@ -7,6 +7,11 @@
 // StreamReader/StreamWriter copying with bounded owning string chunks.
 // copy_to returns Buffer (M181). Cursor/SectionCursor provide seek/read_at.
 
+const COPY_CHUNK = 32768
+const COPY_MAX_CHUNKS = 1048576
+
+pub const EOF = "EOF"
+
 struct@ Writer {
     fn write(&string) int
 }
@@ -63,23 +68,35 @@ pub fn (c &Cursor) size() int {
     << c.data.len
 }
 
+fn (b $&Buffer) compact_for_write() {
+    if b.off >= b.data.len {
+        b.data = ""
+        b.off = 0
+        <<
+    }
+    if b.off > b.data.len / 2 {
+        b.data = b.data[b.off:b.data.len]
+        b.off = 0
+    }
+}
+
 pub fn (b $&Buffer) write(data &string) int {
-    // Clone the borrow to an owned string first: `push_str(*data)` does not
-    // see through array-element `&string` (path/filepath join/rel).
-    s := data + ""
+    b.compact_for_write()
     r := $&b.data
-    r.push_str(s)
+    r.push_str(*data)
     << data.len
 }
 
 // write_str appends an owned string without requiring a borrow of a local.
 pub fn (b $&Buffer) write_str(s string) int {
+    b.compact_for_write()
     r := $&b.data
     r.push_str(s)
     << s.len
 }
 
 pub fn (b $&Buffer) write_byte(c int) int {
+    b.compact_for_write()
     r := $&b.data
     r.push_byte(c & 255)
     << 1
@@ -91,6 +108,8 @@ pub fn (b $&Buffer) read_n(n int) string {
     }
     rest := b.data.len - b.off
     if rest <= 0 {
+        b.data = ""
+        b.off = 0
         << ""
     }
     $take := n
@@ -99,7 +118,12 @@ pub fn (b $&Buffer) read_n(n int) string {
     }
     start := b.off
     b.off = b.off + take
-    << b.data[start:b.off]
+    out := b.data[start:b.off]
+    if b.off >= b.data.len {
+        b.data = ""
+        b.off = 0
+    }
+    << out
 }
 
 pub fn (b &Buffer) bytes() string {
@@ -125,9 +149,6 @@ pub fn (c $&Cursor) read_n(n int) string {
     c.off = c.off + take
     << c.data[start:c.off]
 }
-
-const COPY_CHUNK = 4096
-const COPY_MAX_CHUNKS = 1048576
 
 fn copy_drain(dst Buffer, src Cursor) Buffer {
     $d := dst
@@ -180,8 +201,6 @@ pub fn copy_to(dst Buffer, src Cursor) Buffer {
 pub fn read_all(src Cursor) string {
     << copy(buffer(), src)
 }
-
-pub const EOF = "EOF"
 
 pub fn (c &Cursor) remaining() int {
     rest := c.data.len - c.off
@@ -271,8 +290,11 @@ pub fn read_at_least(src Cursor, min int, max int) string {
 }
 
 pub fn copy_n(dst Buffer, src Cursor, n int) string {
-    if n <= 0 {
-        << ""
+    if n < 0 {
+        >> errors.new("io: invalid count")
+    }
+    if n == 0 {
+        << dst.bytes()
     }
     got := read_full(src, n)
     $d := dst
@@ -427,13 +449,15 @@ pub fn (t $&Tee) read_n(n int) string {
     if chunk.len > 0 {
         // Append directly: calling Buffer.write from read_n would mark every
         // io.read_n as may-throw (same-module method-name throw propagation).
-        t.dst.data = t.dst.data + chunk
+        dst := $&t.dst
+        r := $&dst.data
+        r.push_str(chunk)
     }
     << chunk
 }
 
 pub fn (t &Tee) copied() string {
-    << t.dst.data
+    << t.dst.bytes()
 }
 
 // Window into a string snapshot (Go SectionReader + ReadAt/Seek).
@@ -455,9 +479,11 @@ pub fn section_cursor(s string, off int, n int) SectionCursor {
     }
     $lim := base
     if n > 0 {
-        lim = base + n
-        if lim > src.len {
+        rem := src.len - base
+        if n >= rem {
             lim = src.len
+        } else {
+            lim = base + n
         }
     }
     << SectionCursor{data: src, base: base, limit: lim, off: 0}
@@ -530,14 +556,16 @@ pub struct PipeReader {
     pub r chan string
     pub buf string
     pub off int
+    done chan int
 }
 
 pub struct PipeWriter {
     pub w chan string
-    // state is shared by copied writers.  Token 1 means open; token 0 means
-    // closed.  The writer holds the token while enqueueing so close cannot
-    // race a send on the underlying channel.
+    // state guards close() idempotency (1 = open, 0 = closed); done is closed on
+    // close(). write() never holds state across a blocking send so close() can
+    // always unblock a blocked writer without deadlocking.
     state chan int
+    done chan int
     pub closed int
 }
 
@@ -549,10 +577,11 @@ pub struct Pipe {
 pub fn pipe() Pipe {
     ch := chan string{cap: 16}
     state := chan int{cap: 1}
+    done := chan int{cap: 0}
     state <- 1
     << Pipe{
-        r: PipeReader{r: ch, buf: "", off: 0},
-        w: PipeWriter{w: ch, state: state, closed: 0}
+        r: PipeReader{r: ch, buf: "", off: 0, done: done},
+        w: PipeWriter{w: ch, state: state, done: done, closed: 0}
     }
 }
 
@@ -561,12 +590,29 @@ pub fn (p $&PipeReader) read_n(n int) string {
         << ""
     }
     if p.off >= p.buf.len {
-        s := <-p.r
-        if s.len == 0 {
-            << ""
-        }
-        p.buf = s
+        p.buf = ""
         p.off = 0
+        select {
+            s := <-p.r {
+                if s.len == 0 {
+                    << ""
+                }
+                p.buf = s
+                p.off = 0
+            }
+            _ := <-p.done {
+                select {
+                    s := <-p.r {
+                        if s.len == 0 {
+                            << ""
+                        }
+                        p.buf = s
+                        p.off = 0
+                    }
+                    else { << "" }
+                }
+            }
+        }
     }
     rest := p.buf.len - p.off
     $take := n
@@ -575,18 +621,31 @@ pub fn (p $&PipeReader) read_n(n int) string {
     }
     start := p.off
     p.off = p.off + take
-    << p.buf[start:p.off]
+    out := p.buf[start:p.off]
+    if p.off >= p.buf.len {
+        p.buf = ""
+        p.off = 0
+    }
+    << out
 }
 
 pub fn (w PipeWriter) write(data &string) int {
-    token := <-w.state
-    if token == 0 || w.closed != 0 {
-        w.state <- 0
+    if w.closed != 0 {
         >> errors.new("io: write on closed pipe")
     }
-    w.w <- *data
-    w.state <- 1
-    << data.len
+    select {
+        _ := <-w.done { >> errors.new("io: write on closed pipe") }
+        else {}
+    }
+    if data.len == 0 {
+        << 0
+    }
+    msg := *data
+    select {
+        w.w <- msg { << msg.len }
+        _ := <-w.done { >> errors.new("io: write on closed pipe") }
+    }
+    << 0
 }
 
 pub fn (w $&PipeWriter) close() int {
@@ -596,7 +655,7 @@ pub fn (w $&PipeWriter) close() int {
         << 0
     }
     w.closed = 1
-    close(w.w)
+    close(w.done)
     w.state <- 0
     << 0
 }

@@ -1,6 +1,8 @@
 @runtime/core
 // Hosted process, environment, time and string builtins (see host.xu).
 
+const MACOS_MONOTONIC = -12
+
 pub fn host_string_from_byte(out int, b int) {
     buf := alloc(2)
     rt_store(buf, 1, b & 255)
@@ -83,6 +85,11 @@ fn host_env_find(name int) int {
         i += 1
     }
     << 0
+}
+
+pub fn host_env_is_set(name &string) bool {
+    if name.len == 0 { << false }
+    << host_env_find(rt_addr(name)) != 0
 }
 
 pub fn host_env_get(out int, name int) {
@@ -225,12 +232,65 @@ pub fn host_pagesize() int {
     if host_win() {
         << 4096
     }
-    << host_nr(16384, 4096)
+    cached := gword(G_PAGESIZE)
+    if cached > 0 {
+        << cached
+    }
+    $ps := 0
+    if host_linux() && !host_wasi() && xu_target_os() != OS_NONE {
+        $aux := "/proc/self/auxv"
+        zc := host_cstr(rt_addr(&aux))
+        fd := host_open(zc, 0, 0)
+        free(zc)
+        if fd >= 0 {
+            buf := alloc(512)
+            while ps == 0 {
+                r := host_read(fd, buf, 512)
+                if r < 16 { <- }
+                $i := 0
+                while i + 16 <= r {
+                    k := rt_load(buf + i, 8)
+                    v := rt_load(buf + i + 8, 8)
+                    if k == 0 {
+                        i = r
+                        <-
+                    }
+                    if k == 6 && v > 0 {
+                        ps = v
+                        <-
+                    }
+                    i += 16
+                }
+                if ps == 0 && r < 512 { <- }
+            }
+            free(buf)
+            host_close(fd)
+        }
+    } else if os_code() == OS_MACOS && !host_wasi() && xu_target_os() != OS_NONE {
+        $mib := [2]int{0, 0}
+        mp := rt_addr($&mib)
+        rt_store(mp, 4, 6) // CTL_HW
+        rt_store(mp + 4, 4, 7) // HW_PAGESIZE
+        $val := 0
+        $vlen := 4
+        if rt_syscall(202, mp, 2, rt_addr($&val), rt_addr($&vlen), 0, 0) >= 0 {
+            ps = rt_load(rt_addr(&val), 4)
+        }
+    }
+    if ps <= 0 {
+        if xu_target_os() == OS_MACOS && !arch_x64() {
+            ps = 16384
+        } else if xu_target_arch() == ARCH_LOONG64 {
+            ps = 16384
+        } else {
+            ps = 4096
+        }
+    }
+    set_gword(G_PAGESIZE, ps)
+    << ps
 }
 
 // ===== time =====
-
-const MACOS_MONOTONIC = -12
 
 struct HostTimespec {
     sec int
@@ -259,8 +319,20 @@ pub fn host_wall_time_ns() int {
     << host_now_wall()
 }
 
+fn host_deadline_after(ns int) int {
+    now := host_now_ns()
+    max_i64 := 9223372036854775807
+    if now >= 0 && ns > max_i64 - now {
+        << max_i64
+    }
+    << now + ns
+}
+
 pub fn host_sleep_ns(ns int) {
-    host_wait_until(0, host_now_ns() + ns)
+    if ns <= 0 {
+        <<
+    }
+    host_wait_until(0, host_deadline_after(ns))
 }
 
 // Waits until the deadline, or until channel done (if not 0) is ready.
@@ -289,6 +361,10 @@ fn host_wait_until(done int, deadline int) bool {
         }
         yielded = true
         if task_others() {
+            if rt_mt_active() {
+                task_wait_timer_mt(done, deadline)
+                ->
+            }
             e := sched_epoch()
             task_yield()
             if sched_epoch() == e {
@@ -331,6 +407,10 @@ fn host_sleep_os(ns int) {
         }
         <<
     }
+    if ns >= 1000000 && gword(G_SIGNAL_EVENT) != 0 && rt_signal_has_waiters() {
+        _ := rt_signal_poll(min_int((ns - 1) / 1000000 + 1, 2147483647))
+        <<
+    }
     $tv := HostTimespec{sec: 0, nsec: 0}
     t := rt_addr($&tv)
     if host_linux() {
@@ -342,8 +422,13 @@ fn host_sleep_os(ns int) {
         }
         <<
     }
-    $us := (ns + 999) / 1000
-    deadline := host_now_ns() + ns
+    $us := 0
+    if ns > 9223372036854774808 {
+        us = ns / 1000
+    } else {
+        us = (ns + 999) / 1000
+    }
+    deadline := host_deadline_after(ns)
     while us > 0 {
         rt_store(t, 8, us / 1000000)
         rt_store(t + 8, 8, us % 1000000)
@@ -351,7 +436,15 @@ fn host_sleep_os(ns int) {
         if r != 0 - EINTR {
             <<
         }
-        us = (deadline - host_now_ns() + 999) / 1000
+        rem := deadline - host_now_ns()
+        if rem <= 0 {
+            <<
+        }
+        if rem > 9223372036854774808 {
+            us = rem / 1000
+        } else {
+            us = (rem + 999) / 1000
+        }
     }
 }
 
@@ -360,10 +453,14 @@ pub fn host_wait_cancel(done int, ns int) bool {
     if ns <= 0 {
         << done != 0 && chan_ready(done)
     }
-    << host_wait_until(done, host_now_ns() + ns)
+    << host_wait_until(done, host_deadline_after(ns))
 }
 
 // ===== processes =====
+
+fn child_exit(code int) {
+    rt_syscall(sys_nr_exit(), code, 0, 0, 0, 0, 0)
+}
 
 // fork(2): 0 in the child, the child pid in the parent, -errno on failure.
 fn host_fork() int {
@@ -398,24 +495,150 @@ fn signal_get_state() int {
     << st
 }
 
+fn signal_posix_macos() bool {
+    << !host_win() && !host_linux() && !host_wasi() && xu_target_os() != OS_NONE
+}
+
+fn signal_posix_linux() bool {
+    << host_linux() && !host_wasi() && xu_target_os() != OS_NONE
+}
+
+fn signal_all_catchable_mask() int {
+    // SIGHUP(1), SIGINT(2), SIGQUIT(3), SIGPIPE(13), SIGTERM(15) + SIGUSR1/SIGUSR2.
+    if signal_posix_linux() {
+        << (1 << 1) | (1 << 2) | (1 << 3) | (1 << 10) | (1 << 12) | (1 << 13) | (1 << 15)
+    }
+    << (1 << 1) | (1 << 2) | (1 << 3) | (1 << 13) | (1 << 15) | (1 << 30) | (1 << 31)
+}
+
+fn signal_linux_mask(bits int) int {
+    $kmask := 0
+    for s in 1:32 {
+        if (bits & (1 << s)) != 0 {
+            kmask = kmask | (1 << (s - 1))
+        }
+    }
+    << kmask
+}
+
+fn signal_set_kevent(at int, sig int, flags int) {
+    rt_store(at, 8, sig)
+    rt_store(at + 8, 1, 250) // EVFILT_SIGNAL (-6) low byte
+    rt_store(at + 9, 1, 255) // EVFILT_SIGNAL (-6) high byte
+    rt_store(at + 10, 1, flags & 255)
+    rt_store(at + 11, 1, (flags >> 8) & 255)
+    rt_store(at + 12, 4, 0)
+    rt_store(at + 16, 8, 0)
+    rt_store(at + 24, 8, 0)
+}
+
+fn signal_set_action(sig int, handler int) {
+    // Zeroed 32B covers both Linux struct sigaction and macOS struct __sigaction.
+    act := [4]int{handler, 0, 0, 0}
+    if host_linux() {
+        _ := rt_syscall(134, sig, rt_addr(&act), 0, 8, 0, 0)
+    } else {
+        _ := rt_syscall(46, sig, rt_addr(&act), 0, 0, 0, 0)
+    }
+}
+
 fn signal_update_os_hook() {
-    if !host_win() { << }
     st := gword(G_SIGNAL_STATE)
     if st == 0 { << }
     $interest := rt_load(st + 16, 8)
     count := rt_load(st + 8, 8)
+    if host_win() {
+        for i in 0:count {
+            entry := st + 24 + i * 24
+            if rt_load(entry + 16, 8) != 0 && rt_load(rt_load(entry, 8) + C_CLOSED, 8) == 0 {
+                sig := rt_load(entry + 8, 8)
+                if sig == 0 {
+                    interest = -1
+                    <-
+                }
+                interest = interest | (1 << sig)
+            }
+        }
+        win_signal_configure(interest)
+        <<
+    }
+    if !signal_posix_macos() && !signal_posix_linux() { << }
+    $watched := 0
     for i in 0:count {
         entry := st + 24 + i * 24
         if rt_load(entry + 16, 8) != 0 && rt_load(rt_load(entry, 8) + C_CLOSED, 8) == 0 {
             sig := rt_load(entry + 8, 8)
             if sig == 0 {
-                interest = -1
-                <-
+                watched = watched | signal_all_catchable_mask()
+            } else if sig > 0 && sig <= 31 {
+                watched = watched | (1 << sig)
             }
-            interest = interest | (1 << sig)
         }
     }
-    win_signal_configure(interest)
+    ignored := rt_load(st + 16, 8)
+    // Never watch SIGKILL(9) or SIGSTOP(17 macOS / 19 Linux).
+    $unwatchable := (1 << 9) | (1 << 17)
+    if signal_posix_linux() {
+        unwatchable = (1 << 9) | (1 << 19)
+    }
+    want := watched & (0 - 1 ^ ignored) & (0 - 1 ^ unwatchable)
+    prev := gword(G_SIGNAL_INTEREST)
+    if want == 0 && prev == 0 && gword(G_SIGNAL_EVENT) == 0 {
+        <<
+    }
+    if signal_posix_macos() {
+        $ev := gword(G_SIGNAL_EVENT)
+        if ev == 0 {
+            kq := rt_syscall(362, 0, 0, 0, 0, 0, 0)
+            if kq < 0 { << }
+            _ := rt_syscall(92, kq, 2, 1, 0, 0, 0) // FD_CLOEXEC
+            ev = kq + 1
+            set_gword(G_SIGNAL_EVENT, ev)
+        }
+        kq := ev - 1
+        for s in 1:32 {
+            bit := 1 << s
+            was := (prev & bit) != 0
+            now_on := (want & bit) != 0
+            if now_on && !was {
+                signal_set_action(s, 1) // SIG_IGN while EVFILT_SIGNAL monitors
+                $kev := [4]int{0, 0, 0, 0}
+                signal_set_kevent(rt_addr($&kev), s, 1 | 4) // EV_ADD | EV_ENABLE
+                _ := rt_syscall(363, kq, rt_addr(&kev), 1, 0, 0, 0)
+            } else if !now_on && was {
+                $kev := [4]int{0, 0, 0, 0}
+                signal_set_kevent(rt_addr($&kev), s, 2) // EV_DELETE
+                _ := rt_syscall(363, kq, rt_addr(&kev), 1, 0, 0, 0)
+                if (ignored & bit) == 0 {
+                    signal_set_action(s, 0) // SIG_DFL
+                }
+            }
+        }
+        set_gword(G_SIGNAL_INTEREST, want)
+        <<
+    }
+    // Linux: rt_sigprocmask(135) + signalfd4(74, SFD_NONBLOCK | SFD_CLOEXEC = 0x80800).
+    added := want & (0 - 1 ^ prev)
+    removed := prev & (0 - 1 ^ want)
+    if added != 0 {
+        $add_mask := signal_linux_mask(added)
+        _ := rt_syscall(135, 0, rt_addr($&add_mask), 0, 8, 0, 0) // SIG_BLOCK
+    }
+    $want_mask := signal_linux_mask(want)
+    $ev := gword(G_SIGNAL_EVENT)
+    $sfd := -1
+    if ev != 0 {
+        sfd = ev - 1
+    }
+    nsfd := rt_syscall(74, sfd, rt_addr($&want_mask), 8, 0x80800, 0, 0)
+    if nsfd >= 0 && ev == 0 {
+        set_gword(G_SIGNAL_EVENT, nsfd + 1)
+    }
+    if removed != 0 {
+        $rem_mask := signal_linux_mask(removed)
+        _ := rt_syscall(135, 1, rt_addr($&rem_mask), 0, 8, 0, 0) // SIG_UNBLOCK
+    }
+    set_gword(G_SIGNAL_INTEREST, want)
 }
 
 pub fn rt_signal_notify(c chan int, sig int) {
@@ -510,16 +733,31 @@ pub fn rt_signal_stop(c chan int) {
 }
 
 pub fn rt_signal_ignore(sig int) {
-    if sig < 0 || sig > 31 {
+    if sig < 0 || sig > 31 || sig == 9 {
         <<
+    }
+    if !host_win() && !host_wasi() && xu_target_os() != OS_NONE {
+        if (host_linux() && sig == 19) || (!host_linux() && sig == 17) {
+            <<
+        }
     }
     mt := rt_mt_active()
     if mt { spin_lock(G_IO_LOCK) }
     st := signal_get_state()
     ignored := rt_load(st + 16, 8)
     rt_store(st + 16, 8, ignored | (1 << sig))
+    if !host_win() && !host_wasi() && xu_target_os() != OS_NONE && sig > 0 {
+        signal_set_action(sig, 1)
+    }
     signal_update_os_hook()
     if mt { spin_unlock(G_IO_LOCK) }
+}
+
+fn signal_try_send_nonclosed(ch int, src int) bool {
+    if ch == 0 {
+        << false
+    }
+    << chan_try_send_impl(ch, src, 8, false) >= 0
 }
 
 pub fn rt_signal_dispatch(sig int) bool {
@@ -531,7 +769,7 @@ pub fn rt_signal_dispatch(sig int) bool {
         << false
     }
     ignored := rt_load(st + 16, 8)
-    if (ignored & (1 << sig)) != 0 {
+    if sig >= 0 && sig < 64 && (ignored & (1 << sig)) != 0 {
         if mt { spin_unlock(G_IO_LOCK) }
         << true
     }
@@ -557,8 +795,7 @@ pub fn rt_signal_dispatch(sig int) bool {
     for i in 0:nch {
         ch := chs[i]
         $v := sig
-        if chan_ready_not_closed(ch) {
-            chan_try_send(ch, rt_addr(&v), 8)
+        if signal_try_send_nonclosed(ch, rt_addr(&v)) {
             delivered = true
         }
         if chan_release(ch) != 0 {
@@ -569,7 +806,7 @@ pub fn rt_signal_dispatch(sig int) bool {
 }
 
 pub fn rt_signal_has_waiters() bool {
-    if !host_win() || gword(G_SIGNAL_EVENT) == 0 {
+    if host_wasi() || xu_target_os() == OS_NONE || gword(G_SIGNAL_EVENT) == 0 {
         << false
     }
     mt := rt_mt_active()
@@ -592,15 +829,110 @@ pub fn rt_signal_has_waiters() bool {
 }
 
 fn rt_signal_poll(wait_ms int) bool {
-    if !host_win() { << false }
-    pending := win_signal_pending(wait_ms)
-    if pending == 0 { << false }
-    for sig in 1:32 {
-        if (pending & (1 << sig)) != 0 {
-            rt_signal_dispatch(sig)
+    if host_win() {
+        pending := win_signal_pending(wait_ms)
+        if pending == 0 { << false }
+        for sig in 1:32 {
+            if (pending & (1 << sig)) != 0 {
+                rt_signal_dispatch(sig)
+            }
         }
+        << true
     }
-    << true
+    ev := gword(G_SIGNAL_EVENT)
+    if ev == 0 { << false }
+    if signal_posix_macos() {
+        kq := ev - 1
+        infinite := wait_ms < 0 || wait_ms == 4294967295
+        has_dl := !infinite && wait_ms > 0
+        $deadline := 0
+        $ts := HostTimespec{sec: 0, nsec: 0}
+        if has_dl {
+            ns := wait_ms * 1000000
+            deadline = host_deadline_after(ns)
+            ts.sec = wait_ms / 1000
+            ts.nsec = (wait_ms % 1000) * 1000000
+        }
+        $tmo_p := 0
+        if !infinite {
+            tmo_p = rt_addr($&ts)
+        }
+        $kev := [4]int{0, 0, 0, 0}
+        $got := false
+        while true {
+            r := rt_syscall(363, kq, 0, 0, rt_addr($&kev), 1, tmo_p)
+            if r == 0 - EINTR {
+                if got || wait_ms == 0 { <- }
+                if has_dl {
+                    rem := deadline - host_now_ns()
+                    if rem <= 0 { <- }
+                    ts.sec = rem / 1000000000
+                    ts.nsec = rem % 1000000000
+                }
+                ->
+            }
+            if r <= 0 { <- }
+            sig := rt_load(rt_addr($&kev), 8)
+            if sig > 0 {
+                rt_signal_dispatch(sig)
+                got = true
+            }
+            // Drain any remaining pending signals without blocking.
+            ts.sec = 0
+            ts.nsec = 0
+            tmo_p = rt_addr($&ts)
+        }
+        << got
+    }
+    if signal_posix_linux() {
+        sfd := ev - 1
+        if wait_ms != 0 {
+            infinite := wait_ms < 0 || wait_ms == 4294967295
+            has_dl := !infinite && wait_ms > 0
+            $deadline := 0
+            $ts := HostTimespec{sec: 0, nsec: 0}
+            if has_dl {
+                ns := wait_ms * 1000000
+                deadline = host_deadline_after(ns)
+                ts.sec = wait_ms / 1000
+                ts.nsec = (wait_ms % 1000) * 1000000
+            }
+            $tmo_p := 0
+            if !infinite {
+                tmo_p = rt_addr($&ts)
+            }
+            $pollfd := sfd | (1 << 32)
+            while true {
+                pollfd = sfd | (1 << 32)
+                r := rt_syscall(73, rt_addr($&pollfd), 1, tmo_p, 0, 0, 0)
+                if r == 0 - EINTR {
+                    if has_dl {
+                        rem := deadline - host_now_ns()
+                        if rem <= 0 { <- }
+                        ts.sec = rem / 1000000000
+                        ts.nsec = rem % 1000000000
+                    }
+                    ->
+                }
+                <-
+            }
+        }
+        $sbuf := [16]int{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+        sp := rt_addr($&sbuf)
+        $got := false
+        while true {
+            r := host_read(sfd, sp, 128)
+            if r == 0 - EINTR { -> }
+            if r < 128 { <- }
+            sig := rt_load(sp, 4)
+            if sig > 0 {
+                rt_signal_dispatch(sig)
+                got = true
+            }
+        }
+        << got
+    }
+    << false
 }
 
 fn host_kill(pid int, sig int) int {
@@ -657,7 +989,10 @@ fn host_wait4(pid int, st int, options int) int {
 // os_system(cmd): wait(2) status of `/bin/sh -c cmd`.
 pub fn host_system(cmd int) int {
     if host_win() {
-        << win_exec(0, host_cstr(cmd), 0, -1, -1, -1, 0, false, false, 0)
+        cmdz := host_cstr(cmd)
+        r := win_exec(0, cmdz, 0, -1, -1, -1, 0, false, 0, false, 0)
+        free(cmdz)
+        << r
     }
     $sh := "/bin/sh"
     $dash := "-c"
@@ -669,7 +1004,7 @@ pub fn host_system(cmd int) int {
     pid := host_fork()
     if pid == 0 {
         host_execve(shp, argv)
-        exit_process(127)
+        child_exit(127)
     }
     for k in 0:3 {
         free(rt_load(argv + k * 8, 8))
@@ -701,18 +1036,72 @@ fn host_le64(p int) int {
 //   [2] out [in]     8-byte little-endian stdout (and stdin) fds
 //   [3] in           8-byte little-endian stdin fd
 //   other            the whole string is the stdout file path
-// The parent closes passed fds. Negative results: -2 deadline passed (the
-// child is killed and reaped), -3 process or wait failure.
+// The parent closes passed fds. Negative results: -1 canceled, -2 deadline
+// passed (the child is killed and reaped), -3 process or wait failure.
+// Keep 5-arg host_exec for Gen1 bootstrap compatibility with the stage0 compiler.
 pub fn host_exec(path int, blob int, redir int, has_deadline bool, deadline int) int {
+    << host_exec_ctx(path, blob, redir, 0, has_deadline, deadline)
+}
+
+pub fn host_exec_ctx(path int, blob int, redir int, cancel_ptr int, has_deadline bool, deadline int) int {
     pathz := host_cstr(path)
     bz := host_cstr(blob)
-    r := host_exec_run(path, pathz, blob, bz, redir, has_deadline, deadline)
+    r := host_exec_run(path, pathz, blob, bz, redir, cancel_ptr, has_deadline, deadline)
     free(pathz)
     free(bz)
     << r
 }
 
-fn host_exec_run(path int, pathz int, blob int, bz int, redir int, has_deadline bool, deadline int) int {
+fn child_open(path int, flags int, mode int) int {
+    if host_linux() {
+        << rt_syscall(56, AT_FDCWD, path, flags, mode, 0, 0)
+    }
+    << rt_syscall(5, path, flags, mode, 0, 0, 0)
+}
+
+fn child_close(fd int) {
+    rt_syscall(host_nr(6, 57), fd, 0, 0, 0, 0, 0)
+}
+
+fn child_dup2(from int, to int) int {
+    if from == to {
+        // Clear FD_CLOEXEC (F_SETFD=2, arg=0) so inherited stdio survives execve.
+        << rt_syscall(host_nr(92, 25), to, 2, 0, 0, 0, 0)
+    }
+    if host_linux() {
+        while true {
+            r := rt_syscall(24, from, to, 0, 0, 0, 0)
+            if r != 0 - EINTR {
+                << r
+            }
+        }
+    }
+    while true {
+        r := rt_syscall(90, from, to, 0, 0, 0, 0)
+        if r != 0 - EINTR {
+            << r
+        }
+    }
+    << 0
+}
+
+fn host_exec_cleanup(argv int, file int, out_fd int, in_fd int, err_fd int) {
+    free(argv)
+    if file != 0 {
+        free(file)
+    }
+    if out_fd >= 0 {
+        host_close(out_fd)
+    }
+    if in_fd >= 0 {
+        host_close(in_fd)
+    }
+    if err_fd >= 0 {
+        host_close(err_fd)
+    }
+}
+
+fn host_exec_run(path int, pathz int, blob int, bz int, redir int, cancel_ptr int, has_deadline bool, deadline int) int {
     bl := desc_len(blob)
     $dir := 0
     $i := 0
@@ -783,6 +1172,10 @@ fn host_exec_run(path int, pathz int, blob int, bz int, redir int, has_deadline 
             if rl >= 25 {
                 err_fd = host_le64(rp + 17)
             }
+            if out_fd >= 0 && err_fd == out_fd {
+                err_fd = -1
+                both = true
+            }
         } else if tag == 5 {
             if rl >= 9 {
                 err_fd = host_le64(rp + 1)
@@ -816,7 +1209,7 @@ fn host_exec_run(path int, pathz int, blob int, bz int, redir int, has_deadline 
         if rt_load(pathz, 1) != 0 {
             app = pathz
         }
-        res := win_exec(app, cmd, dir, out_fd, in_fd, err_fd, file, both, has_deadline, deadline)
+        res := win_exec(app, cmd, dir, out_fd, in_fd, err_fd, file, both, cancel_ptr, has_deadline, deadline)
         if cmd_owned {
             free(cmd)
         }
@@ -825,61 +1218,93 @@ fn host_exec_run(path int, pathz int, blob int, bz int, redir int, has_deadline 
         }
         << res
     }
+    if cancel_ptr != 0 && chan_ready(cancel_ptr) {
+        host_exec_cleanup(argv, file, out_fd, in_fd, err_fd)
+        << -1
+    }
+    if has_deadline && deadline > 0 && host_now_ns() >= deadline {
+        host_exec_cleanup(argv, file, out_fd, in_fd, err_fd)
+        << -2
+    }
     pid := host_fork()
     if pid == 0 {
         if dir != 0 {
-            rt_syscall(host_nr(12, 49), dir, 0, 0, 0, 0, 0)
-        }
-        if in_fd >= 0 {
-            host_dup2(in_fd, 0)
-            host_close(in_fd)
-        }
-        if out_fd >= 0 {
-            host_dup2(out_fd, 1)
-            host_close(out_fd)
-        } else if file != 0 {
-            fd := host_open(file, host_o_trunc_write(), 438)
-            if fd < 0 {
-                exit_process(127)
+            if rt_syscall(host_nr(12, 49), dir, 0, 0, 0, 0, 0) < 0 {
+                child_exit(127)
             }
-            host_dup2(fd, 1)
-            if both {
-                host_dup2(fd, 2)
-            }
-            host_close(fd)
         }
-        if err_fd >= 0 {
-            host_dup2(err_fd, 2)
-            host_close(err_fd)
+        $c_in := in_fd
+        $c_out := out_fd
+        $c_err := err_fd
+        if c_out < 0 && file != 0 {
+            $ffd := child_open(file, host_o_trunc_write(), 420)
+            if ffd < 0 {
+                child_exit(127)
+            }
+            if ffd < 3 {
+                nffd := rt_syscall(host_nr(92, 25), ffd, 0, 3, 0, 0, 0)
+                child_close(ffd)
+                if nffd < 0 {
+                    child_exit(127)
+                }
+                ffd = nffd
+            }
+            c_out = ffd
+        }
+        if both && c_out >= 0 && c_err < 0 {
+            c_err = c_out
+        }
+        $src := [3]int{c_in, c_out, c_err}
+        // Move any source fd in 0..2 out of the way before duping onto 0..2.
+        for t in 0:3 {
+            if src[t] >= 0 && src[t] < 3 && src[t] != t {
+                old := src[t]
+                nfd := rt_syscall(host_nr(92, 25), old, 0, 3, 0, 0, 0)
+                if nfd < 0 {
+                    child_exit(127)
+                }
+                for k in 0:3 {
+                    if src[k] == old {
+                        src[k] = nfd
+                    }
+                }
+            }
+        }
+        for t in 0:3 {
+            if src[t] >= 0 {
+                if child_dup2(src[t], t) < 0 {
+                    child_exit(127)
+                }
+            }
+        }
+        for t in 0:3 {
+            fd := src[t]
+            if fd >= 3 {
+                child_close(fd)
+                for k in t:3 {
+                    if src[k] == fd {
+                        src[k] = -1
+                    }
+                }
+            }
         }
         host_execve(pathz, argv)
-        exit_process(127)
+        child_exit(127)
     }
     // The child has its own copies.
-    free(argv)
-    if file != 0 {
-        free(file)
-    }
-    if out_fd >= 0 {
-        host_close(out_fd)
-    }
-    if in_fd >= 0 {
-        host_close(in_fd)
-    }
-    if err_fd >= 0 {
-        host_close(err_fd)
-    }
+    host_exec_cleanup(argv, file, out_fd, in_fd, err_fd)
     if pid < 0 {
         << -3
     }
     $stv := HostTimespec{sec: 0, nsec: 0}
     st := rt_addr($&stv)
-    $late := 0
     timed := has_deadline && deadline > 0
+    has_cancel := cancel_ptr != 0
+    $poll_ns := 1000000
     while true {
         $options := 0
         // A sibling coroutine may still need to drain the child's pipes.
-        if timed || task_others() {
+        if timed || has_cancel || task_others() {
             options = 1 // WNOHANG
         }
         r := host_wait4(pid, st, options)
@@ -887,16 +1312,34 @@ fn host_exec_run(path int, pathz int, blob int, bz int, redir int, has_deadline 
             << -3
         }
         if r > 0 {
-            <-
+            << rt_load(st, 4)
         }
-        if timed && late == 0 && host_now_ns() >= deadline {
-            late = -2
+        if timed && host_now_ns() >= deadline {
             host_kill(pid, 9)
+            host_wait4(pid, st, 0)
+            << -2
         }
-        host_sleep_ns(10000000)
+        if has_cancel && chan_ready(cancel_ptr) {
+            host_kill(pid, 9)
+            host_wait4(pid, st, 0)
+            << -1
+        }
+        $wait_ns := poll_ns
+        if timed {
+            rem := deadline - host_now_ns()
+            if rem <= 0 {
+                host_kill(pid, 9)
+                host_wait4(pid, st, 0)
+                << -2
+            }
+            if rem < wait_ns {
+                wait_ns = rem
+            }
+        }
+        host_wait_until(cancel_ptr, host_deadline_after(wait_ns))
+        if poll_ns < 5000000 {
+            poll_ns = min_int(poll_ns * 2, 5000000)
+        }
     }
-    if late != 0 {
-        << late
-    }
-    << rt_load(st, 4)
+    << -3
 }
