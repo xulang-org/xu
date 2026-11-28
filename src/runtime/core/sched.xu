@@ -18,11 +18,11 @@ const SYS_SET_TLS = -17
 
 const TASK_STACK = 1048576
 const TASK_STACK_GUARD = 16384
-const TASK_STACK_CACHE_LIMIT = 64
+const TASK_STACK_CACHE_LIMIT = 256
 const TASK_TINY_STACK = 16384
 const G0_STACK = 65536
-const MT_M_GFREE_MAX = 16
-const MT_M_GFREE_BATCH = 8
+const MT_M_GFREE_MAX = 32
+const MT_M_GFREE_BATCH = 16
 
 // Task record (T_*). The register context comes first (see __xu_task_switch).
 const T_X19 = 0
@@ -49,7 +49,8 @@ const T_WAIT_MINE = 264
 const T_WAIT_CH_NEXT = 272
 const T_TIMER_IDX = 280
 const T_WAIT_DIR = 288
-const T_SIZE = 304
+const T_INLINE_ARGS = 304
+const T_SIZE = 432
 
 // Scheduler record (S_*), reached through G_SCHED.
 const S_CUR = 0
@@ -78,6 +79,9 @@ const S_MT_STATE = 304
 const S_MT_INIT = 312
 const S_EPOCH_WATCHERS = 320
 const S_NETPOLL = 328
+const S_TINY_SLAB_CUR = 336
+const S_TINY_SLAB_END = 344
+const TINY_STACK_SLAB = 1048576
 // Hot scheduler counters isolated onto dedicated 64-byte cache lines.
 const S_EPOCH = 384
 const S_NTASKS = 448
@@ -182,6 +186,8 @@ const MT_M_TINY_FREE_HEAD = 560
 const MT_M_TINY_FREE_CNT = 568
 const MT_M_PARK_STATE = 640
 const MT_M_PARK_SEM = 648
+const MT_M_IO_SCRATCH = 656
+const MT_M_ES_EVBUF = 664
 
 const PARK_YIELD = 1
 const PARK_BLOCK = 2
@@ -355,7 +361,6 @@ pub fn task_es_enter() {
     s := sched()
     if rt_mt_active() {
         _ := atomic_add(c_ptr(s + S_ES_DEPTH), 1)
-        epoch_waiters_add(1)
         <<
     }
     st(s + S_ES_DEPTH, ld(s + S_ES_DEPTH) + 1)
@@ -365,7 +370,6 @@ pub fn task_es_leave() {
     s := sched()
     if rt_mt_active() {
         _ := atomic_add(c_ptr(s + S_ES_DEPTH), -1)
-        epoch_waiters_add(-1)
         <<
     }
     d := ld(s + S_ES_DEPTH)
@@ -540,7 +544,7 @@ fn global_push_one(s int, mt int, wid int, t int) {
         <<
     }
     global_push_chain(s, mt, t, t, 1, true)
-    if atomic_load(c_ptr(mt + MT_IDLE_MASK)) != 0 || atomic_load(c_ptr(mt + MT_SPINNING)) > 0 || netpoll_blocking_wid(s) >= 0 {
+    if atomic_load(c_ptr(mt + MT_SPINNING)) == 0 && (atomic_load(c_ptr(mt + MT_IDLE_MASK)) != 0 || netpoll_blocking_wid(s) >= 0) {
         _ := atomic_add(c_ptr(mt + MT_WAKE_SEQ), 1)
         mt_signal_one_if_sleeping(mt, wid)
     }
@@ -623,7 +627,7 @@ fn local_push_inner(s int, mt int, wid int, t int, as_next bool, wake bool) bool
         global_push_chain(s, mt, ov_head, ov_tail, ov_cnt, false)
     }
     if wake || displaced || ov_cnt > 0 {
-        if atomic_load(c_ptr(mt + MT_IDLE_MASK)) != 0 || atomic_load(c_ptr(mt + MT_SPINNING)) > 0 || netpoll_blocking_wid(s) >= 0 {
+        if atomic_load(c_ptr(mt + MT_SPINNING)) == 0 && (atomic_load(c_ptr(mt + MT_IDLE_MASK)) != 0 || netpoll_blocking_wid(s) >= 0) {
             _ := atomic_add(c_ptr(mt + MT_WAKE_SEQ), 1)
             mt_signal_one_if_sleeping(mt, wid)
         }
@@ -743,9 +747,11 @@ fn global_pop_batch(s int, mt int, wid int) int {
     << first
 }
 
-// Lock-free SPMC work-stealing (runqsteal): steal half of a random peer's
-// local ring directly into our own ring, or steal its runnext as fallback.
-fn steal_work(s int, mt int, wid int) int {
+// Lock-free SPMC work-stealing (runqsteal): two-phase Go-style stealing.
+// Pass 1 steals half of a peer's local ring directly into our own ring.
+// Pass 2 (only if all peer rings are empty) steals a peer's runnext after a brief grace pause.
+fn steal_work(s int, mt int, wid int, out_handoff $&bool) int {
+    *out_handoff = false
     spawned := atomic_load(c_ptr(mt + MT_SPAWNED_M))
     if spawned <= 1 { << 0 }
     ms := m_slot(mt, wid)
@@ -766,6 +772,7 @@ fn steal_work(s int, mt int, wid int) int {
         if avail < 0 { avail = 0 }
     }
     start := (r & 0x7fffffffffffffff) % spawned
+    // Pass 1: steal only from peer ring buffers.
     for i in 0:spawned {
         v := (start + i) % spawned
         if v == wid { -> }
@@ -777,30 +784,46 @@ fn steal_work(s int, mt int, wid int) int {
             tl := atomic_load(c_ptr(vs + MT_M_RQ_TAIL))
             n := tl - h
             if n > MT_RQ_CAP { -> }
-            if n > 0 {
-                $k := (n + 1) / 2
-                if k > 64 { k = 64 }
-                if k - 1 > avail { k = avail + 1 }
-                first := ld(vbuf + (h & MT_RQ_MASK) * 8)
-                for j in 1:k {
-                    x := ld(vbuf + ((h + j) & MT_RQ_MASK) * 8)
-                    st(my_buf + ((my_tl + j - 1) & MT_RQ_MASK) * 8, x)
-                }
-                if atomic_cas(c_ptr(vs + MT_M_RQ_HEAD), h, h + k) {
-                    if k > 1 {
-                        atomic_store(c_ptr(ms + MT_M_RQ_TAIL), my_tl + k - 1)
-                    }
-                    _ := atomic_add(c_ptr(mt + MT_TOTAL_RUNNABLE), -1)
-                    << first
-                }
-            } else {
-                rn := atomic_load(c_ptr(vs + MT_M_RUNNEXT))
-                if rn != 0 && atomic_cas(c_ptr(vs + MT_M_RUNNEXT), rn, 0) {
-                    _ := atomic_add(c_ptr(mt + MT_TOTAL_RUNNABLE), -1)
-                    << rn
-                }
-                <-
+            if n <= 0 { <- }
+            $k := (n + 1) / 2
+            if k > 64 { k = 64 }
+            if k - 1 > avail { k = avail + 1 }
+            first := ld(vbuf + (h & MT_RQ_MASK) * 8)
+            for j in 1:k {
+                x := ld(vbuf + ((h + j) & MT_RQ_MASK) * 8)
+                st(my_buf + ((my_tl + j - 1) & MT_RQ_MASK) * 8, x)
             }
+            if atomic_cas(c_ptr(vs + MT_M_RQ_HEAD), h, h + k) {
+                if k > 1 {
+                    atomic_store(c_ptr(ms + MT_M_RQ_TAIL), my_tl + k - 1)
+                }
+                _ := atomic_add(c_ptr(mt + MT_TOTAL_RUNNABLE), -1)
+                << first
+            }
+        }
+    }
+    // Pass 2: all peer rings empty; steal peer runnext after a grace pause.
+    for i in 0:spawned {
+        v := (start + i) % spawned
+        if v == wid { -> }
+        vs := m_slot(mt, v)
+        rn := atomic_load(c_ptr(vs + MT_M_RUNNEXT))
+        if rn != 0 {
+            $grace := 256
+            if xu_target_arch() == ARCH_ARM64 {
+                grace = 1536
+            } else if xu_target_arch() == ARCH_X64 {
+                grace = 32
+            }
+            for _ in 0:grace {
+                rt_syscall(SYS_CPU_PAUSE, 0, 0, 0, 0, 0, 0)
+            }
+            rn2 := atomic_load(c_ptr(vs + MT_M_RUNNEXT))
+            if rn2 == rn && atomic_cas(c_ptr(vs + MT_M_RUNNEXT), rn, 0) {
+                _ := atomic_add(c_ptr(mt + MT_TOTAL_RUNNABLE), -1)
+                << rn
+            }
+            *out_handoff = true
         }
     }
     << 0
@@ -1030,6 +1053,7 @@ fn sched_m_loop(wid int) {
     mt := ld(s + S_MT_STATE)
     ms := m_slot(mt, wid)
     g0 := ld(ms + MT_M_G0)
+    $holding_spin := false
     while true {
         $was_active := false
         $yielded_main := false
@@ -1142,6 +1166,10 @@ fn sched_m_loop(wid int) {
                 st(fnx + T_SEEN_EPOCH, 0)
                 atomic_store(c_ptr(ms + MT_M_CUR), fnx)
                 if wid == 0 { st(s + S_CUR, fnx) }
+                if holding_spin {
+                    _ := atomic_add(c_ptr(mt + MT_SPINNING), -1)
+                    holding_spin = false
+                }
                 if atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) > 0 {
                     if atomic_load(c_ptr(mt + MT_SPINNING)) == 0 && (atomic_load(c_ptr(mt + MT_IDLE_MASK)) != 0 || netpoll_blocking_wid(s) >= 0) {
                         _ := atomic_add(c_ptr(mt + MT_WAKE_SEQ), 1)
@@ -1161,6 +1189,10 @@ fn sched_m_loop(wid int) {
             _ := atomic_add(c_ptr(mt + MT_ACTIVE_M), -1)
         }
         if wid > 0 && atomic_load(c_ptr(mt + MT_STOP)) != 0 {
+            if holding_spin {
+                _ := atomic_add(c_ptr(mt + MT_SPINNING), -1)
+                holding_spin = false
+            }
             <<
         }
 
@@ -1193,8 +1225,9 @@ fn sched_m_loop(wid int) {
         if nx == 0 {
             nx = global_pop_batch(s, mt, wid)
         }
+        $handoff_skipped := false
         if nx == 0 {
-            nx = steal_work(s, mt, wid)
+            nx = steal_work(s, mt, wid, $&handoff_skipped)
         }
         if nx == 0 && wid == 0 && yielded_main && atomic_load(c_ptr(mt + MT_MAIN_READY)) != 0 && atomic_load(c_ptr(mt + MT_DRAIN_WAITER)) == 0 {
             if atomic_cas(c_ptr(mt + MT_MAIN_READY), 1, 0) {
@@ -1206,6 +1239,10 @@ fn sched_m_loop(wid int) {
             _ := atomic_add(c_ptr(mt + MT_ACTIVE_M), 1)
             atomic_store(c_ptr(ms + MT_M_CUR), nx)
             if wid == 0 { st(s + S_CUR, nx) }
+            if holding_spin {
+                _ := atomic_add(c_ptr(mt + MT_SPINNING), -1)
+                holding_spin = false
+            }
             if atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) > 0 {
                 if atomic_load(c_ptr(mt + MT_SPINNING)) == 0 && (atomic_load(c_ptr(mt + MT_IDLE_MASK)) != 0 || netpoll_blocking_wid(s) >= 0) {
                     _ := atomic_add(c_ptr(mt + MT_WAKE_SEQ), 1)
@@ -1219,9 +1256,37 @@ fn sched_m_loop(wid int) {
             rt_syscall(SYS_TASK_SWITCH, g0, nx, 0, 0, 0, 0)
             ->
         }
+        if handoff_skipped && holding_spin {
+            if wid > 0 && atomic_load(c_ptr(mt + MT_STOP)) != 0 {
+                _ := atomic_add(c_ptr(mt + MT_SPINNING), -1)
+                holding_spin = false
+                <<
+            }
+            if atomic_load(c_ptr(mt + MT_ACTIVE_M)) <= 1 {
+                sp := atomic_load(c_ptr(mt + MT_SPINNING))
+                if sp > 1 && atomic_cas(c_ptr(mt + MT_SPINNING), sp, sp - 1) {
+                    holding_spin = false
+                }
+            }
+            if holding_spin {
+                $qpause := 16
+                if xu_target_arch() == ARCH_ARM64 { qpause = 256 }
+                for _ in 0:qpause {
+                    rt_syscall(SYS_CPU_PAUSE, 0, 0, 0, 0, 0, 0)
+                }
+                ->
+            }
+        }
 
         // Slow path: poll netpoll outside G_SCHED_LOCK, check drain/deadlock, or park M.
         if netpoll_has_waiters(s) && !netpoll_is_polling(s, mt) {
+            if holding_spin {
+                _ := atomic_add(c_ptr(mt + MT_SPINNING), -1)
+                holding_spin = false
+                if atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) > 0 {
+                    ->
+                }
+            }
             woke := netpoll_poll_mt(s, mt, wid, true)
             if woke {
                 _ := atomic_add(c_ptr(mt + MT_WAKE_SEQ), 1)
@@ -1253,12 +1318,18 @@ fn sched_m_loop(wid int) {
             spin_unlock(G_SCHED_LOCK)
             ->
         }
-        if atomic_load(c_ptr(mt + MT_WAKE_SEQ)) != seq || (wid == 0 && atomic_load(c_ptr(mt + MT_M0_WAKE_SEQ)) != m0_seq) || atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) > 0 || (wid == 0 && atomic_load(c_ptr(mt + MT_MAIN_READY)) != 0 && atomic_load(c_ptr(mt + MT_DRAIN_WAITER)) == 0) {
+        $sp_other := atomic_load(c_ptr(mt + MT_SPINNING))
+        if holding_spin && sp_other > 0 { sp_other -= 1 }
+        if atomic_load(c_ptr(mt + MT_WAKE_SEQ)) != seq || (wid == 0 && atomic_load(c_ptr(mt + MT_M0_WAKE_SEQ)) != m0_seq) || atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) > sp_other || (wid == 0 && atomic_load(c_ptr(mt + MT_MAIN_READY)) != 0 && atomic_load(c_ptr(mt + MT_DRAIN_WAITER)) == 0) {
             spin_unlock(G_SCHED_LOCK)
             ->
         }
         if atomic_load(c_ptr(mt + MT_ACTIVE_M)) == 0 && atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) == 0 && atomic_load(c_ptr(mt + MT_MAIN_READY)) == 0 && !netpoll_has_waiters(s) && !netpoll_is_polling(s, mt) && atomic_load(c_ptr(s + S_DRAIN)) == 0 && atomic_load(c_ptr(mt + MT_BLK_COUNT)) >= atomic_load(c_ptr(s + S_NTASKS)) && !rt_signal_has_waiters() {
             spin_unlock(G_SCHED_LOCK)
+            if holding_spin {
+                _ := atomic_add(c_ptr(mt + MT_SPINNING), -1)
+                holding_spin = false
+            }
             fatal_deadlock()
         }
         need_wake_m0 := wid > 0 && atomic_load(c_ptr(mt + MT_MAIN_READY)) != 0
@@ -1268,9 +1339,13 @@ fn sched_m_loop(wid int) {
         spin_unlock(G_SCHED_LOCK)
         if need_wake_m0 { mt_wake_m0_if_sleeping(mt, wid) }
         if wid > 0 && atomic_load(c_ptr(mt + MT_STOP)) != 0 {
+            if holding_spin {
+                _ := atomic_add(c_ptr(mt + MT_SPINNING), -1)
+                holding_spin = false
+            }
             <<
         }
-        mt_park_m(mt, wid, seq, m0_seq)
+        holding_spin = mt_park_m(mt, wid, seq, m0_seq, holding_spin)
     }
 }
 
@@ -1368,6 +1443,27 @@ fn map_tiny_stack() int {
         }
         << stk
     }
+    os := xu_target_os()
+    if os == OS_MACOS || os == OS_LINUX {
+        s := sched()
+        mt := rt_mt_active()
+        if mt {
+            spin_lock(G_SCHED_LOCK)
+        }
+        $cur := ld(s + S_TINY_SLAB_CUR)
+        $end := ld(s + S_TINY_SLAB_END)
+        if cur == 0 || cur + size > end {
+            slab := map_pages(TINY_STACK_SLAB)
+            cur = slab
+            end = slab + TINY_STACK_SLAB
+            st(s + S_TINY_SLAB_END, end)
+        }
+        st(s + S_TINY_SLAB_CUR, cur + size)
+        if mt {
+            spin_unlock(G_SCHED_LOCK)
+        }
+        << cur
+    }
     << map_pages(size)
 }
 
@@ -1393,66 +1489,45 @@ fn reset_reused_task(t int, tiny bool) {
     st(t + T_WAIT_DIR, 0)
 }
 
-// The entry trampoline interprets arg as either a block address or a
-// register word. args records which allocation task_exit needs to release.
-fn task_start(entry int, fn_addr int, exit_addr int, arg int, args int, tiny bool) {
-    s := sched()
-    sched_maybe_auto_mt(s)
-    mt := sched_m_state()
+// Pop a recycled task slot or allocate a fresh task record + stack.
+fn task_alloc_or_pop(s int, mt int, wid int, tiny bool) int {
+    $t := 0
+    if mt != 0 {
+        t = gfree_pop_mt(s, mt, wid, tiny)
+        if t != 0 {
+            reset_reused_task(t, tiny)
+            << t
+        }
+    } else {
+        $free_slot := S_FREE
+        if tiny {
+            free_slot = S_TINY_FREE
+        }
+        t = ld(s + free_slot)
+        if t != 0 {
+            st(s + free_slot, ld(t + T_NEXT))
+            if !tiny {
+                st(s + S_FREE_COUNT, ld(s + S_FREE_COUNT) - 1)
+            }
+            reset_reused_task(t, tiny)
+            << t
+        }
+    }
+    t = alloc(T_SIZE)
+    if tiny {
+        st(t + T_STACK, map_tiny_stack())
+        st(t + T_IS_TINY, 1)
+    } else {
+        st(t + T_STACK, map_task_stack())
+    }
+    << t
+}
+
+// Populate task registers and enqueue onto the MT local runqueue or ST runqueue.
+fn task_init_and_enqueue(s int, mt int, wid int, t int, entry int, fn_addr int, exit_addr int, arg int, args int, tiny bool) {
     $stack_size := TASK_TINY_STACK
     if !tiny {
         stack_size = task_stack()
-    }
-    if mt != 0 {
-        wid := current_m_strict(mt)
-        $t := gfree_pop_mt(s, mt, wid, tiny)
-        if t == 0 {
-            t = alloc(T_SIZE)
-            if tiny {
-                st(t + T_STACK, map_tiny_stack())
-                st(t + T_IS_TINY, 1)
-            } else {
-                st(t + T_STACK, map_task_stack())
-            }
-        } else {
-            reset_reused_task(t, tiny)
-        }
-        st(t + T_X19, t)
-        st(t + T_X20, fn_addr)
-        st(t + T_X21, arg)
-        st(t + T_ARGS, args)
-        st(t + T_X22, exit_addr)
-        st(t + T_X28, rt_globals())
-        st(t + T_LR, entry)
-        st(t + T_SP, ld(t + T_STACK) + stack_size)
-
-        _ := atomic_add(c_ptr(s + S_NTASKS), 1)
-        local_push(s, mt, wid, t, true)
-        if atomic_load(c_ptr(mt + MT_EPOCH_NEED)) > 0 {
-            chan_notify_epoch_mt(s, mt, wid)
-        }
-        mt_maybe_spawn_worker(s, mt, wid)
-        <<
-    }
-    $free_slot := S_FREE
-    if tiny {
-        free_slot = S_TINY_FREE
-    }
-    $t := ld(s + free_slot)
-    if t != 0 {
-        st(s + free_slot, ld(t + T_NEXT))
-        if !tiny {
-            st(s + S_FREE_COUNT, ld(s + S_FREE_COUNT) - 1)
-        }
-        reset_reused_task(t, tiny)
-    } else {
-        t = alloc(T_SIZE)
-        if tiny {
-            st(t + T_STACK, map_tiny_stack())
-            st(t + T_IS_TINY, 1)
-        } else {
-            st(t + T_STACK, map_task_stack())
-        }
     }
     st(t + T_X19, t)
     st(t + T_X20, fn_addr)
@@ -1462,9 +1537,32 @@ fn task_start(entry int, fn_addr int, exit_addr int, arg int, args int, tiny boo
     st(t + T_X28, rt_globals())
     st(t + T_LR, entry)
     st(t + T_SP, ld(t + T_STACK) + stack_size)
+    if mt != 0 {
+        _ := atomic_add(c_ptr(s + S_NTASKS), 1)
+        local_push(s, mt, wid, t, true)
+        if atomic_load(c_ptr(mt + MT_EPOCH_NEED)) > 0 {
+            chan_notify_epoch_mt(s, mt, wid)
+        }
+        mt_maybe_spawn_worker(s, mt, wid)
+        <<
+    }
     st(s + S_NTASKS, ld(s + S_NTASKS) + 1)
     queue_push(s, t)
     progress()
+}
+
+// The entry trampoline interprets arg as either a block address or a
+// register word. args records which allocation task_exit needs to release.
+fn task_start(entry int, fn_addr int, exit_addr int, arg int, args int, tiny bool) {
+    s := sched()
+    sched_maybe_auto_mt(s)
+    mt := sched_m_state()
+    $wid := -1
+    if mt != 0 {
+        wid = current_m_strict(mt)
+    }
+    t := task_alloc_or_pop(s, mt, wid, tiny)
+    task_init_and_enqueue(s, mt, wid, t, entry, fn_addr, exit_addr, arg, args, tiny)
 }
 
 // The block contains the incoming register and stack argument words.
@@ -1480,6 +1578,28 @@ pub fn task_spawn_tiny(entry int, fn_addr int, exit_addr int, block int) {
 // needs no frame storage and task_exit has no argument block to release.
 pub fn task_spawn_word(entry int, fn_addr int, exit_addr int, word int, tiny bool) {
     task_start(entry, fn_addr, exit_addr, word, 0, tiny)
+}
+
+// Copy up to 16 scalar argument words directly into T_INLINE_ARGS on the task
+// record so multi-argument scalar spawns need no heap argument block.
+pub fn task_spawn_inline(entry int, fn_addr int, exit_addr int, arg_src int, nwords int, tiny bool) {
+    s := sched()
+    sched_maybe_auto_mt(s)
+    mt := sched_m_state()
+    $wid := -1
+    if mt != 0 {
+        wid = current_m_strict(mt)
+    }
+    t := task_alloc_or_pop(s, mt, wid, tiny)
+    $nw := nwords
+    if nw < 0 { nw = 0 }
+    if nw > 16 { nw = 16 }
+    if arg_src != 0 {
+        for i in 0:nw {
+            st(t + T_INLINE_ARGS + i * 8, ld(arg_src + i * 8))
+        }
+    }
+    task_init_and_enqueue(s, mt, wid, t, entry, fn_addr, exit_addr, t + T_INLINE_ARGS, 0, tiny)
 }
 
 // Whether other tasks exist that could run while this one waits.
@@ -1560,6 +1680,9 @@ pub fn task_drain() {
     }
     mt := sched_m_state()
     if mt != 0 {
+        if atomic_load(c_ptr(s + S_ES_DEPTH)) > 0 {
+            epoch_waiters_add(1)
+        }
         atomic_store(c_ptr(s + S_DRAIN), 1)
         nt := atomic_load(c_ptr(s + S_NTASKS))
         if nt > 1 {

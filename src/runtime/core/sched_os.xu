@@ -73,6 +73,30 @@ fn rt_mcache_current() int {
     << current_ms_strict(mt)
 }
 
+// Per-M 64 KiB scratch buffer for synchronous I/O on active MT workers.
+fn mt_io_scratch() int {
+    ms := rt_mcache_current()
+    if ms == 0 { << 0 }
+    $p := ld(ms + MT_M_IO_SCRATCH)
+    if p == 0 {
+        p = alloc_unzeroed(65536)
+        st(ms + MT_M_IO_SCRATCH, p)
+    }
+    << p
+}
+
+// Per-M event buffer (2048 bytes) shared across kqueue/epoll waits on MT workers.
+fn mt_es_evbuf() int {
+    ms := rt_mcache_current()
+    if ms == 0 { << 0 }
+    $p := ld(ms + MT_M_ES_EVBUF)
+    if p == 0 {
+        p = alloc_unzeroed(ES_MAX * 32)
+        st(ms + MT_M_ES_EVBUF, p)
+    }
+    << p
+}
+
 fn current_task_mt(s int, mt int) int {
     if mt == 0 { << ld(s + S_CUR) }
     $ms := current_ms_strict(mt)
@@ -246,7 +270,7 @@ fn mt_os_unpark_m(mt int, caller_wid int, target_wid int) {
 }
 
 fn mt_idle_abort(mt int, wid int, seq int, m0_seq int) bool {
-    if atomic_load(c_ptr(mt + MT_WAKE_SEQ)) != seq || atomic_load(c_ptr(mt + MT_STOP)) != 0 || atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) > 0 {
+    if atomic_load(c_ptr(mt + MT_WAKE_SEQ)) != seq || atomic_load(c_ptr(mt + MT_STOP)) != 0 || atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) > atomic_load(c_ptr(mt + MT_SPINNING)) {
         << true
     }
     if wid == 0 && (atomic_load(c_ptr(mt + MT_M0_WAKE_SEQ)) != m0_seq || (atomic_load(c_ptr(mt + MT_MAIN_READY)) != 0 && atomic_load(c_ptr(mt + MT_DRAIN_WAITER)) == 0)) {
@@ -255,30 +279,42 @@ fn mt_idle_abort(mt int, wid int, seq int, m0_seq int) bool {
     << false
 }
 
-fn mt_park_m(mt int, wid int, seq int, m0_seq int) {
-    // At most 2 idle Ms spin briefly; excess idle Ms sleep immediately to save CPU.
-    old_sp := atomic_add(c_ptr(mt + MT_SPINNING), 1)
-    if old_sp < 2 {
+fn mt_park_m(mt int, wid int, seq int, m0_seq int, holding_spin bool) bool {
+    // At most 1 spinner when MT_ACTIVE_M <= 1, else 2; excess idle Ms sleep immediately.
+    $keep_spin := holding_spin
+    if !keep_spin {
+        $max_sp := 2
+        if atomic_load(c_ptr(mt + MT_ACTIVE_M)) <= 1 { max_sp = 1 }
+        $acq := false
+        while true {
+            sp := atomic_load(c_ptr(mt + MT_SPINNING))
+            if sp >= max_sp { <- }
+            if atomic_cas(c_ptr(mt + MT_SPINNING), sp, sp + 1) {
+                acq = true
+                <-
+            }
+        }
+        keep_spin = acq
+    }
+    if keep_spin {
         $spin := 0
         while spin < 1000 {
-            if atomic_load(c_ptr(mt + MT_WAKE_SEQ)) != seq || atomic_load(c_ptr(mt + MT_STOP)) != 0 {
-                _ := atomic_add(c_ptr(mt + MT_SPINNING), -1)
-                <<
+            if atomic_load(c_ptr(mt + MT_WAKE_SEQ)) != seq || atomic_load(c_ptr(mt + MT_STOP)) != 0 || atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) > 0 {
+                << true
             }
-            if wid == 0 && atomic_load(c_ptr(mt + MT_M0_WAKE_SEQ)) != m0_seq {
-                _ := atomic_add(c_ptr(mt + MT_SPINNING), -1)
-                <<
+            if wid == 0 && (atomic_load(c_ptr(mt + MT_M0_WAKE_SEQ)) != m0_seq || (atomic_load(c_ptr(mt + MT_MAIN_READY)) != 0 && atomic_load(c_ptr(mt + MT_DRAIN_WAITER)) == 0)) {
+                << true
             }
             rt_syscall(SYS_CPU_PAUSE, 0, 0, 0, 0, 0, 0)
             spin += 1
         }
+        _ := atomic_add(c_ptr(mt + MT_SPINNING), -1)
     }
-    _ := atomic_add(c_ptr(mt + MT_SPINNING), -1)
-    if atomic_load(c_ptr(mt + MT_WAKE_SEQ)) != seq || atomic_load(c_ptr(mt + MT_STOP)) != 0 {
-        <<
+    if atomic_load(c_ptr(mt + MT_WAKE_SEQ)) != seq || atomic_load(c_ptr(mt + MT_STOP)) != 0 || atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) > atomic_load(c_ptr(mt + MT_SPINNING)) {
+        << false
     }
     if wid == 0 && atomic_load(c_ptr(mt + MT_M0_WAKE_SEQ)) != m0_seq {
-        <<
+        << false
     }
 
     mt_ensure_park_prim(mt, wid)
@@ -310,7 +346,7 @@ fn mt_park_m(mt int, wid int, seq int, m0_seq int) {
         }
         if !claimed {
             atomic_store(c_ptr(ms + MT_M_PARK_STATE), 0)
-            <<
+            << false
         }
     }
 
@@ -318,7 +354,7 @@ fn mt_park_m(mt int, wid int, seq int, m0_seq int) {
     if kind == MT_PARK_DISPATCH_SEM {
         _ := mt_ccall2_fast(ms + MT_M_FFI_BLK, ld(mt + MT_FP_SEM_WAIT), ld(ms + MT_M_PARK_SEM), -1)
         atomic_store(c_ptr(ms + MT_M_PARK_STATE), 0)
-        <<
+        << false
     }
     if kind == MT_PARK_FUTEX {
         while atomic_load(c_ptr(ms + MT_M_PARK_STATE)) == 1 {
@@ -326,7 +362,7 @@ fn mt_park_m(mt int, wid int, seq int, m0_seq int) {
             _ := rt_syscall(98, ms + MT_M_PARK_STATE, 128, 1, 0, 0, 0)
         }
         atomic_store(c_ptr(ms + MT_M_PARK_STATE), 0)
-        <<
+        << false
     }
 
     mu := ld(mt + MT_MU)
@@ -347,7 +383,7 @@ fn mt_park_m(mt int, wid int, seq int, m0_seq int) {
         }
         atomic_store(c_ptr(ms + MT_M_PARK_STATE), 0)
         _ := win_callp(fp_unlock, mu, 0, 0, 0, 0, 0)
-        <<
+        << false
     }
     blk := ms + MT_M_FFI_BLK
     _ := mt_ccall1(blk, fp_lock, mu)
@@ -361,6 +397,7 @@ fn mt_park_m(mt int, wid int, seq int, m0_seq int) {
     }
     atomic_store(c_ptr(ms + MT_M_PARK_STATE), 0)
     _ := mt_ccall1(blk, fp_unlock, mu)
+    << false
 }
 
 fn mt_wake_m0_if_sleeping(mt int, wid int) {
@@ -876,7 +913,7 @@ fn sched_init_mt_n(s int, target_procs int) int {
     st(mt + MT_BLK_HEAD, 0)
     st(mt + MT_BLK_TAIL, 0)
     atomic_store(c_ptr(mt + MT_BLK_COUNT), 0)
-    ew := atomic_load(c_ptr(s + S_ES_DEPTH)) + atomic_load(c_ptr(s + S_EPOCH_WATCHERS))
+    ew := atomic_load(c_ptr(s + S_EPOCH_WATCHERS))
     atomic_store(c_ptr(mt + MT_SEL_BLK_COUNT), 0)
     atomic_store(c_ptr(mt + MT_EPOCH_WAITERS), ew)
     atomic_store(c_ptr(mt + MT_EPOCH_NEED), ew)
