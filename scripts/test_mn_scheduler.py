@@ -1141,6 +1141,563 @@ fn main() int {
     print("M:N drain external-poll exit (sleep_ns + http.serve_listener + XU_TASK_POLL=1 CPU tasks) PASS")
 
 
+def test_short_task_spawn_exit_throughput(work: Path):
+    src = r'''@main
+#time
+
+fn short_leaf(id int, out chan int) {
+    out <- ((id * 131 + 17) ^ 0x5A5A)
+}
+
+fn main() int {
+    batches := 40
+    per_batch := 100
+    $total := 0
+    t0 := time.now()
+    for b in 0:batches {
+        ch := chan int{cap: 100}
+        base := b * per_batch
+        for i in 0:per_batch {
+            xu short_leaf(base + i, ch)
+        }
+        for _ in 0:per_batch {
+            total += <- ch
+        }
+    }
+    dt_ns := time.now() - t0
+    println("SHORT_SPAWN_OK total=" + str(total) + " NS=" + str(dt_ns))
+    << 0
+}
+'''
+    exe = work / "short_spawn_bin"
+    sfile = work / "short_spawn.xu"
+    sfile.write_text(src, encoding="utf-8")
+    subprocess.run([str(XU), "build", str(sfile), "-o", str(exe)], env=xu_env(work), check=True)
+    r1 = subprocess.run([str(exe)], env=xu_env(work, {"XU_PROCS": "1"}), text=True, capture_output=True, timeout=60, check=True)
+    r4 = subprocess.run([str(exe)], env=xu_env(work, {"XU_PROCS": "4"}), text=True, capture_output=True, timeout=60, check=True)
+    m1 = re.search(r"SHORT_SPAWN_OK total=(\d+) NS=(\d+)", r1.stdout)
+    m4 = re.search(r"SHORT_SPAWN_OK total=(\d+) NS=(\d+)", r4.stdout)
+    assert m1 and m4, (r1.stdout, r4.stdout, r1.stderr, r4.stderr)
+    tot1, ns1 = int(m1.group(1)), int(m1.group(2))
+    tot4, ns4 = int(m4.group(1)), int(m4.group(2))
+    expected = sum(((i * 131 + 17) ^ 0x5A5A) for i in range(4000))
+    assert tot1 == expected and tot4 == expected, (tot1, tot4, expected)
+    print(f"[Short task spawn/exit: 4000 tasks] 1T={ns1/1e6:.1f}ms 4T={ns4/1e6:.1f}ms")
+
+
+def test_netpoll_concurrent_io_stress(work: Path):
+    src = r'''@main
+#errors
+#net
+#os
+#strconv
+
+fn close_quiet(fd int) {
+    net.conn_close(fd) >>> (err) { << }
+}
+
+fn write_all(fd int, data string) int {
+    $sent := 0
+    while sent < data.len {
+        part := data[sent:data.len]
+        n := net.conn_write(fd, &part) >>>
+        if n <= 0 || n > part.len { >> errors.new("short write") }
+        sent += n
+    }
+    << sent
+}
+
+fn read_exact(fd int, want int) string {
+    $buf := ""
+    while buf.len < want {
+        part := net.conn_read(fd, want - buf.len) >>>
+        if part.len == 0 { >> errors.new("eof") }
+        buf = buf + part
+    }
+    << buf
+}
+
+fn handle_conn(cfd int, stop_idle chan int) {
+    first := net.conn_read(cfd, 1024) >>> (err) {
+        close_quiet(cfd)
+        <<
+    }
+    if first.len == 0 {
+        close_quiet(cfd)
+        <<
+    }
+    if (first[0] & 255) == 72 {
+        _ := <- stop_idle
+        close_quiet(cfd)
+        <<
+    }
+    write_all(cfd, first) >>> (err) {
+        close_quiet(cfd)
+        <<
+    }
+    while true {
+        part := net.conn_read(cfd, 1024) >>> (err) { <- }
+        if part.len == 0 { <- }
+        write_all(cfd, part) >>> (err) { <- }
+    }
+    close_quiet(cfd)
+}
+
+fn serve_loop(lfd int, stop_idle chan int) {
+    while true {
+        cfd := net.accept(lfd) >>> (err) { << }
+        xu handle_conn(cfd, stop_idle)
+    }
+}
+
+fn echo_client(cid int, addr string, rounds int, out_trips chan int, out_csum chan int) {
+    fd := net.dial_ns(addr + "", 3000000000) >>> (err) {
+        out_trips <- -1
+        out_csum <- 0
+        <<
+    }
+    os.set_sock_timeout(fd, 2000000000) >>> (err) {
+        close_quiet(fd)
+        out_trips <- -1
+        out_csum <- 0
+        <<
+    }
+    $ok := 0
+    $csum := 0
+    for r in 0:rounds {
+        payload := "M:" + strconv.itoa(cid) + ":" + strconv.itoa(r) + ":" + strconv.itoa(cid * 31 + r * 7) + "\n"
+        write_all(fd, payload + "") >>> (err) {
+            close_quiet(fd)
+            out_trips <- -1
+            out_csum <- 0
+            <<
+        }
+        resp := read_exact(fd, payload.len) >>> (err) {
+            close_quiet(fd)
+            out_trips <- -1
+            out_csum <- 0
+            <<
+        }
+        if resp != payload {
+            close_quiet(fd)
+            out_trips <- -1
+            out_csum <- 0
+            <<
+        }
+        $ck := 0
+        for j in 0:resp.len {
+            ck += (resp[j] & 255) * (j + 1)
+        }
+        csum += ck
+        ok += 1
+    }
+    close_quiet(fd)
+    out_trips <- ok
+    out_csum <- csum
+}
+
+fn wait_timeout(fd int) int {
+    _ := net.conn_read(fd, 64) >>> (err) { << 1 }
+    << 0
+}
+
+fn main() int {
+    av := args()
+    if av.len != 2 { << 2 }
+    addr := av[1] + ""
+    lfd := net.listen(addr + "") >>> (err) {
+        eprintln(err.msg())
+        << 1
+    }
+    stop_idle := chan int{cap: 1}
+    xu serve_loop(lfd, stop_idle)
+
+    n_clients := 16
+    rounds := 20
+    out_trips := chan int{cap: 16}
+    out_csum := chan int{cap: 16}
+    for c in 0:n_clients {
+        xu echo_client(c, addr + "", rounds, out_trips, out_csum)
+    }
+
+    // Idle accepted socket short-timeout test (netpoller timer add/expiry + host_close)
+    tfd := net.dial_ns(addr + "", 3000000000) >>> (err) {
+        eprintln(err.msg())
+        << 3
+    }
+    write_all(tfd, "H\n") >>> (err) {
+        close_quiet(tfd)
+        << 4
+    }
+    os.set_sock_timeout(tfd, 50000000) >>> (err) {
+        close_quiet(tfd)
+        << 5
+    }
+    timed_out := wait_timeout(tfd)
+    close_quiet(tfd)
+
+    $total_trips := 0
+    $total_csum := 0
+    for _ in 0:n_clients {
+        tr := <- out_trips
+        cs := <- out_csum
+        if tr < 0 {
+            close(stop_idle)
+            close_quiet(lfd)
+            << 6
+        }
+        total_trips += tr
+        total_csum += cs
+    }
+    close(stop_idle)
+    close_quiet(lfd)
+    println("NETPOLL_IO_OK trips=" + str(total_trips) + " csum=" + str(total_csum) + " timeout=" + str(timed_out))
+    << 0
+}
+'''
+    exe = work / "netpoll_io_stress_bin"
+    sfile = work / "netpoll_io_stress.xu"
+    sfile.write_text(src, encoding="utf-8")
+    subprocess.run([str(XU), "build", str(sfile), "-o", str(exe)], env=xu_env(work), check=True)
+    expected_csum = 0
+    for cid in range(16):
+        for r in range(20):
+            msg = f"M:{cid}:{r}:{cid * 31 + r * 7}\n".encode()
+            expected_csum += sum(b * (j + 1) for j, b in enumerate(msg))
+    for procs in ("1", "4"):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            addr = f"127.0.0.1:{sock.getsockname()[1]}"
+        r = subprocess.run([str(exe), addr], env=xu_env(work, {"XU_PROCS": procs}), text=True, capture_output=True, timeout=15, check=True)
+        m = re.search(r"NETPOLL_IO_OK trips=(\d+) csum=(\d+) timeout=(\d+)", r.stdout)
+        assert m, (procs, r.stdout, r.stderr)
+        trips, csum, timed_out = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        assert trips == 320 and csum == expected_csum and timed_out == 1, (procs, trips, csum, expected_csum, timed_out)
+    print(f"[Netpoll concurrent I/O stress: 16x20 echo + timeout + close] 1T & 4T (csum={expected_csum}) PASS")
+
+
+def test_select_contention_stress(work: Path):
+    src = r'''@main
+pool #sync/pool
+
+fn sel_producer(pid int, n int, bch chan int, uch chan int, cch chan int, done chan int) {
+    for i in 0:n {
+        base := pid * 10000 + i
+        bch <- (base + 1)
+        uch <- (base + 1001)
+        cch <- (base + 2001)
+    }
+    done <- 1
+}
+
+fn sel_worker(tickets chan int, bch chan int, uch chan int, cch chan int, out chan int) {
+    $sum := 0
+    for _ in tickets {
+        $got := 0
+        select {
+            v0 := <- bch { got = v0 }
+            v1 := <- uch { got = v1 }
+            v2 := <- cch { got = v2 }
+            else { got = -1 }
+        }
+        if got == -1 {
+            select {
+                v0 := <- bch { got = v0 }
+                v1 := <- uch { got = v1 }
+                v2 := <- cch { got = v2 }
+            }
+        }
+        sum += got
+    }
+    out <- sum
+}
+
+fn sel_closed_worker(iters int, bch chan int, uch chan int, cch chan int, out chan int) {
+    $csum := 0
+    for _ in 0:iters {
+        select {
+            v0 := <- bch { csum += v0 + 1000000 }
+            v1 := <- uch { csum += v1 + 1000000 }
+            v2 := <- cch { csum += v2 + 1 }
+        }
+        select {
+            v0 := <- bch { csum += v0 + 1000000 }
+            v1 := <- uch { csum += v1 + 1000000 }
+            v2 := <- bch { csum += v2 + 1000000 }
+            else { csum += 2 }
+        }
+    }
+    out <- csum
+}
+
+fn main() int {
+    np := pool.set_max_procs(4)
+    if np < 2 {
+        eprintln("expected >= 2 procs, got " + str(np))
+        << 1
+    }
+    bch := chan int{cap: 8}
+    uch := chan int{cap: 0}
+    cch := chan int{cap: 8}
+    tickets := chan int{cap: 3600}
+    for _ in 0:3600 {
+        tickets <- 1
+    }
+    close(tickets)
+
+    pdone := chan int{cap: 8}
+    for p in 0:8 {
+        xu sel_producer(p, 150, bch, uch, cch, pdone)
+    }
+    out1 := chan int{cap: 8}
+    for _ in 0:8 {
+        xu sel_worker(tickets, bch, uch, cch, out1)
+    }
+    $p1 := 0
+    for _ in 0:8 {
+        p1 += <- out1
+    }
+    for _ in 0:8 {
+        _ := <- pdone
+    }
+
+    close(cch)
+    out2 := chan int{cap: 8}
+    for _ in 0:8 {
+        xu sel_closed_worker(200, bch, uch, cch, out2)
+    }
+    $p2 := 0
+    for _ in 0:8 {
+        p2 += <- out2
+    }
+
+    pool.stop_scheduler()
+    println("SELECT_CONTENTION_OK p1=" + str(p1) + " p2=" + str(p2))
+    << 0
+}
+'''
+    r = build_and_run(work, "select_contention_stress", src)
+    exp_p1 = sum(
+        (p * 10000 + i + 1) + (p * 10000 + i + 1001) + (p * 10000 + i + 2001)
+        for p in range(8)
+        for i in range(150)
+    )
+    exp_p2 = 8 * 200 * 3
+    m = re.search(r"SELECT_CONTENTION_OK p1=(\d+) p2=(\d+)", r.stdout)
+    assert m, r.stdout + r.stderr
+    p1, p2 = int(m.group(1)), int(m.group(2))
+    assert p1 == exp_p1 and p2 == exp_p2, (p1, exp_p1, p2, exp_p2)
+    print(f"[Select contention stress: 8 workers x 3-arm buf+unbuf+closed+else on 4T] p1={p1} p2={p2} PASS")
+
+
+def test_thread_ring_throughput(work: Path):
+    src = r'''@main
+#time
+
+fn ring_node(id int, in_ch chan int, out_ch chan int, winner chan int, done chan int) {
+    for tok in in_ch {
+        if tok == 0 {
+            winner <- id
+            <-
+        }
+        out_ch <- (tok - 1)
+    }
+    done <- 1
+}
+
+fn main() int {
+    n_nodes := 503
+    hops := 20000
+    $chans := []chan int{}
+    for _ in 0:n_nodes {
+        chans.push(chan int{cap: 1})
+    }
+    winner := chan int{cap: 1}
+    done := chan int{cap: n_nodes}
+    for i in 0:n_nodes {
+        xu ring_node(i + 1, chans[i], chans[(i + 1) % n_nodes], winner, done)
+    }
+    t0 := time.now()
+    chans[0] <- hops
+    w := <- winner
+    dt_ns := time.now() - t0
+    for i in 0:n_nodes {
+        close(chans[i])
+    }
+    for _ in 0:n_nodes {
+        _ := <- done
+    }
+    println("THREAD_RING_OK winner=" + str(w) + " NS=" + str(dt_ns))
+    << 0
+}
+'''
+    exe = work / "thread_ring_bin"
+    sfile = work / "thread_ring.xu"
+    sfile.write_text(src, encoding="utf-8")
+    subprocess.run([str(XU), "build", str(sfile), "-o", str(exe)], env=xu_env(work), check=True)
+    env_mt = xu_env(work)
+    env_mt.pop("XU_PROCS", None)
+    r1 = subprocess.run([str(exe)], env=xu_env(work, {"XU_PROCS": "1"}), text=True, capture_output=True, timeout=60, check=True)
+    r_mt = subprocess.run([str(exe)], env=env_mt, text=True, capture_output=True, timeout=60, check=True)
+    m1 = re.search(r"THREAD_RING_OK winner=(\d+) NS=(\d+)", r1.stdout)
+    m_mt = re.search(r"THREAD_RING_OK winner=(\d+) NS=(\d+)", r_mt.stdout)
+    assert m1 and m_mt, (r1.stdout, r_mt.stdout, r1.stderr, r_mt.stderr)
+    w1, ns1 = int(m1.group(1)), int(m1.group(2))
+    w_mt, ns_mt = int(m_mt.group(1)), int(m_mt.group(2))
+    expected = (20000 % 503) + 1
+    assert w1 == expected and w_mt == expected, (w1, w_mt, expected)
+    print(f"[Thread ring throughput: 503 nodes x 20000 hops] 1T={ns1/1e6:.1f}ms MT={ns_mt/1e6:.1f}ms winner={w_mt} PASS")
+
+
+def test_http_io_concurrent_stress(work: Path):
+    src = r'''@main
+#errors
+#net
+#net/http
+#os
+#strconv
+#strings
+
+fn close_quiet(fd int) {
+    net.conn_close(fd) >>> (err) { << }
+}
+
+fn write_all(fd int, data string) int {
+    $sent := 0
+    while sent < data.len {
+        part := data[sent:data.len]
+        n := net.conn_write(fd, &part) >>>
+        if n <= 0 || n > part.len { >> errors.new("short write") }
+        sent += n
+    }
+    << sent
+}
+
+fn handle(c http.Context) {
+    p := c.path()
+    c.text(200, "resp:" + p) >>> (err) { << }
+}
+
+fn serve(lfd int) {
+    _ := http.serve_listener(lfd, handle) >>> (err) { << }
+}
+
+fn http_client(cid int, addr string, rounds int, out_ok chan int, out_csum chan int) {
+    $ok := 0
+    $csum := 0
+    for r in 0:rounds {
+        path := "/c/" + strconv.itoa(cid) + "/" + strconv.itoa(r)
+        req := "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        fd := net.dial_ns(addr + "", 3000000000) >>> (err) {
+            out_ok <- -1
+            out_csum <- 0
+            <<
+        }
+        os.set_sock_timeout(fd, 2000000000) >>> (err) {
+            close_quiet(fd)
+            out_ok <- -1
+            out_csum <- 0
+            <<
+        }
+        write_all(fd, req + "") >>> (err) {
+            close_quiet(fd)
+            out_ok <- -1
+            out_csum <- 0
+            <<
+        }
+        $resp := ""
+        while true {
+            part := net.conn_read(fd, 65536) >>> (err) {
+                close_quiet(fd)
+                out_ok <- -1
+                out_csum <- 0
+                <<
+            }
+            if part.len == 0 { <- }
+            resp = resp + part
+        }
+        close_quiet(fd)
+        sep := strings.index_of(&resp, "\r\n\r\n")
+        if sep < 0 {
+            out_ok <- -1
+            out_csum <- 0
+            <<
+        }
+        body := resp[(sep + 4):resp.len]
+        want := "resp:" + path
+        if body != want {
+            out_ok <- -1
+            out_csum <- 0
+            <<
+        }
+        $ck := 0
+        for j in 0:body.len {
+            ck += (body[j] & 255) * (j + 1)
+        }
+        csum += ck
+        ok += 1
+    }
+    out_ok <- ok
+    out_csum <- csum
+}
+
+fn main() int {
+    av := args()
+    if av.len != 2 { << 2 }
+    addr := av[1] + ""
+    lfd := net.listen(addr + "") >>> (err) {
+        eprintln(err.msg())
+        << 1
+    }
+    xu serve(lfd)
+    n_clients := 8
+    rounds := 30
+    out_ok := chan int{cap: 8}
+    out_csum := chan int{cap: 8}
+    for c in 0:n_clients {
+        xu http_client(c, addr + "", rounds, out_ok, out_csum)
+    }
+    $total_ok := 0
+    $total_csum := 0
+    for _ in 0:n_clients {
+        ok := <- out_ok
+        cs := <- out_csum
+        if ok != rounds { << 3 }
+        total_ok += ok
+        total_csum += cs
+    }
+    println("HTTP_IO_OK ok=" + str(total_ok) + " csum=" + str(total_csum))
+    << 0
+}
+'''
+    exe = work / "http_io_stress_bin"
+    sfile = work / "http_io_stress.xu"
+    sfile.write_text(src, encoding="utf-8")
+    subprocess.run([str(XU), "build", str(sfile), "-o", str(exe)], env=xu_env(work), check=True)
+    expected_csum = 0
+    for cid in range(8):
+        for r in range(30):
+            body = f"resp:/c/{cid}/{r}".encode()
+            expected_csum += sum(b * (j + 1) for j, b in enumerate(body))
+    env_mt = xu_env(work)
+    env_mt.pop("XU_PROCS", None)
+    runs = [
+        ("MT", env_mt),
+        ("1T", xu_env(work, {"XU_PROCS": "1"})),
+        ("XU_DEBUG_FREE", dict(env_mt, XU_DEBUG_FREE="1")),
+    ]
+    for label, env in runs:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            addr = f"127.0.0.1:{sock.getsockname()[1]}"
+        r = subprocess.run([str(exe), addr], env=env, text=True, capture_output=True, timeout=30, check=True)
+        m = re.search(r"HTTP_IO_OK ok=(\d+) csum=(\d+)", r.stdout)
+        assert m, (label, r.stdout, r.stderr)
+        ok, csum = int(m.group(1)), int(m.group(2))
+        assert ok == 240 and csum == expected_csum, (label, ok, csum, expected_csum)
+    print(f"[HTTP concurrent I/O stress: 8x30 reqs via serve_listener] MT + 1T + XU_DEBUG_FREE (csum={expected_csum}) PASS")
+
+
 def main():
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
@@ -1155,6 +1712,11 @@ def main():
         test_eventset_background_drain(work)
         test_drain_external_poll_exits(work)
         test_deadlock_detection(work)
+        test_short_task_spawn_exit_throughput(work)
+        test_netpoll_concurrent_io_stress(work)
+        test_select_contention_stress(work)
+        test_thread_ring_throughput(work)
+        test_http_io_concurrent_stress(work)
 
 
 if __name__ == "__main__":
