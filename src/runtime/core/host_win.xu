@@ -343,10 +343,23 @@ fn win_now_wall() int {
 }
 
 fn win_now_ns() int {
+    qat := rt_globals() + (G_WIN_FN + WF_QPF) * 8
     $f := 0
-    win_call(W_QUERY_PERF_FREQUENCY, rt_addr(&f), 0, 0, 0, 0, 0)
-    if f <= 0 {
-        f = 1
+    if rt_mt_active() {
+        f = atomic_load(c_ptr(qat))
+    } else {
+        f = rt_load(qat, 8)
+    }
+    if f == 0 {
+        win_call(W_QUERY_PERF_FREQUENCY, rt_addr(&f), 0, 0, 0, 0, 0)
+        if f <= 0 {
+            f = 1
+        }
+        if rt_mt_active() {
+            atomic_store(c_ptr(qat), f)
+        } else {
+            rt_store(qat, 8, f)
+        }
     }
     $c := 0
     win_call(W_QUERY_PERF_COUNTER, rt_addr(&c), 0, 0, 0, 0, 0)
@@ -367,8 +380,15 @@ fn win_poll(fd int, events int, timeout_ms int) int {
         << events & 4
     }
     h := win_handle(fd)
+    ft := win_call(W_GET_FILE_TYPE, h, 0, 0, 0, 0, 0) & 4294967295
+    if ft == 0 {
+        e := win_call(W_GET_LAST_ERROR, 0, 0, 0, 0, 0, 0) & 4294967295
+        if e != 0 {
+            << 0 - win_errno_of(e)
+        }
+    }
     // FILE_TYPE_PIPE
-    if (win_call(W_GET_FILE_TYPE, h, 0, 0, 0, 0, 0) & 4294967295) != 3 {
+    if ft != 3 {
         << 1
     }
     $waited := 0
@@ -488,28 +508,32 @@ fn win_bool_result(r int) int {
 fn win_cwd(out int) {
     buf := alloc(4096)
     n := win_call(W_GET_CURRENT_DIRECTORY, 4096, buf, 0, 0, 0, 0) & 4294967295
-    if n == 0 || n >= 4096 {
-        <<
+    if n > 0 && n < 4096 {
+        bytes_new(out, buf, n)
     }
-    bytes_new(out, buf, n)
+    free(buf)
 }
 
 fn win_host_name(out int) {
     buf := alloc(256)
     $io := 255
-    if !win_ok(win_call(W_GET_COMPUTER_NAME, buf, rt_addr(&io), 0, 0, 0, 0)) {
-        <<
+    if win_ok(win_call(W_GET_COMPUTER_NAME, buf, rt_addr(&io), 0, 0, 0, 0)) {
+        bytes_new(out, buf, host_strlen(buf))
     }
-    bytes_new(out, buf, host_strlen(buf))
+    free(buf)
 }
 
 // ok = (read handle << 32) | write handle.
 fn win_pipe(okp int) int {
     hs := alloc(16)
     if !win_ok(win_call(W_CREATE_PIPE, hs, hs + 8, 0, 0, 0, 0)) {
-        << host_err("pipe", 0, win_errno())
+        err := win_errno()
+        free(hs)
+        << host_err("pipe", 0, err)
     }
-    << host_ok(okp, (rt_load(hs, 8) << 32) | rt_load(hs + 8, 8))
+    res := (rt_load(hs, 8) << 32) | rt_load(hs + 8, 8)
+    free(hs)
+    << host_ok(okp, res)
 }
 
 fn win_random(buf int, n int) int {
@@ -517,12 +541,13 @@ fn win_random(buf int, n int) int {
     if f == 0 {
         << -5
     }
+    chunk := win_clamp(n)
     // BCRYPT_USE_SYSTEM_PREFERRED_RNG
-    st := win_callp(f, 0, buf, n, 2, 0, 0) & 4294967295
+    st := win_callp(f, 0, buf, chunk, 2, 0, 0) & 4294967295
     if st != 0 {
         << -5
     }
-    << n
+    << chunk
 }
 
 // Exports resolved at run time, by cache slot (G_WIN_FN + slot).
@@ -579,7 +604,9 @@ pub fn host_security_store(out int, name int) int {
     if open == 0 || next == 0 || close == 0 {
         << host_err_msg("security store: crypt32 unavailable")
     }
-    st := win_callp(open, 0, host_cstr(name), 0, 0, 0, 0)
+    namez := host_cstr(name)
+    st := win_callp(open, 0, namez, 0, 0, 0, 0)
+    free(namez)
     if st == 0 {
         << host_err("security store", name, win_errno())
     }
@@ -608,11 +635,11 @@ fn win_inheritable(h int) {
 
 // Runs command line cmd (application app, directory dir; 0 for none) and
 // returns its wait(2)-style status: exit code << 8, 127 << 8 when the
-// process cannot start, -2 when the deadline passed (the child is
-// terminated), -3 on a wait failure. out_fd/in_fd (>= 0) replace the
+// process cannot start, -1 when canceled, -2 when the deadline passed (the
+// child is terminated), -3 on a wait failure. out_fd/in_fd (>= 0) replace the
 // child's stdout/stdin and are closed here; file names a stdout file
 // (also stderr when both).
-fn win_exec(app int, cmd int, dir int, out_fd int, in_fd int, err_fd int, file int, both bool, has_deadline bool, deadline int) int {
+fn win_exec(app int, cmd int, dir int, out_fd int, in_fd int, err_fd int, file int, both bool, cancel_ptr int, has_deadline bool, deadline int) int {
     si := alloc(104)
     rt_store(si, 4, 104)
     $inherit := 0
@@ -651,9 +678,11 @@ fn win_exec(app int, cmd int, dir int, out_fd int, in_fd int, err_fd int, file i
         rt_store(si + 88, 8, hout)
         rt_store(si + 96, 8, herr)
     }
+    already_canceled := cancel_ptr != 0 && chan_ready(cancel_ptr)
+    already_expired := has_deadline && deadline > 0 && host_now_ns() >= deadline
     pi := alloc(24)
     $started := false
-    if !failed {
+    if !failed && !already_canceled && !already_expired {
         args := alloc(96)
         rt_store(args, 8, app)
         rt_store(args + 8, 8, cmd)
@@ -677,6 +706,14 @@ fn win_exec(app int, cmd int, dir int, out_fd int, in_fd int, err_fd int, file i
     if err_fd >= 0 {
         win_close(err_fd)
     }
+    if already_canceled {
+        free(pi)
+        << -1
+    }
+    if already_expired {
+        free(pi)
+        << -2
+    }
     if !started {
         free(pi)
         << 32512
@@ -685,9 +722,11 @@ fn win_exec(app int, cmd int, dir int, out_fd int, in_fd int, err_fd int, file i
     win_close(rt_load(pi + 8, 8))
     free(pi)
     timed := has_deadline && deadline > 0
+    has_cancel := cancel_ptr != 0
+    $poll_ns := 1000000
     while true {
         $ms := 0
-        if !timed && !task_others() {
+        if !timed && !has_cancel && !task_others() {
             ms = 4294967295
         }
         w := win_call(W_WAIT_FOR_SINGLE_OBJECT, hp, ms, 0, 0, 0, 0) & 4294967295
@@ -705,12 +744,38 @@ fn win_exec(app int, cmd int, dir int, out_fd int, in_fd int, err_fd int, file i
             win_close(hp)
             << -2
         }
-        host_sleep_ns(1000000)
+        if has_cancel && chan_ready(cancel_ptr) {
+            win_call(W_TERMINATE_PROCESS, hp, 1, 0, 0, 0, 0)
+            win_call(W_WAIT_FOR_SINGLE_OBJECT, hp, 4294967295, 0, 0, 0, 0)
+            win_close(hp)
+            << -1
+        }
+        $wait_ns := poll_ns
+        if timed {
+            rem := deadline - host_now_ns()
+            if rem <= 0 {
+                win_call(W_TERMINATE_PROCESS, hp, 1, 0, 0, 0, 0)
+                win_call(W_WAIT_FOR_SINGLE_OBJECT, hp, 4294967295, 0, 0, 0, 0)
+                win_close(hp)
+                << -2
+            }
+            if rem < wait_ns {
+                wait_ns = rem
+            }
+        }
+        host_wait_until(cancel_ptr, host_deadline_after(wait_ns))
+        if poll_ns < 5000000 {
+            poll_ns = min_int(poll_ns * 2, 5000000)
+        }
     }
     $io := 0
     win_call(W_GET_EXIT_CODE_PROCESS, hp, rt_addr(&io), 0, 0, 0, 0)
     win_close(hp)
-    << (io & 255) << 8
+    code := io & 4294967295
+    if code != 0 && (code & 255) == 0 {
+        << 256
+    }
+    << (code & 255) << 8
 }
 
 // ===== Winsock =====
@@ -746,6 +811,8 @@ const WF_CREATE_EVENT = 26
 const WF_SET_EVENT = 27
 const WF_ACQUIRE_SRW_LOCK = 28
 const WF_RELEASE_SRW_LOCK = 29
+const WF_WSA_READY = 30
+const WF_QPF = 31
 
 fn win_is_sock(fd int) bool {
     << fd >= WIN_SOCK_TAG
@@ -753,7 +820,7 @@ fn win_is_sock(fd int) bool {
 
 // ws2_32 export name, after WSAStartup on first use.
 fn win_ws(slot int, name string) int {
-    at := rt_globals() + (G_WIN_FN + WF_WSA_STARTUP) * 8
+    at := rt_globals() + (G_WIN_FN + WF_WSA_READY) * 8
     $inited := 0
     if rt_mt_active() {
         inited = atomic_load(c_ptr(at))
@@ -767,12 +834,20 @@ fn win_ws(slot int, name string) int {
             start := win_fn(WF_WSA_STARTUP, "ws2_32.dll", "WSAStartup")
             if start != 0 {
                 data := alloc(512)
-                win_callp(start, 514, data, 0, 0, 0, 0)
+                rc := win_callp(start, 514, data, 0, 0, 0, 0) & 4294967295
                 free(data)
+                if rc == 0 {
+                    if mt {
+                        atomic_store(c_ptr(at), 1)
+                    } else {
+                        rt_store(at, 8, 1)
+                    }
+                }
             }
         }
+        $ready := rt_load(at, 8)
         if mt { spin_unlock(G_IO_LOCK) }
-        if rt_load(at, 8) == 0 { << 0 }
+        if ready == 0 { << 0 }
     }
     << win_fn(slot, "ws2_32.dll", name)
 }
