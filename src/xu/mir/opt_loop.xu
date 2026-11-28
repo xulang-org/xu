@@ -6781,6 +6781,11 @@ fn unroll_emit_loop(f $&MFn, lp &LoopInfo, spec &UnrollSpec, fwds &[]UnrollFwd, 
             }
         }
     } else {
+    $iv_pow2_aligned := false
+    if (k == 2 || k == 4) && static_step && !spec.neg_sub && lp_cval(f, s_val) == 1 &&
+       mb_iv_aligned_for(f, &ext_preds, spec.iv, k) {
+        iv_pow2_aligned = true
+    }
     for u in 0:k {
         for ti in 0:nt0 { tmap[ti] = -1 }
         $fwd_vu := []int{}
@@ -6812,7 +6817,9 @@ fn unroll_emit_loop(f $&MFn, lp &LoopInfo, spec &UnrollSpec, fwds &[]UnrollFwd, 
                 } else {
                     if fwd_vu[fi] < 0 {
                         nt := alloc_temp(f)
-                        add_instr(f, ub, new_instr(MI_BIN, nt, BIN_ADD, fwd_v0[fi], fwd_deltas[fi * 5 + u], ins.line))
+                        $bin_op := BIN_ADD
+                        if fi == 0 && iv_pow2_aligned { bin_op = BIN_OR }
+                        add_instr(f, ub, new_instr(MI_BIN, nt, bin_op, fwd_v0[fi], fwd_deltas[fi * 5 + u], ins.line))
                         fwd_vu[fi] = nt
                     }
                     if orig_a >= 0 && orig_a < nt0 { tmap[orig_a] = fwd_vu[fi] }
@@ -9577,4 +9584,830 @@ fn version_push_slice_loop(f $&MFn, lp &LoopInfo, addr_taken $&[]bool) bool {
         }
     }
     << true
+}
+
+fn k3_blk_has_call_or_unsafe(f &MFn, b int) bool {
+    $ii := f.blocks[b].head
+    while ii >= 0 {
+        k := f.instrs[ii].kind
+        if !fold_known_kind(k) || k == MI_CALL || k == MI_CALL_IND ||
+           k == MI_VOLATILE_LOAD || k == MI_VOLATILE_STORE || k == MI_ASM {
+            << true
+        }
+        ii = f.instrs[ii].next
+    }
+    << false
+}
+
+fn k3_blk_has_panic(f &MFn, b int) bool {
+    $ii := f.blocks[b].head
+    while ii >= 0 {
+        ins := &f.instrs[ii]
+        if ins.kind == MI_CALL && is_panic_call(ins) {
+            << true
+        }
+        ii = ins.next
+    }
+    << false
+}
+
+fn k3_clone_block_instrs(f $&MFn, src_b int, dst_b int, nt0 int, tmap &[]int) {
+    $ii := f.blocks[src_b].head
+    while ii >= 0 {
+        $ins := ~f.instrs[ii]
+        ii = ins.next
+        k := ins.kind
+        if k == MI_NOP { -> }
+        if k == MI_COPY || k == MI_STORE_LOCAL || k == MI_LOAD_PTR {
+            ins.b = map_temp(tmap, ins.b)
+        } else if k == MI_STORE_PTR {
+            ins.a = map_temp(tmap, ins.a)
+            ins.b = map_temp(tmap, ins.b)
+        } else if k == MI_UN {
+            ins.c = map_temp(tmap, ins.c)
+        } else if k == MI_BIN {
+            ins.c = map_temp(tmap, ins.c)
+            ins.d = map_temp(tmap, ins.d)
+        } else if k == MI_SELECT {
+            ins.b = map_temp(tmap, ins.b)
+            ins.c = map_temp(tmap, ins.c)
+            ins.d = map_temp(tmap, ins.d)
+        }
+        if fold_defines(k) && ins.a >= 0 && ins.a < nt0 {
+            ins.a = tmap[ins.a]
+        }
+        ins.next = -1
+        add_instr(f, dst_b, ~ins)
+    }
+}
+
+// Unswitches a natural loop whose header branches on a loop-invariant condition
+// where one arm contains a panic guard (slow path) and the other arm is call-free (fast path).
+pub fn opt_unswitch_inv_loop(f $&MFn) bool {
+    nb := f.blocks.len
+    nt0 := f.temps.len
+    if nb < 4 || nb > 256 || f.instrs.len > 2500 || nt0 == 0 {
+        << false
+    }
+    loops := find_loops(f, false)
+    if loops.len == 0 { << false }
+    ts := lp_count_temp_stats(f)
+    for li in 0:loops.len {
+        lp := &loops[li]
+        h := lp.header
+        if h <= 0 || lp.blocks.len < 3 || lp.blocks.len > 24 || loop_has_escaping_temp(f, lp) { -> }
+        $lp_ins := 0
+        $all_known := true
+        for bi in 0:lp.blocks.len {
+            b := lp.blocks[bi]
+            $ii := f.blocks[b].head
+            while ii >= 0 {
+                k := f.instrs[ii].kind
+                if k != MI_NOP {
+                    if !fold_known_kind(k) {
+                        all_known = false
+                        <-
+                    }
+                    lp_ins += 1
+                }
+                ii = f.instrs[ii].next
+            }
+            if !all_known || lp_ins > 250 { <- }
+        }
+        if !all_known || lp_ins > 250 { -> }
+        hb := ~f.blocks[h]
+        if hb.tkind != TKIND_BRANCH || hb.tb < 0 || hb.tc < 0 || hb.tb == hb.tc { -> }
+        if !in_loop(lp, hb.tb) || !in_loop(lp, hb.tc) { -> }
+        if k3_blk_has_call_or_unsafe(f, h) { -> }
+        cond := hb.ta
+        if cond < 0 || cond >= nt0 || ts.def_cnt[cond] != 1 { -> }
+        cd_blk := ts.def_blk[cond]
+        if cd_blk < 0 || in_loop(lp, cd_blk) || !block_dom(f, cd_blk, h) { -> }
+        // Collect single-entry external preds.
+        $ext_preds := []int{}
+        $entry_ok := true
+        for p in 0:nb {
+            if in_loop(lp, p) { -> }
+            tk := f.blocks[p].tkind
+            if tk == TKIND_JUMP {
+                s := f.blocks[p].ta
+                if s == h { ext_preds.push(p) }
+                else if s >= 0 && in_loop(lp, s) { entry_ok = false  <- }
+            } else if tk == TKIND_BRANCH {
+                sb := f.blocks[p].tb
+                sc := f.blocks[p].tc
+                if sb == h || sc == h { ext_preds.push(p) }
+                if (sb != h && sb >= 0 && in_loop(lp, sb)) ||
+                   (sc != h && sc >= 0 && in_loop(lp, sc)) {
+                    entry_ok = false
+                    <-
+                }
+            }
+        }
+        if !entry_ok || ext_preds.len == 0 { -> }
+        // BFS from hb.tb and hb.tc within lp \ {h} to test call/panic asymmetry.
+        $arm_panic := [false, false]
+        $arm_unsafe := [false, false]
+        for side in 0:2 {
+            $start_b := hb.tb
+            if side == 1 { start_b = hb.tc }
+            if start_b == h {
+                arm_unsafe[side] = true
+                ->
+            }
+            $vis := []bool{}
+            for _ in 0:nb { vis.push(false) }
+            $q := []int{}
+            vis[start_b] = true
+            q.push(start_b)
+            $qh := 0
+            while qh < q.len {
+                u := q[qh]
+                qh += 1
+                if k3_blk_has_panic(f, u) { arm_panic[side] = true }
+                if k3_blk_has_call_or_unsafe(f, u) { arm_unsafe[side] = true }
+                utk := f.blocks[u].tkind
+                if utk == TKIND_JUMP {
+                    s := f.blocks[u].ta
+                    if s >= 0 && s != h && in_loop(lp, s) && !vis[s] {
+                        vis[s] = true
+                        q.push(s)
+                    }
+                } else if utk == TKIND_BRANCH {
+                    s0 := f.blocks[u].tb
+                    s1 := f.blocks[u].tc
+                    if s0 >= 0 && s0 != h && in_loop(lp, s0) && !vis[s0] {
+                        vis[s0] = true
+                        q.push(s0)
+                    }
+                    if s1 >= 0 && s1 != h && in_loop(lp, s1) && !vis[s1] {
+                        vis[s1] = true
+                        q.push(s1)
+                    }
+                }
+            }
+        }
+        $fast_arm := -1
+        if arm_panic[0] && !arm_unsafe[1] {
+            fast_arm = hb.tc
+        } else if arm_panic[1] && !arm_unsafe[0] {
+            fast_arm = hb.tb
+        }
+        if fast_arm < 0 { -> }
+        // Collect blocks reachable in fast clone: {h} plus fast_arm BFS within lp.
+        $fast_set := []bool{}
+        for _ in 0:nb { fast_set.push(false) }
+        fast_set[h] = true
+        fast_set[fast_arm] = true
+        $fq := []int{}
+        fq.push(fast_arm)
+        $fqh := 0
+        while fqh < fq.len {
+            u := fq[fqh]
+            fqh += 1
+            utk := f.blocks[u].tkind
+            if utk == TKIND_JUMP {
+                s := f.blocks[u].ta
+                if s >= 0 && s != h && in_loop(lp, s) && !fast_set[s] {
+                    fast_set[s] = true
+                    fq.push(s)
+                }
+            } else if utk == TKIND_BRANCH {
+                s0 := f.blocks[u].tb
+                s1 := f.blocks[u].tc
+                if s0 >= 0 && s0 != h && in_loop(lp, s0) && !fast_set[s0] {
+                    fast_set[s0] = true
+                    fq.push(s0)
+                }
+                if s1 >= 0 && s1 != h && in_loop(lp, s1) && !fast_set[s1] {
+                    fast_set[s1] = true
+                    fq.push(s1)
+                }
+            }
+        }
+        $tmap := []int{}
+        for _ in 0:nt0 { tmap.push(-1) }
+        $bmap := []int{}
+        for _ in 0:nb { bmap.push(-1) }
+        $fast_list := []int{}
+        for b in 0:nb {
+            if !fast_set[b] { -> }
+            fast_list.push(b)
+            nb_id := f.blocks.len
+            f.blocks.push(mblock_new())
+            bmap[b] = nb_id
+            $ii := f.blocks[b].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                if ins.kind != MI_NOP && fold_defines(ins.kind) && ins.a >= 0 && ins.a < nt0 && tmap[ins.a] < 0 {
+                    nt_id := alloc_temp(f)
+                    f.temps[nt_id] = f.temps[ins.a]
+                    f.temps_nslots[nt_id] = f.temps_nslots[ins.a]
+                    tmap[ins.a] = nt_id
+                }
+                ii = ins.next
+            }
+        }
+        for fi in 0:fast_list.len {
+            ob := fast_list[fi]
+            db := bmap[ob]
+            k3_clone_block_instrs(f, ob, db, nt0, &tmap)
+            f.blocks[db].line = f.blocks[ob].line
+            if ob == h {
+                f.blocks[db].tkind = TKIND_JUMP
+                f.blocks[db].ta = bmap[fast_arm]
+                f.blocks[db].tb = -1
+                f.blocks[db].tc = -1
+            } else {
+                src_tk := f.blocks[ob].tkind
+                src_ta := f.blocks[ob].ta
+                src_tb := f.blocks[ob].tb
+                src_tc := f.blocks[ob].tc
+                f.blocks[db].tkind = src_tk
+                if src_tk == TKIND_JUMP {
+                    if src_ta >= 0 && src_ta < nb && bmap[src_ta] >= 0 {
+                        f.blocks[db].ta = bmap[src_ta]
+                    } else {
+                        f.blocks[db].ta = src_ta
+                    }
+                } else if src_tk == TKIND_BRANCH {
+                    f.blocks[db].ta = map_temp(&tmap, src_ta)
+                    if src_tb >= 0 && src_tb < nb && bmap[src_tb] >= 0 {
+                        f.blocks[db].tb = bmap[src_tb]
+                    } else {
+                        f.blocks[db].tb = src_tb
+                    }
+                    if src_tc >= 0 && src_tc < nb && bmap[src_tc] >= 0 {
+                        f.blocks[db].tc = bmap[src_tc]
+                    } else {
+                        f.blocks[db].tc = src_tc
+                    }
+                } else if src_tk == TKIND_RETURN {
+                    f.blocks[db].ta = map_temp(&tmap, src_ta)
+                }
+            }
+        }
+        g := f.blocks.len
+        $gb := mblock_new()
+        gb.tkind = TKIND_BRANCH
+        gb.ta = cond
+        gb.line = hb.line
+        if fast_arm == hb.tc {
+            gb.tb = h
+            gb.tc = bmap[h]
+        } else {
+            gb.tb = bmap[h]
+            gb.tc = h
+        }
+        f.blocks.push(gb)
+        for ei in 0:ext_preds.len {
+            lp_redirect_exit(f, ext_preds[ei], h, g)
+        }
+        << true
+    }
+    << false
+}
+
+fn fu_find_const_init(f &MFn, lp &LoopInfo, start_blk int, iv int, out_val $&int) bool {
+    $cur := start_blk
+    nb := f.blocks.len
+    for _ in 0:4 {
+        if cur < 0 || cur >= nb || in_loop(lp, cur) { << false }
+        $last_st := -1
+        $last_ok := true
+        $ii := f.blocks[cur].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind == MI_STORE_LOCAL && ins.a == iv {
+                if ins.c != 0 {
+                    last_ok = false
+                    last_st = -1
+                } else {
+                    last_st = ins.b
+                    last_ok = true
+                }
+            }
+            ii = ins.next
+        }
+        if last_st != -1 || !last_ok {
+            if !last_ok { << false }
+            v := push_unwrap_copy_in_blk(f, cur, last_st)
+            if !lp_is_const(f, v) { << false }
+            *out_val = lp_cval(f, v)
+            << true
+        }
+        $npred := 0
+        $upred := -1
+        for p in 0:nb {
+            tk := f.blocks[p].tkind
+            if (tk == TKIND_JUMP && f.blocks[p].ta == cur) ||
+               (tk == TKIND_BRANCH && (f.blocks[p].tb == cur || f.blocks[p].tc == cur)) {
+                npred += 1
+                upred = p
+                if npred > 1 { <- }
+            }
+        }
+        if npred != 1 { << false }
+        cur = upred
+    }
+    << false
+}
+
+fn fu_parse_unit_step(f &MFn, lp &LoopInfo, ts &TempStats, latch int, st_ii int, iv int, out_step $&int, out_sv $&int, out_old_ii $&int) bool {
+    st := &f.instrs[st_ii]
+    if st.kind != MI_STORE_LOCAL || st.a != iv || st.c != 0 { << false }
+    sv := push_unwrap_copy_in_blk(f, latch, st.b)
+    if sv < 0 || sv >= ts.def_cnt.len || ts.def_cnt[sv] != 1 || !in_loop(lp, ts.def_blk[sv]) {
+        << false
+    }
+    sii := ts.def_ii[sv]
+    sins := &f.instrs[sii]
+    if sins.kind != MI_BIN || (sins.b != BIN_ADD && sins.b != BIN_SUB) { << false }
+    $step_d := 0
+    $old_t := -1
+    if sins.b == BIN_ADD {
+        if sins.c >= 0 && lp_is_const(f, sins.d) && lp_cval(f, sins.d) == 1 {
+            old_t = sins.c
+            step_d = 1
+        } else if sins.d >= 0 && lp_is_const(f, sins.c) && lp_cval(f, sins.c) == 1 {
+            old_t = sins.d
+            step_d = 1
+        }
+    } else if sins.c >= 0 && lp_is_const(f, sins.d) && lp_cval(f, sins.d) == 1 {
+        old_t = sins.c
+        step_d = -1
+    }
+    if step_d == 0 || old_t < 0 || old_t >= ts.def_cnt.len || ts.def_cnt[old_t] != 1 || !in_loop(lp, ts.def_blk[old_t]) {
+        << false
+    }
+    oii := ts.def_ii[old_t]
+    ob := ts.def_blk[old_t]
+    oins := &f.instrs[oii]
+    if oins.kind != MI_LOAD_LOCAL || oins.b != iv || oins.c != 0 { << false }
+    if ob == latch {
+        $seen_o := false
+        $cur := f.blocks[latch].head
+        while cur >= 0 && cur != st_ii {
+            if cur == oii { seen_o = true  <- }
+            cur = f.instrs[cur].next
+        }
+        if !seen_o { << false }
+    } else if !block_dom(f, ob, latch) {
+        << false
+    }
+    *out_step = step_d
+    *out_sv = sv
+    *out_old_ii = oii
+    << true
+}
+
+fn fu_parse_const_cmp(f &MFn, cdef int, cont_on_true bool, step_d int, out_iv_t $&int, out_hi $&int, out_inc $&bool) bool {
+    cins := &f.instrs[cdef]
+    if cins.kind != MI_BIN || cins.sval.len > 0 { << false }
+    op := cins.b
+    if op != BIN_LT && op != BIN_LE && op != BIN_GT && op != BIN_GE { << false }
+    // Normalize to: iv_t <eff_op> c_hi means "continue".
+    $eff_op := op
+    $iv_t := -1
+    $c_op := -1
+    if cins.c >= 0 && lp_is_const(f, cins.d) {
+        iv_t = cins.c
+        c_op = cins.d
+        if !cont_on_true {
+            if op == BIN_LT { eff_op = BIN_GE }
+            else if op == BIN_LE { eff_op = BIN_GT }
+            else if op == BIN_GT { eff_op = BIN_LE }
+            else { eff_op = BIN_LT }
+        }
+    } else if cins.d >= 0 && lp_is_const(f, cins.c) {
+        iv_t = cins.d
+        c_op = cins.c
+        if cont_on_true {
+            if op == BIN_LT { eff_op = BIN_GT }
+            else if op == BIN_LE { eff_op = BIN_GE }
+            else if op == BIN_GT { eff_op = BIN_LT }
+            else { eff_op = BIN_LE }
+        } else {
+            if op == BIN_LT { eff_op = BIN_LE }
+            else if op == BIN_LE { eff_op = BIN_LT }
+            else if op == BIN_GT { eff_op = BIN_GE }
+            else { eff_op = BIN_GT }
+        }
+    } else {
+        << false
+    }
+    if step_d > 0 {
+        if eff_op != BIN_LT && eff_op != BIN_LE { << false }
+        *out_inc = eff_op == BIN_LE
+    } else {
+        if eff_op != BIN_GT && eff_op != BIN_GE { << false }
+        *out_inc = eff_op == BIN_GE
+    }
+    *out_iv_t = iv_t
+    *out_hi = lp_cval(f, c_op)
+    << true
+}
+
+// Fully unrolls small unit-step constant-trip loops (1..8 iterations) when start and
+// bound are statically known constants, including multi-block outer loops (e.g. 0:5).
+pub fn opt_full_unroll_small(f $&MFn) bool {
+    nb := f.blocks.len
+    nt0 := f.temps.len
+    if nb < 2 || nb > 256 || f.instrs.len > 2500 || nt0 == 0 { << false }
+    loops := find_loops(f, false)
+    if loops.len == 0 { << false }
+    addr_taken := lp_find_addr_taken(f)
+    ts := lp_count_temp_stats(f)
+    for li in 0:loops.len {
+        lp := &loops[li]
+        h := lp.header
+        if h <= 0 || lp.blocks.len < 1 || lp.blocks.len > 8 || loop_has_escaping_temp(f, lp) { -> }
+        $lp_ins := 0
+        $ok_ins := true
+        for bi in 0:lp.blocks.len {
+            b := lp.blocks[bi]
+            $ii := f.blocks[b].head
+            while ii >= 0 {
+                k := f.instrs[ii].kind
+                if k != MI_NOP {
+                    if !fold_known_kind(k) || k == MI_CALL || k == MI_CALL_IND ||
+                       k == MI_ADDR || k == MI_VOLATILE_LOAD || k == MI_VOLATILE_STORE || k == MI_ASM {
+                        ok_ins = false
+                        <-
+                    }
+                    lp_ins += 1
+                }
+                ii = f.instrs[ii].next
+            }
+            if !ok_ins || lp_ins > 120 { <- }
+        }
+        if !ok_ins || lp_ins > 120 { -> }
+        // Single external entry at h.
+        $ext_preds := []int{}
+        $entry_ok := true
+        for p in 0:nb {
+            if in_loop(lp, p) { -> }
+            tk := f.blocks[p].tkind
+            if tk == TKIND_JUMP {
+                s := f.blocks[p].ta
+                if s == h { ext_preds.push(p) }
+                else if s >= 0 && in_loop(lp, s) { entry_ok = false  <- }
+            } else if tk == TKIND_BRANCH {
+                sb := f.blocks[p].tb
+                sc := f.blocks[p].tc
+                if sb == h || sc == h { ext_preds.push(p) }
+                if (sb != h && sb >= 0 && in_loop(lp, sb)) ||
+                   (sc != h && sc >= 0 && in_loop(lp, sc)) {
+                    entry_ok = false
+                    <-
+                }
+            }
+        }
+        if !entry_ok || ext_preds.len != 1 { -> }
+        $exit_blks := []int{}
+        $back_blks := []int{}
+        for bi in 0:lp.blocks.len {
+            b := lp.blocks[bi]
+            tk := f.blocks[b].tkind
+            if tk == TKIND_JUMP {
+                s := f.blocks[b].ta
+                if s == h { back_blks.push(b) }
+                if s < 0 || !in_loop(lp, s) { exit_blks.push(b) }
+            } else if tk == TKIND_BRANCH {
+                sb := f.blocks[b].tb
+                sc := f.blocks[b].tc
+                if sb == h || sc == h { back_blks.push(b) }
+                if sb < 0 || !in_loop(lp, sb) || sc < 0 || !in_loop(lp, sc) {
+                    exit_blks.push(b)
+                }
+            } else {
+                exit_blks.push(b)
+            }
+        }
+        if exit_blks.len != 1 || back_blks.len != 1 { -> }
+
+        if lp.blocks.len >= 2 && exit_blks[0] == h && back_blks[0] != h &&
+           f.blocks[h].tkind == TKIND_BRANCH && f.blocks[back_blks[0]].tkind == TKIND_JUMP &&
+           f.blocks[back_blks[0]].ta == h {
+            // Shape A: top-tested loop (h -> body_entry / exit_b), latch jumps to h.
+            latch := back_blks[0]
+            htb := f.blocks[h].tb
+            htc := f.blocks[h].tc
+            if htb == htc || htb == h || htc == h { -> }
+            $body_entry := -1
+            $exit_b := -1
+            $cont_true := false
+            if in_loop(lp, htb) && !in_loop(lp, htc) {
+                body_entry = htb
+                exit_b = htc
+                cont_true = true
+            } else if in_loop(lp, htc) && !in_loop(lp, htb) {
+                body_entry = htc
+                exit_b = htb
+                cont_true = false
+            } else {
+                ->
+            }
+            // Header must hold only 1 MI_LOAD_LOCAL(iv, c==0) + 1 MI_BIN cmp.
+            $h_ld_ii := -1
+            $h_cmp_ii := -1
+            $h_bad := false
+            $hii := f.blocks[h].head
+            while hii >= 0 {
+                hk := f.instrs[hii].kind
+                if hk != MI_NOP {
+                    if h_ld_ii < 0 && hk == MI_LOAD_LOCAL && f.instrs[hii].c == 0 {
+                        h_ld_ii = hii
+                    } else if h_ld_ii >= 0 && h_cmp_ii < 0 && hk == MI_BIN {
+                        h_cmp_ii = hii
+                    } else {
+                        h_bad = true
+                        <-
+                    }
+                }
+                hii = f.instrs[hii].next
+            }
+            if h_bad || h_ld_ii < 0 || h_cmp_ii < 0 { -> }
+            hta := f.blocks[h].ta
+            if f.instrs[h_cmp_ii].a != hta || hta < 0 || hta >= ts.use_cnt.len || ts.use_cnt[hta] != 1 { -> }
+            iv := f.instrs[h_ld_ii].b
+            if !lp_local_word_ok(f, &addr_taken, iv) || loop_stores_local(f, lp, iv) != 1 { -> }
+            $st_ii := -1
+            $lii := f.blocks[latch].head
+            while lii >= 0 {
+                if f.instrs[lii].kind == MI_STORE_LOCAL && f.instrs[lii].a == iv {
+                    st_ii = lii
+                    <-
+                }
+                lii = f.instrs[lii].next
+            }
+            if st_ii < 0 { -> }
+            $step_d := 0
+            $sv := -1
+            $old_ii := -1
+            if !fu_parse_unit_step(f, lp, &ts, latch, st_ii, iv, $&step_d, $&sv, $&old_ii) { -> }
+            $cmp_iv_t := -1
+            $c_hi := 0
+            $inc := false
+            if !fu_parse_const_cmp(f, h_cmp_ii, cont_true, step_d, $&cmp_iv_t, $&c_hi, $&inc) { -> }
+            if cmp_iv_t != f.instrs[h_ld_ii].a { -> }
+            $c_start := 0
+            if !fu_find_const_init(f, lp, ext_preds[0], iv, $&c_start) { -> }
+            $trip := 0
+            if step_d > 0 {
+                trip = c_hi - c_start
+                if inc { trip += 1 }
+            } else {
+                trip = c_start - c_hi
+                if inc { trip += 1 }
+            }
+            if trip <= 0 {
+                lp_redirect_exit(f, ext_preds[0], h, exit_b)
+                << true
+            }
+            $body_blks := []int{}
+            for bi in 0:lp.blocks.len {
+                if lp.blocks[bi] != h { body_blks.push(lp.blocks[bi]) }
+            }
+            if trip > 8 || trip * lp_ins > 420 || trip * body_blks.len > 32 { -> }
+            $entry_targets := []int{}
+            $copy_bmaps := []int{}
+            for _ in 0:trip {
+                $bmap := []int{}
+                for _ in 0:nb { bmap.push(-1) }
+                for bi in 0:body_blks.len {
+                    ob := body_blks[bi]
+                    nb_id := f.blocks.len
+                    f.blocks.push(mblock_new())
+                    bmap[ob] = nb_id
+                }
+                eb := bmap[body_entry]
+                entry_targets.push(eb)
+                for i in 0:nb { copy_bmaps.push(bmap[i]) }
+            }
+            for u in 0:trip {
+                base_m := u * nb
+                $tmap := []int{}
+                for _ in 0:nt0 { tmap.push(-1) }
+                for bi in 0:body_blks.len {
+                    ob := body_blks[bi]
+                    $ii := f.blocks[ob].head
+                    while ii >= 0 {
+                        ins := &f.instrs[ii]
+                        if ins.kind != MI_NOP && fold_defines(ins.kind) && ins.a >= 0 && ins.a < nt0 && tmap[ins.a] < 0 {
+                            nt_id := alloc_temp(f)
+                            f.temps[nt_id] = f.temps[ins.a]
+                            f.temps_nslots[nt_id] = f.temps_nslots[ins.a]
+                            tmap[ins.a] = nt_id
+                        }
+                        ii = ins.next
+                    }
+                }
+                for bi in 0:body_blks.len {
+                    ob := body_blks[bi]
+                    db := copy_bmaps[base_m + ob]
+                    k3_clone_block_instrs(f, ob, db, nt0, &tmap)
+                    f.blocks[db].line = f.blocks[ob].line
+                    if ob == latch {
+                        f.blocks[db].tkind = TKIND_JUMP
+                        if u + 1 < trip {
+                            f.blocks[db].ta = entry_targets[u + 1]
+                        } else {
+                            f.blocks[db].ta = exit_b
+                        }
+                        f.blocks[db].tb = -1
+                        f.blocks[db].tc = -1
+                    } else {
+                        src_tk := f.blocks[ob].tkind
+                        src_ta := f.blocks[ob].ta
+                        src_tb := f.blocks[ob].tb
+                        src_tc := f.blocks[ob].tc
+                        f.blocks[db].tkind = src_tk
+                        if src_tk == TKIND_JUMP {
+                            if src_ta >= 0 && src_ta < nb && copy_bmaps[base_m + src_ta] >= 0 {
+                                f.blocks[db].ta = copy_bmaps[base_m + src_ta]
+                            } else {
+                                f.blocks[db].ta = src_ta
+                            }
+                        } else if src_tk == TKIND_BRANCH {
+                            f.blocks[db].ta = map_temp(&tmap, src_ta)
+                            if src_tb >= 0 && src_tb < nb && copy_bmaps[base_m + src_tb] >= 0 {
+                                f.blocks[db].tb = copy_bmaps[base_m + src_tb]
+                            } else {
+                                f.blocks[db].tb = src_tb
+                            }
+                            if src_tc >= 0 && src_tc < nb && copy_bmaps[base_m + src_tc] >= 0 {
+                                f.blocks[db].tc = copy_bmaps[base_m + src_tc]
+                            } else {
+                                f.blocks[db].tc = src_tc
+                            }
+                        } else if src_tk == TKIND_RETURN {
+                            f.blocks[db].ta = map_temp(&tmap, src_ta)
+                        }
+                    }
+                }
+            }
+            lp_redirect_exit(f, ext_preds[0], h, entry_targets[0])
+            << true
+        }
+
+        if exit_blks[0] == back_blks[0] && f.blocks[back_blks[0]].tkind == TKIND_BRANCH {
+            // Shape B: bottom-tested loop, single backedge/exit at latch (including 1-block h == latch).
+            latch := back_blks[0]
+            ltb := f.blocks[latch].tb
+            ltc := f.blocks[latch].tc
+            if ltb == ltc { -> }
+            $exit_b := -1
+            $cont_true := false
+            if ltb == h && !in_loop(lp, ltc) {
+                exit_b = ltc
+                cont_true = true
+            } else if ltc == h && !in_loop(lp, ltb) {
+                exit_b = ltb
+                cont_true = false
+            } else {
+                ->
+            }
+            $last_nz := -1
+            $si := f.blocks[latch].head
+            while si >= 0 {
+                if f.instrs[si].kind != MI_NOP { last_nz = si }
+                si = f.instrs[si].next
+            }
+            lta := f.blocks[latch].ta
+            if last_nz < 0 || f.instrs[last_nz].kind != MI_BIN || f.instrs[last_nz].a != lta { -> }
+            if lta < 0 || lta >= ts.use_cnt.len || ts.use_cnt[lta] != 1 { -> }
+            $st_ii := -1
+            $iv := -1
+            $step_d := 0
+            $sv := -1
+            $old_ii := -1
+            $lii := f.blocks[latch].head
+            while lii >= 0 {
+                ins := &f.instrs[lii]
+                if ins.kind == MI_STORE_LOCAL && ins.c == 0 && lp_local_word_ok(f, &addr_taken, ins.a) &&
+                   loop_stores_local(f, lp, ins.a) == 1 {
+                    if fu_parse_unit_step(f, lp, &ts, latch, lii, ins.a, $&step_d, $&sv, $&old_ii) {
+                        st_ii = lii
+                        iv = ins.a
+                        <-
+                    }
+                }
+                lii = ins.next
+            }
+            if st_ii < 0 { -> }
+            $cmp_iv_t := -1
+            $c_hi := 0
+            $inc := false
+            if !fu_parse_const_cmp(f, last_nz, cont_true, step_d, $&cmp_iv_t, $&c_hi, $&inc) { -> }
+            // Verify cmp_iv_t reflects post-step IV (sv or post-store MI_LOAD_LOCAL iv).
+            $cmp_ok := push_unwrap_copy_in_blk(f, latch, cmp_iv_t) == sv
+            if !cmp_ok {
+                $seen_st := false
+                $scan := f.blocks[latch].head
+                while scan >= 0 && scan != last_nz {
+                    if scan == st_ii {
+                        seen_st = true
+                    } else if seen_st && f.instrs[scan].kind == MI_LOAD_LOCAL && f.instrs[scan].b == iv && f.instrs[scan].c == 0 &&
+                              f.instrs[scan].a == cmp_iv_t {
+                        cmp_ok = true
+                    }
+                    scan = f.instrs[scan].next
+                }
+            }
+            if !cmp_ok { -> }
+            $c_start := 0
+            if !fu_find_const_init(f, lp, ext_preds[0], iv, $&c_start) { -> }
+            $trip := 0
+            if step_d > 0 {
+                trip = c_hi - c_start
+                if inc { trip += 1 }
+            } else {
+                trip = c_start - c_hi
+                if inc { trip += 1 }
+            }
+            if trip <= 0 { trip = 1 }
+            if trip > 8 || trip * lp_ins > 420 || trip * lp.blocks.len > 32 { -> }
+            $hdr_targets := []int{}
+            $copy_bmaps := []int{}
+            for _ in 0:trip {
+                $bmap := []int{}
+                for _ in 0:nb { bmap.push(-1) }
+                for bi in 0:lp.blocks.len {
+                    ob := lp.blocks[bi]
+                    nb_id := f.blocks.len
+                    f.blocks.push(mblock_new())
+                    bmap[ob] = nb_id
+                }
+                hb_id := bmap[h]
+                hdr_targets.push(hb_id)
+                for i in 0:nb { copy_bmaps.push(bmap[i]) }
+            }
+            for u in 0:trip {
+                base_m := u * nb
+                $tmap := []int{}
+                for _ in 0:nt0 { tmap.push(-1) }
+                for bi in 0:lp.blocks.len {
+                    ob := lp.blocks[bi]
+                    $ii := f.blocks[ob].head
+                    while ii >= 0 {
+                        ins := &f.instrs[ii]
+                        if ins.kind != MI_NOP && fold_defines(ins.kind) && ins.a >= 0 && ins.a < nt0 && tmap[ins.a] < 0 {
+                            nt_id := alloc_temp(f)
+                            f.temps[nt_id] = f.temps[ins.a]
+                            f.temps_nslots[nt_id] = f.temps_nslots[ins.a]
+                            tmap[ins.a] = nt_id
+                        }
+                        ii = ins.next
+                    }
+                }
+                for bi in 0:lp.blocks.len {
+                    ob := lp.blocks[bi]
+                    db := copy_bmaps[base_m + ob]
+                    k3_clone_block_instrs(f, ob, db, nt0, &tmap)
+                    f.blocks[db].line = f.blocks[ob].line
+                    if ob == latch {
+                        f.blocks[db].tkind = TKIND_JUMP
+                        if u + 1 < trip {
+                            f.blocks[db].ta = hdr_targets[u + 1]
+                        } else {
+                            f.blocks[db].ta = exit_b
+                        }
+                        f.blocks[db].tb = -1
+                        f.blocks[db].tc = -1
+                    } else {
+                        src_tk := f.blocks[ob].tkind
+                        src_ta := f.blocks[ob].ta
+                        src_tb := f.blocks[ob].tb
+                        src_tc := f.blocks[ob].tc
+                        f.blocks[db].tkind = src_tk
+                        if src_tk == TKIND_JUMP {
+                            if src_ta >= 0 && src_ta < nb && copy_bmaps[base_m + src_ta] >= 0 {
+                                f.blocks[db].ta = copy_bmaps[base_m + src_ta]
+                            } else {
+                                f.blocks[db].ta = src_ta
+                            }
+                        } else if src_tk == TKIND_BRANCH {
+                            f.blocks[db].ta = map_temp(&tmap, src_ta)
+                            if src_tb >= 0 && src_tb < nb && copy_bmaps[base_m + src_tb] >= 0 {
+                                f.blocks[db].tb = copy_bmaps[base_m + src_tb]
+                            } else {
+                                f.blocks[db].tb = src_tb
+                            }
+                            if src_tc >= 0 && src_tc < nb && copy_bmaps[base_m + src_tc] >= 0 {
+                                f.blocks[db].tc = copy_bmaps[base_m + src_tc]
+                            } else {
+                                f.blocks[db].tc = src_tc
+                            }
+                        } else if src_tk == TKIND_RETURN {
+                            f.blocks[db].ta = map_temp(&tmap, src_ta)
+                        }
+                    }
+                }
+            }
+            lp_redirect_exit(f, ext_preds[0], h, hdr_targets[0])
+            << true
+        }
+    }
+    << false
 }
