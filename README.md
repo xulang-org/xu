@@ -177,6 +177,8 @@ xu build main.xu -o myapp
 - [Standard library and package API](https://xulang.org/api/)
 - [Native modules and borrowed spans](https://xulang.org/docs/native/)
 - [Local LLM inference example](examples/llm_engine/README.md) for the development compiler
+- [Security Policy](SECURITY.md) — Vulnerability reporting, hardening, and `XU-CT-CONTRACT v1`
+- [Stability & Compatibility](STABILITY.md) — v1.0 SemVer promise, platform tiers, and API guarantees
 
 The documentation and API source live in [xulang-org/xulang-org](https://github.com/xulang-org/xulang-org).
 
@@ -184,7 +186,7 @@ The documentation and API source live in [xulang-org/xulang-org](https://github.
 
 ## Phone applications
 
-Xu 0.12.4 generates ARM64 application projects for iOS devices, the iOS
+Xu generates ARM64 application projects for iOS devices, the iOS
 Simulator and Android.
 
 ```sh
@@ -245,12 +247,12 @@ The published SDK is the baseline for this roadmap. See [Status & Limitations](h
 - [x] **Operating System Kernel & Bare-Metal Support**: Freestanding compilation profile, `#core` pure static subsystem (arch/mem/sync/task/alloc/virtio), interrupt-safe spinlocks, atomic context switching, VirtIO driver framework, and one-command scaffolding (`xu init --baremetal`)
 - [x] **SDK Installation and Self-Updates**: Windows wizard, macOS PKG, cross-platform single-file Setup, and `xu up/update`
 - [x] **Reproducible Module Dependencies**: `init/get/install`, MVS, locks/vendor, proxies, offline/frozen builds, and a trusted-key checksum client
-- [x] **LSP and Editor Integration**: `xu-lsp` and VS Code/Cursor extensions; diagnostics, completion, definitions, hover, symbols, references, rename, and formatting
+- [x] **LSP and Editor Integration**: `xu-lsp` and VS Code/Cursor extensions; diagnostics, member completion, signature help, hover, definitions, references, document/workspace symbols, code actions, inlay hints, rename, and formatting
 - [x] **Generics and SSA Optimization Foundations**: Monomorphization without the four-type-parameter cap, scalar SSA promotion, ARM64 SSA loop kernels, and loop rotation
 - [x] **Compiler Diagnostics and Verification**: Per-pass MIR verification, MIR dumps, pattern-hit counters, and named-pattern controls
 - [x] **Infrastructure Packages**: The separate packages module provides 29 extensions including MySQL, Postgres, Redis, ClickHouse, Kafka, and SQLite
 - [x] **Traceable Cross-Language Benchmarks**: 72 workloads on six ARM64/x86-64 platforms, retaining measured compiler versions, provenance, and output verification
-- [x] **Integrated Interactive Source Debugger**: `xu debug` drives DWARF source breakpoints, call stacks, and typed local variable inspection via LLDB/GDB with non-interactive batch mode
+- [x] **Integrated Interactive Source Debugger**: `xu debug` drives DWARF source breakpoints, call stacks, typed local and compound-type variable inspection via LLDB/GDB with non-interactive batch mode, and symbolized panic backtraces
 - [x] **Further Optimizer Expansion**: Deeper SSA scalar promotion with struct-record admission proofs, TVM-inspired tile planning, low-bit LUT-GEMM, and pipelined operator fusion
 - [ ] **Complete Target-Machine Runtime Validation**: Native SDK installation gates cover macOS ARM64/x64, Linux ARM64/x64, and Windows x64/ARM64. Extend library, networking, concurrency, and desktop runtime checks on each target; LoongArch64 and RISC-V SDKs are cross-built.
 - [ ] **Public Package Infrastructure**: Trusted-key checksum verification, MVS, and proxy/vendor clients are implemented. Public proxy/checksum services and independent witnesses require separate deployment and availability validation.

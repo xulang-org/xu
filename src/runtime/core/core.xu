@@ -36,7 +36,7 @@ const G_DEBUG_FREE = 8
 // Windows: out-parameter scratch word for kernel32 calls (host_win.xu).
 const G_WIN_IO = 9
 // Slot 10 belongs to the optional UI host (internal/uiabi.STATE_OFFSET).
-// Slot 11 holds Linux ARM64 AT_HWCAP (codegen.A64_HWCAP_OFFSET).
+// Slot 11 holds cached CPU hardware capability flags (AT_HWCAP on Linux ARM64, cached feature bits on Windows ARM64 and hosted x64).
 const G_XACP_OUTPUT = 12
 // Free-list heads, one word per size class.
 const G_FREE = 16
@@ -66,6 +66,7 @@ const G_PRINT_LOCK = 280
 const G_FFI_LOCK = 288
 
 const SYS_CPU_PAUSE = -15
+const SYMTAB_MAGIC = 6365084691032531505
 
 const OS_MACOS = 0
 const OS_LINUX = 1
@@ -241,8 +242,8 @@ const TAG_LIVE = 0x58554c495645
 const TAG_FREED = 0x585546524545
 const DEBUG_FREE_DISABLED = 1
 const DEBUG_FREE_ENABLED = 2
-const MEDIUM_MAX = 262144
-const MEDIUM_LIMIT = 16
+const MEDIUM_MAX = 1048576
+const MEDIUM_LIMIT = 8
 
 // Per-M thread-local small-object cache (mcache) constants; layout lives inside
 // each M slot in chan.xu (offsets MT_M_MCACHE_*). Zero locks on hot path.
@@ -640,6 +641,38 @@ pub fn free(p int) {
 // Frees p if it is a live alloc block; buffers that never came from alloc
 // are left alone. Under XU_DEBUG_FREE a second free is still fatal.
 fn free_owned(p int) {
+    if p == 0 { << }
+    g := rt_globals()
+    if rt_load(g + G_DEBUG_FREE * 8, 8) == DEBUG_FREE_DISABLED {
+        if rt_load(p - 8, 8) == TAG_LIVE {
+            c := rt_load(p - 16, 8)
+            if c >= 0 && c < NCLASS {
+                if !rt_mt_active() {
+                    rt_store(p - 8, 8, TAG_FREED)
+                    slot := g + (G_FREE + c) * 8
+                    rt_store(p, 8, rt_load(slot, 8))
+                    rt_store(slot, 8, p)
+                    <<
+                }
+                mc := rt_mcache_current()
+                if mc != 0 {
+                    rt_store(p - 8, 8, TAG_FREED)
+                    fslot := mc + MT_M_MCACHE_FREE + c * 8
+                    cslot := mc + MT_M_MCACHE_CNT + c * 8
+                    rt_store(p, 8, rt_load(fslot, 8))
+                    rt_store(fslot, 8, p)
+                    cnt := rt_load(cslot, 8) + 1
+                    rt_store(cslot, 8, cnt)
+                    if cnt >= mcache_max(c) {
+                        mcache_flush_half(mc, c)
+                    }
+                    <<
+                }
+            }
+        } else {
+            <<
+        }
+    }
     free_checked(p, false)
 }
 
@@ -1055,8 +1088,8 @@ fn str_grow_for_append(d int, ptr int, len int, cap int, size int) int {
     << nbuf
 }
 
-// Append string b. Reserve one byte after the payload for the terminator.
-pub fn str_push(d int, b int) {
+// Append string b (cold path for grow, mem_copy, and validation).
+fn str_push_slow(d int, b int) {
     lb := desc_len(b)
     if lb < 0 {
         fatal_no_memory()
@@ -1090,8 +1123,49 @@ pub fn str_push(d int, b int) {
     rt_store(d + 8, 8, total)
 }
 
-// Append the low byte of value without boxing it in an array element slot.
-pub fn str_push_byte(d int, value int) {
+// Append string b. Reserve one byte after the payload for the terminator.
+pub fn str_push(d int, b int) {
+    lb := desc_len(b)
+    if lb == 0 {
+        <<
+    }
+    la := desc_len(d)
+    cap := rt_load(d + 16, 8)
+    ptr := desc_ptr(d)
+    if lb > 0 && lb <= 16 && la >= 0 && la <= MAX_STRING_PAYLOAD && cap > la && lb < cap - la &&
+       ptr != 0 && rt_load(ptr - 8, 8) == TAG_LIVE &&
+       (xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64) {
+        dst := ptr + la
+        src := desc_ptr(b)
+        total := la + lb
+        if lb >= 8 {
+            tail := lb - 8
+            first := rt_load(src, 8)
+            last := rt_load(src + tail, 8)
+            rt_store(dst, 8, first)
+            rt_store(dst + tail, 8, last)
+        } else if lb >= 4 {
+            tail := lb - 4
+            first := rt_load(src, 4)
+            last := rt_load(src + tail, 4)
+            rt_store(dst, 4, first)
+            rt_store(dst + tail, 4, last)
+        } else if lb >= 2 {
+            first := rt_load(src, 2)
+            last := rt_load(src + lb - 1, 1)
+            rt_store(dst, 2, first)
+            rt_store(dst + lb - 1, 1, last)
+        } else {
+            rt_store(dst, 1, rt_load(src, 1))
+        }
+        rt_store(ptr + total, 1, 0)
+        rt_store(d + 8, 8, total)
+        <<
+    }
+    str_push_slow(d, b)
+}
+
+fn str_push_byte_slow(d int, value int) {
     len := desc_len(d)
     if len < 0 || len >= MAX_STRING_PAYLOAD {
         fatal_no_memory()
@@ -1105,6 +1179,22 @@ pub fn str_push_byte(d int, value int) {
     rt_store(ptr + len, 1, value)
     rt_store(ptr + total, 1, 0)
     rt_store(d + 8, 8, total)
+}
+
+// Append the low byte of value without boxing it in an array element slot.
+pub fn str_push_byte(d int, value int) {
+    len := desc_len(d)
+    cap := rt_load(d + 16, 8)
+    ptr := desc_ptr(d)
+    if len >= 0 && len < MAX_STRING_PAYLOAD && cap > len && cap - len > 1 &&
+       ptr != 0 && rt_load(ptr - 8, 8) == TAG_LIVE {
+        total := len + 1
+        rt_store(ptr + len, 1, value)
+        rt_store(ptr + total, 1, 0)
+        rt_store(d + 8, 8, total)
+        <<
+    }
+    str_push_byte_slow(d, value)
 }
 
 // Free the buffer of the owned string at d (literals have cap 0).
@@ -1385,18 +1475,114 @@ fn env_set(name string) bool {
     << host_env_find(rt_addr(&name)) != 0
 }
 
-// Return addresses up the frame-pointer chain, as offsets from __xu_start
-// (resolve with the map written by XU_SYMMAP at build time).
+fn print_hex(fd int, v int) {
+    $buf := [4]int{0, 0, 0, 0}
+    base := rt_addr($&buf)
+    $pos := 32
+    $x := v
+    $neg := false
+    if x < 0 {
+        neg = true
+        x = 0 - x
+    }
+    if x == 0 {
+        pos -= 1
+        rt_store(base + pos, 1, 48)
+    }
+    while x != 0 {
+        d := x & 15
+        x = (x >> 4) & 0x0FFFFFFFFFFFFFFF
+        pos -= 1
+        if d < 10 {
+            rt_store(base + pos, 1, 48 + d)
+        } else {
+            rt_store(base + pos, 1, 87 + d)
+        }
+    }
+    pos -= 1
+    rt_store(base + pos, 1, 120)
+    pos -= 1
+    rt_store(base + pos, 1, 48)
+    if neg {
+        pos -= 1
+        rt_store(base + pos, 1, 45)
+    }
+    write_fd(fd, base + pos, 32 - pos)
+}
+
+// Return addresses up the frame-pointer chain, resolved from the embedded
+// __xu_symtab when present or printed as raw offsets from __xu_start otherwise.
 pub fn backtrace(fd int) {
     base := rt_syscall(-3, 0, 0, 0, 0, 0, 0)
     $fp := rt_syscall(-2, 0, 0, 0, 0, 0, 0)
-    head := "backtrace (offsets from __xu_start):"
+    symtab := rt_syscall(-18, 0, 0, 0, 0, 0, 0)
+    has_syms := symtab > 4096 && rt_load(symtab, 8) == SYMTAB_MAGIC
+    if !has_syms {
+        head := "backtrace (offsets from __xu_start):"
+        print_desc(fd, rt_addr(&head), true)
+        $depth := 0
+        while fp != 0 && depth < 32 {
+            lr := rt_load(fp + 8, 8)
+            print_int(fd, lr - base, true)
+            fp = rt_load(fp, 8)
+            depth += 1
+        }
+        <<
+    }
+    head := "backtrace:"
     print_desc(fd, rt_addr(&head), true)
+    n := rt_load(symtab + 8, 8)
     $depth := 0
-    while fp != 0 && depth < 32 {
+    while fp != 0 && (fp & 7) == 0 && depth < 32 {
         lr := rt_load(fp + 8, 8)
-        print_int(fd, lr - base, true)
-        fp = rt_load(fp, 8)
+        rel := lr - base
+        pc_rel := rel - 1
+        $lo := 0
+        $hi := n - 1
+        $hit := -1
+        while lo <= hi {
+            mid := (lo + hi) / 2
+            ent := symtab + 16 + mid * 24
+            s := rt_load(ent, 8)
+            e := rt_load(ent + 8, 8)
+            if pc_rel < s {
+                hi = mid - 1
+            } else if pc_rel >= e {
+                lo = mid + 1
+            } else {
+                hit = mid
+                <-
+            }
+        }
+        prefix := "  #"
+        print_desc(fd, rt_addr(&prefix), false)
+        print_int(fd, depth, false)
+        sp := " "
+        print_desc(fd, rt_addr(&sp), false)
+        if hit >= 0 {
+            ent := symtab + 16 + hit * 24
+            s := rt_load(ent, 8)
+            meta := rt_load(ent + 16, 8)
+            name_off := meta & 4294967295
+            name_len := (meta >> 32) & 4294967295
+            write_fd(fd, symtab + name_off, name_len)
+            plus := " +"
+            print_desc(fd, rt_addr(&plus), false)
+            print_hex(fd, rel - s)
+            $nl := 10
+            write_fd(fd, rt_addr(&nl), 1)
+        } else {
+            unk := "<unknown> (offset "
+            print_desc(fd, rt_addr(&unk), false)
+            print_int(fd, rel, false)
+            endp := ")"
+            print_desc(fd, rt_addr(&endp), true)
+        }
+        next_fp := rt_load(fp, 8)
+        if next_fp == 0 || (next_fp & 7) != 0 || next_fp == fp {
+            <-
+        }
+        fp = next_fp
         depth += 1
     }
 }
