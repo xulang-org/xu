@@ -7531,6 +7531,45 @@ fn unroll_mb_2x(f $&MFn, lp &LoopInfo, addr_taken &[]bool, def_cnt &[]int, def_b
         factor = 4
     }
     iv_aligned := mb_iv_aligned_for(f, &ext_preds, iv, factor)
+    $defer_iv := iv_aligned
+    if defer_iv {
+        if def_cnt[add_t] != 1 || use_cnt[add_t] != 1 || def_blk[add_t] != latch ||
+           def_cnt[iv_use_t] != 1 || use_cnt[iv_use_t] != 1 || def_blk[iv_use_t] != latch {
+            defer_iv = false
+        }
+        if defer_iv {
+            for bi in 0:body_blks.len {
+                b := body_blks[bi]
+                if is_pblk[b] { -> }
+                tk := f.blocks[b].tkind
+                if tk == TKIND_JUMP {
+                    if b != latch && !in_body[f.blocks[b].ta] { defer_iv = false  <- }
+                } else if tk == TKIND_BRANCH {
+                    if !in_body[f.blocks[b].tb] || !in_body[f.blocks[b].tc] { defer_iv = false  <- }
+                } else {
+                    defer_iv = false
+                    <-
+                }
+            }
+        }
+        if defer_iv {
+            $st_cnt_iv := 0
+            $seen_st := false
+            $li := f.blocks[latch].head
+            while li >= 0 {
+                lins := &f.instrs[li]
+                if lins.kind == MI_STORE_LOCAL && lins.a == iv {
+                    st_cnt_iv += 1
+                    if li == st_ii { seen_st = true }
+                } else if seen_st && lins.kind == MI_LOAD_LOCAL && lins.b == iv {
+                    defer_iv = false
+                    <-
+                }
+                li = lins.next
+            }
+            if st_cnt_iv != 1 || !seen_st { defer_iv = false }
+        }
+    }
     fm1 := factor - 1
 
     uph := f.blocks.len
@@ -7608,6 +7647,13 @@ fn unroll_mb_2x(f $&MFn, lp &LoopInfo, addr_taken &[]bool, def_cnt &[]int, def_b
 
     // Clone body_blks into factor passes; chain latch of pass i to entry of pass i+1 (last to uh).
     for pass_i in 0:factor {
+        pbase := pass_i * nb
+        $lane_iv := uh_iv
+        if defer_iv && pass_i > 0 {
+            lane_iv = alloc_temp(f)
+            entry_b := maps[pbase + body_entry]
+            add_instr(f, entry_b, new_instr(MI_BIN, lane_iv, BIN_OR, uh_iv, alloc_const(f, pass_i), line))
+        }
         $tmap := []int{}
         for _ in 0:nt0 { tmap.push(-1) }
         for bi in 0:body_blks.len {
@@ -7621,16 +7667,34 @@ fn unroll_mb_2x(f $&MFn, lp &LoopInfo, addr_taken &[]bool, def_cnt &[]int, def_b
                 ii = ins.next
             }
         }
-        pbase := pass_i * nb
         for bi in 0:body_blks.len {
             b := body_blks[bi]
             dst_b := maps[pbase + b]
             $ii := f.blocks[b].head
             while ii >= 0 {
-                $ins := ~f.instrs[ii]
+                orig_ii := ii
+                $ins := ~f.instrs[orig_ii]
                 ii = ins.next
                 if ins.kind == MI_NOP { -> }
                 k := ins.kind
+                if defer_iv {
+                    if orig_ii == add_ii { -> }
+                    if orig_ii == st_ii {
+                        if pass_i + 1 == factor {
+                            iv_next := alloc_temp(f)
+                            add_instr(f, dst_b, new_instr(MI_BIN, iv_next, BIN_ADD, uh_iv, alloc_const(f, factor), ins.line))
+                            add_instr(f, dst_b, new_instr(MI_STORE_LOCAL, iv, iv_next, 0, 0, ins.line))
+                        }
+                        ->
+                    }
+                    if k == MI_LOAD_LOCAL && ins.b == iv && ins.c == 0 {
+                        dst_t := tmap[ins.a]
+                        if orig_ii != iv_use_ii && dst_t >= 0 {
+                            add_instr(f, dst_b, new_instr(MI_COPY, dst_t, lane_iv, -1, -1, ins.line))
+                        }
+                        ->
+                    }
+                }
                 $fold_iv_shr := false
                 if iv_aligned && pass_i > 0 && k == MI_BIN && ins.b == BIN_SHR && lp_is_const(f, ins.d) {
                     sh := lp_cval(f, ins.d)
@@ -9642,11 +9706,13 @@ fn k3_clone_block_instrs(f $&MFn, src_b int, dst_b int, nt0 int, tmap &[]int) {
 }
 
 // Unswitches a natural loop whose header branches on a loop-invariant condition
-// where one arm contains a panic guard (slow path) and the other arm is call-free (fast path).
+// (either directly at the header, or at a unique-predecessor guard block immediately
+// inside the header) where one arm contains a panic guard (slow path) and the
+// other arm is call-free (fast path).
 pub fn opt_unswitch_inv_loop(f $&MFn) bool {
     nb := f.blocks.len
     nt0 := f.temps.len
-    if nb < 4 || nb > 256 || f.instrs.len > 2500 || nt0 == 0 {
+    if nb < 4 || nb > 256 || f.instrs.len > 4000 || nt0 == 0 {
         << false
     }
     loops := find_loops(f, false)
@@ -9655,7 +9721,7 @@ pub fn opt_unswitch_inv_loop(f $&MFn) bool {
     for li in 0:loops.len {
         lp := &loops[li]
         h := lp.header
-        if h <= 0 || lp.blocks.len < 3 || lp.blocks.len > 24 || loop_has_escaping_temp(f, lp) { -> }
+        if h <= 0 || lp.blocks.len < 3 || lp.blocks.len > 32 || loop_has_escaping_temp(f, lp) { -> }
         $lp_ins := 0
         $all_known := true
         for bi in 0:lp.blocks.len {
@@ -9672,14 +9738,40 @@ pub fn opt_unswitch_inv_loop(f $&MFn) bool {
                 }
                 ii = f.instrs[ii].next
             }
-            if !all_known || lp_ins > 250 { <- }
+            if !all_known || lp_ins > 900 { <- }
         }
-        if !all_known || lp_ins > 250 { -> }
+        if !all_known || lp_ins > 900 { -> }
         hb := ~f.blocks[h]
         if hb.tkind != TKIND_BRANCH || hb.tb < 0 || hb.tc < 0 || hb.tb == hb.tc { -> }
-        if !in_loop(lp, hb.tb) || !in_loop(lp, hb.tc) { -> }
         if k3_blk_has_call_or_unsafe(f, h) { -> }
-        cond := hb.ta
+        $guard_b := -1
+        tb_in := in_loop(lp, hb.tb)
+        tc_in := in_loop(lp, hb.tc)
+        if tb_in && tc_in {
+            guard_b = h
+        } else if tb_in != tc_in {
+            $cand_gb := hb.tb
+            if !tb_in { cand_gb = hb.tc }
+            if cand_gb != h && !k3_blk_has_call_or_unsafe(f, cand_gb) {
+                $gb_preds := 0
+                for p in 0:nb {
+                    tk := f.blocks[p].tkind
+                    if (tk == TKIND_JUMP && f.blocks[p].ta == cand_gb) ||
+                       (tk == TKIND_BRANCH && (f.blocks[p].tb == cand_gb || f.blocks[p].tc == cand_gb)) {
+                        gb_preds += 1
+                        if gb_preds > 1 { <- }
+                    }
+                }
+                gbb := ~f.blocks[cand_gb]
+                if gb_preds == 1 && gbb.tkind == TKIND_BRANCH && gbb.tb >= 0 && gbb.tc >= 0 &&
+                   gbb.tb != gbb.tc && in_loop(lp, gbb.tb) && in_loop(lp, gbb.tc) {
+                    guard_b = cand_gb
+                }
+            }
+        }
+        if guard_b < 0 { -> }
+        gb_blk := ~f.blocks[guard_b]
+        cond := gb_blk.ta
         if cond < 0 || cond >= nt0 || ts.def_cnt[cond] != 1 { -> }
         cd_blk := ts.def_blk[cond]
         if cd_blk < 0 || in_loop(lp, cd_blk) || !block_dom(f, cd_blk, h) { -> }
@@ -9705,13 +9797,13 @@ pub fn opt_unswitch_inv_loop(f $&MFn) bool {
             }
         }
         if !entry_ok || ext_preds.len == 0 { -> }
-        // BFS from hb.tb and hb.tc within lp \ {h} to test call/panic asymmetry.
+        // BFS from gb_blk.tb and gb_blk.tc within lp \ {h, guard_b} to test call/panic asymmetry.
         $arm_panic := [false, false]
         $arm_unsafe := [false, false]
         for side in 0:2 {
-            $start_b := hb.tb
-            if side == 1 { start_b = hb.tc }
-            if start_b == h {
+            $start_b := gb_blk.tb
+            if side == 1 { start_b = gb_blk.tc }
+            if start_b == h || start_b == guard_b {
                 arm_unsafe[side] = true
                 ->
             }
@@ -9729,18 +9821,18 @@ pub fn opt_unswitch_inv_loop(f $&MFn) bool {
                 utk := f.blocks[u].tkind
                 if utk == TKIND_JUMP {
                     s := f.blocks[u].ta
-                    if s >= 0 && s != h && in_loop(lp, s) && !vis[s] {
+                    if s >= 0 && s != h && s != guard_b && in_loop(lp, s) && !vis[s] {
                         vis[s] = true
                         q.push(s)
                     }
                 } else if utk == TKIND_BRANCH {
                     s0 := f.blocks[u].tb
                     s1 := f.blocks[u].tc
-                    if s0 >= 0 && s0 != h && in_loop(lp, s0) && !vis[s0] {
+                    if s0 >= 0 && s0 != h && s0 != guard_b && in_loop(lp, s0) && !vis[s0] {
                         vis[s0] = true
                         q.push(s0)
                     }
-                    if s1 >= 0 && s1 != h && in_loop(lp, s1) && !vis[s1] {
+                    if s1 >= 0 && s1 != h && s1 != guard_b && in_loop(lp, s1) && !vis[s1] {
                         vis[s1] = true
                         q.push(s1)
                     }
@@ -9749,15 +9841,16 @@ pub fn opt_unswitch_inv_loop(f $&MFn) bool {
         }
         $fast_arm := -1
         if arm_panic[0] && !arm_unsafe[1] {
-            fast_arm = hb.tc
+            fast_arm = gb_blk.tc
         } else if arm_panic[1] && !arm_unsafe[0] {
-            fast_arm = hb.tb
+            fast_arm = gb_blk.tb
         }
         if fast_arm < 0 { -> }
-        // Collect blocks reachable in fast clone: {h} plus fast_arm BFS within lp.
+        // Collect blocks reachable in fast clone: {h, guard_b} plus fast_arm BFS within lp.
         $fast_set := []bool{}
         for _ in 0:nb { fast_set.push(false) }
         fast_set[h] = true
+        fast_set[guard_b] = true
         fast_set[fast_arm] = true
         $fq := []int{}
         fq.push(fast_arm)
@@ -9768,23 +9861,33 @@ pub fn opt_unswitch_inv_loop(f $&MFn) bool {
             utk := f.blocks[u].tkind
             if utk == TKIND_JUMP {
                 s := f.blocks[u].ta
-                if s >= 0 && s != h && in_loop(lp, s) && !fast_set[s] {
+                if s >= 0 && s != h && s != guard_b && in_loop(lp, s) && !fast_set[s] {
                     fast_set[s] = true
                     fq.push(s)
                 }
             } else if utk == TKIND_BRANCH {
                 s0 := f.blocks[u].tb
                 s1 := f.blocks[u].tc
-                if s0 >= 0 && s0 != h && in_loop(lp, s0) && !fast_set[s0] {
+                if s0 >= 0 && s0 != h && s0 != guard_b && in_loop(lp, s0) && !fast_set[s0] {
                     fast_set[s0] = true
                     fq.push(s0)
                 }
-                if s1 >= 0 && s1 != h && in_loop(lp, s1) && !fast_set[s1] {
+                if s1 >= 0 && s1 != h && s1 != guard_b && in_loop(lp, s1) && !fast_set[s1] {
                     fast_set[s1] = true
                     fq.push(s1)
                 }
             }
         }
+        $fast_ins := 0
+        for b in 0:nb {
+            if !fast_set[b] { -> }
+            $ii := f.blocks[b].head
+            while ii >= 0 {
+                if f.instrs[ii].kind != MI_NOP { fast_ins += 1 }
+                ii = f.instrs[ii].next
+            }
+        }
+        if fast_ins > 650 { -> }
         $tmap := []int{}
         for _ in 0:nt0 { tmap.push(-1) }
         $bmap := []int{}
@@ -9813,7 +9916,7 @@ pub fn opt_unswitch_inv_loop(f $&MFn) bool {
             db := bmap[ob]
             k3_clone_block_instrs(f, ob, db, nt0, &tmap)
             f.blocks[db].line = f.blocks[ob].line
-            if ob == h {
+            if ob == guard_b {
                 f.blocks[db].tkind = TKIND_JUMP
                 f.blocks[db].ta = bmap[fast_arm]
                 f.blocks[db].tb = -1
@@ -9851,8 +9954,8 @@ pub fn opt_unswitch_inv_loop(f $&MFn) bool {
         $gb := mblock_new()
         gb.tkind = TKIND_BRANCH
         gb.ta = cond
-        gb.line = hb.line
-        if fast_arm == hb.tc {
+        gb.line = gb_blk.line
+        if fast_arm == gb_blk.tc {
             gb.tb = h
             gb.tc = bmap[h]
         } else {
