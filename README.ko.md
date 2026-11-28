@@ -253,6 +253,64 @@ Xu는 오픈소스이자 미래 지향적인 시스템 프로그래밍 언어입
 
 ---
 
+## 📚 참고 논문 및 감사의 글
+
+Xu의 컴파일러 최적화기, 코드 생성기, Tile 및 텐서 커널, 런타임, 표준 라이브러리, 그리고 순수 Xu LLM 엔진의 일부 구성 요소는 아래의 학술 논문과 기술 설계를 참고하여 독립적으로 구현(레퍼런스 구현)되었습니다. 연구 성과를 공개하여 시스템, 컴파일러 및 머신러닝 공학의 발전에 기여해 주신 모든 저자와 연구자분들께 깊이 감사드립니다.
+
+### 컴파일러 최적화 및 코드 생성
+
+- **SLP 자동 벡터화** (`src/xu/mir/opt_slp.xu`): Samuel Larsen & Saman Amarasinghe, [*Exploiting Superword Level Parallelism with Multimedia Instruction Sets*](https://doi.org/10.1145/349299.349320), PLDI 2000 — 128비트 기본 블록 내 SLP 자동 벡터화 레퍼런스 구현.
+- **Ext-TSP 기본 블록 배치** (`src/xu/mir/opt_cfg.xu`): Andy Newell & Sergey Pupyrev, [*Improved Basic Block Reordering*](https://arxiv.org/abs/1809.04676), IEEE Transactions on Computers 2020 ([DOI](https://doi.org/10.1109/TC.2020.2982888)) — Extended-TSP 핫 체인 블록 배치 레퍼런스 구현.
+- **PGO 바이너리 함수 재배치** (`src/xu/driver/driver.xu`, `src/xu/driver/pgo.xu`, `src/xu/mir/opt_cfg.xu`): Maksim Panchenko, Rafael Auler, Bill Nell & Guilherme Ottoni, [*BOLT: A Practical Binary Optimizer for Data Centers and Beyond*](https://arxiv.org/abs/1807.06735), CGO 2019 ([DOI](https://doi.org/10.1109/CGO.2019.8661201)) — 프로파일 기반 함수 클러스터링 및 콜드 블록 아웃오브라이닝 레퍼런스 설계.
+- **정적 분기 빈도 추정** (`src/xu/mir/opt_cfg.xu`): Youfeng Wu & James R. Larus, [*Static Branch Frequency and Program Profile Analysis*](https://doi.org/10.1145/192724.192725), MICRO 1994 — 정적 CFG 간선 가중치 추정 레퍼런스 구현.
+- **정적 분기 예측 및 호출 지점 가중치** (`src/xu/codegen/regalloc.xu`): Thomas Ball & James R. Larus, [*Branch Prediction For Free*](https://doi.org/10.1145/155090.155119), PLDI 1993 — 레지스터 할당의 호출 지점 가중치 휴리스틱 레퍼런스 구현.
+- **상관 점프 스레딩** (`src/xu/mir/opt_jump_thread.xu`): Rastislav Bodík, Rajiv Gupta & Mary Lou Soffa, [*Interprocedural Conditional Branch Elimination*](https://doi.org/10.1145/258915.258929), PLDI 1997 — 지배자 및 값 범위 기반 상관 점프 스레딩 레퍼런스 구현.
+- **루프 불변 주소 레지스터 승격** (`src/xu/mir/opt_licm.xu`): John Lu & Keith D. Cooper, [*Register Promotion in C Programs*](https://doi.org/10.1145/258915.258943), PLDI 1997 — 루프 불변 주소 레지스터 승격 레퍼런스 구현.
+- **반복적 고속 지배 트리 알고리즘** (`src/xu/mir/opt_gvn.xu`, `src/xu/mir/opt_jump_thread.xu`): Keith D. Cooper, Timothy J. Harvey & Ken Kennedy, [*A Simple, Fast Dominance Algorithm*](https://scholarship.rice.edu/handle/1911/96345), Rice University TR-06-33870 (2001/2006) — 직접 지배 트리 계산 레퍼런스 구현.
+- **지배 트리 전역 값 번호 매기기(GVN)** (`src/xu/mir/opt_gvn.xu`): Preston Briggs, Keith D. Cooper & L. Taylor Simpson, [*Value Numbering*](https://doi.org/10.1002/%28SICI%291097-024X%28199706%2927:6%3C701::AID-SPE104%3E3.0.CO;2-0), Software—Practice & Experience 1997 — 스코프 기반 지배 트리 GVN 레퍼런스 구현.
+- **선형 스캔 레지스터 할당 및 생존 구간 홀** (`src/xu/codegen/regalloc.xu`): Massimiliano Poletto & Vivek Sarkar, [*Linear Scan Register Allocation*](https://doi.org/10.1145/330249.330250), ACM TOPLAS 1999; Christian Wimmer & Hanspeter Mössenböck, [*Optimized Interval Splitting in a Linear Scan Register Allocator*](https://doi.org/10.1145/1064979.1064998), VEE 2005 — 구간 홀(lifetime holes)을 지원하는 선형 스캔 레지스터 할당 레퍼런스 구현.
+- **불변 상수 정수 나눗셈 및 나머지 최적화** (`src/xu/mir/opt_divc.xu`): Torbjörn Granlund & Peter L. Montgomery, [*Division by Invariant Integers using Multiplication*](https://doi.org/10.1145/773473.178249), PLDI 1994 (및 Henry S. Warren Jr., *Hacker's Delight*, Ch. 10) — 부호 있는 상수 정수 나눗셈/나머지 하향 변환 레퍼런스 구현.
+
+### Tile 컴파일, 텐서 커널 및 LLM 추론 / 사후 학습
+
+- **텐서 컴파일 및 Tile 계획** (`src/tile/mod.xu`, `src/tile/dlpack.xu`): Tianqi Chen et al., [*TVM: An Automated End-to-End Optimizing Compiler for Deep Learning*](https://arxiv.org/abs/1802.04799), OSDI 2018 — Tile 분할 계획 및 DLPack 제로카피 텐서 상호운용 레퍼런스 설계.
+- **마이크로아키텍처 인식 Tile 프로파일** (`src/tile/profile.xu`): Junru Shao et al., [*Tensor Program Optimization with Probabilistic Programs*](https://arxiv.org/abs/2205.13603) (MetaSchedule), NeurIPS 2022; Perry Gibson & José Cano, [*Transfer-Tuning: Reusing Auto-Schedules for Efficient Tensor Program Code Generation*](https://arxiv.org/abs/2201.05587), PACT 2022 — 캐시 계층 Tile 파라미터를 마이크로커널 방출기에서 분리하는 레퍼런스 설계.
+- **저비트 룩업 테이블 행렬 곱셈(LUT-GEMM)** (`src/tile/lut.xu`): Jianyu Wei et al., [*T-MAC: CPU Renaissance via Table Lookup for Low-Bit LLM Deployment on Edge*](https://arxiv.org/abs/2407.00088), EuroSys 2025 — 4-bit/2-bit 룩업 테이블 행렬 곱셈 레퍼런스 구현.
+- **파이프라인 연산자 융합 및 온라인 Softmax** (`src/tile/pipe.xu`, `examples/llm_engine/main.xu`): Yifan Zhao, Egan Johnson, Prasanth Chatarasi, Vikram Adve & Sasa Misailovic, [*Neptune: Advanced ML Operator Fusion for Locality and Parallelism on GPUs*](https://arxiv.org/abs/2510.08726), arXiv 2025; Maxim Milakov & Natalia Gimelshein, [*Online normalizer calculation for softmax*](https://arxiv.org/abs/1805.02867), arXiv 2018 — 융합 리덕션 패스 및 단일 패스 온라인 Softmax 정규화 레퍼런스 구현.
+- **PagedAttention KV 캐시** (`examples/llm_engine/main.xu`, `src/xu/mir/lower_tensor_attn.xu`, `src/xu/mir/ai/attention.xu`): Woosuk Kwon et al., [*Efficient Memory Management for Large Language Model Serving with PagedAttention*](https://arxiv.org/abs/2309.06180), SOSP 2023 — 페이지드 KV 캐싱 및 SIMD 페이지드 어텐션 커널 레퍼런스 구현.
+- **Transformer, SSM 및 양자화 핵심 빌딩 블록** (`src/tensor/ops.xu`, `src/tensor/float.xu`, `examples/llm_engine/main.xu`):
+  - Jianlin Su et al., [*RoFormer: Enhanced Transformer with Rotary Position Embedding*](https://arxiv.org/abs/2104.09864) (RoPE), Neurocomputing 2024.
+  - Bowen Peng et al., [*YaRN: Efficient Context Window Extension of Large Language Models*](https://arxiv.org/abs/2309.00071), ICLR 2024.
+  - Biao Zhang & Rico Sennrich, [*Root Mean Square Layer Normalization*](https://arxiv.org/abs/1910.07467) (RMSNorm), NeurIPS 2019.
+  - Noam Shazeer, [*GLU Variants Improve Transformer*](https://arxiv.org/abs/2002.05202) (SwiGLU / GeGLU), arXiv 2020.
+  - Albert Gu & Tri Dao, [*Mamba: Linear-Time Sequence Modeling with Selective State Spaces*](https://arxiv.org/abs/2312.00752), COLM 2024.
+  - DeepSeek-AI, [*DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model*](https://arxiv.org/abs/2405.04434) (Multi-head Latent Attention / MLA), arXiv 2024.
+  - Yaniv Leviathan, Matan Kalman & Yossi Matias, [*Fast Inference from Transformers via Speculative Decoding*](https://arxiv.org/abs/2211.17192), ICML 2023.
+  - Paulius Micikevicius et al., [*FP8 Formats for Deep Learning*](https://arxiv.org/abs/2209.05433) (E4M3 / E5M2), arXiv 2022.
+- **사후 학습 및 최적화 알고리즘** (`src/tensor/ops.xu`, `examples/llm_engine/main.xu`):
+  - Edward J. Hu et al., [*LoRA: Low-Rank Adaptation of Large Language Models*](https://arxiv.org/abs/2106.09685), ICLR 2022.
+  - Rafael Rafailov et al., [*Direct Preference Optimization: Your Language Model is Secretly a Reward Model*](https://arxiv.org/abs/2305.18290) (DPO), NeurIPS 2023.
+  - Zhihong Shao et al., [*DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models*](https://arxiv.org/abs/2402.03300) (GRPO), arXiv 2024.
+  - John Schulman et al., [*Proximal Policy Optimization Algorithms*](https://arxiv.org/abs/1707.06347) (PPO 클리핑), arXiv 2017.
+  - Ilya Loshchilov & Frank Hutter, [*Decoupled Weight Decay Regularization*](https://arxiv.org/abs/1711.05101) (AdamW), ICLR 2019.
+
+### 표준 라이브러리, 암호학 및 핵심 알고리즘
+
+- **정렬 알고리즘** (`src/sort/mod.xu`): David R. Musser, [*Introspective Sorting and Selection Algorithms*](https://doi.org/10.1002/%28SICI%291097-024X%28199708%2927:8%3C983::AID-SPE117%3E3.0.CO;2-%23) (Introsort), Software—Practice & Experience 1997; Jon L. Bentley & M. Douglas McIlroy, [*Engineering a Sort Function*](https://doi.org/10.1002/spe.4380231105) (Tukey ninther 피벗 선택), Software—Practice & Experience 1993.
+- **접미사 배열 생성** (`src/index/suffixarray/mod.xu`): Udi Manber & Gene Myers, [*Suffix Arrays: A New Method for On-Line String Searches*](https://doi.org/10.1137/0222058), SIAM Journal on Computing 1993.
+- **문자열 검색** (`src/strings/mod.xu`): R. Nigel Horspool, [*Practical Fast Searching in Strings*](https://doi.org/10.1002/spe.4380100608) (Boyer–Moore–Horspool), Software—Practice & Experience 1980.
+- **알파 합성** (`src/image/draw/mod.xu`): Thomas Porter & Tom Duff, [*Compositing Digital Images*](https://doi.org/10.1145/800031.808606), ACM SIGGRAPH 1984.
+- **의사 난수 생성** (`src/math/rand/mod.xu`): Sebastiano Vigna, [*An Experimental Exploration of Marsaglia's Xorshift Generators, Scrambled*](https://arxiv.org/abs/1402.6246) (`xorshift64*`), ACM TOMS 2016 ([DOI](https://doi.org/10.1145/2845077)).
+- **Galois/Counter Mode (GCM)** (`src/crypto/cipher/gcm.xu`): David A. McGrew & John Viega, [*The Security and Performance of the Galois/Counter Mode (GCM) of Operation*](https://eprint.iacr.org/2004/193), INDOCRYPT 2004 ([DOI](https://doi.org/10.1007/978-3-540-30556-9_27)).
+
+### 런타임 자료구조, 동시성 및 패키지 해석 (기술 노트)
+
+- **SwissTable 해시 맵** (`src/runtime/core/map.xu`): Matt Kulukundis (Google Abseil), [*SwissTable — Designing a Fast, Efficient, Cache-friendly Hash Table*](https://abseil.io/about/design/swisstables), CppCon 2017 — 8-슬롯 SWAR 제어 바이트 탐색 레퍼런스 구현.
+- **락프리 유계 채널 링 버퍼** (`src/runtime/core/chan.xu`): Dmitry Vyukov, [*Bounded MPMC Queue*](https://www.1024cores.net/home/lock-free-algorithms/queues/bounded-mpmc-queue), 1024cores — 락프리 유계 채널 링 버퍼 레퍼런스 구현.
+- **최소 버전 선택 (MVS)** (`src/xu/driver/dep_graph.xu`): Russ Cox, [*Minimal Version Selection (MVS)*](https://research.swtch.com/vgo-mvs), 2018 — 재현 가능한 모듈 의존성 해석 레퍼런스 구현.
+
+---
+
 ## 라이선스
 
 Xu 프로그래밍 언어는 [MIT 라이선스](LICENSE)에 따라 오픈소스로 배포됩니다.
