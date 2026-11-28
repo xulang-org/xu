@@ -56,14 +56,25 @@ const G_SIGNAL_PENDING = 101
 const G_SIGNAL_EVENT = 102
 const G_SIGNAL_LOCK = 103
 const G_SIGNAL_INTEREST = 104
+const G_SIGNAL_ACTIVE_MASK = 105
 const G_MT_ACTIVE = 106
-// Cache-line-separated spinlocks (words 256..288 = bytes 2048..2367),
+const G_HASH_SEED = 107
+const G_PAGESIZE = 108
+const G_FFI_LIBS = 109
+const G_FFI_LIBS_CNT = 110
+const G_TZ_CACHE = 111
+const G_TZ_CACHE_CNT = 112
+const G_CTX_KV = 113
+const G_CTX_KV_CNT = 114
+const G_CTX_KV_CAP = 115
+// Cache-line-separated spinlocks (words 256..296 = bytes 2048..2375),
 // clear of WASI scratch (128..159) and FFI closure slots (384+).
 const G_HEAP_LOCK = 256
 const G_SCHED_LOCK = 264
 const G_IO_LOCK = 272
 const G_PRINT_LOCK = 280
 const G_FFI_LOCK = 288
+const G_CTX_LOCK = 296
 
 const SYS_CPU_PAUSE = -15
 const SYMTAB_MAGIC = 6365084691032531505
@@ -320,6 +331,36 @@ fn mcache_alloc_small(mc int, c int, zero bool, n int) int {
     << mcache_refill(mc, c, zero, n)
 }
 
+// Carve any remaining [cur, end) bump slab on mc into global G_FREE lists.
+// Caller must hold G_HEAP_LOCK.
+fn mcache_carve_tail_locked(mc int, g int) {
+    $cur := rt_load(mc + MT_M_MCACHE_CUR, 8)
+    end := rt_load(mc + MT_M_MCACHE_END, 8)
+    if cur == 0 || end <= cur {
+        rt_store(mc + MT_M_MCACHE_CUR, 8, 0)
+        rt_store(mc + MT_M_MCACHE_END, 8, 0)
+        <<
+    }
+    $c := NCLASS - 1
+    while c >= 0 {
+        need := 16 + (16 << c)
+        if need <= 4096 {
+            while cur + need <= end {
+                p := cur + 16
+                rt_store(p - 16, 8, c)
+                rt_store(p - 8, 8, TAG_FREED)
+                gslot := g + (G_FREE + c) * 8
+                rt_store(p, 8, rt_load(gslot, 8))
+                rt_store(gslot, 8, p)
+                cur += need
+            }
+        }
+        c -= 1
+    }
+    rt_store(mc + MT_M_MCACHE_CUR, 8, 0)
+    rt_store(mc + MT_M_MCACHE_END, 8, 0)
+}
+
 fn mcache_refill(mc int, c int, zero bool, n int) int {
     g := rt_globals()
     gslot := g + (G_FREE + c) * 8
@@ -377,6 +418,7 @@ fn mcache_refill(mc int, c int, zero bool, n int) int {
         rt_store(p - 8, 8, TAG_LIVE)
         << p
     }
+    mcache_carve_tail_locked(mc, g)
     slab := heap_carve(MCACHE_SLAB)
     spin_unlock(G_HEAP_LOCK)
     rt_store(mc + MT_M_MCACHE_CUR, 8, slab + need)
@@ -431,6 +473,7 @@ fn mcache_flush_all(mc int) {
             rt_store(cslot, 8, 0)
         }
     }
+    mcache_carve_tail_locked(mc, g)
     spin_unlock(G_HEAP_LOCK)
 }
 
@@ -906,6 +949,22 @@ pub fn slice_push(d int, elem int, esize int) {
     rt_store(d + 8, 8, n + 1)
 }
 
+// Shrink an array descriptor's logical length in place without reallocating.
+pub fn slice_trunc(d int, new_len int) {
+    cur_len := rt_load(d + 8, 8)
+    if new_len >= 0 && new_len <= cur_len {
+        rt_store(d + 8, 8, new_len)
+    }
+}
+
+fn block_cap_for_need(buf int, fallback int) int {
+    c := rt_load(buf - 16, 8)
+    if c >= 0 && c < NCLASS {
+        << 16 << c
+    }
+    << fallback
+}
+
 // Write a fresh descriptor at out holding a copy of n bytes at src.
 pub fn bytes_new(out int, src int, n int) {
     if n < 0 || n > 9223372036854775807 - 16400 {
@@ -921,13 +980,13 @@ pub fn bytes_new(out int, src int, n int) {
         buf := alloc_small_unzeroed(n + 1)
         copy_short_bytes(buf, src, n)
         rt_store(buf + n, 1, 0)
-        set_desc(out, buf, n, n)
+        set_desc(out, buf, n, block_cap_for_need(buf, n))
         <<
     }
     buf := alloc_unzeroed(n + 1)
     mem_copy(buf, src, n)
     rt_store(buf + n, 1, 0)
-    set_desc(out, buf, n, n)
+    set_desc(out, buf, n, block_cap_for_need(buf, n))
 }
 
 // Copy 1..63 bytes between disjoint ranges. ARM64 and x64 tolerate the
@@ -989,14 +1048,14 @@ pub fn str_concat(out int, a int, b int) {
         copy_short_bytes(buf, desc_ptr(a), la)
         copy_short_bytes(buf + la, desc_ptr(b), lb)
         rt_store(buf + la + lb, 1, 0)
-        set_desc(out, buf, la + lb, la + lb)
+        set_desc(out, buf, la + lb, block_cap_for_need(buf, la + lb))
         <<
     }
     buf := alloc_unzeroed(la + lb + 1)
     mem_copy(buf, desc_ptr(a), la)
     mem_copy(buf + la, desc_ptr(b), lb)
     rt_store(buf + la + lb, 1, 0)
-    set_desc(out, buf, la + lb, la + lb)
+    set_desc(out, buf, la + lb, block_cap_for_need(buf, la + lb))
 }
 
 // Repeat into a single allocation. Copy only from the initialized prefix;
@@ -1056,6 +1115,7 @@ pub fn string_append_bounded(dst $&string, suffix &string, max_payload int, grow
     if old_cap == 0 && length == 0 {
         if need > growth_budget { << false }
         bytes_new(d, str_ptr(suffix), suffix.len)
+        rt_store(d + 16, 8, need)
         << true
     }
     $buf := old
@@ -1233,6 +1293,7 @@ pub fn str_ensure_owned(d int) {
     if ncap < 1 {
         ncap = 1
     }
+    ncap = block_cap_for_need(nbuf, ncap)
     set_desc(d, nbuf, n, ncap)
 }
 
@@ -1610,4 +1671,157 @@ pub fn backtrace(fd int) {
         fp = next_fp
         depth += 1
     }
+}
+
+const TZ_CACHE_MAX = 64
+
+pub fn tz_cache_get(key &string) []int {
+    $out := []int{}
+    mt := rt_mt_active()
+    if mt { spin_lock(G_IO_LOCK) }
+    tab := gword(G_TZ_CACHE)
+    cnt := gword(G_TZ_CACHE_CNT)
+    if tab != 0 && cnt > 0 {
+        kptr := str_ptr(key)
+        klen := key.len
+        for i in 0:cnt {
+            ent := tab + i * 32
+            if rt_load(ent + 8, 8) == klen {
+                cp := rt_load(ent, 8)
+                if cp != 0 && mem_eq(cp, kptr, klen) {
+                    vp := rt_load(ent + 16, 8)
+                    vn := rt_load(ent + 24, 8)
+                    out.reserve(vn)
+                    for j in 0:vn {
+                        out.push(rt_load(vp + j * 8, 8))
+                    }
+                    if mt { spin_unlock(G_IO_LOCK) }
+                    << out
+                }
+            }
+        }
+    }
+    if mt { spin_unlock(G_IO_LOCK) }
+    << out
+}
+
+pub fn tz_cache_put(key &string, vals &[]int) {
+    if vals.len <= 0 { << }
+    mt := rt_mt_active()
+    if mt { spin_lock(G_IO_LOCK) }
+    $tab := gword(G_TZ_CACHE)
+    if tab == 0 {
+        tab = alloc(TZ_CACHE_MAX * 32)
+        set_gword(G_TZ_CACHE, tab)
+    }
+    cnt := gword(G_TZ_CACHE_CNT)
+    kptr := str_ptr(key)
+    klen := key.len
+    for i in 0:cnt {
+        ent := tab + i * 32
+        if rt_load(ent + 8, 8) == klen {
+            cp := rt_load(ent, 8)
+            if cp != 0 && mem_eq(cp, kptr, klen) {
+                if mt { spin_unlock(G_IO_LOCK) }
+                <<
+            }
+        }
+    }
+    if cnt >= TZ_CACHE_MAX {
+        if mt { spin_unlock(G_IO_LOCK) }
+        <<
+    }
+    kbuf := alloc_unzeroed(klen + 1)
+    if klen > 0 { mem_copy(kbuf, kptr, klen) }
+    rt_store(kbuf + klen, 1, 0)
+    vn := vals.len
+    vbuf := alloc_unzeroed(vn * 8)
+    for j in 0:vn {
+        rt_store(vbuf + j * 8, 8, vals[j])
+    }
+    ent := tab + cnt * 32
+    rt_store(ent, 8, kbuf)
+    rt_store(ent + 8, 8, klen)
+    rt_store(ent + 16, 8, vbuf)
+    rt_store(ent + 24, 8, vn)
+    set_gword(G_TZ_CACHE_CNT, cnt + 1)
+    if mt { spin_unlock(G_IO_LOCK) }
+}
+
+pub fn ctx_lock() {
+    if rt_mt_active() {
+        spin_lock(G_CTX_LOCK)
+    }
+}
+
+pub fn ctx_unlock() {
+    if rt_mt_active() {
+        spin_unlock(G_CTX_LOCK)
+    }
+}
+
+pub fn ctx_kv_push(parent_id int, key &string, val &string) int {
+    kbuf := alloc_unzeroed(key.len + 1)
+    if key.len > 0 { mem_copy(kbuf, str_ptr(key), key.len) }
+    rt_store(kbuf + key.len, 1, 0)
+    vbuf := alloc_unzeroed(val.len + 1)
+    if val.len > 0 { mem_copy(vbuf, str_ptr(val), val.len) }
+    rt_store(vbuf + val.len, 1, 0)
+
+    mt := rt_mt_active()
+    if mt { spin_lock(G_CTX_LOCK) }
+    $tab := gword(G_CTX_KV)
+    $cap := gword(G_CTX_KV_CAP)
+    $cnt := gword(G_CTX_KV_CNT)
+    if cnt >= cap {
+        $ncap := 64
+        if cap > 0 { ncap = cap * 2 }
+        ntab := alloc(ncap * 40)
+        if tab != 0 && cnt > 0 {
+            mem_copy(ntab, tab, cnt * 40)
+            if !mt { free(tab) }
+        }
+        tab = ntab
+        set_gword(G_CTX_KV, tab)
+        set_gword(G_CTX_KV_CAP, ncap)
+    }
+    node := tab + cnt * 40
+    rt_store(node, 8, parent_id)
+    rt_store(node + 8, 8, kbuf)
+    rt_store(node + 16, 8, key.len)
+    rt_store(node + 24, 8, vbuf)
+    rt_store(node + 32, 8, val.len)
+    new_id := cnt + 1
+    set_gword(G_CTX_KV_CNT, new_id)
+    if mt { spin_unlock(G_CTX_LOCK) }
+    << new_id
+}
+
+pub fn ctx_kv_find(head_id int, key &string, out_val $&string) bool {
+    if head_id <= 0 { << false }
+    mt := rt_mt_active()
+    if mt { spin_lock(G_CTX_LOCK) }
+    tab := gword(G_CTX_KV)
+    cnt := gword(G_CTX_KV_CNT)
+    kptr := str_ptr(key)
+    klen := key.len
+    $cur := head_id
+    while cur > 0 && cur <= cnt && tab != 0 {
+        node := tab + (cur - 1) * 40
+        if rt_load(node + 16, 8) == klen {
+            kp := rt_load(node + 8, 8)
+            if klen == 0 || (kp != 0 && mem_eq(kp, kptr, klen)) {
+                vp := rt_load(node + 24, 8)
+                vlen := rt_load(node + 32, 8)
+                $res := ""
+                bytes_new(rt_addr($&res), vp, vlen)
+                if mt { spin_unlock(G_CTX_LOCK) }
+                *out_val = res
+                << true
+            }
+        }
+        cur = rt_load(node, 8)
+    }
+    if mt { spin_unlock(G_CTX_LOCK) }
+    << false
 }
