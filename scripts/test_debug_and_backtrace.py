@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""Verification suite for symbolized panic backtraces and DWARF v4 debug info.
+
+Part 1: Multi-frame OOB panic backtrace (XU_BACKTRACE=1 vs unset) across host
+native/Rosetta targets (opt + --no-opt), cross-compilation to Linux/Windows,
+and freestanding zero-unresolved-symbol checks on none-arm64 / none-x64.
+
+Part 2: DWARF v4 verification (`dwarfdump --verify`, `--debug-info`, and
+`lldb` `frame variable`) for structs, nested structs, slices, refs, arrays,
+enums, and sized scalar types.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import platform
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+BACKTRACE_SOURCE = r"""@main
+#errors
+
+fn boom(xs &[]int, idx int) int {
+    $guard := idx
+    ptr := &guard
+    if *ptr < 0 { >> errors.new("negative index") }
+    << xs[*ptr]
+}
+
+fn beta(xs &[]int, idx int) int {
+    $local := idx + 1
+    ptr := &local
+    val := boom(xs, idx) >>> (err) { << -1 }
+    << val + *ptr
+}
+
+fn alpha(xs &[]int, idx int, depth int) int {
+    $local := idx + depth
+    ptr := &local
+    if depth > 0 {
+        << alpha(xs, idx, depth - 1) + *ptr
+    }
+    val := beta(xs, idx)
+    << val + *ptr
+}
+
+fn main() int {
+    xs := [10, 20, 30]
+    println(alpha(&xs, 99, 1))
+    << 0
+}
+"""
+
+FREESTANDING_SOURCE = r"""@main
+$freestanding
+
+fn main() int {
+    << 0
+}
+"""
+
+DWARF_SOURCE = r"""@main
+
+struct Point {
+    x int
+    y int
+}
+
+struct Rect {
+    origin Point
+    label string
+    active bool
+}
+
+enum Color {
+    Red
+    Green
+    Blue
+}
+
+fn inspect(pt Point, rect Rect, pts []Point, arr [4]int, col Color, r &Rect) int {
+    $s_i8 := i8(-5)
+    $s_i16 := i16(300)
+    $s_u16 := u16(500)
+    $s_u64 := u64(9000)
+    $s_f32 := f32(1.5)
+    $pin := pt.x + rect.origin.y + pts.len + arr[0] + int(s_i8) + int(s_i16) + int(s_u16) + int(s_u64) + int(s_f32)
+    ref := $&pin
+    match col {
+        Color.Red { *ref += 1 }
+        Color.Green { *ref += 2 }
+        Color.Blue { *ref += 3 }
+    }
+    if r.active {
+        *ref += r.label.len
+    }
+    << *ref
+}
+
+fn main() int {
+    pt := Point{x: 11, y: 22}
+    rect := Rect{origin: Point{x: 11, y: 22}, label: "box", active: true}
+    rect2 := Rect{origin: Point{x: 55, y: 66}, label: "box2", active: true}
+    pts := [Point{x: 11, y: 22}, Point{x: 33, y: 44}]
+    arr := [4]int{1, 2, 3, 4}
+    col := Color.Green
+    out := inspect(pt, rect, pts, arr, col, &rect2)
+    println(out)
+    << 0
+}
+"""
+
+
+def default_xu_path() -> Path:
+    exe = "xu.exe" if platform.system().lower().startswith("win") else "xu"
+    return REPO_ROOT / "bin" / exe
+
+
+def compiler_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("XU")}
+    env.update(XU_ROOT=str(REPO_ROOT), XU_STDLIB_ROOT=str(REPO_ROOT / "src"), XUPATH="")
+    return env
+
+
+def native_target() -> str:
+    system = {"Linux": "linux", "Darwin": "macos", "Windows": "windows"}.get(platform.system(), "")
+    arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(
+        platform.machine().lower(), ""
+    )
+    return f"{system}-{arch}"
+
+
+def has_rosetta() -> bool:
+    if platform.system() != "Darwin":
+        return False
+    res = subprocess.run(["/usr/bin/arch", "-x86_64", "/usr/bin/true"], capture_output=True)
+    return res.returncode == 0
+
+
+def check_elf_no_undefined_symbols(elf_path: Path) -> None:
+    data = elf_path.read_bytes()
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        raise AssertionError(f"{elf_path} is not an ELF binary")
+    if data[4] != 2 or data[5] != 1:
+        raise AssertionError(f"{elf_path} is not ELF64 little-endian")
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
+    e_shentsize = struct.unpack_from("<H", data, 58)[0]
+    e_shnum = struct.unpack_from("<H", data, 60)[0]
+    if e_shoff == 0 or e_shnum == 0:
+        return
+    sections: list[tuple[int, int, int, int, int]] = []
+    for idx in range(e_shnum):
+        off = e_shoff + idx * e_shentsize
+        sh_type = struct.unpack_from("<I", data, off + 4)[0]
+        sh_offset = struct.unpack_from("<Q", data, off + 24)[0]
+        sh_size = struct.unpack_from("<Q", data, off + 32)[0]
+        sh_link = struct.unpack_from("<I", data, off + 40)[0]
+        sh_entsize = struct.unpack_from("<Q", data, off + 56)[0]
+        sections.append((sh_type, sh_offset, sh_size, sh_link, sh_entsize))
+
+    SHT_SYMTAB = 2
+    SHT_DYNSYM = 11
+    for sh_type, sh_offset, sh_size, sh_link, sh_entsize in sections:
+        if sh_type not in (SHT_SYMTAB, SHT_DYNSYM) or sh_entsize == 0:
+            continue
+        strtab = b""
+        if 0 <= sh_link < len(sections):
+            _, str_off, str_sz, _, _ = sections[sh_link]
+            strtab = data[str_off : str_off + str_sz]
+        count = sh_size // sh_entsize
+        for i in range(1, count):
+            sym_off = sh_offset + i * sh_entsize
+            st_name = struct.unpack_from("<I", data, sym_off)[0]
+            st_shndx = struct.unpack_from("<H", data, sym_off + 6)[0]
+            if st_shndx == 0 and st_name > 0:
+                end = strtab.find(b"\x00", st_name)
+                sym_name = strtab[st_name:end].decode("utf-8", errors="replace") if end != -1 else "<unknown>"
+                raise AssertionError(f"{elf_path} has unresolved symbol: {sym_name}")
+
+    nm_bin = shutil.which("nm")
+    if nm_bin:
+        nm_res = subprocess.run([nm_bin, "-u", str(elf_path)], capture_output=True, text=True)
+        if nm_res.returncode == 0 and nm_res.stdout.strip():
+            raise AssertionError(f"{elf_path} nm -u reported undefined symbols:\n{nm_res.stdout}")
+
+
+def run_backtrace_check(
+    compiler: Path,
+    work: Path,
+    src: Path,
+    target: str,
+    no_opt: bool,
+    run_prefix: list[str],
+) -> None:
+    mode = "no-opt" if no_opt else "opt"
+    suffix = ".exe" if target.startswith("windows-") else ""
+    out_bin = work / f"bt_{target}_{mode}{suffix}"
+    cmd = [str(compiler), "build", "--target", target, "-o", str(out_bin)]
+    if no_opt:
+        cmd.append("--no-opt")
+    cmd.append(str(src))
+
+    build_res = subprocess.run(cmd, cwd=work, env=compiler_env(), capture_output=True, text=True, timeout=120)
+    if build_res.returncode != 0:
+        raise AssertionError(
+            f"build failed for {target} ({mode}):\nstdout:\n{build_res.stdout}\nstderr:\n{build_res.stderr}"
+        )
+
+    env_bt = compiler_env()
+    env_bt["XU_BACKTRACE"] = "1"
+    res_bt = subprocess.run(
+        [*run_prefix, str(out_bin)],
+        cwd=work,
+        env=env_bt,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if res_bt.returncode == 0:
+        raise AssertionError(f"{target} ({mode}) with XU_BACKTRACE=1 exited 0 unexpectedly")
+    if "index out of bounds" not in res_bt.stderr:
+        raise AssertionError(f"{target} ({mode}) missing 'index out of bounds' in stderr:\n{res_bt.stderr}")
+    if "backtrace:" not in res_bt.stderr:
+        raise AssertionError(f"{target} ({mode}) missing 'backtrace:' in stderr:\n{res_bt.stderr}")
+    for sym in ("boom", "beta", "alpha", "main"):
+        if sym not in res_bt.stderr:
+            raise AssertionError(f"{target} ({mode}) missing frame symbol {sym!r} in stderr:\n{res_bt.stderr}")
+    if "+0x" not in res_bt.stderr:
+        raise AssertionError(f"{target} ({mode}) missing '+0x' offset in backtrace stderr:\n{res_bt.stderr}")
+
+    env_no_bt = compiler_env()
+    env_no_bt.pop("XU_BACKTRACE", None)
+    res_no_bt = subprocess.run(
+        [*run_prefix, str(out_bin)],
+        cwd=work,
+        env=env_no_bt,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if res_no_bt.returncode == 0:
+        raise AssertionError(f"{target} ({mode}) without XU_BACKTRACE exited 0 unexpectedly")
+    if "index out of bounds" not in res_no_bt.stderr:
+        raise AssertionError(
+            f"{target} ({mode}) without XU_BACKTRACE missing 'index out of bounds':\n{res_no_bt.stderr}"
+        )
+    if "backtrace:" in res_no_bt.stderr:
+        raise AssertionError(
+            f"{target} ({mode}) without XU_BACKTRACE unexpectedly printed 'backtrace:':\n{res_no_bt.stderr}"
+        )
+    print(f"PASS backtrace {target} ({mode})", flush=True)
+
+
+def run_part1_backtrace(compiler: Path, work: Path) -> None:
+    src = work / "backtrace.xu"
+    src.write_text(BACKTRACE_SOURCE, encoding="utf-8", newline="\n")
+
+    host_system = platform.system()
+    host_target = native_target()
+
+    if host_system == "Darwin":
+        if host_target == "macos-arm64":
+            for no_opt in (False, True):
+                run_backtrace_check(compiler, work, src, "macos-arm64", no_opt, [])
+            if has_rosetta():
+                for no_opt in (False, True):
+                    run_backtrace_check(compiler, work, src, "macos-x64", no_opt, ["/usr/bin/arch", "-x86_64"])
+            else:
+                print("SKIP backtrace macos-x64 execution (Rosetta unavailable)", flush=True)
+        else:
+            for no_opt in (False, True):
+                run_backtrace_check(compiler, work, src, "macos-x64", no_opt, [])
+            for no_opt in (False, True):
+                out_arm = work / f"bt_macos-arm64_{'no-opt' if no_opt else 'opt'}"
+                cmd = [str(compiler), "build", "--target", "macos-arm64", "-o", str(out_arm)]
+                if no_opt:
+                    cmd.append("--no-opt")
+                cmd.append(str(src))
+                res = subprocess.run(cmd, cwd=work, env=compiler_env(), capture_output=True, text=True, timeout=120)
+                if res.returncode != 0:
+                    raise AssertionError(f"cross-compile macos-arm64 failed:\n{res.stdout}\n{res.stderr}")
+                print(f"PASS cross-compile macos-arm64 ({'no-opt' if no_opt else 'opt'})", flush=True)
+    else:
+        for no_opt in (False, True):
+            run_backtrace_check(compiler, work, src, host_target, no_opt, [])
+
+    for cross_target in ("linux-arm64", "linux-x64", "windows-x64", "windows-arm64"):
+        suffix = ".exe" if cross_target.startswith("windows-") else ""
+        out = work / f"cross_{cross_target}{suffix}"
+        res = subprocess.run(
+            [str(compiler), "build", "--target", cross_target, "-o", str(out), str(src)],
+            cwd=work,
+            env=compiler_env(),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if res.returncode != 0:
+            raise AssertionError(f"cross-compile {cross_target} failed:\n{res.stdout}\n{res.stderr}")
+        print(f"PASS cross-compile {cross_target}", flush=True)
+
+    fs_src = work / "freestanding.xu"
+    fs_src.write_text(FREESTANDING_SOURCE, encoding="utf-8", newline="\n")
+    for fs_target in ("none-arm64", "none-x64"):
+        fs_out = work / f"fs_{fs_target}.elf"
+        res = subprocess.run(
+            [str(compiler), "build", "--target", fs_target, "-o", str(fs_out), str(fs_src)],
+            cwd=work,
+            env=compiler_env(),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if res.returncode != 0:
+            raise AssertionError(f"freestanding build {fs_target} failed:\n{res.stdout}\n{res.stderr}")
+        check_elf_no_undefined_symbols(fs_out)
+        print(f"PASS freestanding {fs_target} (zero unresolved symbols)", flush=True)
+
+
+def run_part2_dwarf(compiler: Path, work: Path) -> None:
+    src = work / "dwarf_types.xu"
+    src.write_text(DWARF_SOURCE, encoding="utf-8", newline="\n")
+    exe_suffix = ".exe" if platform.system().lower().startswith("win") else ""
+    bin_path = work / f"dwarf_types{exe_suffix}"
+
+    build_res = subprocess.run(
+        [str(compiler), "build", "-g", "-o", str(bin_path), str(src)],
+        cwd=work,
+        env=compiler_env(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if build_res.returncode != 0:
+        raise AssertionError(f"DWARF -g build failed:\n{build_res.stdout}\n{build_res.stderr}")
+
+    run_res = subprocess.run([str(bin_path)], cwd=work, env=compiler_env(), capture_output=True, text=True, timeout=30)
+    if run_res.returncode != 0:
+        raise AssertionError(f"DWARF binary execution failed rc={run_res.returncode}:\n{run_res.stderr}")
+
+    dwarfdump = shutil.which("dwarfdump") or shutil.which("llvm-dwarfdump")
+    lldb = shutil.which("lldb")
+
+    if dwarfdump:
+        verify_res = subprocess.run([dwarfdump, "--verify", str(bin_path)], capture_output=True, text=True, timeout=60)
+        if verify_res.returncode != 0:
+            raise AssertionError(
+                f"dwarfdump --verify failed rc={verify_res.returncode}:\n{verify_res.stdout}\n{verify_res.stderr}"
+            )
+        info_res = subprocess.run([dwarfdump, "--debug-info", str(bin_path)], capture_output=True, text=True, timeout=60)
+        if info_res.returncode != 0:
+            raise AssertionError(f"dwarfdump --debug-info failed:\n{info_res.stderr}")
+        info = info_res.stdout
+        required_tokens = (
+            "Point",
+            "Rect",
+            "DW_TAG_structure_type",
+            "DW_TAG_member",
+            "origin",
+            "label",
+            "ptr",
+            "len",
+            "cap",
+            "DW_TAG_array_type",
+        )
+        missing = [tok for tok in required_tokens if tok not in info]
+        if missing:
+            raise AssertionError(f"dwarfdump --debug-info missing tokens {missing}:\n{info[:4000]}")
+        print("PASS dwarfdump --verify & --debug-info", flush=True)
+    else:
+        print("SKIP dwarfdump checks (dwarfdump not found)", flush=True)
+
+    if platform.system() == "Darwin" and lldb:
+        lldb_res = subprocess.run(
+            [
+                lldb,
+                "--batch",
+                "-o",
+                "b inspect",
+                "-o",
+                "run",
+                "-o",
+                "frame variable",
+                "-o",
+                "kill",
+                str(bin_path),
+            ],
+            cwd=work,
+            env=compiler_env(),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        combined = lldb_res.stdout + "\n" + lldb_res.stderr
+        if lldb_res.returncode != 0:
+            raise AssertionError(f"lldb batch failed rc={lldb_res.returncode}:\n{combined}")
+        for tok in ("11", "22", "Point", "Rect", "len ="):
+            if tok not in combined:
+                raise AssertionError(f"lldb frame variable missing {tok!r}:\n{combined}")
+        print("PASS lldb frame variable inspection", flush=True)
+    else:
+        print("SKIP lldb frame variable inspection", flush=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compiler", type=Path, default=default_xu_path(), help="Path to xu compiler")
+    args = parser.parse_args()
+
+    compiler = args.compiler.resolve()
+    if not compiler.is_file():
+        print(f"ERROR: xu compiler not found: {compiler}", file=sys.stderr)
+        return 2
+
+    tmpdir = Path(tempfile.mkdtemp(prefix="xu_debug_bt_"))
+    try:
+        run_part1_backtrace(compiler, tmpdir)
+        run_part2_dwarf(compiler, tmpdir)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    print("ALL DEBUG AND BACKTRACE CHECKS PASSED", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
