@@ -20,9 +20,22 @@ pub fn fence(order int) {
     if order == ORDER_RELAXED {
         arch.compiler_fence()
     } else if order == ORDER_ACQUIRE {
-        arch.rmb()
+        // ARM64 `dmb ld` orders Load-Load and Load-Store; RV64 `rmb` (`fence ir, ir`)
+        // does not order Load-Store, so upgrade non-x64/non-ARM64 (RV64) to full `mb`.
+        arch_id := xu_target_arch()
+        if arch_id == 0 || arch_id == 1 {
+            arch.rmb()
+        } else {
+            arch.mb()
+        }
     } else if order == ORDER_RELEASE {
-        arch.wmb()
+        // `wmb` (`dmb st` / `fence ow, ow`) does not order Load-Store on ARM64/RV64.
+        // Upgrade ARM64 and RV64 release barriers to `mb` (`dmb sy` / `fence iorw, iorw`).
+        if xu_target_arch() == 1 {
+            arch.wmb()
+        } else {
+            arch.mb()
+        }
     } else {
         arch.fence()
     }
@@ -101,11 +114,42 @@ pub fn irq_spinlock_new() IrqSpinlock {
     << IrqSpinlock{lock: spinlock_new(), depth: 0, saved: 0}
 }
 
+// Returns a non-zero 48-bit per-CPU owner tag safe in kernel/privileged mode.
+fn irq_owner_token() u64 {
+    $raw_id := u64(0)
+    arch_id := xu_target_arch()
+    unsafe {
+        if arch_id == 0 {
+            raw_id = arch.arm64_read_mpidr_el1() & u64(0xFF00FFFFFF)
+        } else if arch_id == 1 {
+            $res := arch.CpuidResult{eax: u32(0), ebx: u32(0), ecx: u32(0), edx: u32(0)}
+            arch.cpuid(u32(1), u32(0), (&res) as *raw arch.CpuidResult)
+            raw_id = u64((res.ebx >> u32(24)) & u32(0xFF))
+        } else {
+            tp := arch.rv64_read_tp()
+            if tp != u64(0) {
+                raw_id = tp
+            } else {
+                raw_id = arch.read_rsp() >> u64(16)
+            }
+        }
+    }
+    << (raw_id & u64(0x7FFFFFFFFFFF)) | (u64(1) << u64(47))
+}
+
 pub fn (s $&IrqSpinlock) lock() {
     $flags := u64(0)
+    me := irq_owner_token()
     unsafe {
         flags = arch.irq_save()
         p := (&s.lock.locked) as *raw u32
+        p_saved := (&s.saved) as *raw u64
+        if arch.atomic_load_u32(p) != u32(0) && (arch.atomic_load_relaxed_u64(p_saved) >> u64(16)) == me {
+            // Same-CPU re-entry: keep outermost saved IRQ flags and prevent self-deadlock.
+            p_depth := (&s.depth) as *raw u32
+            volatile_write(p_depth, volatile_read(p_depth) + u32(1))
+            <<
+        }
         while true {
             if arch.atomic_xchg_u32(p, u32(1)) == u32(0) {
                 <-
@@ -114,28 +158,28 @@ pub fn (s $&IrqSpinlock) lock() {
                 arch.cpu_relax()
             }
         }
+        arch.atomic_store_relaxed_u64(p_saved, (me << u64(16)) | (flags & u64(0xFFFF)))
+        volatile_write((&s.depth) as *raw u32, u32(1))
     }
-    if s.depth == 0 {
-        s.saved = flags
-    }
-    s.depth += 1
 }
 
 pub fn (s $&IrqSpinlock) unlock() {
-    $restore := false
-    $saved := u64(0)
-    if s.depth > 0 {
-        s.depth -= 1
-        if s.depth == 0 {
-            saved = s.saved
-            restore = true
-        }
-    }
     unsafe {
+        p_depth := (&s.depth) as *raw u32
+        d := volatile_read(p_depth)
+        if d > u32(1) {
+            volatile_write(p_depth, d - u32(1))
+            <<
+        }
+        p_saved := (&s.saved) as *raw u64
+        raw_saved := arch.atomic_load_relaxed_u64(p_saved)
+        restore := d == u32(1)
+        volatile_write(p_depth, u32(0))
+        arch.atomic_store_relaxed_u64(p_saved, u64(0))
         p := (&s.lock.locked) as *raw u32
         arch.atomic_store_u32(p, u32(0))
         if restore {
-            arch.irq_restore(saved)
+            arch.irq_restore(raw_saved & u64(0xFFFF))
         }
     }
 }
@@ -147,23 +191,7 @@ pub struct IrqGuard {
 pub fn (g $&IrqGuard) drop() {
     if g.lock != 0 as *raw IrqSpinlock {
         unsafe {
-            $restore := false
-            $saved := u64(0)
-            p_depth := (&(*g.lock).depth) as *raw u32
-            d := volatile_read(p_depth)
-            if d > 0 {
-                volatile_write(p_depth, d - 1)
-                if d == 1 {
-                    p_saved := (&(*g.lock).saved) as *raw u64
-                    saved = volatile_read(p_saved)
-                    restore = true
-                }
-            }
-            p_locked := (&(*g.lock).lock.locked) as *raw u32
-            arch.atomic_store_u32(p_locked, u32(0))
-            if restore {
-                arch.irq_restore(saved)
-            }
+            (*g.lock).unlock()
         }
         g.lock = 0 as *raw IrqSpinlock
     }

@@ -379,6 +379,11 @@ fn pending_request_complete(peers $&[]PendingRequest, index int, options &Server
     << false
 }
 
+struct PendingReadResult {
+    status int // 1 = data, 0 = would block / try again, -1 = EOF or error
+    data string
+}
+
 fn pending_readiness(fd int) int {
     << os.socket_poll(fd, 1) >>> (err) { << -1 }
 }
@@ -387,7 +392,25 @@ fn pending_read(fd int) string {
     << net.conn_read(fd, READ_CHUNK_BYTES) >>> (err) { << "" }
 }
 
-fn append_pending_request(peers $&[]PendingRequest, slot int, part &string, buffered $&int, limit int) bool {
+fn pending_read_bounded(fd int) PendingReadResult {
+    part := net.conn_read(fd, READ_CHUNK_BYTES) >>> (err) {
+        _ := err
+        still := pending_readiness(fd)
+        if still == 0 { << PendingReadResult{status: 0, data: ""} }
+        << PendingReadResult{status: -1, data: ""}
+    }
+    if part.len == 0 { << PendingReadResult{status: -1, data: ""} }
+    << PendingReadResult{status: 1, data: part}
+}
+
+fn server_max_request_bytes(options &ServerOptions) int {
+    if options.max_header_bytes > core.MAX_STRING_PAYLOAD - options.max_body_bytes {
+        << core.MAX_STRING_PAYLOAD
+    }
+    << options.max_header_bytes + options.max_body_bytes
+}
+
+fn append_pending_request(peers $&[]PendingRequest, slot int, part &string, buffered $&int, max_req_bytes int, limit int) bool {
     if part.len == 0 { << false }
     before := core.string_buffer_size(&peers[slot].data)
     $growth_budget := limit - *buffered
@@ -399,7 +422,7 @@ fn append_pending_request(peers $&[]PendingRequest, slot int, part &string, buff
         if need > wanted { wanted = need }
         if growth_budget > wanted { growth_budget = wanted }
     }
-    if !core.string_append_bounded($&peers[slot].data, part, MAX_MESSAGE_BYTES, growth_budget) {
+    if !core.string_append_bounded($&peers[slot].data, part, max_req_bytes, growth_budget) {
         << false
     }
     *buffered = *buffered - before + core.string_buffer_size(&peers[slot].data)
@@ -408,6 +431,11 @@ fn append_pending_request(peers $&[]PendingRequest, slot int, part &string, buff
 
 fn pending_timeout(fd int) bool {
     os.set_sock_timeout(fd, 1000000) >>> (err) { << false }
+    << true
+}
+
+fn pending_read_timeout(fd int) bool {
+    os.set_sock_read_timeout(fd, 1000000) >>> (err) { << false }
     << true
 }
 
@@ -422,15 +450,15 @@ fn pending_complete(peers $&[]PendingRequest, index int, options &ServerOptions)
     << 0
 }
 
-fn dispatch_pending(fd int, data string, handle fn(Context), done chan int, timeout_ns int, file_root string) bool {
+fn dispatch_pending(fd int, data string, handle fn(Context), done chan int, timeout_ns int, max_req_bytes int, file_root string) bool {
     os.set_sock_timeout(fd, timeout_ns) >>> (err) { << false }
-    xu dispatch_request(fd, data, handle, done, file_root)
+    xu dispatch_request(fd, data, handle, done, max_req_bytes, file_root)
     << true
 }
 
-fn dispatch_pending_event_set(slot int, fd int, data string, keep_alive bool, simple_request bool, handle fn(Context), done chan int, finished chan int, timeout_ns int, file_root string, wake poller.EventWake, wake_on_close bool) bool {
+fn dispatch_pending_event_set(slot int, fd int, data string, keep_alive bool, simple_request bool, handle fn(Context), done chan int, finished chan int, timeout_ns int, max_req_bytes int, file_root string, wake poller.EventWake, wake_on_close bool) bool {
     os.set_sock_timeout(fd, timeout_ns) >>> (err) { << false }
-    xu dispatch_request_event_set(slot, fd, data, keep_alive, simple_request, handle, done, finished, file_root, wake, wake_on_close)
+    xu dispatch_request_event_set(slot, fd, data, keep_alive, simple_request, handle, done, finished, max_req_bytes, file_root, wake, wake_on_close)
     << true
 }
 
@@ -461,32 +489,56 @@ fn buffered_request_without_body(data &string) Request {
     << req
 }
 
-fn invoke_request(fd int, data string, keep_alive bool, simple_request bool, handle fn(Context), file_root string) bool {
+struct InvokeResult {
+    keep_alive bool
+    hijacked bool
+}
+
+fn parse_dispatch_request(data &string, simple_request bool, max_req_bytes int) Request {
+    if simple_request {
+        << buffered_request_without_body(data) >>>
+    }
+    << buffered_request_limit(data + "", max_req_bytes) >>>
+}
+
+fn finish_invoke_result(keep_alive bool, hijacked bool, wrote bool) InvokeResult {
+    if hijacked {
+        << InvokeResult{keep_alive: false, hijacked: true}
+    }
+    $ka := keep_alive
+    if !wrote { ka = false }
+    << InvokeResult{keep_alive: ka, hijacked: false}
+}
+
+fn invoke_request(fd int, data string, keep_alive bool, simple_request bool, handle fn(Context), max_req_bytes int, file_root string) InvokeResult {
     // Build the owning request on its worker; only the input string and
     // scalar handles cross the coroutine boundary.
+    $keep_alive_state := keep_alive
+    $hijacked_state := false
+    $wrote_state := false
     if file_root.len > 0 {
-        $req := new_request()
-        if simple_request { req = buffered_request_without_body(&data) >>> (err) { << false } }
-        else { req = buffered_request(data + "") >>> (err) { << false } }
-        $keep_alive_state := keep_alive
-        ctx := Context{fd: fd, req: req, keep_alive: $&keep_alive_state}
+        req := parse_dispatch_request(&data, simple_request, max_req_bytes) >>> (err) {
+            << InvokeResult{keep_alive: false, hijacked: false}
+        }
+        ctx := Context{fd: fd, req: req, keep_alive: $&keep_alive_state, hijacked: $&hijacked_state, wrote_response: $&wrote_state}
         fs := file_server(file_root)
         fs.serve_context(ctx)
-        << keep_alive_state
+        << finish_invoke_result(keep_alive_state, hijacked_state, wrote_state)
     } else {
-        $req := new_request()
-        if simple_request { req = buffered_request_without_body(&data) >>> (err) { << false } }
-        else { req = buffered_request(data + "") >>> (err) { << false } }
-        $keep_alive_state := keep_alive
-        ctx := Context{fd: fd, req: req, keep_alive: $&keep_alive_state}
+        req := parse_dispatch_request(&data, simple_request, max_req_bytes) >>> (err) {
+            << InvokeResult{keep_alive: false, hijacked: false}
+        }
+        ctx := Context{fd: fd, req: req, keep_alive: $&keep_alive_state, hijacked: $&hijacked_state, wrote_response: $&wrote_state}
         handle(ctx)
-        << keep_alive_state
+        << finish_invoke_result(keep_alive_state, hijacked_state, wrote_state)
     }
 }
 
-fn dispatch_request(fd int, data string, handle fn(Context), done chan int, file_root string) {
-    invoke_request(fd, data, false, false, handle, file_root)
-    close_http_fd(fd)
+fn dispatch_request(fd int, data string, handle fn(Context), done chan int, max_req_bytes int, file_root string) {
+    res := invoke_request(fd, data, false, false, handle, max_req_bytes, file_root)
+    if !res.hijacked {
+        close_http_fd(fd)
+    }
     done <- 1
 }
 
@@ -494,15 +546,17 @@ fn event_wake_ignore(wake poller.EventWake) {
     wake.notify() >>> (err) { << }
 }
 
-fn dispatch_request_event_set(slot int, fd int, data string, keep_alive bool, simple_request bool, handle fn(Context), done chan int, finished chan int, file_root string, wake poller.EventWake, wake_on_close bool) {
-    still_persistent := invoke_request(fd, data, keep_alive, simple_request, handle, file_root)
-    if still_persistent {
+fn dispatch_request_event_set(slot int, fd int, data string, keep_alive bool, simple_request bool, handle fn(Context), done chan int, finished chan int, max_req_bytes int, file_root string, wake poller.EventWake, wake_on_close bool) {
+    res := invoke_request(fd, data, keep_alive, simple_request, handle, max_req_bytes, file_root)
+    if res.keep_alive {
         done <- (slot + 1)
     } else {
-        close_http_fd(fd)
+        if !res.hijacked {
+            close_http_fd(fd)
+        }
         done <- (0 - slot - 1)
     }
-    if still_persistent || wake_on_close {
+    if res.keep_alive || wake_on_close {
         event_wake_ignore(wake)
     }
     finished <- 1
@@ -539,38 +593,47 @@ fn validate_server_options(options &ServerOptions) int {
     if options.workers > 1 && !poller.event_set_supported() {
         >> errors.new("net/http: multi-worker requires event-set backend")
     }
-    if options.read_timeout_ns <= 0 || options.write_timeout_ns <= 0 || options.max_connections <= 0 || options.max_connections > MAX_HTTP_CONNECTIONS || options.max_header_bytes <= 0 || options.max_header_bytes > MAX_MESSAGE_BYTES || options.max_body_bytes < 0 || options.max_body_bytes > MAX_MESSAGE_BYTES || options.max_buffer_bytes <= 0 || options.max_active_handlers <= 0 || options.workers <= 0 || options.workers > 256 {
+    if options.read_timeout_ns <= 0 || options.write_timeout_ns <= 0 || options.max_connections <= 0 || options.max_connections > MAX_HTTP_CONNECTIONS || options.max_header_bytes <= 0 || options.max_header_bytes > MAX_MESSAGE_BYTES || options.max_body_bytes < 0 || options.max_body_bytes > MAX_MESSAGE_BYTES || options.max_header_bytes > core.MAX_STRING_PAYLOAD - options.max_body_bytes || options.max_buffer_bytes <= 0 || options.max_active_handlers <= 0 || options.workers <= 0 || options.workers > 256 {
         >> errors.new("net/http: invalid server options")
     }
     << 0
 }
 
-fn serve_worker_task(lfd int, handle fn(Context), options ServerOptions, file_root string, worker_done chan int) {
+fn serve_worker_task(lfd int, handle fn(Context), options ServerOptions, file_root string, worker_done chan string) {
     _ := serve_listener_root_event_set(lfd, handle, options, file_root) >>> (err) {
-        worker_done <- 1
+        worker_done <- err.msg()
         <<
     }
-    worker_done <- 1
+    worker_done <- ""
 }
 
 fn serve_listener_root_event_set_multi(lfd int, handle fn(Context), options ServerOptions, file_root string) int {
+    _ := validate_server_options(&options) >>>
     $w_count := options.workers
     if w_count > 64 { w_count = 64 }
-    $w_opts := options
-    w_opts.workers = 1
-    if options.max_connections > 0 {
-        $per_worker_conn := options.max_connections / w_count
-        if per_worker_conn < 256 { per_worker_conn = 256 }
-        w_opts.max_connections = per_worker_conn
-    }
-    worker_done := chan int{cap: w_count}
+    if w_count > options.max_connections { w_count = options.max_connections }
+    if w_count < 1 { w_count = 1 }
+    base_conn := options.max_connections / w_count
+    rem_conn := options.max_connections % w_count
+    worker_done := chan string{cap: w_count}
     for i in 0:w_count {
-        opts_copy := w_opts
+        $w_opts := options
+        w_opts.workers = 1
+        $per_worker := base_conn
+        if i < rem_conn { per_worker += 1 }
+        w_opts.max_connections = per_worker
         root_copy := file_root + ""
-        xu serve_worker_task(lfd, handle, opts_copy, root_copy, worker_done)
+        xu serve_worker_task(lfd, handle, w_opts, root_copy, worker_done)
     }
+    $first_err := ""
     for i in 0:w_count {
-        _ := <-worker_done
+        msg := <-worker_done
+        if msg.len > 0 && first_err.len == 0 {
+            first_err = msg
+        }
+    }
+    if first_err.len > 0 {
+        >> errors.new(first_err)
     }
     << 0
 }
@@ -593,6 +656,7 @@ fn serve_listener_root_legacy(lfd int, handle fn(Context), options ServerOptions
     $peers := []PendingRequest{}
     for i in 0:options.max_connections { peers.push(pending_request(-1, 0, -1)) }
     done := chan int{cap: options.max_connections}
+    max_req_bytes := server_max_request_bytes(&options)
     $active := 0
     $buffered := 0
     $running := true
@@ -638,14 +702,14 @@ fn serve_listener_root_legacy(lfd int, handle fn(Context), options ServerOptions
                 if !pending_timeout(fd) { discard = true }
                 if !discard {
                     part := pending_read(fd)
-                    discard = !append_pending_request($&peers, i, &part, $&buffered, options.max_buffer_bytes)
+                    discard = !append_pending_request($&peers, i, &part, $&buffered, max_req_bytes, options.max_buffer_bytes)
                     if !discard {
                         state := pending_complete($&peers, i, &options)
                         if state < 0 { discard = true }
                         if state > 0 {
                             input := peers[i].data + ""
                             root_copy := file_root + ""
-                            if dispatch_pending(fd, input, handle, done, options.write_timeout_ns, root_copy) {
+                            if dispatch_pending(fd, input, handle, done, options.write_timeout_ns, max_req_bytes, root_copy) {
                                 buffered -= core.string_buffer_size(&peers[i].data)
                                 peers[i] = pending_request(-1, 0, -1)
                             } else {
@@ -719,8 +783,9 @@ fn dispatch_queued_event_set(slot int, peers $&[]PendingRequest, buffered $&int,
     keep_alive := peers[slot].keep_alive
     simple_request := peers[slot].length == 0 && !peers[slot].chunked
     root_copy := file_root + ""
+    max_req_bytes := server_max_request_bytes(options)
     wake_on_close := active + 8 >= options.max_connections || *active_handlers + 4 >= options.max_active_handlers || has_ready
-    if !dispatch_pending_event_set(slot, fd, input, keep_alive, simple_request, handle, done, finished, options.write_timeout_ns, root_copy, wake, wake_on_close) {
+    if !dispatch_pending_event_set(slot, fd, input, keep_alive, simple_request, handle, done, finished, options.write_timeout_ns, max_req_bytes, root_copy, wake, wake_on_close) {
         peers[slot].processing = false
         << false
     }
@@ -781,18 +846,21 @@ fn handle_queued_event_set_sync(slot int, peers $&[]PendingRequest, generation $
     keep_alive := peers[slot].keep_alive
     simple_request := peers[slot].length == 0 && !peers[slot].chunked
     root_copy := file_root + ""
-    $still_persistent := false
+    max_req_bytes := server_max_request_bytes(options)
+    $res := InvokeResult{keep_alive: false, hijacked: false}
     if http_set_write_timeout(fd, options.write_timeout_ns) {
-        still_persistent = invoke_request(fd, input, keep_alive, simple_request, handle, root_copy)
+        res = invoke_request(fd, input, keep_alive, simple_request, handle, max_req_bytes, root_copy)
     }
-    if still_persistent && rearm_event_set_peer(slot, peers, generation, buffered, timers, ready_slots, events, options) { << }
+    if res.keep_alive && rearm_event_set_peer(slot, peers, generation, buffered, timers, ready_slots, events, options) { << }
     _ := event_set_remove(events, fd)
     timers.remove(peers, slot)
     *buffered = *buffered - core.string_buffer_size(&peers[slot].data)
     peers[slot] = pending_request(-1, 0, -1)
     free_slots.release(slot)
     *active = *active - 1
-    close_http_fd(fd)
+    if !res.hijacked {
+        close_http_fd(fd)
+    }
 }
 
 fn pending_timer_less(peers &[]PendingRequest, left int, right int) bool {
@@ -1022,6 +1090,7 @@ fn serve_listener_root_event_set(lfd int, handle fn(Context), options ServerOpti
     $active_handlers := 0
     $pending_wakes := 0
     $buffered := 0
+    max_req_bytes := server_max_request_bytes(&options)
     $running := true
     while running {
         while sys_wait_cancel(done, 0) {
@@ -1108,15 +1177,32 @@ fn serve_listener_root_event_set(lfd int, handle fn(Context), options ServerOpti
             $discard := loop_now >= peers[slot].deadline
             event_mask := batch[ei].events
             if !discard && (event_mask & (poller.EVENT_READ | poller.EVENT_ERROR | poller.EVENT_HANGUP)) != 0 {
-                part := pending_read(fd)
-                discard = !append_pending_request($&peers, slot, &part, $&buffered, options.max_buffer_bytes)
-                if !discard {
-                    state := pending_complete($&peers, slot, &options)
-                    if state < 0 { discard = true }
-                    if state > 0 {
-                        if !event_set_remove($&events, fd) { discard = true }
-                        if discard || !queue_complete_event_set(slot, $&peers, $&timers, $&ready_slots) {
-                            if !discard { discard = true }
+                ready := pending_readiness(fd)
+                if ready < 0 {
+                    discard = true
+                } else if ready == 0 {
+                    if (event_mask & (poller.EVENT_ERROR | poller.EVENT_HANGUP)) != 0 {
+                        discard = true
+                    }
+                } else {
+                    if !pending_read_timeout(fd) {
+                        discard = true
+                    } else {
+                        rd := pending_read_bounded(fd)
+                        if rd.status < 0 {
+                            discard = true
+                        } else if rd.status > 0 {
+                            discard = !append_pending_request($&peers, slot, &rd.data, $&buffered, max_req_bytes, options.max_buffer_bytes)
+                            if !discard {
+                                state := pending_complete($&peers, slot, &options)
+                                if state < 0 { discard = true }
+                                if state > 0 {
+                                    if !event_set_remove($&events, fd) { discard = true }
+                                    if discard || !queue_complete_event_set(slot, $&peers, $&timers, $&ready_slots) {
+                                        if !discard { discard = true }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

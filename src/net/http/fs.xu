@@ -2,7 +2,6 @@
 
 #errors
 #net
-#net/url
 #os
 iofs #io/fs
 #path/filepath
@@ -47,7 +46,9 @@ pub fn (fs FileServer) serve(fd int) {
     req.read_timeout(fd, 10000000000) >>> (err) { close_http_fd(fd)
         << }
     $keep_alive := false
-    ctx := Context{fd: fd, req: req, keep_alive: $&keep_alive}
+    $hijacked := false
+    $wrote_response := false
+    ctx := Context{fd: fd, req: req, keep_alive: $&keep_alive, hijacked: $&hijacked, wrote_response: $&wrote_response}
     fs.serve_context(ctx)
     close_http_fd(fd)
 }
@@ -105,6 +106,7 @@ fn static_file_length(fsys &os.DirFS, name string) int {
 }
 
 fn static_header(c Context, status int, content_type string, extra string, length int) int {
+    *c.wrote_response = true
     head := response_header_bytes(status, content_type, extra, length, *c.keep_alive)
     << write_response_data(c.fd, &head) >>> (err) {
         *c.keep_alive = false
@@ -113,6 +115,7 @@ fn static_header(c Context, status int, content_type string, extra string, lengt
 }
 
 fn static_error(c Context, status int, message string, send_body bool) {
+    *c.wrote_response = true
     write_n_mode(c.fd, status, "text/plain; charset=utf-8", "", &message, send_body, *c.keep_alive) >>> (err) {
         *c.keep_alive = false
         <<
@@ -142,6 +145,21 @@ fn read_file_chunk_quiet(file $&os.File, n int) string {
     }
 }
 
+fn read_exact_static(file $&os.File, size int) string {
+    if size <= 0 { << "" }
+    $out := ""
+    while out.len < size {
+        $take := size - out.len
+        if take > 16384 { take = 16384 }
+        part := file.read(take) >>>
+        if part.len == 0 {
+            >> errors.new("net/http: unexpected EOF reading static file")
+        }
+        out.push_str(part)
+    }
+    << out
+}
+
 fn seek_file_quiet(file $&os.File, off int) {
     _ := file.seek(off, os.SEEK_SET) >>> (err) {
         _ := err
@@ -149,30 +167,82 @@ fn seek_file_quiet(file $&os.File, off int) {
     }
 }
 
-fn static_etag(fsys &os.DirFS, name string, info &iofs.FileInfo) string {
+fn format_static_etag(size int, mode int, fp int) string {
+    << "\"" + strconv.itoa(size) + "-" + strconv.itoa(mode) + "-" + strconv.itoa(fp) + "\""
+}
+
+fn static_etag_from_open(file $&os.File, size int, mode int) string {
     $fp := 2166136261
-    $file := fsys.open(name) >>> (err) {
-        _ := err
-        << "\"" + strconv.itoa(info.size) + "-" + strconv.itoa(info.mode) + "\""
-    }
-    head := read_file_chunk_quiet($&file, 4096)
+    seek_file_quiet(file, 0)
+    head := read_file_chunk_quiet(file, 4096)
     fp = fnv1a_feed(fp, &head)
-    if info.size > 4096 {
-        tail_off := info.size - 4096
-        if tail_off > 4096 {
-            seek_file_quiet($&file, tail_off)
-            tail := read_file_chunk_quiet($&file, 4096)
-            fp = fnv1a_feed(fp, &tail)
-        } else {
-            tail := read_file_chunk_quiet($&file, 4096)
-            fp = fnv1a_feed(fp, &tail)
+    if size > 8192 {
+        mid_off := (size / 2) - 2048
+        if mid_off > 4096 {
+            seek_file_quiet(file, mid_off)
+            mid := read_file_chunk_quiet(file, 4096)
+            fp = fnv1a_feed(fp, &mid)
         }
     }
-    close_file_quiet($&file)
-    << "\"" + strconv.itoa(info.size) + "-" + strconv.itoa(info.mode) + "-" + strconv.itoa(fp) + "\""
+    if size > 4096 {
+        tail_off := size - 4096
+        if tail_off > 4096 {
+            seek_file_quiet(file, tail_off)
+        }
+        tail := read_file_chunk_quiet(file, 4096)
+        fp = fnv1a_feed(fp, &tail)
+    }
+    << format_static_etag(size, mode, fp)
+}
+
+fn strip_weak_etag(tag string) string {
+    if tag.len >= 2 && (tag[0] & 255) == 87 && (tag[1] & 255) == 47 {
+        << tag[2:tag.len]
+    }
+    << tag
+}
+
+fn etag_matches(inm &string, etag &string) bool {
+    if inm.len == 0 { << false }
+    norm_etag := strip_weak_etag(etag + "")
+    $i := 0
+    while i < inm.len {
+        while i < inm.len && ((inm[i] & 255) == 32 || (inm[i] & 255) == 9 || (inm[i] & 255) == 44) {
+            i += 1
+        }
+        if i >= inm.len { <- }
+        $start := i
+        $in_quote := false
+        while i < inm.len {
+            c := inm[i] & 255
+            if c == 34 {
+                in_quote = !in_quote
+            } else if c == 92 && in_quote && i + 1 < inm.len {
+                i += 1
+            } else if c == 44 && !in_quote {
+                <-
+            }
+            i += 1
+        }
+        $end := i
+        while end > start && ((inm[end - 1] & 255) == 32 || (inm[end - 1] & 255) == 9) {
+            end -= 1
+        }
+        if end > start {
+            item := inm[start:end]
+            if item == "*" || strip_weak_etag(item) == norm_etag {
+                << true
+            }
+        }
+        if i < inm.len && (inm[i] & 255) == 44 {
+            i += 1
+        }
+    }
+    << false
 }
 
 fn static_range_outside(c Context, content_type string, size int, send_body bool) {
+    *c.wrote_response = true
     extra := "Content-Range: bytes */" + strconv.itoa(size) + "\r\n"
     message := "range not satisfiable\n"
     write_n_mode(c.fd, 416, content_type, extra, &message, send_body, *c.keep_alive) >>> (err) {
@@ -233,30 +303,39 @@ fn serve_full_file(fd int, keep_alive $&bool, fsys &os.DirFS, name string, conte
     << true
 }
 
-fn serve_static_range(c Context, fsys &os.DirFS, name string, content_type string, range_header string, size_hint int, etag string, send_body bool) {
-    original := parse_byte_range(range_header + "", size_hint)
-    if !original.ok {
-        static_range_outside(c, content_type + "", size_hint, send_body)
+fn serve_open_full_file(c Context, file $&os.File, size int, content_type string, extra string) {
+    _ := file.seek(0, os.SEEK_SET) >>> (err) {
+        close_file_quiet(file)
+        static_error(c, 404, "404 page not found\n", true)
         <<
     }
-    $file := fsys.open(name) >>> (err) {
-        static_error(c, 404, "404 page not found\n", send_body)
+    *c.wrote_response = true
+    head := response_header_bytes(200, content_type, extra, size, *c.keep_alive)
+    write_response_data(c.fd, &head) >>> (err) {
+        _ := err
+        *c.keep_alive = false
+        close_file_quiet(file)
         <<
     }
-    size := file.seek(0, os.SEEK_END) >>> (err) {
-        close_file_quiet($&file)
-        static_error(c, 404, "404 page not found\n", send_body)
+    write_static_range(c.fd, file, size) >>> (err) {
+        _ := err
+        *c.keep_alive = false
+        close_file_quiet(file)
         <<
     }
-    range := parse_byte_range(range_header, size)
+    close_file_quiet(file)
+}
+
+fn serve_open_static_range(c Context, file $&os.File, size int, content_type string, range_header string, etag string, send_body bool) {
+    range := parse_byte_range(range_header + "", size)
     if !range.ok {
-        close_file_quiet($&file)
+        close_file_quiet(file)
         static_range_outside(c, content_type + "", size, send_body)
         <<
     }
     if send_body {
         _ := file.seek(range.start, os.SEEK_SET) >>> (err) {
-            close_file_quiet($&file)
+            close_file_quiet(file)
             static_error(c, 404, "404 page not found\n", true)
             <<
         }
@@ -264,24 +343,51 @@ fn serve_static_range(c Context, fsys &os.DirFS, name string, content_type strin
     length := range.end - range.start + 1
     extra := static_file_headers(etag) + "Content-Range: bytes " + strconv.itoa(range.start) + "-" + strconv.itoa(range.end) + "/" + strconv.itoa(size) + "\r\n"
     if !send_body {
-        close_file_quiet($&file)
+        close_file_quiet(file)
         static_header(c, 206, content_type, extra, length) >>> (err) { << }
         <<
     }
+    *c.wrote_response = true
     head := response_header_bytes(206, content_type, extra, length, *c.keep_alive)
     write_response_data(c.fd, &head) >>> (err) {
         *c.keep_alive = false
-        close_file_quiet($&file)
+        close_file_quiet(file)
         <<
     }
     // The advertised length requires retiring the connection on any
     // incomplete transfer, before the next response can be sent.
-    write_static_range(c.fd, &file, length) >>> (err) {
+    write_static_range(c.fd, file, length) >>> (err) {
         *c.keep_alive = false
-        close_file_quiet($&file)
+        close_file_quiet(file)
         <<
     }
-    close_file_quiet($&file)
+    close_file_quiet(file)
+}
+
+fn serve_mem_static_range(c Context, content &string, content_type string, range_header string, etag string, send_body bool) {
+    size := content.len
+    range := parse_byte_range(range_header + "", size)
+    if !range.ok {
+        static_range_outside(c, content_type + "", size, send_body)
+        <<
+    }
+    length := range.end - range.start + 1
+    extra := static_file_headers(etag) + "Content-Range: bytes " + strconv.itoa(range.start) + "-" + strconv.itoa(range.end) + "/" + strconv.itoa(size) + "\r\n"
+    if !send_body {
+        static_header(c, 206, content_type, extra, length) >>> (err) { << }
+        <<
+    }
+    *c.wrote_response = true
+    head := response_header_bytes(206, content_type, extra, length, *c.keep_alive)
+    write_response_data(c.fd, &head) >>> (err) {
+        *c.keep_alive = false
+        <<
+    }
+    slice := content[range.start:(range.end + 1)]
+    write_response_data(c.fd, &slice) >>> (err) {
+        *c.keep_alive = false
+        <<
+    }
 }
 
 fn static_index_length(fsys &os.DirFS, name string) int {
@@ -304,6 +410,7 @@ pub fn (fs FileServer) serve_context(c Context) {
     method := c.req.method()
     raw := c.req.path()
     if method != "GET" && method != "HEAD" {
+        *c.wrote_response = true
         msg := "method not allowed\n"
         write_n_mode(fd, 405, "text/plain; charset=utf-8", "", &msg, true, *c.keep_alive) >>> (err) {
             *c.keep_alive = false
@@ -329,8 +436,9 @@ pub fn (fs FileServer) serve_context(c Context) {
         if !slash {
             $redir := "/"
             if loc != "." {
-                redir = "/" + url.path_escape(&loc) + "/"
+                redir = "/" + escape_href_path(&loc) + "/"
             }
+            *c.wrote_response = true
             write_redirect(fd, redir, send_body, *c.keep_alive) >>> (err) {
                 *c.keep_alive = false
                 <<
@@ -343,6 +451,7 @@ pub fn (fs FileServer) serve_context(c Context) {
         }
         if !send_body {
             length := static_index_length(&fsys, idx + "") >>> (err) {
+                *c.wrote_response = true
                 static_listing(fd, c.keep_alive, &fsys, url_path, loc, false)
                 <<
             }
@@ -350,13 +459,16 @@ pub fn (fs FileServer) serve_context(c Context) {
             <<
         }
         idx_info := iofs.stat(&fsys, idx + "") >>> (err) {
+            *c.wrote_response = true
             static_listing(fd, c.keep_alive, &fsys, url_path, loc, true)
             <<
         }
         if idx_info.is_dir {
+            *c.wrote_response = true
             static_listing(fd, c.keep_alive, &fsys, url_path, loc, true)
             <<
         }
+        *c.wrote_response = true
         if !serve_full_file(fd, c.keep_alive, &fsys, idx, "text/html; charset=utf-8", "") {
             static_listing(fd, c.keep_alive, &fsys, url_path, loc, true)
         }
@@ -367,30 +479,82 @@ pub fn (fs FileServer) serve_context(c Context) {
     if ctype.len == 0 {
         ctype = fallback_type(&ext)
     }
-    etag := static_etag(&fsys, loc + "", &info)
-    fheaders := static_file_headers(etag + "")
+    $file := fsys.open(loc + "") >>> (err) {
+        static_error(c, 404, "404 page not found\n", send_body)
+        <<
+    }
+    size := file.seek(0, os.SEEK_END) >>> (err) {
+        close_file_quiet($&file)
+        static_error(c, 404, "404 page not found\n", send_body)
+        <<
+    }
     inm := c.header("if-none-match")
-    if inm.len > 0 && (inm == etag || inm == "*") {
+    range_req := c.header("range")
+    if size <= 65536 {
+        _ := file.seek(0, os.SEEK_SET) >>> (err) {
+            close_file_quiet($&file)
+            static_error(c, 404, "404 page not found\n", send_body)
+            <<
+        }
+        content := read_exact_static($&file, size) >>> (err) {
+            close_file_quiet($&file)
+            static_error(c, 404, "404 page not found\n", send_body)
+            <<
+        }
+        close_file_quiet($&file)
+        fp := fnv1a_feed(2166136261, &content)
+        etag := format_static_etag(size, info.mode, fp)
+        fheaders := static_file_headers(etag + "")
+        if etag_matches(&inm, &etag) {
+            static_header(c, 304, ctype, fheaders, 0) >>> (err) { << }
+            <<
+        }
+        if range_req.len > 0 && strings.has_prefix(&range_req, "bytes=") {
+            serve_mem_static_range(c, &content, ctype, range_req, etag, send_body)
+            <<
+        }
+        if !send_body {
+            static_header(c, 200, ctype, fheaders, size) >>> (err) { << }
+            <<
+        }
+        *c.wrote_response = true
+        head := response_header_bytes(200, ctype, fheaders, size, *c.keep_alive)
+        if size <= 4096 {
+            $packet := head
+            packet.push_str(content)
+            write_response_data(fd, &packet) >>> (err) {
+                *c.keep_alive = false
+                <<
+            }
+            <<
+        }
+        write_response_data(fd, &head) >>> (err) {
+            *c.keep_alive = false
+            <<
+        }
+        write_response_data(fd, &content) >>> (err) {
+            *c.keep_alive = false
+            <<
+        }
+        <<
+    }
+    etag := static_etag_from_open($&file, size, info.mode)
+    fheaders := static_file_headers(etag + "")
+    if etag_matches(&inm, &etag) {
+        close_file_quiet($&file)
         static_header(c, 304, ctype, fheaders, 0) >>> (err) { << }
         <<
     }
-    range_req := c.header("range")
     if range_req.len > 0 && strings.has_prefix(&range_req, "bytes=") {
-        serve_static_range(c, &fsys, loc, ctype, range_req, info.size, etag, send_body)
+        serve_open_static_range(c, $&file, size, ctype, range_req, etag, send_body)
         <<
     }
     if !send_body {
-        length := static_file_length(&fsys, loc) >>> (err) {
-            static_error(c, 404, "404 page not found\n", false)
-            <<
-        }
-        static_header(c, 200, ctype, fheaders, length) >>> (err) { << }
+        close_file_quiet($&file)
+        static_header(c, 200, ctype, fheaders, size) >>> (err) { << }
         <<
     }
-    if serve_full_file(fd, c.keep_alive, &fsys, loc, ctype, fheaders) {
-        <<
-    }
-    static_error(c, 404, "404 page not found\n", true)
+    serve_open_full_file(c, $&file, size, ctype, fheaders)
 }
 
 pub fn serve_file(fd int, name string) int {
@@ -535,6 +699,47 @@ fn write_redirect(fd int, location string, send_body bool, keep_alive bool) int 
     << write_n_mode(fd, 301, "text/html; charset=utf-8", extra, &body, send_body, keep_alive) >>>
 }
 
+fn is_unreserved_href_byte(c int) bool {
+    if c >= 65 && c <= 90 { << true }
+    if c >= 97 && c <= 122 { << true }
+    if c >= 48 && c <= 57 { << true }
+    if c == 45 || c == 95 || c == 46 || c == 126 { << true }
+    << false
+}
+
+fn push_pct_hex(out $&string, c int) {
+    hex := "0123456789ABCDEF"
+    out.push_byte(37)
+    out.push_byte(hex[(c >> 4) & 15] & 255)
+    out.push_byte(hex[c & 15] & 255)
+}
+
+fn escape_href_segment(nm &string) string {
+    $out := ""
+    for i in 0:nm.len {
+        c := nm[i] & 255
+        if is_unreserved_href_byte(c) {
+            out.push_byte(c)
+        } else {
+            push_pct_hex($&out, c)
+        }
+    }
+    << out
+}
+
+fn escape_href_path(p &string) string {
+    $out := ""
+    for i in 0:p.len {
+        c := p[i] & 255
+        if c == 47 || is_unreserved_href_byte(c) {
+            out.push_byte(c)
+        } else {
+            push_pct_hex($&out, c)
+        }
+    }
+    << out
+}
+
 fn dir_listing(url_path string, fsys &os.DirFS, name string) string {
     $path := url_path + ""
     if path.len == 0 {
@@ -560,7 +765,7 @@ fn dir_listing(url_path string, fsys &os.DirFS, name string) string {
             ->
         }
         esc := html.escape_string(&nm)
-        href := url.path_escape(&nm)
+        href := escape_href_segment(&nm)
         out.push_str("<a href=\"")
         out.push_str(href)
         if ents[i].is_dir {
