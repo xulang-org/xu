@@ -42,6 +42,24 @@ pub const TCP_RST = 0x04
 pub const TCP_PSH = 0x08
 pub const TCP_ACK = 0x10
 
+pub const TCP_STATE_CLOSED = 0
+pub const TCP_STATE_SYN_SENT = 1
+pub const TCP_STATE_ESTABLISHED = 2
+pub const TCP_STATE_FIN_WAIT_1 = 3
+pub const TCP_STATE_FIN_WAIT_2 = 4
+pub const TCP_STATE_CLOSE_WAIT = 5
+pub const TCP_STATE_TIME_WAIT = 6
+
+pub const TCP_ACTION_NONE = 0
+pub const TCP_ACTION_SEND_ACK = 1
+pub const TCP_ACTION_CLOSED = 2
+
+const TCP_DEFAULT_WIN = 8192
+
+pub const DNS_PORT = 53
+pub const DNS_TYPE_A = 1
+pub const DNS_CLASS_IN = 1
+
 @repr("C")
 pub struct MacAddr {
     pub b0 u8
@@ -115,6 +133,30 @@ pub struct TcpHeader {
     pub window u16
     pub checksum u16
     pub urgent_ptr u16
+}
+
+@repr("C")
+pub struct TcpConn {
+    pub state int
+    pub local_ip u32
+    pub remote_ip u32
+    pub local_port u16
+    pub remote_port u16
+    pub local_mac MacAddr
+    pub remote_mac MacAddr
+    pub snd_nxt u32
+    pub snd_una u32
+    pub rcv_nxt u32
+    pub peer_win u16
+    pub pad u16
+}
+
+@repr("C")
+pub struct DnsAnswer {
+    pub ip u32
+    pub ttl u32
+    pub txid u16
+    pub rcode u8
 }
 
 struct Ipv4L4Slice {
@@ -853,4 +895,412 @@ pub fn tcp_parse_segment(buf *raw u8, len int, out_ip *raw Ipv4Header, out_tcp *
         *out_payload_len = slice.l4_len - data_off_bytes
     }
     << true
+}
+
+// ===== TCPv4 Connection State Machine =====
+
+pub fn tcp_conn_new(local_mac MacAddr, remote_mac MacAddr, local_ip u32, remote_ip u32,
+                    local_port u16, remote_port u16, isn u32) TcpConn {
+    << TcpConn{
+        state: TCP_STATE_CLOSED,
+        local_ip: local_ip,
+        remote_ip: remote_ip,
+        local_port: local_port,
+        remote_port: remote_port,
+        local_mac: local_mac,
+        remote_mac: remote_mac,
+        snd_nxt: isn,
+        snd_una: isn,
+        rcv_nxt: u32(0),
+        peer_win: u16(0),
+        pad: u16(0)
+    }
+}
+
+fn tcp_conn_send_segment(conn *raw TcpConn, buf *raw u8, cap int,
+                         flags u8, payload *raw u8, payload_len int) int {
+    if (conn as usize) == usize(0) {
+        << -1
+    }
+    unsafe {
+        rmac := (*conn).remote_mac
+        lmac := (*conn).local_mac
+        << tcp_build_segment(
+            buf, cap, &rmac, &lmac,
+            (*conn).local_ip, (*conn).remote_ip,
+            (*conn).local_port, (*conn).remote_port,
+            (*conn).snd_nxt, (*conn).rcv_nxt,
+            flags, u16(TCP_DEFAULT_WIN), payload, payload_len
+        )
+    }
+}
+
+pub fn tcp_conn_build_syn(conn *raw TcpConn, buf *raw u8, cap int) int {
+    if (conn as usize) == usize(0) {
+        << -1
+    }
+    unsafe {
+        if (*conn).state != TCP_STATE_CLOSED {
+            << -1
+        }
+        n := tcp_conn_send_segment(conn, buf, cap, u8(TCP_SYN), 0 as *raw u8, 0)
+        if n < 0 {
+            << -1
+        }
+        (*conn).snd_nxt += u32(1)
+        (*conn).state = TCP_STATE_SYN_SENT
+        << n
+    }
+}
+
+pub fn tcp_conn_build_ack(conn *raw TcpConn, buf *raw u8, cap int) int {
+    if (conn as usize) == usize(0) {
+        << -1
+    }
+    << tcp_conn_send_segment(conn, buf, cap, u8(TCP_ACK), 0 as *raw u8, 0)
+}
+
+pub fn tcp_conn_build_data(conn *raw TcpConn, buf *raw u8, cap int,
+                           payload *raw u8, payload_len int) int {
+    if (conn as usize) == usize(0) || payload_len < 0 {
+        << -1
+    }
+    unsafe {
+        if (*conn).state != TCP_STATE_ESTABLISHED {
+            << -1
+        }
+        n := tcp_conn_send_segment(conn, buf, cap, u8(TCP_PSH | TCP_ACK), payload, payload_len)
+        if n < 0 {
+            << -1
+        }
+        (*conn).snd_nxt += u32(payload_len)
+        << n
+    }
+}
+
+pub fn tcp_conn_build_fin(conn *raw TcpConn, buf *raw u8, cap int) int {
+    if (conn as usize) == usize(0) {
+        << -1
+    }
+    unsafe {
+        st := (*conn).state
+        if st != TCP_STATE_ESTABLISHED && st != TCP_STATE_CLOSE_WAIT {
+            << -1
+        }
+        n := tcp_conn_send_segment(conn, buf, cap, u8(TCP_FIN | TCP_ACK), 0 as *raw u8, 0)
+        if n < 0 {
+            << -1
+        }
+        (*conn).snd_nxt += u32(1)
+        if st == TCP_STATE_ESTABLISHED {
+            (*conn).state = TCP_STATE_FIN_WAIT_1
+        } else {
+            (*conn).state = TCP_STATE_TIME_WAIT
+        }
+        << n
+    }
+}
+
+fn tcp_conn_advance_una(conn *raw TcpConn, ack u32) {
+    unsafe {
+        ack_adv := ack - (*conn).snd_una
+        unacked := (*conn).snd_nxt - (*conn).snd_una
+        if ack_adv <= unacked {
+            (*conn).snd_una = ack
+        }
+    }
+}
+
+pub fn tcp_conn_on_segment(conn *raw TcpConn, ip &Ipv4Header, tcp &TcpHeader,
+                           payload_len int, out_action *raw int) bool {
+    if (conn as usize) == usize(0) || (out_action as usize) == usize(0) || payload_len < 0 {
+        << false
+    }
+    unsafe {
+        *out_action = TCP_ACTION_NONE
+        if ip.src_ip != (*conn).remote_ip || ip.dst_ip != (*conn).local_ip ||
+           tcp.src_port != (*conn).remote_port || tcp.dst_port != (*conn).local_port {
+            << false
+        }
+
+        flags := u8(tcp.data_off_flags & u16(0x3F))
+        has_fin := (flags & u8(TCP_FIN)) != u8(0)
+        has_syn := (flags & u8(TCP_SYN)) != u8(0)
+        has_rst := (flags & u8(TCP_RST)) != u8(0)
+        has_ack := (flags & u8(TCP_ACK)) != u8(0)
+
+        if has_rst {
+            (*conn).state = TCP_STATE_CLOSED
+            *out_action = TCP_ACTION_CLOSED
+            << true
+        }
+
+        (*conn).peer_win = tcp.window
+        st := (*conn).state
+
+        if st == TCP_STATE_CLOSED {
+            << false
+        }
+
+        if st == TCP_STATE_SYN_SENT {
+            if !has_syn || !has_ack || tcp.ack != (*conn).snd_nxt {
+                << false
+            }
+            (*conn).snd_una = tcp.ack
+            (*conn).rcv_nxt = tcp.seq + u32(1)
+            (*conn).state = TCP_STATE_ESTABLISHED
+            *out_action = TCP_ACTION_SEND_ACK
+            << true
+        }
+
+        if has_ack {
+            tcp_conn_advance_una(conn, tcp.ack)
+        }
+
+        $action := TCP_ACTION_NONE
+        if payload_len > 0 && tcp.seq == (*conn).rcv_nxt {
+            (*conn).rcv_nxt += u32(payload_len)
+            action = TCP_ACTION_SEND_ACK
+        }
+
+        in_order_fin := has_fin && (tcp.seq + u32(payload_len) == (*conn).rcv_nxt)
+
+        if st == TCP_STATE_ESTABLISHED {
+            if in_order_fin {
+                (*conn).rcv_nxt += u32(1)
+                (*conn).state = TCP_STATE_CLOSE_WAIT
+                action = TCP_ACTION_SEND_ACK
+            }
+            *out_action = action
+            << true
+        }
+
+        if st == TCP_STATE_FIN_WAIT_1 {
+            fin_acked := has_ack && (*conn).snd_una == (*conn).snd_nxt
+            if in_order_fin {
+                (*conn).rcv_nxt += u32(1)
+                (*conn).state = TCP_STATE_TIME_WAIT
+                action = TCP_ACTION_SEND_ACK
+            } else if fin_acked {
+                (*conn).state = TCP_STATE_FIN_WAIT_2
+            }
+            *out_action = action
+            << true
+        }
+
+        if st == TCP_STATE_FIN_WAIT_2 {
+            if in_order_fin {
+                (*conn).rcv_nxt += u32(1)
+                (*conn).state = TCP_STATE_TIME_WAIT
+                action = TCP_ACTION_SEND_ACK
+            }
+            *out_action = action
+            << true
+        }
+
+        if st == TCP_STATE_CLOSE_WAIT {
+            if has_fin {
+                action = TCP_ACTION_SEND_ACK
+            }
+            *out_action = action
+            << true
+        }
+
+        if st == TCP_STATE_TIME_WAIT {
+            if has_fin {
+                *out_action = TCP_ACTION_SEND_ACK
+            } else if has_ack && (*conn).snd_una == (*conn).snd_nxt {
+                (*conn).state = TCP_STATE_CLOSED
+                *out_action = TCP_ACTION_CLOSED
+            } else {
+                *out_action = action
+            }
+            << true
+        }
+
+        << false
+    }
+}
+
+// ===== RFC 1035 DNS Client =====
+
+pub fn dns_build_query(buf *raw u8, cap int, dst_mac &MacAddr, src_mac &MacAddr,
+                       src_ip u32, dns_ip u32, src_port u16, txid u16, hostname &string) int {
+    if (buf as usize) == usize(0) || hostname.len <= 0 || hostname.len > 253 {
+        << -1
+    }
+    $dns := [300]u8{}
+    unsafe {
+        p := ($&dns[0]) as *raw u8
+        mem.memset(p, u8(0), 300)
+        base := p as usize
+
+        be16_write((base + usize(0)) as *raw u8, txid)
+        be16_write((base + usize(2)) as *raw u8, u16(0x0100)) // Standard query, RD=1
+        be16_write((base + usize(4)) as *raw u8, u16(1))      // QDCOUNT = 1
+        be16_write((base + usize(6)) as *raw u8, u16(0))      // ANCOUNT = 0
+        be16_write((base + usize(8)) as *raw u8, u16(0))      // NSCOUNT = 0
+        be16_write((base + usize(10)) as *raw u8, u16(0))     // ARCOUNT = 0
+
+        $off := 12
+        $label_start := 0
+        $i := 0
+        while i <= hostname.len {
+            $is_sep := i == hostname.len
+            if !is_sep {
+                ch := u8((*hostname)[i])
+                if ch == u8(46) {
+                    is_sep = true
+                } else if ch <= u8(32) || ch >= u8(127) {
+                    << -1
+                }
+            }
+            if is_sep {
+                label_len := i - label_start
+                if label_len <= 0 || label_len > 63 {
+                    << -1
+                }
+                if off + 1 + label_len + 1 + 4 > 300 || (off - 12) + 1 + label_len + 1 > 255 {
+                    << -1
+                }
+                *((base + usize(off)) as *raw u8) = u8(label_len)
+                off += 1
+                $j := label_start
+                while j < i {
+                    *((base + usize(off)) as *raw u8) = u8((*hostname)[j])
+                    off += 1
+                    j += 1
+                }
+                label_start = i + 1
+            }
+            i += 1
+        }
+
+        *((base + usize(off)) as *raw u8) = u8(0)
+        off += 1
+        be16_write((base + usize(off)) as *raw u8, u16(DNS_TYPE_A))
+        be16_write((base + usize(off + 2)) as *raw u8, u16(DNS_CLASS_IN))
+        off += 4
+
+        << udp_build_packet(
+            buf, cap, dst_mac, src_mac,
+            src_ip, dns_ip, src_port, u16(DNS_PORT),
+            p, off
+        )
+    }
+}
+
+fn dns_skip_name(dns_addr usize, dns_len int, start_off int) int {
+    if start_off < 0 || start_off >= dns_len {
+        << -1
+    }
+    $off := start_off
+    $steps := 0
+    while off < dns_len && steps < 128 {
+        $tag := u8(0)
+        unsafe {
+            tag = *((dns_addr + usize(off)) as *raw u8)
+        }
+        if tag == u8(0) {
+            << off + 1
+        }
+        kind := tag & u8(0xC0)
+        if kind == u8(0xC0) {
+            if off + 1 >= dns_len {
+                << -1
+            }
+            << off + 2
+        }
+        if kind != u8(0) {
+            << -1
+        }
+        llen := int(tag)
+        if off + 1 + llen >= dns_len {
+            << -1
+        }
+        off += 1 + llen
+        steps += 1
+    }
+    << -1
+}
+
+pub fn dns_parse_response(buf *raw u8, len int, expected_txid u16, out *raw DnsAnswer) bool {
+    if (buf as usize) == usize(0) || (out as usize) == usize(0) {
+        << false
+    }
+    $ip := Ipv4Header{
+        version_ihl: u8(0), tos: u8(0), total_len: u16(0), id: u16(0),
+        flags_frag: u16(0), ttl: u8(0), proto: u8(0), checksum: u16(0),
+        src_ip: u32(0), dst_ip: u32(0)
+    }
+    $udp := UdpHeader{src_port: u16(0), dst_port: u16(0), length: u16(0), checksum: u16(0)}
+    $pay_off := 0
+    $pay_len := 0
+    unsafe {
+        if !udp_parse_packet(
+            buf, len,
+            ($&ip) as *raw Ipv4Header, ($&udp) as *raw UdpHeader,
+            ($&pay_off) as *raw int, ($&pay_len) as *raw int
+        ) {
+            << false
+        }
+    }
+    if pay_len < 12 || pay_off < 0 || pay_off + pay_len > len {
+        << false
+    }
+
+    dns_addr := (buf as usize) + usize(pay_off)
+    txid := be16_read((dns_addr + usize(0)) as *raw u8)
+    if txid != expected_txid {
+        << false
+    }
+    flags := be16_read((dns_addr + usize(2)) as *raw u8)
+    if (flags & u16(0x8000)) == u16(0) {
+        << false
+    }
+    rcode := u8(flags & u16(0x000F))
+    qdcount := int(be16_read((dns_addr + usize(4)) as *raw u8))
+    ancount := int(be16_read((dns_addr + usize(6)) as *raw u8))
+
+    $off := 12
+    $q := 0
+    while q < qdcount {
+        next := dns_skip_name(dns_addr, pay_len, off)
+        if next < 0 || next + 4 > pay_len {
+            << false
+        }
+        off = next + 4
+        q += 1
+    }
+
+    $a := 0
+    while a < ancount {
+        next := dns_skip_name(dns_addr, pay_len, off)
+        if next < 0 || next + 10 > pay_len {
+            << false
+        }
+        rtype := be16_read((dns_addr + usize(next + 0)) as *raw u8)
+        rclass := be16_read((dns_addr + usize(next + 2)) as *raw u8)
+        ttl := be32_read((dns_addr + usize(next + 4)) as *raw u8)
+        rdlen := int(be16_read((dns_addr + usize(next + 8)) as *raw u8))
+        rdata_off := next + 10
+        if rdata_off + rdlen > pay_len {
+            << false
+        }
+        if rtype == u16(DNS_TYPE_A) && rclass == u16(DNS_CLASS_IN) && rdlen == 4 {
+            ip_val := be32_read((dns_addr + usize(rdata_off)) as *raw u8)
+            unsafe {
+                *out = DnsAnswer{
+                    ip: ip_val,
+                    ttl: ttl,
+                    txid: txid,
+                    rcode: rcode
+                }
+            }
+            << true
+        }
+        off = rdata_off + rdlen
+        a += 1
+    }
+    << false
 }
