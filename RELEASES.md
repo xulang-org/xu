@@ -6,6 +6,24 @@
 
 ---
 
+## Xu 0.16.0
+
+- **Breaking Language Change — Top-of-File `const` Declaration Placement**:
+  - Enforced in the parser that module-level `const` declarations must appear above `fn`, `struct`, `enum`, `interface`, `impl`, and module-level `let` declarations, with clear diagnostics, updated `xu-lsp` support, `scripts/check_const_placement.py` enforcement, and companion repository updates (`xulang-org/packages`) (PR #319).
+- **Compiler, MIR & Runtime Performance (Batches Q–T)**:
+  - Landed lock-free MPMC channel rings, ARM64 30-FP register allocation and FP spill support, fanout-scored loop promotion, modular standalone M:N scheduler with lock-free `runq`/`gfree` and persistent netpoller, Stage-3 M:N I/O and wake/steal tuning (PR #313), and Windows 1 MiB guarded stack cache capping.
+  - Added SLP multi-use DAG vectorization and forward chain climbing, bottom-tested loop BCE and parameter-slice scope LICM/BCE, cold-push loop helper inlining, and hardened `opt_ptr_sr` alias checks (PR #315), plus MT timer parking, BCE GVN, `xuobj` relocations (PR #314), FFI GOT offset isolation (`2048 -> 2560`), Loong64/RV64A atomics, POSIX `kqueue`/`signalfd` signals, and seeded map hashing.
+- **Media, SIMD, Zero-Copy Span & Headless GPU Compute (U3–U11)**:
+  - Added NEON/SSE2 SIMD primitives, zero-copy `#span`, media pipeline utilities, and headless GPU compute support (PR #309).
+- **Embedded ESP32 & ESP32-C3 (RV32) Support**:
+  - Added ELF32 `ET_REL` `--emit-obj` output, `c_call6`, `rom_callback`, and bare-heap counters for ESP32/ESP32-C3, expanded `examples/esp32/idf_cyd` with ESP32-C3 target, Kconfig panel wiring, narrow UI layout, and NFC NDEF tools (PR #317), and added the `examples/esp32/xu_flipper` ESP32-C3 project (PR #318).
+- **Freestanding `#core` & Kernel Codegen**:
+  - Added x86-64 bare-metal baseline, ARM64/RV64 SMP and EL0/U-mode trap trampolines, RV64 nested traps, ARM64/RV64 FP trap register save, `--no-fp` vector gating, `#core/nvme`, `#core/ahci`, `#core/rtc`, `#core/xhci`, VirtIO-GPU 2D, `VirtioPciRng`, ECAM MSI-X, FAT32/ext2 (including double-indirect)/USTAR tar, and TCP server/RST/retransmit/DNS support.
+- **Standard Library Hardening, `#flag` Extensions & Documentation**:
+  - Hardened and optimized `#crypto` (TLS/X.509/GMTLS/JWT/RSA/Ed25519/SM9/SHA3/Poly1305/GCM/PBKDF2), `#net`/`#http`/`#http2`/`#sql`, `#encoding`/`#compress`/`#archive`/`#image`/`#regexp`/`#text` (decompression-bomb & ReDoS guards, fast float/JSON/PNG/JPEG/CRC), `#os`/`#sync`/`#timer`/`#math`/`#tensor`, `#core`/`#embedded`/`#gpu`/`#ui` (WebView XSS, font layout, `ByteBuilder` buffer reservation), and XACP XUN v0.2.0-dev smokes (PR #310, PR #316).
+  - Extended `#flag` with `allow_unknown`, colon fallback, repeatable string lists, ordered events, and `parse_from` (PR #312), and added academic paper references and acknowledgments to localized `README*.md` files.
+- **Platforms & Upgrade**: Upgrade the compiler, standard library, and SDK tools together. Any module-level `const` declarations placed below `fn`/`struct`/`enum`/`interface`/`impl`/module `let` declarations must be moved to the top of the file. See also [Chinese release notes](https://github.com/xulang-org/xu/blob/v0.16.0/RELEASES.zh-CN.md#xu-0160).
+
 ## Xu 0.15.0
 
 - **Breaking Language Change — Legacy `or` Error Syntax Removed**:

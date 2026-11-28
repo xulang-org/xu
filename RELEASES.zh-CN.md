@@ -6,6 +6,24 @@
 
 ---
 
+## Xu 0.16.0
+
+- **破坏性语法变更 — 强制顶层 `const` 声明置于文件顶部**：
+  - 在解析器中强制要求模块级 `const` 声明必须位于 `fn`、`struct`、`enum`、`interface`、`impl` 及模块级 `let` 声明之前，提供明确诊断提示、更新 `xu-lsp`、新增 `scripts/check_const_placement.py` 检查并同步完成伴随仓库（`xulang-org/packages`）迁移（PR #319）。
+- **编译器、MIR 与运行时性能优化（Batches Q–T）**：
+  - 引入无锁 MPMC 通道环形队列、ARM64 30 个浮点寄存器分配与 FP 溢出支持、扇出评分循环提升、模块化独立 M:N 调度器（无锁 `runq`/`gfree` 与常驻 netpoller）、Stage-3 M:N I/O 与唤醒/窃取调优（PR #313），以及 Windows 1 MiB 保护栈缓存上限控制。
+  - 新增 SLP 多用 DAG 向量化与前向链攀爬、底测循环 BCE 与参数切片作用域 LICM/BCE、冷 `push` 循环辅助函数内联及 `opt_ptr_sr` 别名收敛加固（PR #315）；修复多线程定时器休眠、BCE GVN 与 `xuobj` 重定位问题（PR #314），隔离 FFI GOT 偏移（`2048 -> 2560`），并补齐 Loong64/RV64A 原子操作、POSIX `kqueue`/`signalfd` 信号及加盐 Map 哈希。
+- **媒体、SIMD、零拷贝 Span 与无头 GPU 计算（U3–U11）**：
+  - 新增 NEON/SSE2 SIMD 原语、零拷贝 `#span`、媒体管线组件与无头 GPU 计算支持（PR #309）。
+- **嵌入式 ESP32 与 ESP32-C3（RV32）支持**：
+  - 为 ESP32/ESP32-C3 新增 ELF32 `ET_REL` `--emit-obj` 目标文件输出、`c_call6`、`rom_callback` 与裸机堆计数器；扩展 `examples/esp32/idf_cyd` 支持 ESP32-C3 目标、Kconfig 面板接线、窄屏 UI 布局与 NFC NDEF 工具（PR #317），并新增 `examples/esp32/xu_flipper` ESP32-C3 示例项目（PR #318）。
+- **独立裸机 `#core` 与内核代码生成**：
+  - 新增 x86-64 裸机基线、ARM64/RV64 SMP 与 EL0/U-mode 陷阱跳板、RV64 嵌套陷阱、ARM64/RV64 浮点陷阱保存与 `--no-fp` 向量指令门控；完善 `#core/nvme`、`#core/ahci`、`#core/rtc`、`#core/xhci`、VirtIO-GPU 2D、`VirtioPciRng`、ECAM MSI-X、FAT32/ext2（含二次间接块）/USTAR tar 及 TCP 服务端/RST/重传/DNS 支持。
+- **标准库安全加固、`#flag` 扩展与文档**：
+  - 全面加固并优化 `#crypto`（TLS/X.509/GMTLS/JWT/RSA/Ed25519/SM9/SHA3/Poly1305/GCM/PBKDF2）、`#net`/`#http`/`#http2`/`#sql`、`#encoding`/`#compress`/`#archive`/`#image`/`#regexp`/`#text`（解压炸弹与 ReDoS 防护、高速浮点/JSON/PNG/JPEG/CRC）、`#os`/`#sync`/`#timer`/`#math`/`#tensor`、`#core`/`#embedded`/`#gpu`/`#ui`（WebView XSS、字体排版与 `ByteBuilder` 缓冲区预留）及 XACP XUN v0.2.0-dev 冒烟测试（PR #310、PR #316）。
+  - 为 `#flag` 新增 `allow_unknown`、冒号回退、可重复字符串列表、有序事件与 `parse_from`（PR #312），并在多语言 `README*.md` 中补充学术论文参考与致谢章节。
+- **平台与升级**：请一起更新编译器、标准库与 SDK 工具；若业务代码中存在位于 `fn`/`struct`/`enum`/`interface`/`impl` 或模块级 `let` 之后的顶层 `const` 声明，请将其移至文件顶部。另见[英文发行说明](https://github.com/xulang-org/xu/blob/v0.16.0/RELEASES.md#xu-0160)。
+
 ## Xu 0.15.0
 
 - **破坏性语法变更 — 正式移除旧版 `or` 错误处理语法**：
