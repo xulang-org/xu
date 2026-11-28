@@ -142,7 +142,7 @@ def convert(xuobj_path: Path, out_path: Path) -> None:
             pending.append((kind, roff, lab))
             continue
         if is_arm64:
-            if kind in (0, 1, 2, 3) and lab in local and not local[lab][1]:
+            if kind in (0, 1) and lab in local and not local[lab][1]:
                 target = local[lab][0]
                 apply_local_branch_arm64(code, kind, roff, target)
                 continue
@@ -152,6 +152,13 @@ def convert(xuobj_path: Path, out_path: Path) -> None:
                 struct.pack_into("<i", code, roff, target - (roff + 4))
                 continue
         pending.append((kind, roff, lab))
+
+    has_ffi_state = any(lab == "__xu_ffi_state" for _, _, lab in pending) and "__xu_ffi_state" not in local
+    ffi_off = align(len(data), 8) if has_ffi_state else 0
+    if has_ffi_state:
+        if ffi_off > len(data):
+            data.extend(b"\0" * (ffi_off - len(data)))
+        data.extend(b"\0" * 8)
 
     defined: list[tuple[str, int, int]] = []
     for name, off, is_data in sorted(labs, key=lambda x: (x[2], x[1], x[0])):
@@ -163,6 +170,8 @@ def convert(xuobj_path: Path, out_path: Path) -> None:
 
     undef: set[str] = set()
     for _kind, _roff, lab in pending:
+        if lab == "__xu_ffi_state" and has_ffi_state:
+            continue
         if lab in HOST_SYMS:
             undef.add(lab)
         elif lab.startswith("_iat_"):
@@ -175,6 +184,8 @@ def convert(xuobj_path: Path, out_path: Path) -> None:
     for name, sect, val in defined:
         sym_type = IMAGE_SYM_DTYPE_FUNCTION if sect == 1 else 0
         syms.append((name, val, sect, sym_type, C_EXT))
+    if has_ffi_state:
+        syms.append(("__xu_ffi_state", ffi_off, 2, 0, 3))
     for name in undef_list:
         syms.append((name, 0, 0, 0, C_EXT))
     sym_index = {n: i for i, (n, *_) in enumerate(syms)}
@@ -185,17 +196,19 @@ def convert(xuobj_path: Path, out_path: Path) -> None:
         if is_arm64:
             if kind in (0, 1):
                 text_relocs.append((roff, sym_index[sym_name], 3))
-            elif kind in (2, 3):
-                text_relocs.append((roff, sym_index[sym_name], 15))
+            elif kind == 2:
+                text_relocs.append((roff, sym_index[sym_name], 4))
+            elif kind == 3:
+                text_relocs.append((roff, sym_index[sym_name], 6))
             elif kind == 4:
                 text_relocs.append((roff, sym_index[sym_name], 4))
                 text_relocs.append((roff + 4, sym_index[sym_name], 6))
             else:
                 raise SystemExit(f"unknown arm64 reloc kind {kind}")
         else:
-            if kind == FK_REL32:
+            if kind in (0, 2):
                 text_relocs.append((roff, sym_index[lab], IMAGE_REL_AMD64_REL32))
-            elif kind == FK_RIP32:
+            elif kind == 1:
                 text_relocs.append((roff, sym_index[sym_name], IMAGE_REL_AMD64_REL32))
             else:
                 raise SystemExit(f"unknown x64 reloc kind {kind}")
