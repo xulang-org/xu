@@ -1,0 +1,501 @@
+@core/nvme
+$freestanding
+
+// Freestanding NVMe (NVM Express) PCIe storage controller driver.
+
+#core/arch
+#core/mem
+#core/mmio
+#core/pci
+
+// NVMe Controller MMIO Register Offsets (BAR0)
+pub const NVME_REG_CAP = 0x00
+pub const NVME_REG_VS = 0x08
+pub const NVME_REG_CC = 0x14
+pub const NVME_REG_CSTS = 0x1C
+pub const NVME_REG_AQA = 0x24
+pub const NVME_REG_ASQ = 0x28
+pub const NVME_REG_ACQ = 0x30
+
+// NVMe Admin Command Opcodes
+pub const NVME_ADMIN_CREATE_IOSQ = 0x01
+pub const NVME_ADMIN_CREATE_IOCQ = 0x05
+pub const NVME_ADMIN_IDENTIFY = 0x06
+
+// NVMe NVM I/O Command Opcodes
+pub const NVME_IO_WRITE = 0x01
+pub const NVME_IO_READ = 0x02
+
+// PCI Class/Subclass/ProgIF for NVMe
+pub const NVME_PCI_CLASS = 0x01
+pub const NVME_PCI_SUBCLASS = 0x08
+pub const NVME_PCI_PROGIF = 0x02
+
+@repr("C")
+pub struct NvmeSqEntry {
+    pub cdw0 u32
+    pub nsid u32
+    pub rsvd2 u64
+    pub mptr u64
+    pub prp1 u64
+    pub prp2 u64
+    pub cdw10 u32
+    pub cdw11 u32
+    pub cdw12 u32
+    pub cdw13 u32
+    pub cdw14 u32
+    pub cdw15 u32
+}
+
+static_assert(sizeof(NvmeSqEntry) == 64, "NvmeSqEntry ABI mismatch")
+
+@repr("C")
+pub struct NvmeCqEntry {
+    pub dw0 u32
+    pub dw1 u32
+    pub sq_head u16
+    pub sq_id u16
+    pub cid u16
+    pub status u16
+}
+
+static_assert(sizeof(NvmeCqEntry) == 16, "NvmeCqEntry ABI mismatch")
+
+pub struct NvmeIdentifyNsInfo {
+    pub nsze u64
+    pub ncap u64
+    pub block_size u32
+}
+
+pub struct NvmeController {
+    pub bar0_vaddr u64
+    pub dstrd u32
+    pub q_depth u16
+    pub next_cid u16
+    pub asq_phys u64
+    pub asq_vaddr u64
+    pub acq_phys u64
+    pub acq_vaddr u64
+    pub iosq_phys u64
+    pub iosq_vaddr u64
+    pub iocq_phys u64
+    pub iocq_vaddr u64
+    pub asq_tail u16
+    pub acq_head u16
+    pub acq_phase u16
+    pub iosq_tail u16
+    pub iocq_head u16
+    pub iocq_phase u16
+    pub ns_blocks u64
+    pub block_size u32
+}
+
+fn ptr_at(base *raw u8, offset usize) *raw u8 {
+    << ((base as usize) + offset) as *raw u8
+}
+
+fn le32_at(base *raw u8, offset usize) u32 {
+    unsafe {
+        p := ptr_at(base, offset)
+        b0 := u32(*p)
+        b1 := u32(*ptr_at(p, usize(1)))
+        b2 := u32(*ptr_at(p, usize(2)))
+        b3 := u32(*ptr_at(p, usize(3)))
+        << b0 | (b1 << u32(8)) | (b2 << u32(16)) | (b3 << u32(24))
+    }
+}
+
+fn le64_at(base *raw u8, offset usize) u64 {
+    lo := u64(le32_at(base, offset))
+    hi := u64(le32_at(base, offset + usize(4)))
+    << lo | (hi << u64(32))
+}
+
+pub fn nvme_doorbell_offset(qid u16, is_cq bool, dstrd u32) u64 {
+    $cq_bit := u64(0)
+    if is_cq {
+        cq_bit = u64(1)
+    }
+    stride := u64(4) << u64(dstrd & u32(0xF))
+    << u64(0x1000) + (u64(qid) * u64(2) + cq_bit) * stride
+}
+
+pub fn nvme_make_cmd(
+    opcode u8,
+    cid u16,
+    nsid u32,
+    prp1 u64,
+    cdw10 u32,
+    cdw11 u32,
+    cdw12 u32
+) NvmeSqEntry {
+    cdw0 := u32(opcode) | (u32(cid) << u32(16))
+    << NvmeSqEntry{
+        cdw0: cdw0,
+        nsid: nsid,
+        rsvd2: u64(0),
+        mptr: u64(0),
+        prp1: prp1,
+        prp2: u64(0),
+        cdw10: cdw10,
+        cdw11: cdw11,
+        cdw12: cdw12,
+        cdw13: u32(0),
+        cdw14: u32(0),
+        cdw15: u32(0)
+    }
+}
+
+pub fn nvme_parse_identify_ns(buf *raw u8, out *raw NvmeIdentifyNsInfo) bool {
+    if (buf as usize) == usize(0) || (out as usize) == usize(0) {
+        << false
+    }
+    nsze := le64_at(buf, usize(0))
+    ncap := le64_at(buf, usize(8))
+    $flbas := u8(0)
+    $lbads := u8(0)
+    unsafe {
+        flbas = *ptr_at(buf, usize(26))
+        lba_idx := usize(flbas & u8(0x0F))
+        lbads = *ptr_at(buf, usize(128) + lba_idx * usize(4) + usize(2))
+    }
+    if lbads < u8(9) || lbads > u8(16) {
+        << false
+    }
+    block_size := u32(1) << u32(lbads)
+    unsafe {
+        *out = NvmeIdentifyNsInfo{
+            nsze: nsze,
+            ncap: ncap,
+            block_size: block_size
+        }
+    }
+    << true
+}
+
+pub fn nvme_find_pci(out *raw pci.PciDevice) bool {
+    $devs := [64]pci.PciDevice{}
+    unsafe {
+        cnt := pci.pci_scan_all(($&devs[0]) as *raw pci.PciDevice, 64)
+        $limit := cnt
+        if limit > 64 {
+            limit = 64
+        }
+        $i := 0
+        while i < limit {
+            d := devs[i]
+            if d.class_code == u8(NVME_PCI_CLASS) &&
+               d.subclass == u8(NVME_PCI_SUBCLASS) &&
+               d.prog_if == u8(NVME_PCI_PROGIF) {
+                if (out as usize) != usize(0) {
+                    *out = d
+                }
+                << true
+            }
+            i += 1
+        }
+    }
+    << false
+}
+
+fn nvme_wait_ready(bar0_vaddr u64, want_ready bool) bool {
+    $spins := 0
+    while spins < 10000000 {
+        csts := mmio.read32(bar0_vaddr, u64(NVME_REG_CSTS))
+        rdy := (csts & u32(1)) != u32(0)
+        if rdy == want_ready {
+            << true
+        }
+        arch.pause()
+        spins += 1
+    }
+    << false
+}
+
+fn nvme_alloc_cid(ctrl *raw NvmeController) u16 {
+    unsafe {
+        cid := (*ctrl).next_cid
+        $next := cid + u16(1)
+        if next == u16(0) {
+            next = u16(1)
+        }
+        (*ctrl).next_cid = next
+        << cid
+    }
+}
+
+fn nvme_submit_cmd(ctrl *raw NvmeController, is_io bool, cmd NvmeSqEntry) bool {
+    if (ctrl as usize) == usize(0) {
+        << false
+    }
+    unsafe {
+        bar0 := (*ctrl).bar0_vaddr
+        dstrd := (*ctrl).dstrd
+        q_depth := (*ctrl).q_depth
+        if bar0 == u64(0) || q_depth == u16(0) {
+            << false
+        }
+        $qid := u16(0)
+        $sq_vaddr := (*ctrl).asq_vaddr
+        $cq_vaddr := (*ctrl).acq_vaddr
+        $tail := (*ctrl).asq_tail
+        $head := (*ctrl).acq_head
+        $phase := (*ctrl).acq_phase
+        if is_io {
+            qid = u16(1)
+            sq_vaddr = (*ctrl).iosq_vaddr
+            cq_vaddr = (*ctrl).iocq_vaddr
+            tail = (*ctrl).iosq_tail
+            head = (*ctrl).iocq_head
+            phase = (*ctrl).iocq_phase
+        }
+        if sq_vaddr == u64(0) || cq_vaddr == u64(0) {
+            << false
+        }
+
+        slot := usize(sq_vaddr + u64(tail) * u64(64)) as *raw NvmeSqEntry
+        *slot = cmd
+        arch.wmb()
+
+        $next_tail := tail + u16(1)
+        if next_tail >= q_depth {
+            next_tail = u16(0)
+        }
+        if is_io {
+            (*ctrl).iosq_tail = next_tail
+        } else {
+            (*ctrl).asq_tail = next_tail
+        }
+
+        mmio.write32(bar0, nvme_doorbell_offset(qid, false, dstrd), u32(next_tail))
+
+        cqe_addr := cq_vaddr + u64(head) * u64(16)
+        status_ptr := usize(cqe_addr + u64(14)) as *raw u16
+
+        $spins := 0
+        $status := u16(0)
+        $done := false
+        while spins < 10000000 {
+            arch.rmb()
+            status = volatile_read(status_ptr)
+            if (status & u16(1)) == phase {
+                done = true
+                <-
+            }
+            arch.pause()
+            spins += 1
+        }
+        if !done {
+            << false
+        }
+
+        $next_head := head + u16(1)
+        $next_phase := phase
+        if next_head >= q_depth {
+            next_head = u16(0)
+            next_phase = phase ^ u16(1)
+        }
+        if is_io {
+            (*ctrl).iocq_head = next_head
+            (*ctrl).iocq_phase = next_phase
+        } else {
+            (*ctrl).acq_head = next_head
+            (*ctrl).acq_phase = next_phase
+        }
+
+        mmio.write32(bar0, nvme_doorbell_offset(qid, true, dstrd), u32(next_head))
+
+        << (status & u16(0x0FFE)) == u16(0)
+    }
+}
+
+pub fn nvme_controller_init(
+    ctrl *raw NvmeController,
+    bar0_vaddr u64,
+    dma_phys u64,
+    dma_vaddr u64,
+    dma_bytes usize
+) bool {
+    if (ctrl as usize) == usize(0) || bar0_vaddr == u64(0) || dma_phys == u64(0) || dma_vaddr == u64(0) {
+        << false
+    }
+    if dma_bytes < usize(5 * 4096) {
+        << false
+    }
+    if (dma_phys & u64(4095)) != u64(0) {
+        << false
+    }
+
+    cap := mmio.read64(bar0_vaddr, u64(NVME_REG_CAP))
+    mqes := u32(cap & u64(0xFFFF)) + u32(1)
+    if mqes < u32(2) {
+        << false
+    }
+    $q_depth_u32 := mqes
+    if q_depth_u32 > u32(64) {
+        q_depth_u32 = u32(64)
+    }
+    q_depth := u16(q_depth_u32)
+    dstrd := u32((cap >> u64(32)) & u64(0xF))
+
+    // Disable controller before reconfiguring admin queues
+    cur_cc := mmio.read32(bar0_vaddr, u64(NVME_REG_CC))
+    if (cur_cc & u32(1)) != u32(0) {
+        mmio.write32(bar0_vaddr, u64(NVME_REG_CC), cur_cc & (u32(0xFFFFFFFF) ^ u32(1)))
+    }
+    if !nvme_wait_ready(bar0_vaddr, false) {
+        << false
+    }
+
+    mem.memset(usize(dma_vaddr) as *raw u8, u8(0), 5 * 4096)
+
+    asq_phys := dma_phys
+    asq_vaddr := dma_vaddr
+    acq_phys := dma_phys + u64(4096)
+    acq_vaddr := dma_vaddr + u64(4096)
+    iosq_phys := dma_phys + u64(8192)
+    iosq_vaddr := dma_vaddr + u64(8192)
+    iocq_phys := dma_phys + u64(12288)
+    iocq_vaddr := dma_vaddr + u64(12288)
+    id_phys := dma_phys + u64(16384)
+    id_vaddr := dma_vaddr + u64(16384)
+
+    qmax_0 := u32(q_depth - u16(1))
+    aqa := qmax_0 | (qmax_0 << u32(16))
+    mmio.write32(bar0_vaddr, u64(NVME_REG_AQA), aqa)
+    mmio.write64(bar0_vaddr, u64(NVME_REG_ASQ), asq_phys)
+    mmio.write64(bar0_vaddr, u64(NVME_REG_ACQ), acq_phys)
+
+    // CC: MPS=0 (4KiB), CSS=0 (NVM), IOSQES=6 (64B), IOCQES=4 (16B), EN=1
+    cc_enable := u32(1) | (u32(6) << u32(16)) | (u32(4) << u32(20))
+    mmio.write32(bar0_vaddr, u64(NVME_REG_CC), cc_enable)
+    if !nvme_wait_ready(bar0_vaddr, true) {
+        << false
+    }
+
+    unsafe {
+        *ctrl = NvmeController{
+            bar0_vaddr: bar0_vaddr,
+            dstrd: dstrd,
+            q_depth: q_depth,
+            next_cid: u16(1),
+            asq_phys: asq_phys,
+            asq_vaddr: asq_vaddr,
+            acq_phys: acq_phys,
+            acq_vaddr: acq_vaddr,
+            iosq_phys: iosq_phys,
+            iosq_vaddr: iosq_vaddr,
+            iocq_phys: iocq_phys,
+            iocq_vaddr: iocq_vaddr,
+            asq_tail: u16(0),
+            acq_head: u16(0),
+            acq_phase: u16(1),
+            iosq_tail: u16(0),
+            iocq_head: u16(0),
+            iocq_phase: u16(1),
+            ns_blocks: u64(0),
+            block_size: u32(512)
+        }
+    }
+
+    // Identify Controller (CNS = 1)
+    id_ctrl_cmd := nvme_make_cmd(
+        u8(NVME_ADMIN_IDENTIFY),
+        nvme_alloc_cid(ctrl),
+        u32(0),
+        id_phys,
+        u32(1),
+        u32(0),
+        u32(0)
+    )
+    if !nvme_submit_cmd(ctrl, false, id_ctrl_cmd) {
+        << false
+    }
+
+    // Identify Namespace 1 (CNS = 0)
+    mem.memset(usize(id_vaddr) as *raw u8, u8(0), 4096)
+    id_ns_cmd := nvme_make_cmd(
+        u8(NVME_ADMIN_IDENTIFY),
+        nvme_alloc_cid(ctrl),
+        u32(1),
+        id_phys,
+        u32(0),
+        u32(0),
+        u32(0)
+    )
+    if !nvme_submit_cmd(ctrl, false, id_ns_cmd) {
+        << false
+    }
+
+    $ns_info := NvmeIdentifyNsInfo{nsze: u64(0), ncap: u64(0), block_size: u32(0)}
+    unsafe {
+        if !nvme_parse_identify_ns(usize(id_vaddr) as *raw u8, (&ns_info) as *raw NvmeIdentifyNsInfo) {
+            << false
+        }
+        (*ctrl).ns_blocks = ns_info.nsze
+        (*ctrl).block_size = ns_info.block_size
+    }
+
+    // Create I/O Completion Queue (qid = 1, physically contiguous)
+    create_cq_cmd := nvme_make_cmd(
+        u8(NVME_ADMIN_CREATE_IOCQ),
+        nvme_alloc_cid(ctrl),
+        u32(0),
+        iocq_phys,
+        u32(1) | (qmax_0 << u32(16)),
+        u32(1),
+        u32(0)
+    )
+    if !nvme_submit_cmd(ctrl, false, create_cq_cmd) {
+        << false
+    }
+
+    // Create I/O Submission Queue (qid = 1, cqid = 1, physically contiguous)
+    create_sq_cmd := nvme_make_cmd(
+        u8(NVME_ADMIN_CREATE_IOSQ),
+        nvme_alloc_cid(ctrl),
+        u32(0),
+        iosq_phys,
+        u32(1) | (qmax_0 << u32(16)),
+        u32(1) | (u32(1) << u32(16)),
+        u32(0)
+    )
+    if !nvme_submit_cmd(ctrl, false, create_sq_cmd) {
+        << false
+    }
+
+    << true
+}
+
+fn nvme_rw_blocks(ctrl *raw NvmeController, opcode u8, lba u64, count u16, buf_phys u64) bool {
+    if (ctrl as usize) == usize(0) || buf_phys == u64(0) || count == u16(0) {
+        << false
+    }
+    unsafe {
+        blk_sz := (*ctrl).block_size
+        if blk_sz == u32(0) || u64(count) * u64(blk_sz) > u64(4096) {
+            << false
+        }
+        if (*ctrl).ns_blocks > u64(0) && (lba >= (*ctrl).ns_blocks || u64(count) > (*ctrl).ns_blocks - lba) {
+            << false
+        }
+        cmd := nvme_make_cmd(
+            opcode,
+            nvme_alloc_cid(ctrl),
+            u32(1),
+            buf_phys,
+            u32(lba & u64(0xFFFFFFFF)),
+            u32(lba >> u64(32)),
+            u32(count - u16(1))
+        )
+        << nvme_submit_cmd(ctrl, true, cmd)
+    }
+}
+
+pub fn nvme_read_blocks(ctrl *raw NvmeController, lba u64, count u16, buf_phys u64) bool {
+    << nvme_rw_blocks(ctrl, u8(NVME_IO_READ), lba, count, buf_phys)
+}
+
+pub fn nvme_write_blocks(ctrl *raw NvmeController, lba u64, count u16, buf_phys u64) bool {
+    << nvme_rw_blocks(ctrl, u8(NVME_IO_WRITE), lba, count, buf_phys)
+}

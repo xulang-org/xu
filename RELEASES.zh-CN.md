@@ -6,6 +6,23 @@
 
 ---
 
+## Xu 0.15.0
+
+- **破坏性语法变更 — 正式移除旧版 `or` 错误处理语法**：
+  - 从词法关键字与 LSP 高亮/关键字表中移除 `or`（释放 `or` 为普通标识符），并在解析器中彻底禁用同行的 `or (err) { }` / `or >>` 旧写法，输出明确的迁移诊断提示至 `>>> (err) { }` / `>>>`（抛出错误统一使用 `>> expr`）（PR #306）。
+  - 同步完成自举编译器、CLI 工具链、格式化器、标准库、全部多语言 `README.*.md`（PR #308）及伴随仓库（`packages`、`examples`、`vscode-xu`）的迁移。
+- **编译器、MIR、代码生成与运行时优化（Batches A–P）**：
+  - 集成面向 x86-64 与 ARM64 的系统性优化：过程间 ModRef 别名收敛、冷调用与 `.okp` 内联、`multi-push` 容量预留、完全循环展开、相关性/正数除法/堆边界检查消除（BCE）、ARM64 LFTR/后变址/NZCV 复用、x86-64 SSE2 `mem_copy`/`mem_zero`/Hex 解码/SHA-NI/浮点内存操作/`MULH`/双地址寄存器分配/`cmov`/`fcmp-jcc`、内联原子与 TLS 访问，以及 MIR 校验器（PR #307）。
+  - 修复 M:N 调度器 `EventSet` 排空活锁，优化有界通道快路径，增加 M 缓存行隔离并扩展 NEON/SSE2 字符串原语（PR #307）。
+- **v1.0 就绪度、工具链与诊断门禁**：
+  - 新增符号化 panic 调用栈回溯、DWARF 复合类型信息生成、增强版 `xu-lsp`（工作区符号搜索及含旧 `or` 一键转 `>>>` 的 Code Action 修复）、编译器差分模糊测试门禁（`scripts/test_compiler_diff_fuzz.py`）、v1.0 语言一致性门禁（`scripts/test_conformance_v1.py`）并更新 `SECURITY.md` 与 `STABILITY.md`（PR #307）。
+- **标准库（`#encoding/xun`）**：
+  - 引入零切片 Span Arena 解析器、高速编码器并对齐 XUN v0.2.0-dev 规范（PR #305）。
+- **独立裸机与操作系统内核原语（`#core`）**：
+  - 新增 `#core/mmu`、`#core/backtrace`、`#core/net`（VirtIO PCI-Net、DHCP/TCP）、`#core/disk`、`#core/sync`（`Semaphore`）、GICv3、PSCI/SBI、`#core/elf` 的 PIE/RELRO 辅助与 `#core/pci` 的 BAR 大小/MSI-X 解析，并全面扩展 `mem`/`crc`/`ds`/`alloc`/`fdt`/`uart`/`uefi`。
+  - 按芯片特性门控 x86-64/ARM64 `popcnt`/加密指令，修复 ARM64 `sti`，新增 ARM64 与 RV64 MMU+IRQ 裸机示例。
+- **平台与升级**：请一起更新编译器、标准库与 SDK 工具；若业务代码仍残留旧版 `or (err) { }` 或 `or >>`，请统一迁移为 `>>> (err) { }` / `>>>`（抛出错误使用 `>> expr`）。另见[英文发行说明](https://github.com/xulang-org/xu/blob/v0.15.0/RELEASES.md#xu-0150)。
+
 ## Xu 0.14.4
 
 - **运行时与多核调度器**：
