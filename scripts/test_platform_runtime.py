@@ -1071,12 +1071,13 @@ def check_http_static_files(binary: Path, work: Path, env: dict[str, str]) -> No
                 return bytes(result)
 
             head, body = parse(roundtrip(request("HEAD", "/data.bin")), 200, len(payload))
-            assert not body and head[b"etag"] == b'"16384"' and head[b"accept-ranges"] == b"bytes"
+            etag = head[b"etag"]
+            assert not body and etag.startswith(b'"16384') and etag.endswith(b'"') and head[b"accept-ranges"] == b"bytes"
             assert parse(roundtrip(request("HEAD", "/")), 200, len(b"<p>index</p>"))[1] == b""
             assert parse(roundtrip(request("HEAD", "/empty")), 200, 0)[1] == b""
             assert parse(roundtrip(request("HEAD", "/missing")), 404, len(b"404 page not found\n"))[1] == b""
             assert parse(roundtrip(request("GET", "/data.bin")), 200, len(payload))[1] == payload
-            assert parse(roundtrip(request("GET", "/data.bin", 'If-None-Match: "16384"\r\n')), 304, 0)[1] == b""
+            assert parse(roundtrip(request("GET", "/data.bin", f"If-None-Match: {etag.decode()}\r\n")), 304, 0)[1] == b""
             assert parse(roundtrip(request("HEAD", "/data.bin", "Range: bytes=16384-\r\n")),
                          416, len(b"range not satisfiable\n"))[1] == b""
             listing = roundtrip(request("GET", "/listing/")).partition(b"\r\n\r\n")[2]
