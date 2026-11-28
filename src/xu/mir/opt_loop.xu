@@ -5746,7 +5746,225 @@ fn unroll_emit_loop(f $&MFn, lp &LoopInfo, spec &UnrollSpec, fwds &[]UnrollFwd, 
     if ext_preds.len == 0 { << }
     static_hi := spec.hi.kind == 0 && lp_is_const(f, spec.hi.v1)
     static_step := spec.step.kind == 0 && lp_is_const(f, spec.step.v1)
-    need_guard := !static_hi || !static_step
+
+    // Collect linearized template instruction sequence before guard/loop emission so
+    // we can detect 2-wide pair-batchable pointer loops needing a runtime non-overlap guard.
+    nt0 := f.temps.len
+    $seq_ii := []int{}
+    $seq_role := []int{} // 0=normal, 1=skip_all, 2=fwd_load, 3=red_load, 4=red_sel_term
+    $seq_idx := []int{}  // fi for role 2, ri for role 3/4
+    if !spec.is_one_blk {
+        $h_i := f.blocks[h].head
+        while h_i >= 0 {
+            hins := &f.instrs[h_i]
+            if hins.kind == MI_LOAD_LOCAL && hins.a >= 0 {
+                $used_b := false
+                $bi4 := f.blocks[body].head
+                while bi4 >= 0 {
+                    if unroll_reads_temp_inv(f, &f.instrs[bi4], hins.a) {
+                        used_b = true
+                        <-
+                    }
+                    bi4 = f.instrs[bi4].next
+                }
+                if used_b {
+                    $r := 0
+                    $ridx := -1
+                    for fi in 0:fwds.len {
+                        if fwds[fi].loc == hins.b {
+                            r = 2
+                            ridx = fi
+                            <-
+                        }
+                    }
+                    seq_ii.push(h_i)
+                    seq_role.push(r)
+                    seq_idx.push(ridx)
+                }
+            }
+            h_i = hins.next
+        }
+    }
+    $b_i := f.blocks[body].head
+    while b_i >= 0 {
+        $r := 0
+        $ridx := -1
+        if spec.is_one_blk && (b_i == spec.cdef || b_i == spec.post_iv_ld_ii) {
+            r = 1
+        }
+        if r == 0 {
+            for fi in 0:fwds.len {
+                if b_i == fwds[fi].st_ii || (fwds[fi].skip_st_val && b_i == fwds[fi].st_val_ii) {
+                    r = 1
+                    <-
+                }
+            }
+        }
+        if r == 0 && f.instrs[b_i].kind == MI_LOAD_LOCAL {
+            loc := f.instrs[b_i].b
+            for fi in 0:fwds.len {
+                if fwds[fi].loc == loc {
+                    r = 2
+                    ridx = fi
+                    <-
+                }
+            }
+            if r == 0 {
+                for ri in 0:reds.len {
+                    if reds[ri].ld_ii == b_i {
+                        r = 3
+                        ridx = ri
+                        <-
+                    }
+                }
+            }
+        }
+        if r == 0 {
+            for ri in 0:reds.len {
+                if b_i == reds[ri].st_ii || b_i == reds[ri].add_ii {
+                    r = 1
+                    <-
+                }
+                if reds[ri].sel_ii == b_i {
+                    r = 4
+                    ridx = ri
+                    <-
+                }
+            }
+        }
+        seq_ii.push(b_i)
+        seq_role.push(r)
+        seq_idx.push(ridx)
+        b_i = f.instrs[b_i].next
+    }
+
+    // Check 2-wide pair-batch eligibility for pure +8-stride store-back loops.
+    $can_pair_batch := (k == 4 || k == 2) && reds.len == 0 && fwds.len >= 2
+    $is_ptr8 := []bool{}
+    $fi_has_ld := []bool{}
+    $fi_has_st := []bool{}
+    $fi_off := []int{}
+    $fi_off_set := []bool{}
+    for fi in 0:fwds.len {
+        df := &fwds[fi]
+        is_ptr8.push(!df.neg_sub && df.delta.kind == 0 && lp_is_const(f, df.delta.v1) && lp_cval(f, df.delta.v1) == 8)
+        fi_has_ld.push(false)
+        fi_has_st.push(false)
+        fi_off.push(0)
+        fi_off_set.push(false)
+    }
+    $ld_order := []int{}
+    $st_order := []int{}
+    $mem_cnt := 0
+    if can_pair_batch {
+        $def_seq := []int{}
+        for _ in 0:nt0 { def_seq.push(-1) }
+        for si in 0:seq_ii.len {
+            if seq_role[si] != 1 {
+                da := f.instrs[seq_ii[si]].a
+                if da >= 0 && da < nt0 && seq_role[si] != 0 || (seq_role[si] == 0 && fold_defines(f.instrs[seq_ii[si]].kind)) {
+                    if da >= 0 && da < nt0 { def_seq[da] = si }
+                }
+            }
+        }
+        for si in 0:seq_ii.len {
+            if seq_role[si] != 0 { -> }
+            sii := seq_ii[si]
+            ins := &f.instrs[sii]
+            ik := ins.kind
+            if ik == MI_LOAD_PTR {
+                if ins.d == 1 || ins.d == 2 || ins.d == 4 || ins.d == -4 || ins.b < 0 || ins.b >= nt0 {
+                    can_pair_batch = false
+                    <-
+                }
+                dsi := def_seq[ins.b]
+                if dsi < 0 || seq_role[dsi] != 2 {
+                    can_pair_batch = false
+                    <-
+                }
+                fi := seq_idx[dsi]
+                if !is_ptr8[fi] || fi_has_st[fi] {
+                    can_pair_batch = false
+                    <-
+                }
+                if fi_off_set[fi] && fi_off[fi] != ins.c {
+                    can_pair_batch = false
+                    <-
+                }
+                fi_off[fi] = ins.c
+                fi_off_set[fi] = true
+                if !fi_has_ld[fi] {
+                    fi_has_ld[fi] = true
+                    ld_order.push(fi)
+                }
+                mem_cnt += 1
+            } else if ik == MI_STORE_PTR {
+                if ins.d == 1 || ins.d == 2 || ins.d == 4 || ins.d == -4 || ins.a < 0 || ins.a >= nt0 {
+                    can_pair_batch = false
+                    <-
+                }
+                dsi := def_seq[ins.a]
+                if dsi < 0 || seq_role[dsi] != 2 {
+                    can_pair_batch = false
+                    <-
+                }
+                fi := seq_idx[dsi]
+                if !is_ptr8[fi] {
+                    can_pair_batch = false
+                    <-
+                }
+                if fi_off_set[fi] && fi_off[fi] != ins.c {
+                    can_pair_batch = false
+                    <-
+                }
+                fi_off[fi] = ins.c
+                fi_off_set[fi] = true
+                if !fi_has_st[fi] {
+                    fi_has_st[fi] = true
+                    st_order.push(fi)
+                }
+                mem_cnt += 1
+            } else if ik != MI_NOP && ik != MI_BIN && ik != MI_UN && ik != MI_COPY && ik != MI_SELECT && ik != MI_LOAD_LOCAL {
+                can_pair_batch = false
+                <-
+            }
+        }
+        if st_order.len == 0 || mem_cnt < 2 {
+            can_pair_batch = false
+        }
+    }
+    $ovl_a := []int{}
+    $ovl_b := []int{}
+    if can_pair_batch {
+        for si in 0:st_order.len {
+            sf := st_order[si]
+            for of in 0:fwds.len {
+                if of == sf || (!fi_has_ld[of] && !fi_has_st[of]) { -> }
+                $pa := sf
+                $pb := of
+                if pb < pa {
+                    pa = of
+                    pb = sf
+                }
+                $seen := false
+                for pi in 0:ovl_a.len {
+                    if ovl_a[pi] == pa && ovl_b[pi] == pb {
+                        seen = true
+                        <-
+                    }
+                }
+                if !seen {
+                    ovl_a.push(pa)
+                    ovl_b.push(pb)
+                }
+            }
+        }
+        if ovl_a.len > 4 {
+            can_pair_batch = false
+        }
+    }
+
+    need_guard := !static_hi || !static_step || (can_pair_batch && ovl_a.len > 0)
 
     uh := f.blocks.len
     f.blocks.push(mblock_new())
@@ -5828,6 +6046,32 @@ fn unroll_emit_loop(f $&MFn, lp &LoopInfo, spec &UnrollSpec, fwds &[]UnrollFwd, 
                 bad = nb
             }
         }
+        if can_pair_batch && ovl_a.len > 0 {
+            for oi in 0:ovl_a.len {
+                pa := ovl_a[oi]
+                pb := ovl_b[oi]
+                p0 := alloc_temp(f)
+                p1 := alloc_temp(f)
+                diff := alloc_temp(f)
+                gt_m := alloc_temp(f)
+                lt_p := alloc_temp(f)
+                ovl := alloc_temp(f)
+                add_instr(f, g, new_instr(MI_LOAD_LOCAL, p0, fwds[pa].loc, 0, 0, line))
+                add_instr(f, g, new_instr(MI_LOAD_LOCAL, p1, fwds[pb].loc, 0, 0, line))
+                add_instr(f, g, new_instr(MI_BIN, diff, BIN_SUB, p0, p1, line))
+                doff := fi_off[pa] - fi_off[pb]
+                add_instr(f, g, new_instr(MI_BIN, gt_m, BIN_GT, diff, alloc_const(f, -16 - doff), line))
+                add_instr(f, g, new_instr(MI_BIN, lt_p, BIN_LT, diff, alloc_const(f, 16 - doff), line))
+                add_instr(f, g, new_instr(MI_BIN, ovl, BIN_AND, gt_m, lt_p, line))
+                if bad < 0 {
+                    bad = ovl
+                } else {
+                    nb := alloc_temp(f)
+                    add_instr(f, g, new_instr(MI_BIN, nb, BIN_OR, bad, ovl, line))
+                    bad = nb
+                }
+            }
+        }
         f.blocks[g].tkind = TKIND_BRANCH
         f.blocks[g].ta = bad
         f.blocks[g].tb = h
@@ -5888,12 +6132,8 @@ fn unroll_emit_loop(f $&MFn, lp &LoopInfo, spec &UnrollSpec, fwds &[]UnrollFwd, 
         }
     }
 
-    nt0 := f.temps.len
     $tmap := []int{}
     for _ in 0:nt0 { tmap.push(-1) }
-    $seq_ii := []int{}
-    $seq_role := []int{} // 0=normal, 1=skip_all, 2=fwd_load, 3=red_load, 4=red_sel_term
-    $seq_idx := []int{}  // fi for role 2, ri for role 3/4
     if spec.is_one_blk {
         // 1-block bottom-tested loop: synthesize pre-tested uh (vs limit_u) -> tail_hdr (vs h_val) -> h / exit_b.
         tail_hdr := f.blocks.len
@@ -5996,90 +6236,6 @@ fn unroll_emit_loop(f $&MFn, lp &LoopInfo, spec &UnrollSpec, fwds &[]UnrollFwd, 
             f.blocks[uh].tb = h
             f.blocks[uh].tc = ub
         }
-
-        // Build linearized template instruction sequence for ub copy: header loads read by body + body instrs.
-        $h_i := f.blocks[h].head
-        while h_i >= 0 {
-            hins := &f.instrs[h_i]
-            if hins.kind == MI_LOAD_LOCAL && hins.a >= 0 {
-                $used_b := false
-                $bi4 := f.blocks[body].head
-                while bi4 >= 0 {
-                    if unroll_reads_temp_inv(f, &f.instrs[bi4], hins.a) {
-                        used_b = true
-                        <-
-                    }
-                    bi4 = f.instrs[bi4].next
-                }
-                if used_b {
-                    $r := 0
-                    $ridx := -1
-                    for fi in 0:fwds.len {
-                        if fwds[fi].loc == hins.b {
-                            r = 2
-                            ridx = fi
-                            <-
-                        }
-                    }
-                    seq_ii.push(h_i)
-                    seq_role.push(r)
-                    seq_idx.push(ridx)
-                }
-            }
-            h_i = hins.next
-        }
-    }
-    $b_i := f.blocks[body].head
-    while b_i >= 0 {
-        $r := 0
-        $ridx := -1
-        if spec.is_one_blk && (b_i == spec.cdef || b_i == spec.post_iv_ld_ii) {
-            r = 1
-        }
-        if r == 0 {
-            for fi in 0:fwds.len {
-                if b_i == fwds[fi].st_ii || (fwds[fi].skip_st_val && b_i == fwds[fi].st_val_ii) {
-                    r = 1
-                    <-
-                }
-            }
-        }
-        if r == 0 && f.instrs[b_i].kind == MI_LOAD_LOCAL {
-            loc := f.instrs[b_i].b
-            for fi in 0:fwds.len {
-                if fwds[fi].loc == loc {
-                    r = 2
-                    ridx = fi
-                    <-
-                }
-            }
-            if r == 0 {
-                for ri in 0:reds.len {
-                    if reds[ri].ld_ii == b_i {
-                        r = 3
-                        ridx = ri
-                        <-
-                    }
-                }
-            }
-        }
-        if r == 0 {
-            for ri in 0:reds.len {
-                if b_i == reds[ri].st_ii || b_i == reds[ri].add_ii {
-                    r = 1
-                    <-
-                }
-                if reds[ri].sel_ii == b_i {
-                    r = 4
-                    ridx = ri
-                    <-
-                }
-            }
-        }
-        seq_ii.push(b_i)
-        seq_role.push(r)
-        seq_idx.push(ridx)
-        b_i = f.instrs[b_i].next
     }
 
     // Map each Pattern-1 reduction's op_ii (stored in add_ii) to record term_u right before skipping it.
@@ -6090,6 +6246,153 @@ fn unroll_emit_loop(f $&MFn, lp &LoopInfo, spec &UnrollSpec, fwds &[]UnrollFwd, 
     $red_terms := []int{} // reds.len * 4 slots
     for _ in 0:(reds.len * 4) { red_terms.push(-1) }
 
+    if can_pair_batch {
+        // Map each original temp to its forwarded ptr IV index (-1 if not a role 2 load).
+        $t_to_fi := []int{}
+        for _ in 0:nt0 { t_to_fi.push(-1) }
+        for si in 0:seq_ii.len {
+            if seq_role[si] == 2 {
+                oa := f.instrs[seq_ii[si]].a
+                if oa >= 0 && oa < nt0 { t_to_fi[oa] = seq_idx[si] }
+            }
+        }
+        $tmap0 := []int{}
+        $tmap1 := []int{}
+        for _ in 0:nt0 {
+            tmap0.push(-1)
+            tmap1.push(-1)
+        }
+        $fwd_vu0 := []int{}
+        $fwd_vu1 := []int{}
+        for _ in 0:fwds.len {
+            fwd_vu0.push(-1)
+            fwd_vu1.push(-1)
+        }
+        nbatches := k / 2
+        for batch in 0:nbatches {
+            u0 := batch * 2
+            u1 := u0 + 1
+            for ti in 0:nt0 {
+                tmap0[ti] = -1
+                tmap1[ti] = -1
+            }
+            for fi in 0:fwds.len {
+                fwd_vu0[fi] = -1
+                fwd_vu1[fi] = -1
+            }
+            // Emit forwarded pointer IV loads/offsets for (u0, u1).
+            for si in 0:seq_ii.len {
+                if seq_role[si] != 2 { -> }
+                fi := seq_idx[si]
+                orig_a := f.instrs[seq_ii[si]].a
+                iline := f.instrs[seq_ii[si]].line
+                if u0 == 0 {
+                    if fwd_v0[fi] < 0 {
+                        nt := alloc_temp(f)
+                        add_instr(f, ub, new_instr(MI_LOAD_LOCAL, nt, fwds[fi].loc, 0, 0, iline))
+                        fwd_v0[fi] = nt
+                    }
+                    if orig_a >= 0 && orig_a < nt0 { tmap0[orig_a] = fwd_v0[fi] }
+                } else {
+                    if fwd_vu0[fi] < 0 {
+                        nt := alloc_temp(f)
+                        add_instr(f, ub, new_instr(MI_BIN, nt, BIN_ADD, fwd_v0[fi], fwd_deltas[fi * 5 + u0], iline))
+                        fwd_vu0[fi] = nt
+                    }
+                    if orig_a >= 0 && orig_a < nt0 { tmap0[orig_a] = fwd_vu0[fi] }
+                }
+                if fwd_vu1[fi] < 0 {
+                    nt := alloc_temp(f)
+                    add_instr(f, ub, new_instr(MI_BIN, nt, BIN_ADD, fwd_v0[fi], fwd_deltas[fi * 5 + u1], iline))
+                    fwd_vu1[fi] = nt
+                }
+                if orig_a >= 0 && orig_a < nt0 { tmap1[orig_a] = fwd_vu1[fi] }
+            }
+            // Phase 1: paired loads grouped by base fi -> adjacent offsets for ldp/SLP.
+            for ldi in 0:ld_order.len {
+                lfi := ld_order[ldi]
+                for si in 0:seq_ii.len {
+                    if seq_role[si] != 0 { -> }
+                    ii := seq_ii[si]
+                    ins0 := ~f.instrs[ii]
+                    if ins0.kind != MI_LOAD_PTR || ins0.b < 0 || ins0.b >= nt0 || t_to_fi[ins0.b] != lfi { -> }
+                    orig_a := ins0.a
+                    $i0 := ~ins0
+                    i0.b = map_temp(&tmap0, ins0.b)
+                    if orig_a >= 0 && orig_a < nt0 {
+                        nt0_v := alloc_temp(f)
+                        tmap0[orig_a] = nt0_v
+                        i0.a = nt0_v
+                    }
+                    i0.next = -1
+                    add_instr(f, ub, ~i0)
+
+                    $i1 := ~ins0
+                    i1.b = map_temp(&tmap1, ins0.b)
+                    if orig_a >= 0 && orig_a < nt0 {
+                        nt1_v := alloc_temp(f)
+                        tmap1[orig_a] = nt1_v
+                        i1.a = nt1_v
+                    }
+                    i1.next = -1
+                    add_instr(f, ub, ~i1)
+                }
+            }
+            // Phase 2: pure compute instructions for u0 then u1.
+            for sub in 0:2 {
+                $cur_map := &tmap0
+                if sub == 1 { cur_map = &tmap1 }
+                for si in 0:seq_ii.len {
+                    if seq_role[si] != 0 { -> }
+                    ii := seq_ii[si]
+                    $ins := ~f.instrs[ii]
+                    kind := ins.kind
+                    if kind == MI_LOAD_PTR || kind == MI_STORE_PTR || kind == MI_NOP { -> }
+                    orig_a := ins.a
+                    if kind == MI_COPY || kind == MI_CALL_IND {
+                        ins.b = map_temp(cur_map, ins.b)
+                    } else if kind == MI_UN {
+                        ins.c = map_temp(cur_map, ins.c)
+                    } else if kind == MI_BIN {
+                        ins.c = map_temp(cur_map, ins.c)
+                        ins.d = map_temp(cur_map, ins.d)
+                    } else if kind == MI_SELECT {
+                        ins.b = map_temp(cur_map, ins.b)
+                        ins.c = map_temp(cur_map, ins.c)
+                        ins.d = map_temp(cur_map, ins.d)
+                    }
+                    if fold_defines(kind) && orig_a >= 0 && orig_a < nt0 {
+                        nt := alloc_temp(f)
+                        if sub == 0 { tmap0[orig_a] = nt } else { tmap1[orig_a] = nt }
+                        ins.a = nt
+                    }
+                    ins.next = -1
+                    add_instr(f, ub, ~ins)
+                }
+            }
+            // Phase 3: paired stores grouped by base fi -> adjacent offsets for stp/SLP.
+            for sti in 0:st_order.len {
+                sfi := st_order[sti]
+                for si in 0:seq_ii.len {
+                    if seq_role[si] != 0 { -> }
+                    ii := seq_ii[si]
+                    ins0 := ~f.instrs[ii]
+                    if ins0.kind != MI_STORE_PTR || ins0.a < 0 || ins0.a >= nt0 || t_to_fi[ins0.a] != sfi { -> }
+                    $i0 := ~ins0
+                    i0.a = map_temp(&tmap0, ins0.a)
+                    i0.b = map_temp(&tmap0, ins0.b)
+                    i0.next = -1
+                    add_instr(f, ub, ~i0)
+
+                    $i1 := ~ins0
+                    i1.a = map_temp(&tmap1, ins0.a)
+                    i1.b = map_temp(&tmap1, ins0.b)
+                    i1.next = -1
+                    add_instr(f, ub, ~i1)
+                }
+            }
+        }
+    } else {
     for u in 0:k {
         for ti in 0:nt0 { tmap[ti] = -1 }
         $fwd_vu := []int{}
@@ -6178,6 +6481,7 @@ fn unroll_emit_loop(f $&MFn, lp &LoopInfo, spec &UnrollSpec, fwds &[]UnrollFwd, 
             add_instr(f, ub, ~ins)
         }
     }
+    }
     // Emit associative reduction trees and single store per accumulator.
     for ri in 0:reds.len {
         op := reds[ri].op
@@ -6213,6 +6517,743 @@ fn unroll_emit_loop(f $&MFn, lp &LoopInfo, spec &UnrollSpec, fwds &[]UnrollFwd, 
     f.blocks[ub].line = line
 }
 
+// Collect temp operands read by a body instruction (excluding MI_CALL margs).
+// Returns false if ins.kind is unsupported for multi-block cloning.
+fn mb_instr_read_temps(ins &MInstr, out $&[]int) bool {
+    k := ins.kind
+    if k == MI_NOP || k == MI_LOAD_LOCAL || k == MI_ADDR || k == MI_LOAD_FN_ADDR || k == MI_STR_CONST {
+        << true
+    }
+    if k == MI_COPY || k == MI_STORE_LOCAL || k == MI_LOAD_PTR {
+        if ins.b >= 0 { out.push(ins.b) }
+        << true
+    }
+    if k == MI_STORE_PTR {
+        if ins.a >= 0 { out.push(ins.a) }
+        if ins.b >= 0 { out.push(ins.b) }
+        << true
+    }
+    if k == MI_UN {
+        if ins.c >= 0 { out.push(ins.c) }
+        << true
+    }
+    if k == MI_BIN {
+        if ins.c >= 0 { out.push(ins.c) }
+        if ins.d >= 0 { out.push(ins.d) }
+        << true
+    }
+    if k == MI_SELECT {
+        if ins.b >= 0 { out.push(ins.b) }
+        if ins.c >= 0 { out.push(ins.c) }
+        if ins.d >= 0 { out.push(ins.d) }
+        << true
+    }
+    if k == MI_CALL && is_panic_call(ins) {
+        << true
+    }
+    << false
+}
+
+// Factor-2 runtime unrolling for small acyclic multi-block step-+1 inner loops
+// (such as select-converted branch diamonds with panic blocks).
+fn unroll_mb_2x(f $&MFn, lp &LoopInfo, addr_taken &[]bool, def_cnt &[]int, def_blk &[]int, def_ii &[]int, use_cnt &[]int) bool {
+    nb := f.blocks.len
+    nt0 := f.temps.len
+    h := lp.header
+    hb := &f.blocks[h]
+    if hb.tkind != TKIND_BRANCH || hb.tb < 0 || hb.tc < 0 || hb.tb == hb.tc { << false }
+
+    $sub_lp := LoopInfo{header: h, body: []bool{}, blocks: []int{}}
+    for _ in 0:nb { sub_lp.body.push(false) }
+    $body_entry := -1
+    $exit_b := -1
+    $flip_cond := false
+    if in_loop(lp, hb.tb) && !in_loop(lp, hb.tc) {
+        body_entry = hb.tb
+        exit_b = hb.tc
+        for bi in 0:lp.blocks.len {
+            b := lp.blocks[bi]
+            sub_lp.body[b] = true
+            sub_lp.blocks.push(b)
+        }
+    } else if in_loop(lp, hb.tc) && !in_loop(lp, hb.tb) {
+        body_entry = hb.tc
+        exit_b = hb.tb
+        flip_cond = true
+        for bi in 0:lp.blocks.len {
+            b := lp.blocks[bi]
+            sub_lp.body[b] = true
+            sub_lp.blocks.push(b)
+        }
+    } else if in_loop(lp, hb.tb) && in_loop(lp, hb.tc) {
+        // Shared header between inner loop (one branch) and enclosing loop continuation (other branch).
+        $found_sub := false
+        for side in 0:2 {
+            $cand_entry := hb.tb
+            $cand_exit := hb.tc
+            if side == 1 {
+                cand_entry = hb.tc
+                cand_exit = hb.tb
+            }
+            if cand_entry == h || cand_entry == cand_exit { -> }
+            $reach_in := []bool{}
+            for _ in 0:nb { reach_in.push(false) }
+            $q := []int{}
+            reach_in[cand_entry] = true
+            q.push(cand_entry)
+            $qi := 0
+            while qi < q.len {
+                u := q[qi]
+                qi += 1
+                tk := f.blocks[u].tkind
+                if tk == TKIND_JUMP {
+                    v := f.blocks[u].ta
+                    if v >= 0 && v < nb && v != h && v != cand_exit && in_loop(lp, v) && !reach_in[v] {
+                        reach_in[v] = true
+                        q.push(v)
+                    }
+                } else if tk == TKIND_BRANCH {
+                    vt := f.blocks[u].tb
+                    vf := f.blocks[u].tc
+                    if vt >= 0 && vt < nb && vt != h && vt != cand_exit && in_loop(lp, vt) && !reach_in[vt] {
+                        reach_in[vt] = true
+                        q.push(vt)
+                    }
+                    if vf >= 0 && vf < nb && vf != h && vf != cand_exit && in_loop(lp, vf) && !reach_in[vf] {
+                        reach_in[vf] = true
+                        q.push(vf)
+                    }
+                }
+            }
+            $has_in_back := false
+            $has_out_back := false
+            $sole_entry := true
+            for p in 0:nb {
+                tk := f.blocks[p].tkind
+                to_h := (tk == TKIND_JUMP && f.blocks[p].ta == h) || (tk == TKIND_BRANCH && (f.blocks[p].tb == h || f.blocks[p].tc == h))
+                if p != h {
+                    if reach_in[p] {
+                        if to_h { has_in_back = true }
+                    } else {
+                        if in_loop(lp, p) && to_h { has_out_back = true }
+                        if tk == TKIND_JUMP {
+                            v := f.blocks[p].ta
+                            if v >= 0 && v < nb && reach_in[v] { sole_entry = false }
+                        } else if tk == TKIND_BRANCH {
+                            vt := f.blocks[p].tb
+                            vf := f.blocks[p].tc
+                            if (vt >= 0 && vt < nb && reach_in[vt]) || (vf >= 0 && vf < nb && reach_in[vf]) {
+                                sole_entry = false
+                            }
+                        }
+                    }
+                }
+            }
+            if has_in_back && has_out_back && sole_entry {
+                sub_lp.body[h] = true
+                sub_lp.blocks.push(h)
+                for b in 0:nb {
+                    if reach_in[b] {
+                        sub_lp.body[b] = true
+                        sub_lp.blocks.push(b)
+                    }
+                }
+                body_entry = cand_entry
+                exit_b = cand_exit
+                flip_cond = side == 1
+                found_sub = true
+                <-
+            }
+        }
+        if !found_sub { << false }
+    } else {
+        << false
+    }
+    if sub_lp.blocks.len < 3 || sub_lp.blocks.len > 18 || body_entry == h { << false }
+
+    // Header must contain only 1-2 scalar local loads and a single trailing compare defining hb.ta.
+    cdef := block_def(f, h, hb.ta)
+    if cdef < 0 || hb.ta < 0 || hb.ta >= use_cnt.len || use_cnt[hb.ta] != 1 { << false }
+    if f.instrs[cdef].kind != MI_BIN { << false }
+    $h_loads := []int{}
+    $last_nz := -1
+    $hi_scan := hb.head
+    while hi_scan >= 0 {
+        ins := &f.instrs[hi_scan]
+        if ins.kind != MI_NOP {
+            last_nz = hi_scan
+            if hi_scan != cdef {
+                if ins.kind != MI_LOAD_LOCAL || ins.c != 0 || ins.a < 0 || ins.a >= nt0 { << false }
+                h_loads.push(hi_scan)
+            }
+        }
+        hi_scan = ins.next
+    }
+    if last_nz != cdef || h_loads.len == 0 || h_loads.len > 2 { << false }
+
+    cop := f.instrs[cdef].b
+    $iv_cand := -1
+    $hv_cand := -1
+    $inclusive := false
+    if !flip_cond {
+        if cop == BIN_LT || cop == BIN_LE {
+            iv_cand = f.instrs[cdef].c
+            hv_cand = f.instrs[cdef].d
+            inclusive = cop == BIN_LE
+        } else if cop == BIN_GT || cop == BIN_GE {
+            iv_cand = f.instrs[cdef].d
+            hv_cand = f.instrs[cdef].c
+            inclusive = cop == BIN_GE
+        } else {
+            << false
+        }
+    } else {
+        if cop == BIN_GE || cop == BIN_GT {
+            iv_cand = f.instrs[cdef].c
+            hv_cand = f.instrs[cdef].d
+            inclusive = cop == BIN_GT
+        } else if cop == BIN_LE || cop == BIN_LT {
+            iv_cand = f.instrs[cdef].d
+            hv_cand = f.instrs[cdef].c
+            inclusive = cop == BIN_LT
+        } else {
+            << false
+        }
+    }
+
+    iv_ld := block_def(f, h, iv_cand)
+    if iv_ld < 0 || f.instrs[iv_ld].kind != MI_LOAD_LOCAL || f.instrs[iv_ld].c != 0 { << false }
+    iv := f.instrs[iv_ld].b
+    if !lp_local_word_ok(f, addr_taken, iv) || loop_stores_local(f, &sub_lp, iv) != 1 { << false }
+
+    // Resolve loop-invariant bound hi: constant, outside temp, or invariant scalar local loaded in h.
+    $hi_is_const := false
+    $hi_const := 0
+    $hi_loc := -1
+    $hi_temp := -1
+    if lp_is_const(f, hv_cand) {
+        hi_is_const = true
+        hi_const = lp_cval(f, hv_cand)
+        if !inclusive {
+            if hi_const <= -9223372036854775807 { << false }
+        } else {
+            if hi_const <= -9223372036854775807 || hi_const >= 9223372036854775807 { << false }
+        }
+    } else if hv_cand >= 0 && hv_cand < nt0 && def_cnt[hv_cand] == 1 {
+        if !in_loop(lp, def_blk[hv_cand]) {
+            hi_temp = hv_cand
+        } else if def_blk[hv_cand] == h {
+            hld := def_ii[hv_cand]
+            if f.instrs[hld].kind != MI_LOAD_LOCAL || f.instrs[hld].c != 0 { << false }
+            hi_loc = f.instrs[hld].b
+            if hi_loc == iv || !lp_local_word_ok(f, addr_taken, hi_loc) || loop_stores_local(f, &sub_lp, hi_loc) != 0 { << false }
+        } else {
+            << false
+        }
+    } else {
+        << false
+    }
+
+    // Must have an outside predecessor entering h.
+    $has_ext_pred := false
+    for b in 0:nb {
+        if in_loop(&sub_lp, b) { -> }
+        tk := f.blocks[b].tkind
+        if (tk == TKIND_JUMP && f.blocks[b].ta == h) || (tk == TKIND_BRANCH && (f.blocks[b].tb == h || f.blocks[b].tc == h)) {
+            has_ext_pred = true
+            <-
+        }
+    }
+    if !has_ext_pred { << false }
+
+    // Require a single backedge latch != h jumping unconditionally to h.
+    $latch := -1
+    $latch_cnt := 0
+    for bi in 0:sub_lp.blocks.len {
+        b := sub_lp.blocks[bi]
+        if b == h { -> }
+        tk := f.blocks[b].tkind
+        if tk == TKIND_JUMP && f.blocks[b].ta == h {
+            latch = b
+            latch_cnt += 1
+        } else if tk == TKIND_BRANCH && (f.blocks[b].tb == h || f.blocks[b].tc == h) {
+            << false
+        }
+    }
+    if latch_cnt != 1 || latch < 0 || latch == body_entry { << false }
+
+    // Verify latch's last non-NOP instruction stores iv = iv + 1.
+    $st_ii := -1
+    $lii := f.blocks[latch].head
+    while lii >= 0 {
+        if f.instrs[lii].kind != MI_NOP {
+            st_ii = lii
+        }
+        lii = f.instrs[lii].next
+    }
+    if st_ii < 0 { << false }
+    st_ins := &f.instrs[st_ii]
+    if st_ins.kind != MI_STORE_LOCAL || st_ins.a != iv || st_ins.c != 0 || st_ins.b < 0 || st_ins.b >= nt0 { << false }
+    add_t := st_ins.b
+    if def_cnt[add_t] != 1 || def_blk[add_t] != latch { << false }
+    add_ii := def_ii[add_t]
+    add_ins := &f.instrs[add_ii]
+    if add_ins.kind != MI_BIN || add_ins.b != BIN_ADD { << false }
+    $iv_use_t := -1
+    if add_ins.c >= 0 && lp_is_const(f, add_ins.d) && lp_cval(f, add_ins.d) == 1 {
+        iv_use_t = add_ins.c
+    } else if add_ins.d >= 0 && lp_is_const(f, add_ins.c) && lp_cval(f, add_ins.c) == 1 {
+        iv_use_t = add_ins.d
+    } else {
+        << false
+    }
+    if iv_use_t >= nt0 || def_cnt[iv_use_t] != 1 || def_blk[iv_use_t] != latch { << false }
+    iv_use_ii := def_ii[iv_use_t]
+    iv_use_ins := &f.instrs[iv_use_ii]
+    if iv_use_ins.kind != MI_LOAD_LOCAL || iv_use_ins.b != iv || iv_use_ins.c != 0 { << false }
+
+    // Classify body_blks (lp.blocks minus h), count panic vs regular blocks/instrs, and check DAG acyclicity.
+    $body_blks := []int{}
+    $in_body := []bool{}
+    $is_pblk := []bool{}
+    for _ in 0:nb {
+        in_body.push(false)
+        is_pblk.push(false)
+    }
+    for bi in 0:sub_lp.blocks.len {
+        b := sub_lp.blocks[bi]
+        if b != h {
+            in_body[b] = true
+            body_blks.push(b)
+        }
+    }
+
+    $non_panic_blks := 0
+    $non_panic_instrs := 0
+    $has_select := false
+    $has_store_ptr := false
+    $stored_locals := []bool{}
+    for _ in 0:f.locals.len { stored_locals.push(false) }
+
+    for bi in 0:body_blks.len {
+        b := body_blks[bi]
+        tk := f.blocks[b].tkind
+        if tk != TKIND_JUMP && tk != TKIND_BRANCH && tk != TKIND_RETURN { << false }
+        if tk == TKIND_JUMP && f.blocks[b].ta == b { << false }
+        $blk_panic_only := b != latch && tk == TKIND_JUMP && in_body[f.blocks[b].ta]
+        $blk_nz := 0
+        $ii := f.blocks[b].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind != MI_NOP {
+                blk_nz += 1
+                $rlist := []int{}
+                if !mb_instr_read_temps(ins, $&rlist) { << false }
+                if ins.kind != MI_CALL { blk_panic_only = false }
+                if ins.kind == MI_CALL && ins.a >= 0 && ins.a < use_cnt.len && use_cnt[ins.a] != 0 { << false }
+                if ins.kind == MI_STORE_LOCAL && ins.a >= 0 && ins.a < stored_locals.len {
+                    stored_locals[ins.a] = true
+                }
+                if ins.kind == MI_SELECT { has_select = true }
+                if ins.kind == MI_STORE_PTR { has_store_ptr = true }
+            }
+            ii = ins.next
+        }
+        if blk_nz == 0 || blk_nz > 2 { blk_panic_only = false }
+        if blk_panic_only {
+            is_pblk[b] = true
+        } else {
+            non_panic_blks += 1
+            non_panic_instrs += blk_nz
+        }
+    }
+    if non_panic_blks < 2 || non_panic_blks > 10 || non_panic_instrs > 56 { << false }
+    if !has_select && (has_store_ptr || non_panic_instrs > 36) { << false }
+
+    // Reject MI_ADDR of any local modified inside the loop.
+    for bi in 0:body_blks.len {
+        $ii := f.blocks[body_blks[bi]].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind == MI_ADDR && ins.b >= 0 && ins.b < stored_locals.len && stored_locals[ins.b] {
+                << false
+            }
+            ii = ins.next
+        }
+    }
+
+    // Prove body_blks forms a strict DAG rooted at body_entry.
+    $indeg := []int{}
+    for _ in 0:nb { indeg.push(0) }
+    for bi in 0:body_blks.len {
+        u := body_blks[bi]
+        if u == latch { -> }
+        tk := f.blocks[u].tkind
+        if tk == TKIND_JUMP {
+            v := f.blocks[u].ta
+            if in_body[v] { indeg[v] = indeg[v] + 1 }
+        } else if tk == TKIND_BRANCH {
+            vt := f.blocks[u].tb
+            vf := f.blocks[u].tc
+            if in_body[vt] { indeg[vt] = indeg[vt] + 1 }
+            if vf != vt && in_body[vf] { indeg[vf] = indeg[vf] + 1 }
+        }
+    }
+    $topo := []int{}
+    for bi in 0:body_blks.len {
+        b := body_blks[bi]
+        if indeg[b] == 0 { topo.push(b) }
+    }
+    $ti := 0
+    while ti < topo.len {
+        u := topo[ti]
+        ti += 1
+        if u == latch { -> }
+        tk := f.blocks[u].tkind
+        if tk == TKIND_JUMP {
+            v := f.blocks[u].ta
+            if in_body[v] {
+                indeg[v] = indeg[v] - 1
+                if indeg[v] == 0 { topo.push(v) }
+            }
+        } else if tk == TKIND_BRANCH {
+            vt := f.blocks[u].tb
+            vf := f.blocks[u].tc
+            if in_body[vt] {
+                indeg[vt] = indeg[vt] - 1
+                if indeg[vt] == 0 { topo.push(vt) }
+            }
+            if vf != vt && in_body[vf] {
+                indeg[vf] = indeg[vf] - 1
+                if indeg[vf] == 0 { topo.push(vf) }
+            }
+        }
+    }
+    if topo.len != body_blks.len { << false }
+
+    // Verify all temps defined in body_blks are single-def, never used outside body_blks,
+    // and their defining blocks strictly dominate every cross-block use in body_blks;
+    // also verify no temp defined in h is read outside h.
+    $def_in_body := []bool{}
+    $in_body_uses := []int{}
+    $def_pos := []int{}
+    for _ in 0:nt0 {
+        def_in_body.push(false)
+        in_body_uses.push(0)
+        def_pos.push(-1)
+    }
+    for bi in 0:body_blks.len {
+        b := body_blks[bi]
+        $pos := 0
+        $ii := f.blocks[b].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind != MI_NOP && fold_defines(ins.kind) && ins.a >= 0 && ins.a < nt0 {
+                if def_cnt[ins.a] != 1 { << false }
+                def_in_body[ins.a] = true
+                def_pos[ins.a] = pos
+            }
+            pos += 1
+            ii = ins.next
+        }
+    }
+    // Header temps must never escape h.
+    $hi_chk := hb.head
+    while hi_chk >= 0 {
+        hins := &f.instrs[hi_chk]
+        if hins.kind != MI_NOP && fold_defines(hins.kind) && hins.a >= 0 && hins.a < nt0 {
+            t := hins.a
+            if t != hb.ta && t != iv_cand && t != hv_cand { << false }
+            if t == hb.ta && use_cnt[t] != 1 { << false }
+            if t == iv_cand && use_cnt[t] != 1 { << false }
+            if t == hv_cand && t < use_cnt.len {
+                // Only h's cdef should use hv_cand.
+                if use_cnt[t] != 1 { << false }
+            }
+        }
+        hi_chk = hins.next
+    }
+
+    // Track per-body-temp cross-block use blocks and check same-block def-before-use.
+    $cross_use_src := []int{}
+    $cross_use_blk := []int{}
+    for bi in 0:body_blks.len {
+        b := body_blks[bi]
+        $pos := 0
+        $ii := f.blocks[b].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind != MI_NOP {
+                $rlist := []int{}
+                if !mb_instr_read_temps(ins, $&rlist) { << false }
+                for ri in 0:rlist.len {
+                    rt := rlist[ri]
+                    if rt >= 0 && rt < nt0 && def_in_body[rt] {
+                        in_body_uses[rt] = in_body_uses[rt] + 1
+                        db := def_blk[rt]
+                        if db == b {
+                            if def_pos[rt] >= pos { << false }
+                        } else {
+                            cross_use_src.push(rt)
+                            cross_use_blk.push(b)
+                        }
+                    }
+                }
+            }
+            pos += 1
+            ii = ins.next
+        }
+        tk := f.blocks[b].tkind
+        if tk == TKIND_BRANCH || tk == TKIND_RETURN {
+            rt := f.blocks[b].ta
+            if rt >= 0 && rt < nt0 && def_in_body[rt] {
+                in_body_uses[rt] = in_body_uses[rt] + 1
+                db := def_blk[rt]
+                if db != b {
+                    cross_use_src.push(rt)
+                    cross_use_blk.push(b)
+                }
+            }
+        }
+    }
+    for t in 0:nt0 {
+        if def_in_body[t] && in_body_uses[t] != use_cnt[t] { << false }
+    }
+    // Dominance check: for each cross-block use (db -> ub), ensure ub is NOT reachable from body_entry skipping db.
+    $checked_pairs := []int{}
+    for ci in 0:cross_use_src.len {
+        rt := cross_use_src[ci]
+        db := def_blk[rt]
+        ub := cross_use_blk[ci]
+        if db == body_entry { -> }
+        key := db * nb + ub
+        $seen_pair := false
+        for pi in 0:checked_pairs.len {
+            if checked_pairs[pi] == key {
+                seen_pair = true
+                <-
+            }
+        }
+        if seen_pair { -> }
+        checked_pairs.push(key)
+        $vis := []bool{}
+        for _ in 0:nb { vis.push(false) }
+        $q := []int{}
+        vis[body_entry] = true
+        q.push(body_entry)
+        $qi := 0
+        while qi < q.len {
+            u := q[qi]
+            qi += 1
+            if u == ub { << false }
+            if u == latch || u == db { -> }
+            tk := f.blocks[u].tkind
+            if tk == TKIND_JUMP {
+                v := f.blocks[u].ta
+                if in_body[v] && v != db && !vis[v] {
+                    vis[v] = true
+                    q.push(v)
+                }
+            } else if tk == TKIND_BRANCH {
+                vt := f.blocks[u].tb
+                vf := f.blocks[u].tc
+                if in_body[vt] && vt != db && !vis[vt] {
+                    vis[vt] = true
+                    q.push(vt)
+                }
+                if in_body[vf] && vf != db && !vis[vf] {
+                    vis[vf] = true
+                    q.push(vf)
+                }
+            }
+        }
+    }
+
+    // All safety checks passed. Emit preheader guard uph, unrolled header uh, and 2 body clones.
+    line := f.blocks[h].line
+    $ext_preds := []int{}
+    for b in 0:nb {
+        if in_loop(&sub_lp, b) { -> }
+        tk := f.blocks[b].tkind
+        if (tk == TKIND_JUMP && f.blocks[b].ta == h) || (tk == TKIND_BRANCH && (f.blocks[b].tb == h || f.blocks[b].tc == h)) {
+            ext_preds.push(b)
+        }
+    }
+
+    uph := f.blocks.len
+    f.blocks.push(mblock_new())
+    uh := f.blocks.len
+    f.blocks.push(mblock_new())
+
+    $map0 := []int{}
+    $map1 := []int{}
+    for _ in 0:nb {
+        map0.push(-1)
+        map1.push(-1)
+    }
+    for bi in 0:body_blks.len {
+        b := body_blks[bi]
+        m0 := f.blocks.len
+        f.blocks.push(mblock_new())
+        map0[b] = m0
+    }
+    for bi in 0:body_blks.len {
+        b := body_blks[bi]
+        m1 := f.blocks.len
+        f.blocks.push(mblock_new())
+        map1[b] = m1
+    }
+
+    // Build preheader block uph -> computes limit2 = hi - 1 safely and enters uh.
+    $limit2 := -1
+    f.blocks[uph].line = line
+    if hi_is_const {
+        limit2 = alloc_const(f, hi_const - 1)
+        f.blocks[uph].tkind = TKIND_JUMP
+        f.blocks[uph].ta = uh
+    } else {
+        $hval := hi_temp
+        if hi_loc >= 0 {
+            hval = alloc_temp(f)
+            add_instr(f, uph, new_instr(MI_LOAD_LOCAL, hval, hi_loc, 0, 0, line))
+        }
+        $ok_ov := alloc_temp(f)
+        add_instr(f, uph, new_instr(MI_BIN, ok_ov, BIN_GT, hval, alloc_const(f, -9223372036854775807), line))
+        if inclusive {
+            ok_hi := alloc_temp(f)
+            add_instr(f, uph, new_instr(MI_BIN, ok_hi, BIN_LT, hval, alloc_const(f, 9223372036854775807), line))
+            ok_both := alloc_temp(f)
+            add_instr(f, uph, new_instr(MI_BIN, ok_both, BIN_AND, ok_ov, ok_hi, line))
+            ok_ov = ok_both
+        }
+        limit2 = alloc_temp(f)
+        add_instr(f, uph, new_instr(MI_BIN, limit2, BIN_SUB, hval, alloc_const(f, 1), line))
+        f.blocks[uph].tkind = TKIND_BRANCH
+        f.blocks[uph].ta = ok_ov
+        f.blocks[uph].tb = uh
+        f.blocks[uph].tc = h
+    }
+
+    for pi in 0:ext_preds.len {
+        p := ext_preds[pi]
+        tk := f.blocks[p].tkind
+        if tk == TKIND_JUMP && f.blocks[p].ta == h {
+            f.blocks[p].ta = uph
+        } else if tk == TKIND_BRANCH {
+            if f.blocks[p].tb == h { f.blocks[p].tb = uph }
+            if f.blocks[p].tc == h { f.blocks[p].tc = uph }
+        }
+    }
+
+    // Build unrolled header uh: if iv < (or <=) limit2 -> map0[body_entry], else -> h.
+    uh_iv := alloc_temp(f)
+    add_instr(f, uh, new_instr(MI_LOAD_LOCAL, uh_iv, iv, 0, 0, line))
+    uh_cmp := alloc_temp(f)
+    $uh_op := BIN_LT
+    if inclusive { uh_op = BIN_LE }
+    add_instr(f, uh, new_instr(MI_BIN, uh_cmp, uh_op, uh_iv, limit2, line))
+    f.blocks[uh].tkind = TKIND_BRANCH
+    f.blocks[uh].ta = uh_cmp
+    f.blocks[uh].tb = map0[body_entry]
+    f.blocks[uh].tc = h
+    f.blocks[uh].line = line
+
+    // Clone body_blks into pass 0 (latch -> map1[body_entry]) and pass 1 (latch -> uh).
+    for pass_i in 0:2 {
+        $tmap := []int{}
+        for _ in 0:nt0 { tmap.push(-1) }
+        for bi in 0:body_blks.len {
+            b := body_blks[bi]
+            $ii := f.blocks[b].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                if ins.kind != MI_NOP && fold_defines(ins.kind) && ins.a >= 0 && ins.a < nt0 {
+                    tmap[ins.a] = alloc_temp(f)
+                }
+                ii = ins.next
+            }
+        }
+        for bi in 0:body_blks.len {
+            b := body_blks[bi]
+            $dst_b := map0[b]
+            if pass_i == 1 { dst_b = map1[b] }
+            $ii := f.blocks[b].head
+            while ii >= 0 {
+                $ins := ~f.instrs[ii]
+                ii = ins.next
+                if ins.kind == MI_NOP { -> }
+                k := ins.kind
+                if k == MI_COPY || k == MI_STORE_LOCAL || k == MI_LOAD_PTR || k == MI_CALL_IND {
+                    ins.b = map_temp(&tmap, ins.b)
+                } else if k == MI_STORE_PTR {
+                    ins.a = map_temp(&tmap, ins.a)
+                    ins.b = map_temp(&tmap, ins.b)
+                } else if k == MI_UN {
+                    ins.c = map_temp(&tmap, ins.c)
+                } else if k == MI_BIN {
+                    ins.c = map_temp(&tmap, ins.c)
+                    ins.d = map_temp(&tmap, ins.d)
+                } else if k == MI_SELECT {
+                    ins.b = map_temp(&tmap, ins.b)
+                    ins.c = map_temp(&tmap, ins.c)
+                    ins.d = map_temp(&tmap, ins.d)
+                }
+                if k == MI_CALL || k == MI_CALL_IND {
+                    $a := ins.c
+                    $first := -1
+                    $prev := -1
+                    while a >= 0 {
+                        ni := f.margs.len
+                        f.margs.push(MArg{v: map_temp(&tmap, f.margs[a].v), next: -1})
+                        if prev < 0 { first = ni } else { f.margs[prev].next = ni }
+                        prev = ni
+                        a = f.margs[a].next
+                    }
+                    ins.c = first
+                }
+                if fold_defines(k) && ins.a >= 0 && ins.a < nt0 {
+                    ins.a = tmap[ins.a]
+                }
+                ins.next = -1
+                add_instr(f, dst_b, ~ins)
+            }
+            ob := ~f.blocks[b]
+            f.blocks[dst_b].line = ob.line
+            if b == latch {
+                f.blocks[dst_b].tkind = TKIND_JUMP
+                if pass_i == 0 {
+                    f.blocks[dst_b].ta = map1[body_entry]
+                } else {
+                    f.blocks[dst_b].ta = uh
+                }
+                f.blocks[dst_b].tb = -1
+                f.blocks[dst_b].tc = -1
+            } else {
+                f.blocks[dst_b].tkind = ob.tkind
+                f.blocks[dst_b].ta = ob.ta
+                f.blocks[dst_b].tb = ob.tb
+                f.blocks[dst_b].tc = ob.tc
+                if ob.tkind == TKIND_JUMP {
+                    if in_body[ob.ta] {
+                        if pass_i == 0 { f.blocks[dst_b].ta = map0[ob.ta] } else { f.blocks[dst_b].ta = map1[ob.ta] }
+                    }
+                } else if ob.tkind == TKIND_BRANCH {
+                    f.blocks[dst_b].ta = map_temp(&tmap, ob.ta)
+                    if in_body[ob.tb] {
+                        if pass_i == 0 { f.blocks[dst_b].tb = map0[ob.tb] } else { f.blocks[dst_b].tb = map1[ob.tb] }
+                    }
+                    if in_body[ob.tc] {
+                        if pass_i == 0 { f.blocks[dst_b].tc = map0[ob.tc] } else { f.blocks[dst_b].tc = map1[ob.tc] }
+                    }
+                } else if ob.tkind == TKIND_RETURN {
+                    f.blocks[dst_b].ta = map_temp(&tmap, ob.ta)
+                }
+            }
+        }
+    }
+    << true
+}
+
 // General factor-2 / factor-4 runtime loop unrolling for counted 2-block inner loops,
 // with parallel IV-step forwarding and balanced associative integer reduction trees.
 pub fn opt_unroll(f $&MFn) bool {
@@ -6226,7 +7267,13 @@ pub fn opt_unroll(f $&MFn) bool {
         lp := &loops[li]
         ts := lp_count_temp_stats(f)
         spec := unroll_match_loop(f, lp, &addr_taken, &ts.def_cnt, &ts.def_blk, &ts.def_ii, &ts.use_cnt, 0, 0)
-        if !spec.ok { -> }
+        if !spec.ok {
+            if unroll_mb_2x(f, lp, &addr_taken, &ts.def_cnt, &ts.def_blk, &ts.def_ii, &ts.use_cnt) {
+                changed = true
+                unrolled_cnt += 1
+            }
+            ->
+        }
         $fwds := []UnrollFwd{}
         $reds := []UnrollRed{}
         unroll_find_fwd_red(f, lp, &spec, &addr_taken, &ts.def_cnt, &ts.def_blk, &ts.def_ii, &ts.use_cnt, $&fwds, $&reds)
