@@ -9,6 +9,8 @@
 // Decode: 1-component gray and 3-component YCbCr (4:4:4 / 4:2:0, H/V≤2).
 // Encode: YCbCr 4:4:4, fixed quality ~75. No progressive / io.Reader.
 
+const MAX_PIXELS = 67108864
+
 struct TabSet {
     t0 Huff
     t1 Huff
@@ -17,26 +19,28 @@ struct TabSet {
 }
 
 struct Dec {
-    data   string
-    pos    int
-    cur    int
-    nbits  int
-    width  int
-    height int
-    ncomp  int
-    hmax   int
-    vmax   int
-    cid    []int
-    ch     []int
-    cv     []int
-    ctq    []int
-    ctd    []int
-    cta    []int
-    dcpred []int
-    qt     []int
-    dc     TabSet
-    ac     TabSet
-    err    string
+    data     string
+    pos      int
+    cur      int
+    nbits    int
+    width    int
+    height   int
+    ncomp    int
+    hmax     int
+    vmax     int
+    dri      int
+    cid      []int
+    ch       []int
+    cv       []int
+    ctq      []int
+    ctd      []int
+    cta      []int
+    dcpred   []int
+    qt       []int
+    qt_valid [4]int
+    dc       TabSet
+    ac       TabSet
+    err      string
 }
 
 fn tabs_empty() TabSet {
@@ -147,6 +151,7 @@ fn (d $&Dec) parse_dqt() {
             <<
         }
         d.ensure_qt()
+        d.qt_valid[tq] = 1
         base := tq * 64
         for i in 0:64 {
             d.qt[base + i] = d.read_u8()
@@ -183,6 +188,10 @@ fn (d $&Dec) parse_dht() {
             lengths.push(n)
             nsym = nsym + n
             _ := i
+        }
+        if nsym > 256 {
+            d.fail("jpeg: DHT symbol count exceeds 256")
+            <<
         }
         if left < nsym {
             d.fail("jpeg: truncated DHT values")
@@ -231,6 +240,10 @@ fn (d $&Dec) parse_sof0() {
     }
     if d.width < 1 || d.height < 1 {
         d.fail("jpeg: invalid image size")
+        <<
+    }
+    if d.width > MAX_PIXELS / d.height {
+        d.fail("jpeg: image exceeds max pixel budget")
         <<
     }
     if d.ncomp != 1 && d.ncomp != 3 {
@@ -285,6 +298,7 @@ fn (d $&Dec) parse_sos() int {
         d.fail("jpeg: SOS length mismatch")
         << 0
     }
+    $seen := [4]int{}
     for i in 0:ns {
         id := d.read_u8()
         tdta := d.read_u8()
@@ -293,6 +307,11 @@ fn (d $&Dec) parse_sos() int {
         $found := 0
         for c in 0:d.ncomp {
             if d.cid[c] == id {
+                if seen[c] != 0 {
+                    d.fail("jpeg: duplicate SOS component")
+                    << 0
+                }
+                seen[c] = 1
                 d.ctd[c] = td
                 d.cta[c] = ta
                 found = 1
@@ -308,6 +327,13 @@ fn (d $&Dec) parse_sos() int {
             << 0
         }
         _ := i
+    }
+    for c in 0:d.ncomp {
+        tq := d.ctq[c]
+        if d.qt.len < 256 || d.qt_valid[tq] == 0 {
+            d.fail("jpeg: missing DQT")
+            << 0
+        }
     }
     ss := d.read_u8()
     se := d.read_u8()
@@ -480,7 +506,7 @@ fn (d $&Dec) huff(is_ac int, id int) int {
     << -1
 }
 
-fn (d $&Dec) decode_block(ci int, blk $&[]int) {
+fn (d $&Dec) decode_block(ci int, blk $&[]int, zz &[64]int) {
     for i in 0:64 {
         blk[i] = 0
     }
@@ -497,7 +523,11 @@ fn (d $&Dec) decode_block(ci int, blk $&[]int) {
             d.fail("jpeg: bad DC magnitude")
             <<
         }
-        diff = extend_bits(d.bits(t), t)
+        raw_bits := d.bits(t)
+        if d.err.len > 0 {
+            <<
+        }
+        diff = extend_bits(raw_bits, t)
     }
     dc := d.dcpred[ci] + diff
     d.dcpred[ci] = dc
@@ -527,13 +557,42 @@ fn (d $&Dec) decode_block(ci int, blk $&[]int) {
                 d.fail("jpeg: bad AC magnitude")
                 <<
             }
-            v := extend_bits(d.bits(s2), s2)
-            zi := zz_at(k)
+            raw_ac := d.bits(s2)
+            if d.err.len > 0 {
+                <<
+            }
+            v := extend_bits(raw_ac, s2)
+            zi := zz[k]
             blk[zi] = v * d.qt[qbase + k]
             k = k + 1
         }
     }
     idct_block(blk)
+}
+
+fn (d $&Dec) expect_rst(expected int) {
+    d.cur = 0
+    d.nbits = 0
+    if d.pos >= d.data.len || (d.data[d.pos] & 255) != 255 {
+        d.fail("jpeg: expected restart marker")
+        <<
+    }
+    while d.pos < d.data.len && (d.data[d.pos] & 255) == 255 {
+        d.pos += 1
+    }
+    if d.pos >= d.data.len {
+        d.fail("jpeg: truncated restart marker")
+        <<
+    }
+    m := d.data[d.pos] & 255
+    d.pos += 1
+    if m != 208 + expected {
+        d.fail("jpeg: restart marker mismatch")
+        <<
+    }
+    for c in 0:d.ncomp {
+        d.dcpred[c] = 0
+    }
 }
 
 fn ceil_div(a int, b int) int {
@@ -546,21 +605,17 @@ fn ceil_div(a int, b int) int {
 fn (d $&Dec) decode_scan() image.RGBA {
     d.cur = 0
     d.nbits = 0
+    zz := zz_table()
     mcu_w := 8 * d.hmax
     mcu_h := 8 * d.vmax
     nx := ceil_div(d.width, mcu_w)
     ny := ceil_div(d.height, mcu_h)
-    $planes := []int{}
     plen := d.ncomp * d.width * d.height
-    for i in 0:plen {
-        planes.push(0)
-        _ := i
-    }
-    $blk := []int{}
-    for i in 0:64 {
-        blk.push(0)
-        _ := i
-    }
+    $planes := make_ints(plen)
+    $blk := make_ints(64)
+    total_mcus := nx * ny
+    $mcu_cnt := 0
+    $next_rst := 0
     for my in 0:ny {
         for mx in 0:nx {
             for ci in 0:d.ncomp {
@@ -576,7 +631,7 @@ fn (d $&Dec) decode_scan() image.RGBA {
                 }
                 for by in 0:cv {
                     for bx in 0:ch {
-                        d.decode_block(ci, $&blk)
+                        d.decode_block(ci, $&blk, &zz)
                         if d.err.len > 0 {
                             >> errors.new(d.err + "")
                         }
@@ -599,6 +654,15 @@ fn (d $&Dec) decode_scan() image.RGBA {
                         }
                     }
                 }
+            }
+            mcu_cnt += 1
+            dri := d.dri
+            if dri > 0 && (mcu_cnt % dri) == 0 && mcu_cnt < total_mcus {
+                d.expect_rst(next_rst)
+                if d.err.len > 0 {
+                    >> errors.new(d.err + "")
+                }
+                next_rst = (next_rst + 1) & 7
             }
         }
     }
@@ -643,6 +707,7 @@ pub fn decode(data &string) image.RGBA {
         ncomp: 0,
         hmax: 0,
         vmax: 0,
+        dri: 0,
         cid: []int{},
         ch: []int{},
         cv: []int{},
@@ -651,6 +716,7 @@ pub fn decode(data &string) image.RGBA {
         cta: []int{},
         dcpred: []int{},
         qt: []int{},
+        qt_valid: [4]int{},
         dc: tabs_empty(),
         ac: tabs_empty(),
         err: ""
@@ -712,10 +778,10 @@ pub fn decode(data &string) image.RGBA {
         }
         if m == 221 {
             seglen := d.read_u16()
-            if seglen < 4 {
+            if seglen != 4 {
                 >> errors.new("jpeg: bad DRI")
             }
-            d.skip(seglen - 2)
+            d.dri = d.read_u16()
             ->
         }
         if (m >= 224 && m <= 239) || m == 254 || m == 204 {
