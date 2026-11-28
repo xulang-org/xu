@@ -861,6 +861,59 @@ static int surface_upload(const void *data,unsigned len) {
   uint64_t id=(uint64_t)xdf_u32(p+8)|((uint64_t)xdf_u32(p+12)<<32);
   return xu_ui_surface_create(id,xdf_u32(p+16),xdf_u32(p+20),xdf_f64(p+24),xdf_f64(p+32),p+40,len-40);
 }
+static int gradient_path_upload(const void *data,unsigned len) {
+  uint64_t id=0; unsigned canvas=0, generation=0; XuUiGradientSpec spec={};
+  if(!gradient_parse_header(data,len,"XUGP",true,&id,&canvas,&generation,&spec)) return 0;
+  auto render=g_surface_render.load();
+  if(!render || spec.xdf_len>XU_DRAW_FRAME_MAX_BYTES) return 0;
+  const unsigned char *xdf_ptr=(const unsigned char *)data+104+spec.count*16;
+  auto *lease=draw_copy_frame(xdf_ptr,spec.xdf_len);
+  if(!lease) return 0;
+  auto *header=(const unsigned char *)lease->body;
+  if(xdf_u32(header+16)!=canvas || xdf_u32(header+20)!=generation || !image_begin_upload(id,canvas,generation)) {
+    xu_ui_frame_release(lease); return 0;
+  }
+  lock_w(); auto *slot=image_slot(id);
+  bool valid=slot && slot->state==IMAGE_UPLOADING && image_binding_alive(*slot) &&
+             draw_snapshot_images(lease,canvas,slot->generation);
+  unlock_w();
+  valid=valid && draw_composition_valid(lease);
+  auto *bitmap=valid ? image_allocate(id,spec.width,spec.height,true) : NULL;
+  bool rendered=false;
+  if(bitmap) {
+    try {
+      rendered=(g_surface_flags.load()&1) && draw_rect_batch(lease,spec.width,spec.height,spec.lw,spec.lh,bitmap->pixels);
+      if(!rendered) rendered=render(lease,spec.width,spec.height,spec.lw,spec.lh,bitmap->pixels)!=0;
+    } catch(...) { rendered=false; }
+    for(unsigned i=0;rendered && i<bitmap->bytes;i+=4) {
+      auto *p=bitmap->pixels+i;
+      if(p[0]>p[3] || p[1]>p[3] || p[2]>p[3]) rendered=false;
+    }
+  }
+  xu_ui_frame_release(lease);
+  if(rendered && bitmap) {
+    for(unsigned y=0;y<spec.height;++y) for(unsigned x=0;x<spec.width;++x) {
+      unsigned char *target=bitmap->pixels+((size_t)y*spec.width+x)*4;
+      unsigned ma=target[3];
+      if(ma==0) continue;
+      unsigned char grad[4];
+      gradient_eval_pixel(spec,x,y,grad);
+      if(ma==255) {
+        memcpy(target,grad,4);
+      } else {
+        double as=ma/255.0;
+        double alpha=(grad[3]/255.0)*as;
+        for(unsigned c=0;c<3;++c) {
+          target[c]=(unsigned char)floor(fmax(0.0,fmin(alpha,(grad[c]/255.0)*as))*255.0+0.5);
+        }
+        target[3]=(unsigned char)floor(alpha*255.0+0.5);
+      }
+    }
+  } else {
+    xu_ui_bitmap_release(bitmap); bitmap=NULL;
+  }
+  return image_finish_upload(id,bitmap);
+}
 
 enum { REQUEST_RESERVED = 1, REQUEST_QUEUED = 2, REQUEST_ACTIVE = 3, REQUEST_READY = 4 };
 struct XuUiRequest {
@@ -1722,6 +1775,11 @@ int xu_ui_mem_try_write(const char *path_z, const void *data, unsigned data_len,
     }
     if (strcmp(key, "__gradient_upload") == 0) {
       int ok=gradient_upload(data,data_len);
+      if(out_n) *out_n=ok ? data_len : 0;
+      return 1;
+    }
+    if (strcmp(key, "__gradient_path_upload") == 0) {
+      int ok=gradient_path_upload(data,data_len);
       if(out_n) *out_n=ok ? data_len : 0;
       return 1;
     }
