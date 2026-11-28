@@ -373,11 +373,11 @@ class BinaryFormatsTest(unittest.TestCase):
                     self.assertEqual(secs[".note.GNU-stack"]["flags"], 0)
                     symtab = secs[".symtab"]
                     if label == "script":
-                        # STT_SECTION symbols (.text/.data) must be STB_LOCAL (< sh_info == 3).
-                        self.assertEqual(symtab["info"], 3)
-                        for si in (1, 2):
+                        # Local symbols (.text/.data, plus optional __xu_ffi_state) must be STB_LOCAL (< sh_info).
+                        self.assertIn(symtab["info"], (3, 4))
+                        for si in range(1, symtab["info"]):
                             st_info = raw[symtab["offset"] + si * 24 + 4]
-                            self.assertEqual(st_info >> 4, 0, f"section sym {si} not STB_LOCAL")
+                            self.assertEqual(st_info >> 4, 0, f"local sym {si} not STB_LOCAL")
                     if self.readelf:
                         res = subprocess.run([self.readelf, "-h", "-S", "-s", "-r", str(out_o)],
                                              capture_output=True, text=True)
