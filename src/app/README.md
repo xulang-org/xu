@@ -32,7 +32,7 @@ alone pumps the OS queue. Event/text data is copied before callbacks return.
 Calling `next_frame` from an ordinary executable without the game host throws.
 The current implementation targets ARM64 iOS devices and Android. SDL GPU does
 not support iOS Simulator. See the [Phone game profile](../ui/host/phone/README.md)
-and `examples/phone_game` for a native GPU presentation probe.
+and `../examples/examples/phone_game` ([`xulang-org/examples`](https://github.com/xulang-org/examples/tree/main/examples/phone_game)) for a native GPU presentation probe.
 
 `app.resume_epoch()` changes when the host enters the foreground. Reset the
 simulation clock when it changes. Background entry also discards pending input

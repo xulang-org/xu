@@ -12,6 +12,7 @@ import re
 import struct
 import tempfile
 
+from companion_repos import project_root
 from test_tensor_dynamic import mir_functions
 from test_tensor_fusion import build, run
 
@@ -5222,7 +5223,7 @@ def check_v16_batch2_engine(exes, work: Path, cfg: dict, tensors: dict, compiler
     # Direct unit test of Trie + GbnfMaskCache (hits > 0 & mask parity)
     gbnf_dir = work / "v16_gbnf_unit"
     (gbnf_dir / "gbnf").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(Path(__file__).resolve().parents[1] / "examples/llm_engine/gbnf/mod.xu", gbnf_dir / "gbnf/mod.xu")
+    shutil.copy2(project_root("examples") / "examples/llm_engine/gbnf/mod.xu", gbnf_dir / "gbnf/mod.xu")
     (gbnf_dir / "main.xu").write_text(
         "@main\n#gbnf\n"
         "fn main() int {\n"
@@ -5260,8 +5261,7 @@ def main():
     parser.add_argument("--compiler", required=True, type=Path)
     args = parser.parse_args()
     compiler = args.compiler.resolve()
-    root = Path(__file__).resolve().parents[1]
-    source = root / "examples/llm_engine/main.xu"
+    source = project_root("examples") / "examples/llm_engine/main.xu"
 
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)

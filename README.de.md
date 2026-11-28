@@ -183,7 +183,7 @@ xu build app/ --phone --target android-arm64 --bundle-id org.example.app -o buil
 ```
 
 Jede Ausgabe enthält ein Plattform-Build-Skript und ein kompiliertes Xu-Anwendungsobjekt. Die Designschicht `#ui/phone` umfasst Touch-Ziele, untere Navigation, adaptive Scaffolds, Karten, gruppierte Zeilen und Bottom Sheets. Das UI-Profil rendert Draw-Frames in einem lokalen System-WebView-Canvas und unterstützt Texteingabe über das System-IME.
-Siehe [Phone-Voraussetzungen und Grenzen](src/ui/host/phone/README.md) sowie die [mobile Design-Galerie](examples/phone_gallery/README.md).
+Siehe [Phone-Voraussetzungen und Grenzen](src/ui/host/phone/README.md) sowie die [mobile Design-Galerie](https://github.com/xulang-org/examples/blob/main/examples/phone_gallery/README.md).
 
 ---
 

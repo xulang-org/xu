@@ -19,11 +19,7 @@ TOKEN = "screen-smoke-token"
 
 
 def example_path(relative):
-    companion = project_root("examples") / "examples/xacp" / relative
-    if os.environ.get("XU_EXAMPLES_ROOT"):
-        return companion
-    local = ROOT / "examples/xacp" / relative
-    return local if local.is_file() else companion
+    return project_root("examples") / "examples/xacp" / relative
 
 
 def frame(i, op, args="{}"):

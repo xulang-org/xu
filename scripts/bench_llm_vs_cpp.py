@@ -12,6 +12,7 @@ import struct
 import subprocess
 import tempfile
 
+from companion_repos import project_root
 from test_llm_engine import write_gguf_q4_0, write_safetensors, generate_weight_dict, CFG as SMALL_CFG
 from test_tensor_fusion import build, run
 
@@ -919,7 +920,7 @@ def main():
     args = parser.parse_args()
     compiler = args.compiler.resolve()
     root = Path(__file__).resolve().parents[1]
-    xu_src = root / "examples/llm_engine/main.xu"
+    xu_src = project_root("examples") / "examples/llm_engine/main.xu"
 
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)

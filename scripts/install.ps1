@@ -311,7 +311,15 @@ try {
 
     # 6. Official examples (examples/)
     $ExSrc = "$SourceDir\examples"
-    if (-not (Test-Path $ExSrc) -and $env:XU_EXAMPLES_ROOT) { $ExSrc = "$env:XU_EXAMPLES_ROOT\examples" }
+    if (-not (Test-Path $ExSrc)) {
+        if ($env:XU_EXAMPLES_ROOT) {
+            $ExSrc = "$env:XU_EXAMPLES_ROOT\examples"
+        } elseif (Test-Path "$SourceDir\..\examples\examples") {
+            $ExSrc = "$SourceDir\..\examples\examples"
+        } elseif (Test-Path "$SourceDir\..\xu-examples\examples") {
+            $ExSrc = "$SourceDir\..\xu-examples\examples"
+        }
+    }
     if (Test-Path $ExSrc) {
         Write-Color "[INFO] Copying official examples..." -Color Blue
         $ExDest = "$Prefix\examples"

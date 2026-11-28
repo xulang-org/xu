@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from companion_repos import project_root
 from test_llm_engine import (
     CFG, bits_to_f32, generate_weight_dict, parse_bench, parse_verify, write_gguf_q4_0, write_safetensors,
 )
@@ -1329,7 +1330,7 @@ def main():
                    XU_MIR_BORROW_GATE="1", XU_TENSOR_FUSION="0", XU_TENSOR_FAST_MATH="0", XU_TASK_POLL="0")
         check_scalars(args.compiler.resolve(), env, work)
         check_ops(args.compiler.resolve(), env, work)
-        check_model(args.compiler.resolve(), env, work, root / "examples/llm_engine/main.xu")
+        check_model(args.compiler.resolve(), env, work, project_root("examples") / "examples/llm_engine/main.xu")
 
 
 if __name__ == "__main__":

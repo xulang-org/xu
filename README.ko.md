@@ -183,7 +183,7 @@ xu build app/ --phone --target android-arm64 --bundle-id org.example.app -o buil
 ```
 
 각 출력 디렉터리에는 플랫폼 빌드 스크립트와 컴파일된 Xu 애플리케이션 오브젝트가 포함됩니다. `#ui/phone` 디자인 계층은 터치 타깃, 하단 내비게이션, 적응형 스캐폴드, 카드, 그룹화 행 및 바텀 시트를 제공합니다. UI 프로파일은 로컬 시스템 WebView Canvas에서 Draw 프레임을 렌더링하며 시스템 IME를 통한 텍스트 입력을 지원합니다.
-사전 요구 사항과 경계는 [Phone 사전 조건 및 지원 범위](src/ui/host/phone/README.md) 및 [모바일 디자인 갤러리](examples/phone_gallery/README.md)를 참고하세요.
+사전 요구 사항과 경계는 [Phone 사전 조건 및 지원 범위](src/ui/host/phone/README.md) 및 [모바일 디자인 갤러리](https://github.com/xulang-org/examples/blob/main/examples/phone_gallery/README.md)를 참고하세요.
 
 ---
 

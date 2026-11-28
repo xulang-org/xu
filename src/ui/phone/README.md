@@ -2,7 +2,7 @@
 
 `#ui/phone` provides a mobile layout and interaction layer over the existing
 `#ui/draw` frame/resource protocol. It does not replace `#ui/widgets` or add a
-second application runtime. Start with `examples/phone_gallery`: a small counter
+second application runtime. Start with [phone_gallery](https://github.com/xulang-org/examples/tree/main/examples/phone_gallery) (`../examples/examples/phone_gallery`): a small counter
 application with Today, History and Settings pages, category selection, goals,
 light/dark appearance and destructive-action confirmation.
 
@@ -80,7 +80,7 @@ while a sheet/detail can handle it. At the root, Back backgrounds the task.
 ## Run the example
 
 ```sh
-bin/xu build examples/phone_gallery --phone --target ios-simulator-arm64 \
+bin/xu build ../examples/examples/phone_gallery --phone --target ios-simulator-arm64 \
   --bundle-id org.xulang.phonedesign -o build/phone-design
 build/phone-design/build.sh
 xcrun simctl install booted build/phone-design/build/XuPhone.app

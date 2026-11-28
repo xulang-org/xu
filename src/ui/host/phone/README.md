@@ -9,10 +9,10 @@ included.
 
 ```sh
 make xu-phone
-bin/xu build examples/phone_gallery --phone --target ios-simulator-arm64 \
+bin/xu build ../examples/examples/phone_gallery --phone --target ios-simulator-arm64 \
   --bundle-id org.xulang.phonecounter -o build/counter-ios
 build/counter-ios/build.sh
-bin/xu build examples/phone_gallery --phone --target android-arm64 \
+bin/xu build ../examples/examples/phone_gallery --phone --target android-arm64 \
   --bundle-id org.xulang.phonecounter -o build/counter-android
 ANDROID_HOME=/path/to/android-sdk JAVA_HOME=/path/to/jdk \
   build/counter-android/build.sh
@@ -100,5 +100,5 @@ acceptance require separate validation.
 - `--icon PNG` — slices an app PNG into iOS `AppIcon*.png` and Android `mipmap-*/ic_launcher.png`.
 - `--orientation auto|portrait|landscape` & `--version-code N` — configure mobile orientation locks and bundle build numbers / Android `versionCode`.
 
-The minimal `examples/phone_counter` remains available for the host/frame
-round-trip. Use `examples/phone_gallery` to start from a designed mobile UI.
+The minimal [phone_counter](https://github.com/xulang-org/examples/tree/main/examples/phone_counter) remains available for the host/frame
+round-trip. Use [phone_gallery](https://github.com/xulang-org/examples/tree/main/examples/phone_gallery) (`../examples/examples/phone_gallery`) to start from a designed mobile UI.
