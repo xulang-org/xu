@@ -360,6 +360,7 @@ pub fn opt_bce_with_calls(f $&MFn, vec bool, gvn_w &GvnWork) bool {
            version_bracket_loop(f, &loops[li], &addr_taken) ||
            version_inv_len_dom(f, &loops[li], &addr_taken, gvn_w) ||
            version_push_loop(f, &loops[li], $&addr_taken, vec) ||
+           version_multi_push_loop(f, &loops[li], $&addr_taken, vec) ||
            version_push_slice_loop(f, &loops[li], $&addr_taken) {
             changed = true
             lo := loops[li].blocks[0]
@@ -9390,6 +9391,753 @@ fn pc_match_fast_slow(f &MFn, fast_b int, slow_b int, d_t int, d_local int, d_is
     << true
 }
 
+struct MultiPushStage {
+    b_k int
+    fast_k int
+    slow_k int
+    d_local int
+    d_pre_temp int
+    d_ii int
+    n_ii int
+    cap_ii int
+    cmp_ii int
+    d_t int
+    n_t int
+    cap_t int
+    esize int
+    shift_es int
+    store_w int
+    v_fast int
+    use_vec bool
+    vec_val int
+    vec_val_local int
+}
+
+fn mp_check_hi_bound(f &MFn, lp &LoopInfo, addr_taken &[]bool, blk int, h int, iv int, hv int, out_hi_local $&int) bool {
+    *out_hi_local = -1
+    if hv >= 0 {
+        hdef := block_def(f, blk, hv)
+        if hdef >= 0 {
+            if f.instrs[hdef].kind != MI_LOAD_LOCAL || f.instrs[hdef].c > 0 {
+                << false
+            }
+            hi_local := f.instrs[hdef].b
+            if hi_local == iv || hi_local < 0 || hi_local >= addr_taken.len ||
+               addr_taken[hi_local] || loop_stores_local(f, lp, hi_local) != 0 {
+                << false
+            }
+            *out_hi_local = hi_local
+            << true
+        }
+        dl := single_def_loc(f, hv)
+        if dl.ii < 0 || in_loop(lp, dl.blk) || !block_dom(f, dl.blk, h) {
+            << false
+        }
+        << true
+    }
+    << lp_is_const(f, hv)
+}
+
+fn mp_stage_has_local(stages &[]MultiPushStage, l int) bool {
+    for si in 0:stages.len {
+        if stages[si].d_local == l { << true }
+    }
+    << false
+}
+
+fn mp_stage_reads_temps(f &MFn, ins &MInstr, stages &[]MultiPushStage) bool {
+    for si in 0:stages.len {
+        st := &stages[si]
+        if push_reads_any(f, ins, st.d_t, st.n_t, st.cap_t) {
+            << true
+        }
+    }
+    << false
+}
+
+// Versions a counted loop whose body is a linear chain of N (2 <= N <= 8)
+// inline-capacity `slice_push` diamonds on strictly distinct local slices:
+// pre-reserves `n0_k + trips` elements for every slice before the loop and
+// either fills all slices with vector fill stubs or runs a hoisted scalar loop.
+fn version_multi_push_loop(f $&MFn, lp &LoopInfo, addr_taken $&[]bool, vec bool) bool {
+    h := lp.header
+    nblks := lp.blocks.len
+    if h <= 0 || nblks < 7 || loop_has_escaping_temp(f, lp) {
+        << false
+    }
+    $top_tested := false
+    $n_stages := 0
+    if (nblks - 2) % 3 == 0 {
+        n_stages = (nblks - 2) / 3
+        top_tested = true
+    } else if (nblks - 1) % 3 == 0 {
+        n_stages = (nblks - 1) / 3
+        top_tested = false
+    } else {
+        << false
+    }
+    if n_stages < 2 || n_stages > 8 {
+        << false
+    }
+    $ninstr := 0
+    for bi in 0:nblks {
+        $ii := f.blocks[lp.blocks[bi]].head
+        while ii >= 0 {
+            ninstr += 1
+            if ninstr > 450 { << false }
+            ii = f.instrs[ii].next
+        }
+    }
+    nb := f.blocks.len
+    $pred_cnt := []int{}
+    for _ in 0:nb { pred_cnt.push(0) }
+    for b in 0:nb {
+        tk := f.blocks[b].tkind
+        if tk == TKIND_JUMP {
+            ta := f.blocks[b].ta
+            if ta >= 0 && ta < nb {
+                pred_cnt[ta] += 1
+                if !in_loop(lp, b) && in_loop(lp, ta) && ta != h { << false }
+            }
+        } else if tk == TKIND_BRANCH {
+            tb := f.blocks[b].tb
+            tc := f.blocks[b].tc
+            if tb >= 0 && tb < nb {
+                pred_cnt[tb] += 1
+                if !in_loop(lp, b) && in_loop(lp, tb) && tb != h { << false }
+            }
+            if tc >= 0 && tc < nb {
+                pred_cnt[tc] += 1
+                if !in_loop(lp, b) && in_loop(lp, tc) && tc != h { << false }
+            }
+        }
+    }
+
+    $b_0 := h
+    $exit_b := -1
+    $iv := -1
+    $hv := -1
+    $hi_local := -1
+    $inclusive := false
+    if top_tested {
+        hb := ~f.blocks[h]
+        if hb.tkind != TKIND_BRANCH || !in_loop(lp, hb.tb) || in_loop(lp, hb.tc) {
+            << false
+        }
+        b_0 = hb.tb
+        exit_b = hb.tc
+        cdef := block_def(f, h, hb.ta)
+        if cdef < 0 || f.instrs[cdef].kind != MI_BIN ||
+           (f.instrs[cdef].b != BIN_LT && f.instrs[cdef].b != BIN_LE) {
+            << false
+        }
+        inclusive = f.instrs[cdef].b == BIN_LE
+        idef := block_def(f, h, f.instrs[cdef].c)
+        if idef < 0 || f.instrs[idef].kind != MI_LOAD_LOCAL || f.instrs[idef].c > 0 {
+            << false
+        }
+        iv = f.instrs[idef].b
+        if iv < 0 || iv >= addr_taken.len || addr_taken[iv] || (iv < f.locals_nslots.len && f.locals_nslots[iv] > 1) {
+            << false
+        }
+        hv = f.instrs[cdef].d
+        if !mp_check_hi_bound(f, lp, addr_taken, h, h, iv, hv, $&hi_local) {
+            << false
+        }
+        $hii := hb.head
+        while hii >= 0 {
+            hins := &f.instrs[hii]
+            hk := hins.kind
+            if hk != MI_NOP && !(hk == MI_LOAD_LOCAL && hins.c <= 0) && !lp_pure_no_trap(hk, hins.b) {
+                << false
+            }
+            hii = hins.next
+        }
+    }
+
+    // Trace the linear chain of N push diamonds: b_0 -> ... -> done_b.
+    $visited := []bool{}
+    for _ in 0:nb { visited.push(false) }
+    if top_tested { visited[h] = true }
+    $cur_b := b_0
+    $stages := []MultiPushStage{}
+    ts := lp_count_temp_stats(f)
+    for _ in 0:n_stages {
+        if cur_b < 0 || cur_b >= nb || !in_loop(lp, cur_b) || visited[cur_b] ||
+           f.blocks[cur_b].tkind != TKIND_BRANCH {
+            << false
+        }
+        fast_k := f.blocks[cur_b].tb
+        slow_k := f.blocks[cur_b].tc
+        if fast_k < 0 || fast_k >= nb || slow_k < 0 || slow_k >= nb ||
+           !in_loop(lp, fast_k) || !in_loop(lp, slow_k) ||
+           visited[fast_k] || visited[slow_k] ||
+           fast_k == slow_k || fast_k == cur_b || slow_k == cur_b ||
+           pred_cnt[fast_k] != 1 || pred_cnt[slow_k] != 1 {
+            << false
+        }
+        if f.blocks[fast_k].tkind != TKIND_JUMP || f.blocks[slow_k].tkind != TKIND_JUMP ||
+           f.blocks[fast_k].ta != f.blocks[slow_k].ta {
+            << false
+        }
+        next_b := f.blocks[fast_k].ta
+        if next_b < 0 || next_b >= nb || !in_loop(lp, next_b) || visited[next_b] ||
+           next_b == cur_b || next_b == fast_k || next_b == slow_k {
+            << false
+        }
+
+        cmp_ii := block_def(f, cur_b, f.blocks[cur_b].ta)
+        if cmp_ii < 0 || f.instrs[cmp_ii].kind != MI_BIN || f.instrs[cmp_ii].b != BIN_LT {
+            << false
+        }
+        n_t := f.instrs[cmp_ii].c
+        cap_t := f.instrs[cmp_ii].d
+        if n_t < 0 || n_t >= ts.use_cnt.len || cap_t < 0 || cap_t >= ts.use_cnt.len ||
+           ts.use_cnt[f.blocks[cur_b].ta] != 1 || ts.use_cnt[cap_t] != 1 ||
+           ts.use_cnt[n_t] != pc_count_uses_in_3(f, cur_b, fast_k, slow_k, n_t) {
+            << false
+        }
+        n_ii := block_def(f, cur_b, n_t)
+        cap_ii := block_def(f, cur_b, cap_t)
+        if n_ii < 0 || cap_ii < 0 {
+            << false
+        }
+        if f.instrs[n_ii].kind != MI_LOAD_PTR || f.instrs[n_ii].c != 8 || f.instrs[n_ii].d != 8 ||
+           f.instrs[cap_ii].kind != MI_LOAD_PTR || f.instrs[cap_ii].c != 16 || f.instrs[cap_ii].d != 8 ||
+           f.instrs[n_ii].b != f.instrs[cap_ii].b {
+            << false
+        }
+        d_t := f.instrs[n_ii].b
+        $d_local := -1
+        $d_pre_temp := -1
+        d_ii := block_def(f, cur_b, d_t)
+        if d_ii >= 0 {
+            dins := &f.instrs[d_ii]
+            if dins.kind != MI_ADDR || dins.c > 0 || dins.b < 0 {
+                << false
+            }
+            d_local = dins.b
+            if d_t < 0 || d_t >= ts.use_cnt.len ||
+               ts.use_cnt[d_t] != pc_count_uses_in_3(f, cur_b, fast_k, slow_k, d_t) {
+                << false
+            }
+        } else {
+            ddl := single_def_loc(f, d_t)
+            if ddl.ii < 0 || in_loop(lp, ddl.blk) || !block_dom(f, ddl.blk, h) {
+                << false
+            }
+            ddl_ii := ddl.ii
+            ddins := &f.instrs[ddl_ii]
+            if ddins.kind != MI_ADDR || ddins.c > 0 || ddins.b < 0 {
+                << false
+            }
+            d_local = ddins.b
+            d_pre_temp = d_t
+        }
+        if mp_stage_has_local(&stages, d_local) {
+            << false
+        }
+
+        $esize := 0
+        $store_w := 0
+        $v_fast := -1
+        $slow_ret := -1
+        if !pc_match_fast_slow(f, fast_k, slow_k, d_t, d_local, false, n_t, $&esize, $&store_w, $&v_fast, $&slow_ret) {
+            << false
+        }
+        if slow_ret >= 0 && slow_ret < ts.use_cnt.len && ts.use_cnt[slow_ret] != 0 {
+            << false
+        }
+        $shift_es := 0
+        if esize == 2 { shift_es = 1 } else if esize == 4 { shift_es = 2 } else if esize == 8 { shift_es = 3 }
+
+        stages.push(MultiPushStage{
+            b_k: cur_b, fast_k: fast_k, slow_k: slow_k,
+            d_local: d_local, d_pre_temp: d_pre_temp,
+            d_ii: d_ii, n_ii: n_ii, cap_ii: cap_ii, cmp_ii: cmp_ii,
+            d_t: d_t, n_t: n_t, cap_t: cap_t,
+            esize: esize, shift_es: shift_es, store_w: store_w, v_fast: v_fast,
+            use_vec: false, vec_val: -1, vec_val_local: -1
+        })
+        visited[cur_b] = true
+        visited[fast_k] = true
+        visited[slow_k] = true
+        cur_b = next_b
+    }
+
+    done_b := cur_b
+    if done_b < 0 || done_b >= nb || !in_loop(lp, done_b) || visited[done_b] {
+        << false
+    }
+    visited[done_b] = true
+    $v_cnt := 0
+    for bi in 0:nblks {
+        if visited[lp.blocks[bi]] { v_cnt += 1 }
+    }
+    if v_cnt != nblks {
+        << false
+    }
+    // Verify no slow_k scratch local aliases any slice descriptor local.
+    for si in 0:stages.len {
+        $sii := f.blocks[stages[si].slow_k].head
+        while sii >= 0 {
+            sins := &f.instrs[sii]
+            if sins.kind == MI_ADDR && sins.b != stages[si].d_local && mp_stage_has_local(&stages, sins.b) {
+                << false
+            }
+            sii = sins.next
+        }
+    }
+
+    // Match `done_b` IV step (+1) and (if bottom-tested) exit branch.
+    $cont_true := true
+    $done_cmp_ii := -1
+    $st_ii := -1
+    $step_d := 0
+    $sv := -1
+    $old_ii := -1
+    if top_tested {
+        if f.blocks[done_b].tkind != TKIND_JUMP || f.blocks[done_b].ta != h {
+            << false
+        }
+        if loop_stores_local(f, lp, iv) != 1 {
+            << false
+        }
+        $dii := f.blocks[done_b].head
+        while dii >= 0 {
+            if f.instrs[dii].kind == MI_STORE_LOCAL && f.instrs[dii].a == iv {
+                st_ii = dii
+                <-
+            }
+            dii = f.instrs[dii].next
+        }
+        if st_ii < 0 || !fu_parse_unit_step(f, lp, &ts, done_b, st_ii, iv, $&step_d, $&sv, $&old_ii) || step_d != 1 {
+            << false
+        }
+    } else {
+        if f.blocks[done_b].tkind != TKIND_BRANCH {
+            << false
+        }
+        dtb := f.blocks[done_b].tb
+        dtc := f.blocks[done_b].tc
+        if dtb == h && !in_loop(lp, dtc) {
+            exit_b = dtc
+            cont_true = true
+        } else if dtc == h && !in_loop(lp, dtb) {
+            exit_b = dtb
+            cont_true = false
+        } else {
+            << false
+        }
+        dta := f.blocks[done_b].ta
+        if dta < 0 || dta >= ts.use_cnt.len || ts.use_cnt[dta] != 1 {
+            << false
+        }
+        done_cmp_ii = block_def(f, done_b, dta)
+        if done_cmp_ii < 0 || f.instrs[done_cmp_ii].kind != MI_BIN || f.instrs[done_cmp_ii].sval.len > 0 {
+            << false
+        }
+        cop := f.instrs[done_cmp_ii].b
+        if cont_true {
+            if cop != BIN_LT && cop != BIN_LE { << false }
+            inclusive = cop == BIN_LE
+        } else {
+            if cop != BIN_GE && cop != BIN_GT { << false }
+            inclusive = cop == BIN_GT
+        }
+        $dii := f.blocks[done_b].head
+        while dii >= 0 {
+            ins := &f.instrs[dii]
+            if ins.kind == MI_STORE_LOCAL && ins.c == 0 && lp_local_word_ok(f, addr_taken, ins.a) &&
+               !mp_stage_has_local(&stages, ins.a) && loop_stores_local(f, lp, ins.a) == 1 {
+                if fu_parse_unit_step(f, lp, &ts, done_b, dii, ins.a, $&step_d, $&sv, $&old_ii) && step_d == 1 {
+                    st_ii = dii
+                    iv = ins.a
+                    <-
+                }
+            }
+            dii = ins.next
+        }
+        if st_ii < 0 {
+            << false
+        }
+        cmp_iv_t := f.instrs[done_cmp_ii].c
+        $cmp_ok := push_unwrap_copy_in_blk(f, done_b, cmp_iv_t) == sv
+        if !cmp_ok {
+            $seen_st := false
+            $scan := f.blocks[done_b].head
+            while scan >= 0 && scan != done_cmp_ii {
+                if scan == st_ii {
+                    seen_st = true
+                } else if seen_st && f.instrs[scan].kind == MI_LOAD_LOCAL &&
+                          f.instrs[scan].b == iv && f.instrs[scan].c == 0 &&
+                          f.instrs[scan].a == cmp_iv_t {
+                    cmp_ok = true
+                }
+                scan = f.instrs[scan].next
+            }
+        }
+        if !cmp_ok {
+            << false
+        }
+        hv = f.instrs[done_cmp_ii].d
+        if !mp_check_hi_bound(f, lp, addr_taken, done_b, h, iv, hv, $&hi_local) {
+            << false
+        }
+    }
+
+    // Check remaining instructions in all `b_k` and `done_b` are pure and do not touch any slice or bound.
+    $has_other_local_store := false
+    for si in 0:n_stages + 1 {
+        $chk_b := done_b
+        if si < n_stages { chk_b = stages[si].b_k }
+        $cii := f.blocks[chk_b].head
+        while cii >= 0 {
+            cins := &f.instrs[cii]
+            if si < n_stages {
+                st := &stages[si]
+                if cii == st.d_ii || cii == st.n_ii || cii == st.cap_ii || cii == st.cmp_ii {
+                    cii = cins.next
+                    ->
+                }
+            }
+            if mp_stage_reads_temps(f, cins, &stages) {
+                << false
+            }
+            ck := cins.kind
+            if ck == MI_NOP {
+                // ok
+            } else if ck == MI_LOAD_LOCAL {
+                if cins.c > 0 || mp_stage_has_local(&stages, cins.b) { << false }
+            } else if ck == MI_STORE_LOCAL {
+                if cins.c > 0 || mp_stage_has_local(&stages, cins.a) || (hi_local >= 0 && cins.a == hi_local) ||
+                   cins.a < 0 || cins.a >= addr_taken.len || addr_taken[cins.a] {
+                    << false
+                }
+                if cins.a != iv {
+                    has_other_local_store = true
+                }
+            } else if !lp_pure_no_trap(ck, cins.b) || ck == MI_ADDR {
+                << false
+            }
+            cii = cins.next
+        }
+    }
+
+    // Check if vector fill applies to every stage.
+    $all_use_vec := vec && !has_other_local_store
+    if all_use_vec {
+        for si in 0:n_stages {
+            es := stages[si].esize
+            sw := stages[si].store_w
+            if (es != 8 && es != 1) || sw == -4 {
+                all_use_vec = false
+                <-
+            }
+            vf := stages[si].v_fast
+            $uvec := false
+            $vval := -1
+            $vloc := -1
+            if lp_is_const(f, vf) {
+                uvec = true
+                vval = vf
+            } else if vf >= 0 && vf < f.temps.len && f.temps[vf] != 2 {
+                vdl := single_def_loc(f, vf)
+                if vdl.ii >= 0 && !in_loop(lp, vdl.blk) && block_dom(f, vdl.blk, h) {
+                    uvec = true
+                    vval = vf
+                } else {
+                    vb_ii := block_def(f, stages[si].b_k, vf)
+                    if vb_ii >= 0 && f.instrs[vb_ii].kind == MI_LOAD_LOCAL && f.instrs[vb_ii].c <= 0 {
+                        vl := f.instrs[vb_ii].b
+                        if vl >= 0 && vl != iv && !mp_stage_has_local(&stages, vl) &&
+                           vl < addr_taken.len && !addr_taken[vl] &&
+                           loop_stores_local(f, lp, vl) == 0 && f.locals[vl] != 2 {
+                            uvec = true
+                            vloc = vl
+                        }
+                    }
+                }
+            }
+            if !uvec {
+                all_use_vec = false
+                <-
+            }
+            stages[si].use_vec = true
+            stages[si].vec_val = vval
+            stages[si].vec_val_local = vloc
+        }
+    }
+
+    line := f.blocks[h].line
+    g := f.blocks.len
+    pre_b := g + 1
+    f.blocks.push(mblock_new())
+    f.blocks.push(mblock_new())
+
+    lo := alloc_temp(f)
+    add_instr(f, g, new_instr(MI_LOAD_LOCAL, lo, iv, 0, 0, line))
+    $hval := hv
+    if hi_local >= 0 {
+        hval = alloc_temp(f)
+        add_instr(f, g, new_instr(MI_LOAD_LOCAL, hval, hi_local, 0, 0, line))
+    }
+    $d_pres := []int{}
+    $n0s := []int{}
+    for si in 0:n_stages {
+        st := &stages[si]
+        $dp := st.d_pre_temp
+        if dp < 0 {
+            dp = alloc_temp(f)
+            add_instr(f, g, new_instr(MI_ADDR, dp, st.d_local, 0, 0, line))
+        }
+        d_pres.push(dp)
+        n0 := alloc_temp(f)
+        add_instr(f, g, new_instr(MI_LOAD_PTR, n0, dp, 8, 8, line))
+        n0s.push(n0)
+    }
+
+    c0 := alloc_const(f, 0)
+    cmax := alloc_const(f, 4611686018427387000)
+    ctrip_max := alloc_const(f, 1073741824)
+    b_lneg := alloc_temp(f)
+    add_instr(f, g, new_instr(MI_BIN, b_lneg, BIN_LT, lo, c0, line))
+    b_empty := alloc_temp(f)
+    $cmp_empty := BIN_GE
+    if inclusive { cmp_empty = BIN_GT }
+    add_instr(f, g, new_instr(MI_BIN, b_empty, cmp_empty, lo, hval, line))
+    bad0 := alloc_temp(f)
+    add_instr(f, g, new_instr(MI_BIN, bad0, BIN_OR, b_lneg, b_empty, line))
+    b_hbig := alloc_temp(f)
+    add_instr(f, g, new_instr(MI_BIN, b_hbig, BIN_GT, hval, cmax, line))
+    bad1 := alloc_temp(f)
+    add_instr(f, g, new_instr(MI_BIN, bad1, BIN_OR, bad0, b_hbig, line))
+    $trips := alloc_temp(f)
+    add_instr(f, g, new_instr(MI_BIN, trips, BIN_SUB, hval, lo, line))
+    if inclusive {
+        tr1 := alloc_temp(f)
+        add_instr(f, g, new_instr(MI_BIN, tr1, BIN_ADD, trips, alloc_const(f, 1), line))
+        trips = tr1
+    }
+    b_tbig := alloc_temp(f)
+    add_instr(f, g, new_instr(MI_BIN, b_tbig, BIN_GT, trips, ctrip_max, line))
+    $bad := alloc_temp(f)
+    add_instr(f, g, new_instr(MI_BIN, bad, BIN_OR, bad1, b_tbig, line))
+    for si in 0:n_stages {
+        b_nneg := alloc_temp(f)
+        add_instr(f, g, new_instr(MI_BIN, b_nneg, BIN_LT, n0s[si], c0, line))
+        bad_n0 := alloc_temp(f)
+        add_instr(f, g, new_instr(MI_BIN, bad_n0, BIN_OR, bad, b_nneg, line))
+        b_nbig := alloc_temp(f)
+        add_instr(f, g, new_instr(MI_BIN, b_nbig, BIN_GT, n0s[si], cmax, line))
+        bad_n1 := alloc_temp(f)
+        add_instr(f, g, new_instr(MI_BIN, bad_n1, BIN_OR, bad_n0, b_nbig, line))
+        bad = bad_n1
+    }
+    f.blocks[g].tkind = TKIND_BRANCH
+    f.blocks[g].ta = bad
+    f.blocks[g].tb = h
+    f.blocks[g].tc = pre_b
+    f.blocks[g].line = line
+
+    // `pre_b`: for each stage, reserve `n0_k + trips`, compute `p0_k`, and either fill or save `.pp` local.
+    $needs := []int{}
+    $p_locs := []int{}
+    for si in 0:n_stages {
+        st := &stages[si]
+        dp := d_pres[si]
+        n0 := n0s[si]
+        need := alloc_temp(f)
+        add_instr(f, pre_b, new_instr(MI_BIN, need, BIN_ADD, n0, trips, line))
+        needs.push(need)
+
+        $rargs := []int{}
+        rargs.push(dp)
+        rargs.push(need)
+        rargs.push(alloc_const(f, st.esize))
+        $rfirst := -1
+        $rprev := -1
+        for rai in 0:rargs.len {
+            ri_m := f.margs.len
+            f.margs.push(MArg{v: rargs[rai], next: -1})
+            if rprev < 0 { rfirst = ri_m } else { f.margs[rprev].next = ri_m }
+            rprev = ri_m
+        }
+        $rins := minstr_new(MI_CALL)
+        rins.a = -1
+        rins.c = rfirst
+        rins.sval = "_xu_runtime_core_desc_reserve"
+        rins.line = line
+        add_instr(f, pre_b, ~rins)
+
+        ptr0 := alloc_temp(f)
+        add_instr(f, pre_b, new_instr(MI_LOAD_PTR, ptr0, dp, 0, 8, line))
+        $off0 := n0
+        if st.shift_es > 0 {
+            off0 = alloc_temp(f)
+            add_instr(f, pre_b, new_instr(MI_BIN, off0, BIN_SHL, n0, alloc_const(f, st.shift_es), line))
+        }
+        p0 := alloc_temp(f)
+        add_instr(f, pre_b, new_instr(MI_BIN, p0, BIN_ADD, ptr0, off0, line))
+
+        if all_use_vec {
+            $vv := st.vec_val
+            if st.vec_val_local >= 0 {
+                vv = alloc_temp(f)
+                add_instr(f, pre_b, new_instr(MI_LOAD_LOCAL, vv, st.vec_val_local, 0, 0, line))
+            }
+            $vargs := []int{}
+            vargs.push(p0)
+            vargs.push(trips)
+            vargs.push(vv)
+            $vsuf := "64"
+            if st.esize == 1 { vsuf = "8" }
+            vec_call(f, pre_b, "__xu_vec_fill" + vsuf, &vargs, line)
+            add_instr(f, pre_b, new_instr(MI_STORE_PTR, dp, need, 8, 8, line))
+        } else {
+            p_loc := f.locals.len
+            f.locals.push(1)
+            f.locals_nslots.push(1)
+            f.local_names.push(".pp")
+            while f.locals_owning.len < f.locals.len {
+                f.locals_owning.push(false)
+            }
+            addr_taken.push(false)
+            add_instr(f, pre_b, new_instr(MI_STORE_LOCAL, p_loc, p0, 0, 0, line))
+            p_locs.push(p_loc)
+        }
+    }
+
+    if all_use_vec {
+        fin := alloc_temp(f)
+        add_instr(f, pre_b, new_instr(MI_BIN, fin, BIN_ADD, lo, trips, line))
+        add_instr(f, pre_b, new_instr(MI_STORE_LOCAL, iv, fin, 0, 0, line))
+        f.blocks[pre_b].tkind = TKIND_JUMP
+        f.blocks[pre_b].ta = exit_b
+        f.blocks[pre_b].line = line
+    } else {
+        nt0 := f.temps.len
+        $tmap := []int{}
+        for _ in 0:nt0 { tmap.push(-1) }
+        if top_tested {
+            $hii2 := f.blocks[h].head
+            while hii2 >= 0 {
+                ins := &f.instrs[hii2]
+                if fold_defines(ins.kind) && ins.a >= 0 && ins.a < nt0 && tmap[ins.a] < 0 {
+                    nt := alloc_temp(f)
+                    if ins.a < f.temps.len { f.temps[nt] = f.temps[ins.a] }
+                    tmap[ins.a] = nt
+                }
+                hii2 = ins.next
+            }
+        }
+        for si in 0:n_stages + 1 {
+            $sb := done_b
+            if si < n_stages { sb = stages[si].b_k }
+            $sii := f.blocks[sb].head
+            while sii >= 0 {
+                if si < n_stages {
+                    st := &stages[si]
+                    if sii == st.d_ii || sii == st.n_ii || sii == st.cap_ii || sii == st.cmp_ii {
+                        sii = f.instrs[sii].next
+                        ->
+                    }
+                }
+                ins := &f.instrs[sii]
+                if fold_defines(ins.kind) && ins.a >= 0 && ins.a < nt0 && tmap[ins.a] < 0 {
+                    nt := alloc_temp(f)
+                    if ins.a < f.temps.len { f.temps[nt] = f.temps[ins.a] }
+                    tmap[ins.a] = nt
+                }
+                sii = ins.next
+            }
+        }
+
+        $f_hdr := -1
+        if top_tested {
+            f_hdr = f.blocks.len
+            f.blocks.push(mblock_new())
+        }
+        f_body := f.blocks.len
+        f_exit := f.blocks.len + 1
+        f.blocks.push(mblock_new())
+        f.blocks.push(mblock_new())
+
+        f.blocks[pre_b].tkind = TKIND_JUMP
+        if top_tested { f.blocks[pre_b].ta = f_hdr } else { f.blocks[pre_b].ta = f_body }
+        f.blocks[pre_b].line = line
+
+        if top_tested {
+            $hii3 := f.blocks[h].head
+            while hii3 >= 0 {
+                push_emit_clone_instr(f, f_hdr, hii3, &tmap)
+                hii3 = f.instrs[hii3].next
+            }
+            f.blocks[f_hdr].tkind = TKIND_BRANCH
+            f.blocks[f_hdr].ta = map_temp(&tmap, f.blocks[h].ta)
+            f.blocks[f_hdr].tb = f_body
+            f.blocks[f_hdr].tc = f_exit
+            f.blocks[f_hdr].line = line
+        }
+
+        for si in 0:n_stages {
+            st := &stages[si]
+            $bii := f.blocks[st.b_k].head
+            while bii >= 0 {
+                if bii != st.d_ii && bii != st.n_ii && bii != st.cap_ii && bii != st.cmp_ii {
+                    push_emit_clone_instr(f, f_body, bii, &tmap)
+                }
+                bii = f.instrs[bii].next
+            }
+            cur_p := alloc_temp(f)
+            add_instr(f, f_body, new_instr(MI_LOAD_LOCAL, cur_p, p_locs[si], 0, 0, line))
+            add_instr(f, f_body, new_instr(MI_STORE_PTR, cur_p, map_temp(&tmap, st.v_fast), 0, st.store_w, line))
+            next_p := alloc_temp(f)
+            add_instr(f, f_body, new_instr(MI_BIN, next_p, BIN_ADD, cur_p, alloc_const(f, st.esize), line))
+            add_instr(f, f_body, new_instr(MI_STORE_LOCAL, p_locs[si], next_p, 0, 0, line))
+        }
+        $dii2 := f.blocks[done_b].head
+        while dii2 >= 0 {
+            push_emit_clone_instr(f, f_body, dii2, &tmap)
+            dii2 = f.instrs[dii2].next
+        }
+        if top_tested {
+            f.blocks[f_body].tkind = TKIND_JUMP
+            f.blocks[f_body].ta = f_hdr
+        } else {
+            f.blocks[f_body].tkind = TKIND_BRANCH
+            f.blocks[f_body].ta = map_temp(&tmap, f.blocks[done_b].ta)
+            if cont_true {
+                f.blocks[f_body].tb = f_body
+                f.blocks[f_body].tc = f_exit
+            } else {
+                f.blocks[f_body].tb = f_exit
+                f.blocks[f_body].tc = f_body
+            }
+        }
+        f.blocks[f_body].line = line
+
+        for si in 0:n_stages {
+            add_instr(f, f_exit, new_instr(MI_STORE_PTR, d_pres[si], needs[si], 8, 8, line))
+        }
+        f.blocks[f_exit].tkind = TKIND_JUMP
+        f.blocks[f_exit].ta = exit_b
+        f.blocks[f_exit].line = line
+    }
+
+    for b in 0:g {
+        if in_loop(lp, b) { -> }
+        tk := f.blocks[b].tkind
+        if tk == TKIND_JUMP && f.blocks[b].ta == h {
+            f.blocks[b].ta = g
+        } else if tk == TKIND_BRANCH {
+            if f.blocks[b].tb == h { f.blocks[b].tb = g }
+            if f.blocks[b].tc == h { f.blocks[b].tc = g }
+        }
+    }
+    << true
+}
+
 fn pc_match_diamond(f &MFn, cur_b int, pred_cnt &[]int, def_cnt &[]int, def_ii &[]int, use_cnt &[]int) PushDiamond {
     nb := f.blocks.len
     if cur_b < 0 || cur_b >= nb || f.blocks[cur_b].tkind != TKIND_BRANCH { << pc_empty_diamond() }
@@ -10794,10 +11542,29 @@ fn fu_parse_unit_step(f &MFn, lp &LoopInfo, ts &TempStats, latch int, st_ii int,
     << true
 }
 
-fn fu_parse_const_cmp(f &MFn, cdef int, cont_on_true bool, step_d int, out_iv_t $&int, out_hi $&int, out_inc $&bool) bool {
+fn fu_parse_const_cmp(f &MFn, cdef int, cont_on_true bool, step_d int, out_iv_t $&int, out_hi $&int, out_inc $&bool, out_ne $&bool) bool {
     cins := &f.instrs[cdef]
     if cins.kind != MI_BIN || cins.sval.len > 0 { << false }
     op := cins.b
+    if op == BIN_EQ || op == BIN_NE {
+        if !((op == BIN_NE && cont_on_true) || (op == BIN_EQ && !cont_on_true)) { << false }
+        $iv_t := -1
+        $c_op := -1
+        if cins.c >= 0 && lp_is_const(f, cins.d) {
+            iv_t = cins.c
+            c_op = cins.d
+        } else if cins.d >= 0 && lp_is_const(f, cins.c) {
+            iv_t = cins.d
+            c_op = cins.c
+        } else {
+            << false
+        }
+        *out_inc = false
+        *out_ne = true
+        *out_iv_t = iv_t
+        *out_hi = lp_cval(f, c_op)
+        << true
+    }
     if op != BIN_LT && op != BIN_LE && op != BIN_GT && op != BIN_GE { << false }
     // Normalize to: iv_t <eff_op> c_hi means "continue".
     $eff_op := op
@@ -10836,6 +11603,7 @@ fn fu_parse_const_cmp(f &MFn, cdef int, cont_on_true bool, step_d int, out_iv_t 
         if eff_op != BIN_GT && eff_op != BIN_GE { << false }
         *out_inc = eff_op == BIN_GE
     }
+    *out_ne = false
     *out_iv_t = iv_t
     *out_hi = lp_cval(f, c_op)
     << true
@@ -10982,7 +11750,8 @@ pub fn opt_full_unroll_small(f $&MFn) bool {
             $cmp_iv_t := -1
             $c_hi := 0
             $inc := false
-            if !fu_parse_const_cmp(f, h_cmp_ii, cont_true, step_d, $&cmp_iv_t, $&c_hi, $&inc) { -> }
+            $is_ne := false
+            if !fu_parse_const_cmp(f, h_cmp_ii, cont_true, step_d, $&cmp_iv_t, $&c_hi, $&inc, $&is_ne) { -> }
             if cmp_iv_t != f.instrs[h_ld_ii].a { -> }
             $c_start := 0
             if !fu_find_const_init(f, lp, ext_preds[0], iv, $&c_start) { -> }
@@ -10994,6 +11763,7 @@ pub fn opt_full_unroll_small(f $&MFn) bool {
                 trip = c_start - c_hi
                 if inc { trip += 1 }
             }
+            if is_ne && trip < 0 { -> }
             if trip <= 0 {
                 lp_redirect_exit(f, ext_preds[0], h, exit_b)
                 << true
@@ -11002,7 +11772,9 @@ pub fn opt_full_unroll_small(f $&MFn) bool {
             for bi in 0:lp.blocks.len {
                 if lp.blocks[bi] != h { body_blks.push(lp.blocks[bi]) }
             }
-            if trip > 8 || trip * lp_ins > 420 || trip * body_blks.len > 32 { -> }
+            $max_trip := 8
+            if body_blks.len <= 2 && lp_ins <= 18 { max_trip = 24 }
+            if trip > max_trip || trip * lp_ins > 420 || trip * body_blks.len > 32 { -> }
             $entry_targets := []int{}
             $copy_bmaps := []int{}
             for _ in 0:trip {
@@ -11132,7 +11904,8 @@ pub fn opt_full_unroll_small(f $&MFn) bool {
             $cmp_iv_t := -1
             $c_hi := 0
             $inc := false
-            if !fu_parse_const_cmp(f, last_nz, cont_true, step_d, $&cmp_iv_t, $&c_hi, $&inc) { -> }
+            $is_ne := false
+            if !fu_parse_const_cmp(f, last_nz, cont_true, step_d, $&cmp_iv_t, $&c_hi, $&inc, $&is_ne) { -> }
             // Verify cmp_iv_t reflects post-step IV (sv or post-store MI_LOAD_LOCAL iv).
             $cmp_ok := push_unwrap_copy_in_blk(f, latch, cmp_iv_t) == sv
             if !cmp_ok {
@@ -11159,8 +11932,11 @@ pub fn opt_full_unroll_small(f $&MFn) bool {
                 trip = c_start - c_hi
                 if inc { trip += 1 }
             }
+            if is_ne && trip <= 0 { -> }
             if trip <= 0 { trip = 1 }
-            if trip > 8 || trip * lp_ins > 420 || trip * lp.blocks.len > 32 { -> }
+            $max_trip := 8
+            if lp.blocks.len <= 2 && lp_ins <= 18 { max_trip = 24 }
+            if trip > max_trip || trip * lp_ins > 420 || trip * lp.blocks.len > 32 { -> }
             $hdr_targets := []int{}
             $copy_bmaps := []int{}
             for _ in 0:trip {

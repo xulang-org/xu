@@ -90,35 +90,38 @@ const S_RUNQ_LEN = 512
 const S_SIZE = 576
 
 // Channel record.
+// Cache line 0 (0..63): read-mostly metadata during steady-state MT buffered ops.
 const C_CAP = 0
 const C_ESIZE = 8
 const C_BUF = 16
-const C_HEAD = 24
-const C_COUNT = 32
-const C_CLOSED = 40
-const C_RWAIT = 48
-const C_SENT = 56
-const C_RECVD = 64
+const C_CLOSED = 24
 // Holders beyond the first (alloc zeroes it). Every copy of a channel
 // value adds a holder and every drop removes one; the last drop frees the
 // unread elements, the buffer and the record.
-const C_RC = 72
-const C_WAITER = 80
-const C_RDST = 88
-const C_DIRECT = 96
-const C_LOCK = 104
-const C_SWAIT_HEAD = 112
-const C_SWAIT_TAIL = 120
-const C_RWAIT_HEAD = 128
-const C_RWAIT_TAIL = 136
+const C_RC = 32
+const C_RWAIT = 40
+const C_SENT = 48
+const C_RECVD = 56
+// Cache line 1 (64..127): hot MT lock, ring indices, waiter lists, and select flag.
+const C_LOCK = 64
+const C_HEAD = 72
+const C_COUNT = 80
+const C_SWAIT_HEAD = 88
+const C_SWAIT_TAIL = 96
+const C_RWAIT_HEAD = 104
+const C_RWAIT_TAIL = 112
+const C_SEL_FLAG = 120
+// Cache line 2 (128..167): single-threaded and unbuffered-only fields.
+const C_WAITER = 128
+const C_RDST = 136
+const C_DIRECT = 144
 // Dedicated MT slot for the single in-flight unbuffered sender (isolated from
 // single-threaded C_WAITER so pre-MT select/default never leaves a stale pointer).
-const C_UNBUF_WAITER = 144
+const C_UNBUF_WAITER = 152
 // Dedicated ST slot recording the exact receiver task that registered C_RDST.
-const C_RDST_TASK = 152
-const C_SEL_FLAG = 160
+const C_RDST_TASK = 160
 const C_SIZE = 168
-const CHAN_BUF_SPIN_ITERS = 256
+const CHAN_BUF_SPIN_ITERS = 512
 
 // M:N multi-core scheduler state (initialized lazily on first `xu` spawn or
 // explicit set_max_procs). Cold/read-mostly fields occupy 0..255; each hot
@@ -161,26 +164,27 @@ const MT_STOP = 960
 const MT_SPAWNED_M = 1024
 const MT_SPAWNING = 1088
 const MT_EPOCH_WAITERS = 1152
-const MT_HDR_SIZE = 1216
+const MT_EPOCH_NEED = 1216
+const MT_HDR_SIZE = 1280
 
 const MT_BACKEND_PTHREAD = 0
 const MT_BACKEND_LINUX_CLONE = 1
 const MT_BACKEND_WIN = 2
 
 // Open-addressed (tid -> wid+1) table for O(1) lock-free current_m() lookup.
-const MT_TID_OFF = 1216
+const MT_TID_OFF = 1280
 const MT_TID_SLOTS = 512
 const MT_TID_MASK = 511
-const MT_M_OFF = 9408 // 1216 + 512 * 16
+const MT_M_OFF = 9472 // 1280 + 512 * 16
 
 // Per-M local work-stealing runqueue capacity (power of two).
 const MT_RQ_CAP = 256
 const MT_RQ_MASK = 255
 const MT_RQ_HALF = 128
 
-// Per-M record (576 bytes = 9 cache lines, zero false sharing between Ms).
+// Per-M record (640 bytes = 5 x 128B Apple Silicon cache lines, zero false sharing between Ms).
 // Offsets 0 and 8 are read directly by __xu_thread_entry(arg).
-const MT_M_STRIDE = 576
+const MT_M_STRIDE = 640
 const MT_M_GLOBALS = 0
 const MT_M_WID = 8
 const MT_M_G0 = 16
@@ -676,6 +680,7 @@ fn progress_locked(s int, mt int) {
         st(mt + MT_BLK_TAIL, 0)
         if n_sel > 0 {
             _ := atomic_add(c_ptr(mt + MT_SEL_BLK_COUNT), 0 - n_sel)
+            _ := atomic_add(c_ptr(mt + MT_EPOCH_NEED), 0 - n_sel)
             _ := atomic_add(c_ptr(mt + MT_BLK_COUNT), 0 - n_sel)
         }
         if atomic_load(c_ptr(mt + MT_DRAIN_WAITER)) != 0 && atomic_load(c_ptr(s + S_NTASKS)) <= 1 {
@@ -708,6 +713,7 @@ fn mt_wake_select_waiters(s int, mt int, wid int) {
     st(mt + MT_BLK_TAIL, 0)
     if n_sel > 0 {
         _ := atomic_add(c_ptr(mt + MT_SEL_BLK_COUNT), 0 - n_sel)
+        _ := atomic_add(c_ptr(mt + MT_EPOCH_NEED), 0 - n_sel)
         _ := atomic_add(c_ptr(mt + MT_BLK_COUNT), 0 - n_sel)
         _ := atomic_add(c_ptr(mt + MT_WAKE_SEQ), 1)
         _ := atomic_add(c_ptr(mt + MT_M0_WAKE_SEQ), 1)
@@ -756,6 +762,7 @@ fn epoch_waiters_add(delta int) {
     mt := sched_m_state()
     if mt != 0 {
         _ := atomic_add(c_ptr(mt + MT_EPOCH_WAITERS), delta)
+        _ := atomic_add(c_ptr(mt + MT_EPOCH_NEED), delta)
     }
 }
 
@@ -908,16 +915,17 @@ fn blk_push_locked(mt int, t int) {
 
 fn mt_maybe_spawn_worker(s int, mt int, wid int) {
     if wid < 0 { << }
-    if atomic_load(c_ptr(mt + MT_SPAWNED_M)) >= atomic_load(c_ptr(mt + MT_NPROCS)) { << }
+    spawned := atomic_load(c_ptr(mt + MT_SPAWNED_M))
+    if spawned >= atomic_load(c_ptr(mt + MT_NPROCS)) { << }
+    if spawned >= atomic_load(c_ptr(s + S_NTASKS)) { << }
     if atomic_load(c_ptr(mt + MT_STOP)) != 0 { << }
     runnable := atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE))
-    spawned := atomic_load(c_ptr(mt + MT_SPAWNED_M))
     active := atomic_load(c_ptr(mt + MT_ACTIVE_M))
     if runnable <= spawned - active { << }
     $spawn_wid := -1
     spin_lock(G_SCHED_LOCK)
     sp := atomic_load(c_ptr(mt + MT_SPAWNED_M))
-    if sp < atomic_load(c_ptr(mt + MT_NPROCS)) && atomic_load(c_ptr(mt + MT_STOP)) == 0 {
+    if sp < atomic_load(c_ptr(mt + MT_NPROCS)) && sp < atomic_load(c_ptr(s + S_NTASKS)) && atomic_load(c_ptr(mt + MT_STOP)) == 0 {
         idle_m := sp - atomic_load(c_ptr(mt + MT_ACTIVE_M))
         if atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) > idle_m {
             spawn_wid = sp
@@ -1479,9 +1487,11 @@ fn sched_m_loop(wid int) {
                 spin_lock(G_SCHED_LOCK)
                 if pm == PARK_BLOCK {
                     bep := ld(ms + MT_M_PARK_ARG)
+                    _ := atomic_add(c_ptr(mt + MT_EPOCH_NEED), 1)
                     _ := atomic_add(c_ptr(mt + MT_SEL_BLK_COUNT), 1)
                     if bep != atomic_load(c_ptr(s + S_EPOCH)) {
                         _ := atomic_add(c_ptr(mt + MT_SEL_BLK_COUNT), -1)
+                        _ := atomic_add(c_ptr(mt + MT_EPOCH_NEED), -1)
                         enqueue_runnable_locked(s, mt, pt)
                     } else {
                         blk_push_locked(mt, pt)
@@ -1914,8 +1924,10 @@ fn sched_init_mt_n(s int, target_procs int) int {
     st(mt + MT_BLK_HEAD, 0)
     st(mt + MT_BLK_TAIL, 0)
     atomic_store(c_ptr(mt + MT_BLK_COUNT), 0)
+    ew := atomic_load(c_ptr(s + S_ES_DEPTH)) + atomic_load(c_ptr(s + S_EPOCH_WATCHERS))
     atomic_store(c_ptr(mt + MT_SEL_BLK_COUNT), 0)
-    atomic_store(c_ptr(mt + MT_EPOCH_WAITERS), atomic_load(c_ptr(s + S_ES_DEPTH)) + atomic_load(c_ptr(s + S_EPOCH_WATCHERS)))
+    atomic_store(c_ptr(mt + MT_EPOCH_WAITERS), ew)
+    atomic_store(c_ptr(mt + MT_EPOCH_NEED), ew)
     atomic_store(c_ptr(mt + MT_TOTAL_RUNNABLE), ld(s + S_RUNQ_LEN))
     atomic_store(c_ptr(mt + MT_POLLING), 0)
 
@@ -2013,6 +2025,7 @@ pub fn sched_stop_mt_and_join() {
     atomic_store(c_ptr(mt + MT_BLK_COUNT), 0)
     atomic_store(c_ptr(mt + MT_SEL_BLK_COUNT), 0)
     atomic_store(c_ptr(mt + MT_EPOCH_WAITERS), 0)
+    atomic_store(c_ptr(mt + MT_EPOCH_NEED), 0)
     atomic_store(c_ptr(mt + MT_TOTAL_RUNNABLE), 0)
     st(s + S_NTASKS, 1)
     st(s + S_HEAD, 0)
@@ -2921,7 +2934,7 @@ fn chan_take_ring(ch int, dst int, esize int) {
 }
 
 fn chan_need_epoch_mt(mt int, had_sel int) bool {
-    << had_sel != 0 || atomic_load(c_ptr(mt + MT_SEL_BLK_COUNT)) > 0 || atomic_load(c_ptr(mt + MT_EPOCH_WAITERS)) > 0
+    << had_sel != 0 || atomic_load(c_ptr(mt + MT_EPOCH_NEED)) > 0
 }
 
 // 1 when the value was sent, 0 when the send would block.
@@ -3082,8 +3095,13 @@ pub fn chan_try_recv(ch int, dst int, esize int) int {
     << 0
 }
 
-// Unbuffered sends complete once a receiver has taken the value.
-pub fn chan_send(ch int, src int, esize int) {
+fn chan_send_wake(s int, mt int, w int, had_sel int) {
+    wid := current_m_strict(mt)
+    if w != 0 { chan_wake_one(s, mt, wid, w, true) }
+    if chan_need_epoch_mt(mt, had_sel) { chan_notify_epoch_mt(s, mt, wid) }
+}
+
+fn chan_send_slow(ch int, src int, esize int) {
     mt := sched_m_state()
     if mt != 0 {
         if ch == 0 {
@@ -3116,13 +3134,10 @@ pub fn chan_send(ch int, src int, esize int) {
                     if rhead != 0 { w = chan_pop_rwait_locked(ch) }
                     if had_sel != 0 { st(ch + C_SEL_FLAG, 0) }
                     atomic_store(c_ptr(ch + C_LOCK), 0)
-                    if w == 0 && had_sel == 0 && atomic_load(c_ptr(mt + MT_SEL_BLK_COUNT)) == 0 && atomic_load(c_ptr(mt + MT_EPOCH_WAITERS)) == 0 {
+                    if w == 0 && had_sel == 0 && atomic_load(c_ptr(mt + MT_EPOCH_NEED)) == 0 {
                         <<
                     }
-                    s := sched()
-                    wid := current_m_strict(mt)
-                    if w != 0 { chan_wake_one(s, mt, wid, w, true) }
-                    if chan_need_epoch_mt(mt, had_sel) { chan_notify_epoch_mt(s, mt, wid) }
+                    chan_send_wake(sched(), mt, w, had_sel)
                     <<
                 }
             } else if count == 0 {
@@ -3190,6 +3205,7 @@ pub fn chan_send(ch int, src int, esize int) {
             t := current_task_mt(s, mt)
             m_park_switch(mt, t, PARK_CHAN_SEND, ch)
         }
+        <<
     }
     while true {
         if ch != 0 {
@@ -3250,8 +3266,48 @@ pub fn chan_send(ch int, src int, esize int) {
     }
 }
 
-// Receive into dst; false when the channel is closed and drained.
-pub fn chan_recv(ch int, dst int, esize int) bool {
+// Unbuffered sends complete once a receiver has taken the value.
+pub fn chan_send(ch int, src int, esize int) {
+    if rt_mt_active() && ch != 0 && esize == 8 {
+        s := gword(G_SCHED)
+        if s != 0 {
+            mt := ld(s + S_MT_STATE)
+            if mt != 0 && atomic_cas(c_ptr(ch + C_LOCK), 0, 1) {
+                cap := ld(ch + C_CAP)
+                count := ld(ch + C_COUNT)
+                buf := ld(ch + C_BUF)
+                if ld(ch + C_CLOSED) == 0 && cap > 0 && count < cap && buf != 0 {
+                    $at := ld(ch + C_HEAD) + count
+                    if at >= cap { at -= cap }
+                    rt_store(buf + at * 8, 8, rt_load(src, 8))
+                    st(ch + C_COUNT, count + 1)
+                    rhead := ld(ch + C_RWAIT_HEAD)
+                    had_sel := ld(ch + C_SEL_FLAG)
+                    $w := 0
+                    if rhead != 0 { w = chan_pop_rwait_locked(ch) }
+                    if had_sel != 0 { st(ch + C_SEL_FLAG, 0) }
+                    atomic_store(c_ptr(ch + C_LOCK), 0)
+                    if w == 0 && had_sel == 0 && atomic_load(c_ptr(mt + MT_EPOCH_NEED)) == 0 {
+                        <<
+                    }
+                    chan_send_wake(s, mt, w, had_sel)
+                    <<
+                }
+                atomic_store(c_ptr(ch + C_LOCK), 0)
+            }
+        }
+    }
+    chan_send_slow(ch, src, esize)
+}
+
+fn chan_recv_wake(s int, mt int, ws int, had_sel int) bool {
+    wid := current_m_strict(mt)
+    if ws != 0 { chan_wake_one(s, mt, wid, ws, true) }
+    if chan_need_epoch_mt(mt, had_sel) { chan_notify_epoch_mt(s, mt, wid) }
+    << true
+}
+
+fn chan_recv_slow(ch int, dst int, esize int) bool {
     mt := sched_m_state()
     if mt != 0 {
         if ch == 0 {
@@ -3291,7 +3347,7 @@ pub fn chan_recv(ch int, dst int, esize int) bool {
                 had_sel := ld(ch + C_SEL_FLAG)
                 if had_sel != 0 { st(ch + C_SEL_FLAG, 0) }
                 atomic_store(c_ptr(ch + C_LOCK), 0)
-                if wu == 0 && ws == 0 && had_sel == 0 && atomic_load(c_ptr(mt + MT_SEL_BLK_COUNT)) == 0 && atomic_load(c_ptr(mt + MT_EPOCH_WAITERS)) == 0 {
+                if wu == 0 && ws == 0 && had_sel == 0 && atomic_load(c_ptr(mt + MT_EPOCH_NEED)) == 0 {
                     << true
                 }
                 s := sched()
@@ -3375,6 +3431,42 @@ pub fn chan_recv(ch int, dst int, esize int) bool {
         task_block()
     }
     << false
+}
+
+// Receive into dst; false when the channel is closed and drained.
+pub fn chan_recv(ch int, dst int, esize int) bool {
+    if rt_mt_active() && ch != 0 && esize == 8 {
+        s := gword(G_SCHED)
+        if s != 0 {
+            mt := ld(s + S_MT_STATE)
+            if mt != 0 && atomic_cas(c_ptr(ch + C_LOCK), 0, 1) {
+                count := ld(ch + C_COUNT)
+                cap := ld(ch + C_CAP)
+                buf := ld(ch + C_BUF)
+                if count > 0 && cap > 0 && buf != 0 {
+                    head := ld(ch + C_HEAD)
+                    rt_store(dst, 8, rt_load(buf + head * 8, 8))
+                    $nh := head + 1
+                    if nh >= cap { nh = 0 }
+                    st(ch + C_HEAD, nh)
+                    st(ch + C_COUNT, count - 1)
+                    $ws := 0
+                    if ld(ch + C_SWAIT_HEAD) != 0 {
+                        ws = chan_pop_swait_locked(ch)
+                    }
+                    had_sel := ld(ch + C_SEL_FLAG)
+                    if had_sel != 0 { st(ch + C_SEL_FLAG, 0) }
+                    atomic_store(c_ptr(ch + C_LOCK), 0)
+                    if ws == 0 && had_sel == 0 && atomic_load(c_ptr(mt + MT_EPOCH_NEED)) == 0 {
+                        << true
+                    }
+                    << chan_recv_wake(s, mt, ws, had_sel)
+                }
+                atomic_store(c_ptr(ch + C_LOCK), 0)
+            }
+        }
+    }
+    << chan_recv_slow(ch, dst, esize)
 }
 
 pub fn chan_close(ch int) {
