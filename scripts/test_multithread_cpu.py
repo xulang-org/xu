@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 XU = ROOT / "bin" / "xu"
 
 sys.path.insert(0, str(ROOT / "scripts"))
-from companion_repos import project_root  # noqa: E402
+from companion_repos import examples_source_root  # noqa: E402
 from test_llm_engine import (  # noqa: E402
     CFG,
     bits_to_f32,
@@ -202,7 +202,7 @@ fn main() int {
 
 def check_llm_engine_parity_and_bench(work: Path, env: dict[str, str]) -> None:
     exe = work / "llm_engine_mt"
-    build(exe, project_root("examples") / "examples" / "llm_engine" / "main.xu", env)
+    build(exe, examples_source_root() / "llm_engine" / "main.xu", env)
 
     base_tensors = generate_weight_dict(CFG)
     st_path = work / "mt_f32.safetensors"

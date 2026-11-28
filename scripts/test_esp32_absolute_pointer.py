@@ -10,16 +10,16 @@ from pathlib import Path
 import re
 import sys
 
-from companion_repos import project_root
+from companion_repos import examples_source_root
 
 ROOT = Path(__file__).resolve().parents[1]
-EXAMPLES_ROOT = project_root("examples")
+EXAMPLES_ROOT = examples_source_root()
 HOGP = (ROOT / "src/embedded/bluetooth/hogp.xu").read_text()
 ATT = (ROOT / "src/embedded/bluetooth/att.xu").read_text()
 CONTROL = (ROOT / "src/embedded/bluetooth/control/command.xu").read_text()
 CONTROL_README = (ROOT / "src/embedded/bluetooth/control/README.md").read_text()
-MQTT = (EXAMPLES_ROOT / "examples/esp32/status_demo/mqtt_app.xu").read_text()
-TRANSPORT = (EXAMPLES_ROOT / "examples/esp32/status_demo/ble_transport.xu").read_text()
+MQTT = (EXAMPLES_ROOT / "esp32/status_demo/mqtt_app.xu").read_text()
+TRANSPORT = (EXAMPLES_ROOT / "esp32/status_demo/ble_transport.xu").read_text()
 
 ABS_MAX = 32767
 

@@ -30,15 +30,16 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-EXAMPLES_ROOT = pathlib.Path(os.environ.get("XU_EXAMPLES_ROOT", ROOT.parent / "xu-examples")).expanduser().resolve()
 HOST_SEED_RESOLVER = ROOT / "scripts" / "xu_host_seed.sh"
 PRODUCT_COMPILER_RUNNER = ROOT / "scripts" / "run_product_compiler.sh"
 XUOBJ_TO_O = ROOT / "scripts" / "xuobj_to_macho_o.py"
 AR_HOST = ROOT / "scripts" / "ar_xu_host.py"
 sys.path.insert(0, str(ROOT / "scripts"))
+from companion_repos import examples_source_root  # noqa: E402
 from xu_brand import brand_www_extras, resolve_project_icon  # noqa: E402
 
-DEFAULT_WWW = EXAMPLES_ROOT / "examples" / "16_ui_webview" / "open" / "www"
+EXAMPLES_DIR = examples_source_root()
+DEFAULT_WWW = EXAMPLES_DIR / "16_ui_webview" / "open" / "www"
 
 # Match webview.bridge_script() — xu://app/__xu/bridge.js from pack (no TEMP).
 XU_BRIDGE_JS = (
@@ -151,28 +152,28 @@ def write_www_blob_c(
 
 APPS = {
     "open": {
-        "xu_src": str(EXAMPLES_ROOT / "examples/16_ui_webview/open/main.xu"),
+        "xu_src": str(EXAMPLES_DIR / "16_ui_webview/open/main.xu"),
         "out_default": "/tmp/xu_open_win",
         "title": "Xu WebView Window",
         "plugin": "src/ui/host/macos_webview.swift",
         "frameworks": ["AppKit", "UserNotifications", "WebKit", "QuartzCore"],
     },
     "remote": {
-        "xu_src": str(EXAMPLES_ROOT / "examples/16_ui_webview/remote/main.xu"),
+        "xu_src": str(EXAMPLES_DIR / "16_ui_webview/remote/main.xu"),
         "out_default": "/tmp/xu_remote",
         "title": "Xu Remote HTTP + xu:// IPC",
         "plugin": "src/ui/host/macos_webview.swift",
         "frameworks": ["AppKit", "UserNotifications", "WebKit", "QuartzCore"],
     },
     "shaped": {
-        "xu_src": str(EXAMPLES_ROOT / "examples/16_ui_webview/shaped/main.xu"),
+        "xu_src": str(EXAMPLES_DIR / "16_ui_webview/shaped/main.xu"),
         "out_default": "/tmp/xu_shaped",
         "title": "Xu Shaped Window",
         "plugin": None,
         "frameworks": ["AppKit", "UserNotifications", "QuartzCore"],
     },
     "shaped_webview": {
-        "xu_src": str(EXAMPLES_ROOT / "examples/16_ui_webview/shaped_webview/main.xu"),
+        "xu_src": str(EXAMPLES_DIR / "16_ui_webview/shaped_webview/main.xu"),
         "out_default": "/tmp/xu_shaped_wv",
         "title": "Xu Shaped WebView",
         "plugin": "src/ui/host/macos_webview.swift",

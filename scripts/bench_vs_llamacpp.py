@@ -19,7 +19,7 @@ import statistics
 import subprocess
 import tempfile
 
-from companion_repos import project_root
+from companion_repos import examples_source_root
 from test_tensor_fusion import build
 
 PROMPTS = [
@@ -198,7 +198,7 @@ def main():
     compiler = args.compiler.resolve()
     model = args.model.expanduser().resolve()
     root = Path(__file__).resolve().parents[1]
-    source = project_root("examples") / "examples/llm_engine/main.xu"
+    source = examples_source_root() / "llm_engine/main.xu"
 
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)

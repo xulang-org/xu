@@ -34,7 +34,13 @@ import tarfile
 import zipfile
 from pathlib import Path
 
-from companion_repos import project_root, package_directories, vscode_package_files
+from companion_repos import (
+    EXAMPLES_SKIP_NAMES,
+    examples_source_root,
+    package_directories,
+    project_root,
+    vscode_package_files,
+)
 from inject_offline_payload import create_offline_installer
 from windows_setup_manifest import embed_invoker_manifest
 
@@ -321,12 +327,20 @@ def assemble_bundle_dir(target: str, stage_dir: Path, xu_bin: Path, cache_dir: P
 
     # 7. Examples
     dest_examples = stage_dir / "examples"
-    examples_src = project_root("examples") / "examples"
+    examples_src = examples_source_root(project_root("examples"))
     if examples_src.exists():
+        common_ignore = shutil.ignore_patterns("*.xin", "*.exe", "*.o", "*.a", "*.pyc", "*.pyo", "*.local.md", ".DS_Store", "__pycache__", ".pytest_cache")
+
+        def ignore_examples(directory: str, names: list[str]) -> set[str]:
+            ignored = set(common_ignore(directory, names))
+            if Path(directory) == examples_src:
+                ignored.update(name for name in names if name in EXAMPLES_SKIP_NAMES)
+            return ignored
+
         shutil.copytree(
             examples_src,
             dest_examples,
-            ignore=shutil.ignore_patterns("*.xin", "*.exe", "*.o", "*.a", ".DS_Store"),
+            ignore=ignore_examples,
         )
         # Companion checkout paths have one more parent than installed examples.
         # Rebase only the official module locator; local example assets keep

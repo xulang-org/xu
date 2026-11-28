@@ -183,7 +183,7 @@ xu build app/ --phone --target android-arm64 --bundle-id org.example.app -o buil
 ```
 
 每個輸出目錄均包含平台建置腳本與已編譯的 Xu 原生應用目標檔。`#ui/phone` 設計層提供觸控目標、底部導覽列、自適應版面骨架、卡片、分組清單與底部彈出工作表。UI 設定檔會於本機系統 WebView Canvas 中繪製 Draw 影格，並支援透過系統輸入法（IME）輸入文字。
-前置條件與邊界說明請參閱 [Phone 使用與邊界說明](src/ui/host/phone/README.md) 與 [行動端設計畫廊範例](https://github.com/xulang-org/examples/blob/main/examples/phone_gallery/README.md)。
+前置條件與邊界說明請參閱 [Phone 使用與邊界說明](src/ui/host/phone/README.md) 與 [行動端設計畫廊範例](https://github.com/xulang-org/examples/blob/main/phone_gallery/README.md)。
 
 ---
 

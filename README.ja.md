@@ -183,7 +183,7 @@ xu build app/ --phone --target android-arm64 --bundle-id org.example.app -o buil
 ```
 
 各出力ディレクトリには、プラットフォーム向けビルドスクリプトとコンパイル済み Xu アプリケーションオブジェクトが含まれます。`#ui/phone` デザインレイヤーは、タッチターゲット、ボトムナビゲーション、アダプティブスキャフォールド、カード、グループ化行、ボトムシートを提供します。UI プロファイルはローカルシステム WebView の Canvas 上に Draw フレームを描画し、システム IME を介したテキスト入力に対応します。
-前提条件と境界については [Phone の前提条件と境界](src/ui/host/phone/README.md) および [モバイルデザインギャラリー](https://github.com/xulang-org/examples/blob/main/examples/phone_gallery/README.md) を参照してください。
+前提条件と境界については [Phone の前提条件と境界](src/ui/host/phone/README.md) および [モバイルデザインギャラリー](https://github.com/xulang-org/examples/blob/main/phone_gallery/README.md) を参照してください。
 
 ---
 

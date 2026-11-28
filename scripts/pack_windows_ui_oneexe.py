@@ -28,7 +28,6 @@ import tempfile
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-EXAMPLES_ROOT = pathlib.Path(os.environ.get("XU_EXAMPLES_ROOT", ROOT.parent / "xu-examples")).expanduser().resolve()
 OUT_DIR = ROOT / "dist" / "windows-x64-ui"
 ZIP = ROOT / "dist" / "windows-x64-ui.zip"
 def mingw_tool(name: str) -> str:
@@ -45,9 +44,11 @@ PRODUCT_COMPILER_RUNNER = ROOT / "scripts" / "run_product_compiler.sh"
 XUOBJ_TO_O = ROOT / "scripts" / "xuobj_to_coff_o.py"
 AR_HOST = ROOT / "scripts" / "ar_xu_host.py"
 sys.path.insert(0, str(ROOT / "scripts"))
+from companion_repos import examples_source_root  # noqa: E402
 from xu_brand import ICON_PNG, brand_www_extras, resolve_project_icon  # noqa: E402
 
-DEFAULT_WWW = EXAMPLES_ROOT / "examples" / "16_ui_webview" / "open" / "www"
+EXAMPLES_DIR = examples_source_root()
+DEFAULT_WWW = EXAMPLES_DIR / "16_ui_webview" / "open" / "www"
 WEBVIEW2_VER = "1.0.2903.40"
 LOADER_CACHE = OUT_DIR / "_build" / f"WebView2Loader-{WEBVIEW2_VER}-x64.dll"
 
@@ -189,13 +190,13 @@ def write_www_blob_c(
 
 APPS = {
     "shaped": {
-        "xu_src": str(EXAMPLES_ROOT / "examples/16_ui_webview/shaped/main.xu"),
+        "xu_src": str(EXAMPLES_DIR / "16_ui_webview/shaped/main.xu"),
         "out_name": "XuShaped.exe",
         "title": "Xu Shaped Window",
         "need_webview": False,
     },
     "open": {
-        "xu_src": str(EXAMPLES_ROOT / "examples/16_ui_webview/open/main.xu"),
+        "xu_src": str(EXAMPLES_DIR / "16_ui_webview/open/main.xu"),
         "out_name": "XuOpenWindow.exe",
         "title": "Xu WebView Window",
         "need_webview": True,

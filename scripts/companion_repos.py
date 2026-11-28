@@ -7,6 +7,37 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PROJECTS = {"examples": "examples", "bench": "bench", "site": "xulang-org", "packages": "packages", "vscode": "vscode"}
 LEGACY_NAMES = {"examples": "xu-examples", "bench": "xu-bench", "site": "xu-site", "packages": "xu-packages", "vscode": "xu-vscode"}
+EXAMPLES_SKIP_NAMES = {
+    ".git",
+    ".github",
+    ".gitignore",
+    ".gitattributes",
+    ".DS_Store",
+    ".xu-deps.lck",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "REPOSITORIES.md",
+    "GITHUB_IDENTITY.local.md",
+    "CONTRIBUTING.md",
+    "LICENSE",
+    "Makefile",
+    "VERSION",
+    "build",
+    "dist",
+    "docs",
+    "notes",
+    "reports",
+    "scripts",
+    "tmp",
+    "__pycache__",
+}
+
+
+def examples_source_root(checkout: Path | None = None, *, core_root: Path | None = None) -> Path:
+    """Return the directory containing example modules (supports flat or legacy layout)."""
+    root = project_root("examples", core_root=core_root) if checkout is None else checkout
+    legacy = root / "examples"
+    return legacy if legacy.is_dir() else root
 
 def project_root(project: str, *, core_root: Path | None = None) -> Path:
     root = ROOT if core_root is None else core_root
