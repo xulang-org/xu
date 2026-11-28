@@ -1,0 +1,1082 @@
+@runtime/core
+// OS-thread parking, worker lifecycle, and TID->M lookup for the M:N scheduler.
+
+fn m_slot(mt int, wid int) int {
+    << mt + MT_M_OFF + wid * MT_M_STRIDE
+}
+
+fn mt_tid_hash(tid int) int {
+    << (tid ^ (tid >> 13) ^ (tid >> 27)) & MT_TID_MASK
+}
+
+fn mt_tid_register_locked(mt int, tid int, wid int) {
+    if tid == 0 { << }
+    base := mt + MT_TID_OFF
+    ms := m_slot(mt, wid)
+    $idx := mt_tid_hash(tid)
+    for _ in 0:MT_TID_SLOTS {
+        slot := base + idx * 16
+        cur := ld(slot)
+        if cur == 0 || cur == tid {
+            st(slot + 8, ms)
+            atomic_store(c_ptr(slot), tid)
+            st(ms + MT_M_TID, tid)
+            <<
+        }
+        idx = (idx + 1) & MT_TID_MASK
+    }
+}
+
+fn mt_tid_clear_locked(mt int) {
+    mem_zero(mt + MT_TID_OFF, MT_TID_SLOTS * 16)
+}
+
+// Barrier-free O(1) lookup of the calling OS thread's M record.
+// Returns 0 when the caller is not a registered scheduler M.
+fn current_ms_strict(mt int) int {
+    tid := rt_syscall(SYS_THREAD_ID, 0, 0, 0, 0, 0, 0)
+    if tid == 0 { << 0 }
+    base := mt + MT_TID_OFF
+    $idx := mt_tid_hash(tid)
+    slot0 := base + idx * 16
+    k0 := ld(slot0)
+    if k0 == tid { << ld(slot0 + 8) }
+    if k0 == 0 { << 0 }
+    for _ in 0:MT_TID_SLOTS {
+        idx = (idx + 1) & MT_TID_MASK
+        slot := base + idx * 16
+        k := ld(slot)
+        if k == tid { << ld(slot + 8) }
+        if k == 0 { << 0 }
+    }
+    << 0
+}
+
+fn current_m_strict(mt int) int {
+    ms := current_ms_strict(mt)
+    if ms == 0 { << -1 }
+    << ld(ms + MT_M_WID)
+}
+
+fn current_m(mt int) int {
+    w := current_m_strict(mt)
+    if w >= 0 { << w }
+    << 0
+}
+
+fn rt_mcache_current() int {
+    if !rt_mt_active() { << 0 }
+    s := gword(G_SCHED)
+    if s == 0 { << 0 }
+    mt := ld(s + S_MT_STATE)
+    if mt == 0 { << 0 }
+    << current_ms_strict(mt)
+}
+
+// Per-M 64 KiB scratch buffer for synchronous I/O on active MT workers.
+fn mt_io_scratch() int {
+    ms := rt_mcache_current()
+    if ms == 0 { << 0 }
+    $p := ld(ms + MT_M_IO_SCRATCH)
+    if p == 0 {
+        p = alloc_unzeroed(65536)
+        st(ms + MT_M_IO_SCRATCH, p)
+    }
+    << p
+}
+
+// Per-M event buffer (2048 bytes) shared across kqueue/epoll waits on MT workers.
+fn mt_es_evbuf() int {
+    ms := rt_mcache_current()
+    if ms == 0 { << 0 }
+    $p := ld(ms + MT_M_ES_EVBUF)
+    if p == 0 {
+        p = alloc_unzeroed(ES_MAX * 32)
+        st(ms + MT_M_ES_EVBUF, p)
+    }
+    << p
+}
+
+fn current_task_mt(s int, mt int) int {
+    if mt == 0 { << ld(s + S_CUR) }
+    $ms := current_ms_strict(mt)
+    if ms == 0 { ms = m_slot(mt, 0) }
+    << atomic_load(c_ptr(ms + MT_M_CUR))
+}
+
+fn mt_ccall1(blk int, fp int, a0 int) int {
+    mem_zero(blk, 200)
+    rt_store(blk, 8, a0)
+    ffi_call(fp, blk)
+    << rt_load(blk + 19 * 8, 8)
+}
+
+fn mt_ccall2(blk int, fp int, a0 int, a1 int) int {
+    mem_zero(blk, 200)
+    rt_store(blk, 8, a0)
+    rt_store(blk + 8, 8, a1)
+    ffi_call(fp, blk)
+    << rt_load(blk + 19 * 8, 8)
+}
+
+fn mt_ccall4(blk int, fp int, a0 int, a1 int, a2 int, a3 int) int {
+    mem_zero(blk, 200)
+    rt_store(blk, 8, a0)
+    rt_store(blk + 8, 8, a1)
+    rt_store(blk + 16, 8, a2)
+    rt_store(blk + 24, 8, a3)
+    ffi_call(fp, blk)
+    rt_store(blk + 16, 8, 0)
+    rt_store(blk + 24, 8, 0)
+    << rt_load(blk + 19 * 8, 8)
+}
+
+// Fast FFI wrappers for pre-zeroed 1/2-arg integer C calls on MT_M_FFI_BLK.
+fn mt_ccall1_fast(blk int, fp int, a0 int) int {
+    rt_store(blk, 8, a0)
+    rt_store(blk + 8, 8, 0)
+    ffi_call(fp, blk)
+    << rt_load(blk + 19 * 8, 8)
+}
+
+fn mt_ccall2_fast(blk int, fp int, a0 int, a1 int) int {
+    rt_store(blk, 8, a0)
+    rt_store(blk + 8, 8, a1)
+    ffi_call(fp, blk)
+    << rt_load(blk + 19 * 8, 8)
+}
+
+fn mt_dlsym_str(blk int, dlsym_fp int, name string) int {
+    c := host_cstr(rt_addr(&name))
+    $deflt := 0
+    if xu_target_os() == OS_MACOS { deflt = -2 }
+    r := mt_ccall2(blk, dlsym_fp, deflt, c)
+    free(c)
+    << r
+}
+
+fn mt_parse_env_procs() int {
+    $k := "XU_PROCS"
+    p := host_env_find(rt_addr(&k))
+    if p == 0 { << 0 }
+    $v := 0
+    $i := 0
+    while true {
+        b := rt_load(p + i, 1)
+        if b == 0 { <- }
+        if b < 48 || b > 57 { << 0 }
+        v = v * 10 + (b - 48)
+        if v > MT_MAX_M { << MT_MAX_M }
+        i += 1
+    }
+    if i == 0 { << 0 }
+    << v
+}
+
+fn mt_linux_ncpu() int {
+    mask := alloc(128)
+    r := rt_syscall(123, 0, 128, mask, 0, 0, 0) // sched_getaffinity (arm64 123, x64 204)
+    $cnt := 0
+    if r > 0 {
+        $nb := r
+        if nb > 128 { nb = 128 }
+        for i in 0:nb {
+            $b := rt_load(mask + i, 1)
+            while b != 0 {
+                cnt += b & 1
+                b = b >> 1
+            }
+        }
+    }
+    free(mask)
+    if cnt < 1 { << 1 }
+    << cnt
+}
+
+fn mt_win_k32(name string) int {
+    k32 := "kernel32.dll"
+    kz := host_cstr(rt_addr(&k32))
+    h := win_call(W_LOAD_LIBRARY, kz, 0, 0, 0, 0, 0)
+    free(kz)
+    if h == 0 { << 0 }
+    nz := host_cstr(rt_addr(&name))
+    f := win_call(W_GET_PROC_ADDRESS, h, nz, 0, 0, 0, 0)
+    free(nz)
+    << f
+}
+
+fn mt_ensure_park_prim(mt int, wid int) {
+    if ld(mt + MT_PARK_KIND) != MT_PARK_DISPATCH_SEM { << }
+    ms := m_slot(mt, wid)
+    if ld(ms + MT_M_PARK_SEM) != 0 { << }
+    sem := mt_ccall1_fast(ms + MT_M_FFI_BLK, ld(mt + MT_FP_SEM_CREATE), 0)
+    st(ms + MT_M_PARK_SEM, sem)
+}
+
+fn mt_os_unpark_m(mt int, caller_wid int, target_wid int) {
+    tms := m_slot(mt, target_wid)
+    kind := ld(mt + MT_PARK_KIND)
+    if kind == MT_PARK_DISPATCH_SEM {
+        sem := ld(tms + MT_M_PARK_SEM)
+        if sem != 0 {
+            if caller_wid >= 0 {
+                _ := mt_ccall1_fast(m_slot(mt, caller_wid) + MT_M_FFI_BLK, ld(mt + MT_FP_SEM_SIGNAL), sem)
+            } else {
+                blk := alloc(200)
+                _ := mt_ccall1_fast(blk, ld(mt + MT_FP_SEM_SIGNAL), sem)
+                free(blk)
+            }
+        }
+        <<
+    }
+    if kind == MT_PARK_FUTEX {
+        atomic_store(c_ptr(tms + MT_M_PARK_STATE), 2)
+        // FUTEX_WAKE_PRIVATE = 129
+        _ := rt_syscall(98, tms + MT_M_PARK_STATE, 129, 1, 0, 0, 0)
+        <<
+    }
+    mu := ld(mt + MT_MU)
+    $cv := ld(mt + MT_CV)
+    if target_wid == 0 { cv = ld(mt + MT_M0_CV) }
+    if xu_target_os() == OS_WINDOWS {
+        _ := win_callp(ld(mt + MT_FP_LOCK), mu, 0, 0, 0, 0, 0)
+        atomic_store(c_ptr(tms + MT_M_PARK_STATE), 2)
+        if target_wid == 0 {
+            _ := win_callp(ld(mt + MT_FP_SIGNAL), cv, 0, 0, 0, 0, 0)
+        } else {
+            // Broadcast shared worker CV so the target wid never misses its wakeup.
+            _ := win_callp(ld(mt + MT_FP_BROADCAST), cv, 0, 0, 0, 0, 0)
+        }
+        _ := win_callp(ld(mt + MT_FP_UNLOCK), mu, 0, 0, 0, 0, 0)
+        <<
+    }
+    $blk := 0
+    $owned := false
+    if caller_wid >= 0 {
+        blk = m_slot(mt, caller_wid) + MT_M_FFI_BLK
+    } else {
+        blk = alloc(200)
+        owned = true
+    }
+    _ := mt_ccall1(blk, ld(mt + MT_FP_LOCK), mu)
+    atomic_store(c_ptr(tms + MT_M_PARK_STATE), 2)
+    if target_wid == 0 {
+        _ := mt_ccall1(blk, ld(mt + MT_FP_SIGNAL), cv)
+    } else {
+        _ := mt_ccall1(blk, ld(mt + MT_FP_BROADCAST), cv)
+    }
+    _ := mt_ccall1(blk, ld(mt + MT_FP_UNLOCK), mu)
+    if owned { free(blk) }
+}
+
+fn mt_idle_abort(mt int, wid int, seq int, m0_seq int) bool {
+    if atomic_load(c_ptr(mt + MT_WAKE_SEQ)) != seq || atomic_load(c_ptr(mt + MT_STOP)) != 0 || atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) > atomic_load(c_ptr(mt + MT_SPINNING)) {
+        << true
+    }
+    if wid == 0 && (atomic_load(c_ptr(mt + MT_M0_WAKE_SEQ)) != m0_seq || (atomic_load(c_ptr(mt + MT_MAIN_READY)) != 0 && atomic_load(c_ptr(mt + MT_DRAIN_WAITER)) == 0)) {
+        << true
+    }
+    << false
+}
+
+fn mt_park_m(mt int, wid int, seq int, m0_seq int, holding_spin bool) bool {
+    // At most 1 spinner when MT_ACTIVE_M <= 1, else 2; excess idle Ms sleep immediately.
+    $keep_spin := holding_spin
+    if !keep_spin {
+        $max_sp := 2
+        if atomic_load(c_ptr(mt + MT_ACTIVE_M)) <= 1 { max_sp = 1 }
+        $acq := false
+        while true {
+            sp := atomic_load(c_ptr(mt + MT_SPINNING))
+            if sp >= max_sp { <- }
+            if atomic_cas(c_ptr(mt + MT_SPINNING), sp, sp + 1) {
+                acq = true
+                <-
+            }
+        }
+        keep_spin = acq
+    }
+    if keep_spin {
+        $spin := 0
+        while spin < 1000 {
+            if atomic_load(c_ptr(mt + MT_WAKE_SEQ)) != seq || atomic_load(c_ptr(mt + MT_STOP)) != 0 || atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) > 0 {
+                << true
+            }
+            if wid == 0 && (atomic_load(c_ptr(mt + MT_M0_WAKE_SEQ)) != m0_seq || (atomic_load(c_ptr(mt + MT_MAIN_READY)) != 0 && atomic_load(c_ptr(mt + MT_DRAIN_WAITER)) == 0)) {
+                << true
+            }
+            rt_syscall(SYS_CPU_PAUSE, 0, 0, 0, 0, 0, 0)
+            spin += 1
+        }
+        _ := atomic_add(c_ptr(mt + MT_SPINNING), -1)
+    }
+    if atomic_load(c_ptr(mt + MT_WAKE_SEQ)) != seq || atomic_load(c_ptr(mt + MT_STOP)) != 0 || atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) > atomic_load(c_ptr(mt + MT_SPINNING)) {
+        << false
+    }
+    if wid == 0 && atomic_load(c_ptr(mt + MT_M0_WAKE_SEQ)) != m0_seq {
+        << false
+    }
+
+    mt_ensure_park_prim(mt, wid)
+    ms := m_slot(mt, wid)
+    atomic_store(c_ptr(ms + MT_M_PARK_STATE), 1)
+    if wid > 0 {
+        st(mt + MT_LAST_IDLE_WID, wid)
+    }
+
+    bit := 1 << wid
+    mask_ptr := c_ptr(mt + MT_IDLE_MASK)
+    while true {
+        cur := atomic_load(mask_ptr)
+        if (cur & bit) != 0 { <- }
+        if atomic_cas(mask_ptr, cur, cur | bit) { <- }
+    }
+
+    // Dekker recheck after publishing our idle bit.
+    if mt_idle_abort(mt, wid, seq, m0_seq) {
+        $claimed := false
+        while true {
+            cur := atomic_load(mask_ptr)
+            if (cur & bit) == 0 {
+                // Another M claimed our bit and is waking us; fall through to consume the wake.
+                claimed = true
+                <-
+            }
+            if atomic_cas(mask_ptr, cur, cur ^ bit) { <- }
+        }
+        if !claimed {
+            atomic_store(c_ptr(ms + MT_M_PARK_STATE), 0)
+            << false
+        }
+    }
+
+    kind := ld(mt + MT_PARK_KIND)
+    if kind == MT_PARK_DISPATCH_SEM {
+        _ := mt_ccall2_fast(ms + MT_M_FFI_BLK, ld(mt + MT_FP_SEM_WAIT), ld(ms + MT_M_PARK_SEM), -1)
+        atomic_store(c_ptr(ms + MT_M_PARK_STATE), 0)
+        << false
+    }
+    if kind == MT_PARK_FUTEX {
+        while atomic_load(c_ptr(ms + MT_M_PARK_STATE)) == 1 {
+            // FUTEX_WAIT_PRIVATE = 128 on low 32 bits of MT_M_PARK_STATE.
+            _ := rt_syscall(98, ms + MT_M_PARK_STATE, 128, 1, 0, 0, 0)
+        }
+        atomic_store(c_ptr(ms + MT_M_PARK_STATE), 0)
+        << false
+    }
+
+    mu := ld(mt + MT_MU)
+    $cv := ld(mt + MT_CV)
+    if wid == 0 { cv = ld(mt + MT_M0_CV) }
+    fp_lock := ld(mt + MT_FP_LOCK)
+    fp_unlock := ld(mt + MT_FP_UNLOCK)
+    fp_wait := ld(mt + MT_FP_WAIT)
+    if xu_target_os() == OS_WINDOWS {
+        _ := win_callp(fp_lock, mu, 0, 0, 0, 0, 0)
+        while atomic_load(c_ptr(ms + MT_M_PARK_STATE)) == 1 && !mt_idle_abort(mt, wid, seq, m0_seq) {
+            _ := win_callp(fp_wait, cv, mu, 4294967295, 0, 0, 0)
+        }
+        while true {
+            cur := atomic_load(mask_ptr)
+            if (cur & bit) == 0 { <- }
+            if atomic_cas(mask_ptr, cur, cur ^ bit) { <- }
+        }
+        atomic_store(c_ptr(ms + MT_M_PARK_STATE), 0)
+        _ := win_callp(fp_unlock, mu, 0, 0, 0, 0, 0)
+        << false
+    }
+    blk := ms + MT_M_FFI_BLK
+    _ := mt_ccall1(blk, fp_lock, mu)
+    while atomic_load(c_ptr(ms + MT_M_PARK_STATE)) == 1 && !mt_idle_abort(mt, wid, seq, m0_seq) {
+        _ := mt_ccall2(blk, fp_wait, cv, mu)
+    }
+    while true {
+        cur := atomic_load(mask_ptr)
+        if (cur & bit) == 0 { <- }
+        if atomic_cas(mask_ptr, cur, cur ^ bit) { <- }
+    }
+    atomic_store(c_ptr(ms + MT_M_PARK_STATE), 0)
+    _ := mt_ccall1(blk, fp_unlock, mu)
+    << false
+}
+
+fn mt_wake_m0_if_sleeping(mt int, wid int) {
+    mask_ptr := c_ptr(mt + MT_IDLE_MASK)
+    while true {
+        mask := atomic_load(mask_ptr)
+        if (mask & 1) == 0 { <- }
+        if atomic_cas(mask_ptr, mask, mask ^ 1) {
+            mt_os_unpark_m(mt, wid, 0)
+            <<
+        }
+    }
+    s := gword(G_SCHED)
+    if s != 0 && netpoll_blocking_wid(s) == 0 {
+        netpoll_wake(s)
+    }
+}
+
+fn mt_signal_one_if_sleeping(mt int, wid int) {
+    // Dekker fast-skip: MT_WAKE_SEQ was already incremented before this call,
+    // and every spinning M re-checks MT_WAKE_SEQ after decrementing MT_SPINNING.
+    if atomic_load(c_ptr(mt + MT_SPINNING)) > 0 { << }
+    mask_ptr := c_ptr(mt + MT_IDLE_MASK)
+    while true {
+        mask := atomic_load(mask_ptr)
+        wmask := mask & -2
+        if wmask == 0 { <- }
+        $twid := -1
+        last := ld(mt + MT_LAST_IDLE_WID)
+        if last > 0 && last < MT_MAX_M && (wmask & (1 << last)) != 0 {
+            twid = last
+        } else {
+            $spawned := atomic_load(c_ptr(mt + MT_SPAWNED_M))
+            if spawned > MT_MAX_M { spawned = MT_MAX_M }
+            for w in 1:spawned {
+                if (wmask & (1 << w)) != 0 {
+                    twid = w
+                    <-
+                }
+            }
+            if twid < 0 {
+                for w in 1:MT_MAX_M {
+                    if (wmask & (1 << w)) != 0 {
+                        twid = w
+                        <-
+                    }
+                }
+            }
+        }
+        if twid < 0 { <- }
+        if atomic_cas(mask_ptr, mask, mask ^ (1 << twid)) {
+            mt_os_unpark_m(mt, wid, twid)
+            <<
+        }
+    }
+    s := gword(G_SCHED)
+    if s != 0 {
+        np_w := netpoll_blocking_wid(s)
+        if np_w >= 0 && np_w != wid {
+            netpoll_wake(s)
+            <<
+        }
+    }
+    if wid != 0 && (atomic_load(mask_ptr) & 1) != 0 {
+        _ := atomic_add(c_ptr(mt + MT_M0_WAKE_SEQ), 1)
+        mt_wake_m0_if_sleeping(mt, wid)
+    }
+}
+
+fn mt_broadcast_if_sleeping(mt int, wid int) {
+    mask_ptr := c_ptr(mt + MT_IDLE_MASK)
+    $claimed := 0
+    while true {
+        cur := atomic_load(mask_ptr)
+        if cur == 0 { <- }
+        if atomic_cas(mask_ptr, cur, 0) {
+            claimed = cur
+            <-
+        }
+    }
+    if claimed != 0 {
+        if ld(mt + MT_PARK_KIND) == MT_PARK_PTHREAD {
+            mu := ld(mt + MT_MU)
+            has_w := (claimed & -2) != 0
+            has_m0 := (claimed & 1) != 0
+            if xu_target_os() == OS_WINDOWS {
+                _ := win_callp(ld(mt + MT_FP_LOCK), mu, 0, 0, 0, 0, 0)
+                for b in 0:MT_MAX_M {
+                    if (claimed & (1 << b)) != 0 {
+                        atomic_store(c_ptr(m_slot(mt, b) + MT_M_PARK_STATE), 2)
+                    }
+                }
+                if has_w {
+                    _ := win_callp(ld(mt + MT_FP_BROADCAST), ld(mt + MT_CV), 0, 0, 0, 0, 0)
+                }
+                if has_m0 {
+                    _ := win_callp(ld(mt + MT_FP_SIGNAL), ld(mt + MT_M0_CV), 0, 0, 0, 0, 0)
+                }
+                _ := win_callp(ld(mt + MT_FP_UNLOCK), mu, 0, 0, 0, 0, 0)
+            } else {
+                $blk := 0
+                $owned := false
+                if wid >= 0 {
+                    blk = m_slot(mt, wid) + MT_M_FFI_BLK
+                } else {
+                    blk = alloc(200)
+                    owned = true
+                }
+                _ := mt_ccall1(blk, ld(mt + MT_FP_LOCK), mu)
+                for b in 0:MT_MAX_M {
+                    if (claimed & (1 << b)) != 0 {
+                        atomic_store(c_ptr(m_slot(mt, b) + MT_M_PARK_STATE), 2)
+                    }
+                }
+                if has_w {
+                    _ := mt_ccall1(blk, ld(mt + MT_FP_BROADCAST), ld(mt + MT_CV))
+                }
+                if has_m0 {
+                    _ := mt_ccall1(blk, ld(mt + MT_FP_SIGNAL), ld(mt + MT_M0_CV))
+                }
+                _ := mt_ccall1(blk, ld(mt + MT_FP_UNLOCK), mu)
+                if owned { free(blk) }
+            }
+        } else {
+            for b in 0:MT_MAX_M {
+                if (claimed & (1 << b)) != 0 {
+                    mt_os_unpark_m(mt, wid, b)
+                }
+            }
+        }
+    }
+    s := gword(G_SCHED)
+    if s != 0 && netpoll_blocking_wid(s) >= 0 {
+        netpoll_wake(s)
+    }
+}
+
+fn mt_wake_all(mt int, wid int) {
+    _ := atomic_add(c_ptr(mt + MT_WAKE_SEQ), 1)
+    _ := atomic_add(c_ptr(mt + MT_M0_WAKE_SEQ), 1)
+    mt_broadcast_if_sleeping(mt, wid)
+}
+
+fn mt_spawn_worker(mt int, caller_wid int, spawn_wid int) {
+    ms := m_slot(mt, spawn_wid)
+    st(ms + MT_M_GLOBALS, rt_globals())
+    st(ms + MT_M_WID, spawn_wid)
+    st(ms + MT_M_CUR, 0)
+    st(ms + MT_M_PTHREAD, 0)
+    mem_zero(ms + MT_M_FFI_BLK, 200)
+    atomic_store(c_ptr(ms + MT_M_PARK_STATE), 0)
+    backend := ld(mt + MT_BACKEND)
+    if backend == MT_BACKEND_LINUX_CLONE {
+        stk := map_pages(G0_STACK)
+        st(ms + MT_M_OS_STACK, stk)
+        tls_p := ms + MT_M_TLS_SELF
+        st(tls_p, tls_p)
+        st(ms + MT_M_CTID, 0)
+        // CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID
+        flags := 0x3D0F00
+        tid := rt_syscall(SYS_LINUX_CLONE, flags, stk + G0_STACK, ms + MT_M_CTID, tls_p, ld(mt + MT_THREAD_ENTRY), ms)
+        if tid <= 0 {
+            unmap_pages(stk, G0_STACK)
+            st(ms + MT_M_OS_STACK, 0)
+            st(ms + MT_M_CTID, 0)
+        }
+    } else if backend == MT_BACKEND_WIN {
+        // Pass G0_STACK as initial commit size (dwCreationFlags=0 keeps PE 16 MiB reserve)
+        // so Windows worker threads do not eagerly commit PE SizeOfStackCommit (4 MiB) each.
+        h := win_callp(ld(mt + MT_FP_CREATE), 0, G0_STACK, ld(mt + MT_THREAD_ENTRY), ms, 0, 0)
+        st(ms + MT_M_PTHREAD, h)
+    } else {
+        blk := m_slot(mt, caller_wid) + MT_M_FFI_BLK
+        r := mt_ccall4(blk, ld(mt + MT_FP_CREATE), ms + MT_M_PTHREAD, 0, ld(mt + MT_THREAD_ENTRY), ms)
+        if (r & 4294967295) != 0 {
+            st(ms + MT_M_PTHREAD, 0)
+        }
+    }
+    _ := atomic_add(c_ptr(mt + MT_SPAWNING), -1)
+}
+
+pub fn sched_m0_entry() {
+    sched_m_loop(0)
+}
+
+pub fn sched_worker_run(wid int) {
+    s := sched()
+    mt := ld(s + S_MT_STATE)
+    tid := rt_syscall(SYS_THREAD_ID, 0, 0, 0, 0, 0, 0)
+    spin_lock(G_SCHED_LOCK)
+    mt_tid_register_locked(mt, tid, wid)
+    spin_unlock(G_SCHED_LOCK)
+    ms := m_slot(mt, wid)
+    if atomic_load(c_ptr(mt + MT_STOP)) != 0 {
+        mcache_flush_all(ms)
+        <<
+    }
+    $g0 := ld(ms + MT_M_G0)
+    if g0 == 0 {
+        g0 = alloc(T_SIZE)
+        st(ms + MT_M_G0, g0)
+    }
+    $rq_buf := ld(ms + MT_M_RQ_BUF)
+    if rq_buf == 0 {
+        rq_buf = alloc(MT_RQ_CAP * 8)
+        atomic_store(c_ptr(ms + MT_M_RQ_BUF), rq_buf)
+    }
+    st(ms + MT_M_RUNNEXT, 0)
+    st(ms + MT_M_RQ_HEAD, 0)
+    st(ms + MT_M_RQ_TAIL, 0)
+    st(ms + MT_M_RAND, 0x1e3779b97f4a7c15 ^ ((wid + 1) * 0x517cc1b727220a95))
+    st(ms + MT_M_TICK, 0)
+    atomic_store(c_ptr(ms + MT_M_CUR), 0)
+    atomic_store(c_ptr(ms + MT_M_PARK_STATE), 0)
+    mt_ensure_park_prim(mt, wid)
+    sched_m_loop(wid)
+    st(ms + MT_M_RUNNEXT, 0)
+    st(ms + MT_M_RQ_HEAD, 0)
+    st(ms + MT_M_RQ_TAIL, 0)
+    st(ms + MT_M_TICK, 0)
+    atomic_store(c_ptr(ms + MT_M_CUR), 0)
+    atomic_store(c_ptr(ms + MT_M_PARK_STATE), 0)
+    mcache_flush_all(ms)
+}
+
+// Initialize built-in M:N runtime on M0 (while still single-threaded).
+// target_procs <= 0 honors XU_PROCS if set, otherwise online CPU core count.
+fn sched_init_mt_n(s int, target_procs int) int {
+    // Keep sched_worker_run and sched_m0_entry reachable whenever task_start
+    // is lowered so codegen emits __xu_thread_entry and __xu_m0_g0_entry.
+    if ld(s + S_MT_INIT) == -999 {
+        sched_worker_run(0)
+        sched_m0_entry()
+    }
+    os := xu_target_os()
+    arch := xu_target_arch()
+    if (os != OS_MACOS && os != OS_LINUX && os != OS_WINDOWS) || (arch != ARCH_ARM64 && arch != ARCH_X64) {
+        << 1
+    }
+    thread_entry := rt_syscall(SYS_THREAD_ENTRY, 0, 0, 0, 0, 0, 0)
+    m0_entry := rt_syscall(SYS_M0_G0_ENTRY, 0, 0, 0, 0, 0, 0)
+    if thread_entry <= 4096 || m0_entry <= 4096 {
+        << 1
+    }
+
+    $mt := ld(s + S_MT_STATE)
+    $blk := 0
+    $blk_owned := false
+    if mt != 0 {
+        blk = m_slot(mt, 0) + MT_M_FFI_BLK
+        mem_zero(blk, 200)
+    } else if os != OS_WINDOWS {
+        blk = alloc(200)
+        blk_owned = true
+    }
+
+    $dlsym_fp := 0
+    if os == OS_MACOS || os == OS_LINUX {
+        dlsym_fp = ffi_loader(1)
+    }
+    if os == OS_MACOS && dlsym_fp <= 4096 {
+        if blk_owned { free(blk) }
+        << 1
+    }
+
+    $n := target_procs
+    if n <= 0 {
+        env_p := mt_parse_env_procs()
+        if env_p > 0 {
+            n = env_p
+        } else if os == OS_LINUX {
+            n = mt_linux_ncpu()
+        } else if os == OS_WINDOWS {
+            fp_si := mt_win_k32("GetSystemInfo")
+            if fp_si > 4096 {
+                si := alloc(64)
+                _ := win_callp(fp_si, si, 0, 0, 0, 0, 0)
+                n = rt_load(si + 32, 4)
+                free(si)
+            }
+        } else {
+            fp_sysconf := mt_dlsym_str(blk, dlsym_fp, "sysconf")
+            if fp_sysconf > 4096 {
+                // macOS _SC_NPROCESSORS_ONLN = 58
+                n = mt_ccall1(blk, fp_sysconf, 58)
+            }
+        }
+    }
+    if n > MT_MAX_M { n = MT_MAX_M }
+    if n <= 1 {
+        if blk_owned { free(blk) }
+        << 1
+    }
+
+    $backend := MT_BACKEND_PTHREAD
+    $park_kind := MT_PARK_PTHREAD
+    $fp_create := 0
+    $fp_join := 0
+    $fp_mu_lock := 0
+    $fp_mu_unlock := 0
+    $fp_mu_destroy := 0
+    $fp_cv_wait := 0
+    $fp_cv_signal := 0
+    $fp_cv_bcast := 0
+    $fp_cv_destroy := 0
+    $fp_yield := 0
+    $fp_sem_create := 0
+    $fp_sem_wait := 0
+    $fp_sem_signal := 0
+    $mu := 0
+    $cv := 0
+    $m0_cv := 0
+    $owned_sync := 0
+
+    if os == OS_LINUX {
+        park_kind = MT_PARK_FUTEX
+        if dlsym_fp > 4096 {
+            fp_create = mt_dlsym_str(blk, dlsym_fp, "pthread_create")
+            fp_join = mt_dlsym_str(blk, dlsym_fp, "pthread_join")
+            if fp_create <= 4096 || fp_join <= 4096 {
+                dlopen_fp := ffi_loader(0)
+                if dlopen_fp > 4096 {
+                    lp := "libpthread.so.0"
+                    lc := host_cstr(rt_addr(&lp))
+                    _ := mt_ccall2(blk, dlopen_fp, lc, 258)
+                    free(lc)
+                    fp_create = mt_dlsym_str(blk, dlsym_fp, "pthread_create")
+                    fp_join = mt_dlsym_str(blk, dlsym_fp, "pthread_join")
+                }
+            }
+        }
+        if fp_create > 4096 && fp_join > 4096 {
+            backend = MT_BACKEND_PTHREAD
+        } else {
+            backend = MT_BACKEND_LINUX_CLONE
+            fp_create = 0
+            fp_join = 0
+        }
+    } else if os == OS_WINDOWS {
+        backend = MT_BACKEND_WIN
+        park_kind = MT_PARK_PTHREAD
+        fp_create = mt_win_k32("CreateThread")
+        fp_mu_init := mt_win_k32("InitializeSRWLock")
+        fp_mu_lock = mt_win_k32("AcquireSRWLockExclusive")
+        fp_mu_unlock = mt_win_k32("ReleaseSRWLockExclusive")
+        fp_cv_init := mt_win_k32("InitializeConditionVariable")
+        fp_cv_wait = mt_win_k32("SleepConditionVariableSRW")
+        fp_cv_signal = mt_win_k32("WakeConditionVariable")
+        fp_cv_bcast = mt_win_k32("WakeAllConditionVariable")
+        if fp_create <= 4096 || fp_mu_init <= 4096 || fp_mu_lock <= 4096 || fp_mu_unlock <= 4096 || fp_cv_init <= 4096 || fp_cv_wait <= 4096 || fp_cv_signal <= 4096 || fp_cv_bcast <= 4096 {
+            if blk_owned { free(blk) }
+            << 1
+        }
+        mu = alloc(16)
+        cv = alloc(16)
+        m0_cv = alloc(16)
+        _ := win_callp(fp_mu_init, mu, 0, 0, 0, 0, 0)
+        _ := win_callp(fp_cv_init, cv, 0, 0, 0, 0, 0)
+        _ := win_callp(fp_cv_init, m0_cv, 0, 0, 0, 0, 0)
+        owned_sync = 1
+    } else {
+        fp_create = mt_dlsym_str(blk, dlsym_fp, "pthread_create")
+        fp_join = mt_dlsym_str(blk, dlsym_fp, "pthread_join")
+        fp_yield = mt_dlsym_str(blk, dlsym_fp, "sched_yield")
+        if fp_create <= 4096 || fp_join <= 4096 {
+            if blk_owned { free(blk) }
+            << 1
+        }
+        fp_sem_create = mt_dlsym_str(blk, dlsym_fp, "dispatch_semaphore_create")
+        fp_sem_wait = mt_dlsym_str(blk, dlsym_fp, "dispatch_semaphore_wait")
+        fp_sem_signal = mt_dlsym_str(blk, dlsym_fp, "dispatch_semaphore_signal")
+        if fp_sem_create > 4096 && fp_sem_wait > 4096 && fp_sem_signal > 4096 {
+            park_kind = MT_PARK_DISPATCH_SEM
+        } else {
+            fp_sem_create = 0
+            fp_sem_wait = 0
+            fp_sem_signal = 0
+            park_kind = MT_PARK_PTHREAD
+            fp_mu_init := mt_dlsym_str(blk, dlsym_fp, "pthread_mutex_init")
+            fp_mu_lock = mt_dlsym_str(blk, dlsym_fp, "pthread_mutex_lock")
+            fp_mu_unlock = mt_dlsym_str(blk, dlsym_fp, "pthread_mutex_unlock")
+            fp_mu_destroy = mt_dlsym_str(blk, dlsym_fp, "pthread_mutex_destroy")
+            fp_cv_init := mt_dlsym_str(blk, dlsym_fp, "pthread_cond_init")
+            fp_cv_wait = mt_dlsym_str(blk, dlsym_fp, "pthread_cond_wait")
+            fp_cv_signal = mt_dlsym_str(blk, dlsym_fp, "pthread_cond_signal")
+            fp_cv_bcast = mt_dlsym_str(blk, dlsym_fp, "pthread_cond_broadcast")
+            fp_cv_destroy = mt_dlsym_str(blk, dlsym_fp, "pthread_cond_destroy")
+            if fp_mu_init <= 4096 || fp_mu_lock <= 4096 || fp_mu_unlock <= 4096 || fp_mu_destroy <= 4096 || fp_cv_init <= 4096 || fp_cv_wait <= 4096 || fp_cv_signal <= 4096 || fp_cv_bcast <= 4096 || fp_cv_destroy <= 4096 {
+                if blk_owned { free(blk) }
+                << 1
+            }
+            mu = alloc(128)
+            cv = alloc(128)
+            m0_cv = alloc(128)
+            if (mt_ccall2(blk, fp_mu_init, mu, 0) & 4294967295) != 0 {
+                free(m0_cv)
+                free(cv)
+                free(mu)
+                if blk_owned { free(blk) }
+                << 1
+            }
+            if (mt_ccall2(blk, fp_cv_init, cv, 0) & 4294967295) != 0 {
+                _ := mt_ccall1(blk, fp_mu_destroy, mu)
+                free(m0_cv)
+                free(cv)
+                free(mu)
+                if blk_owned { free(blk) }
+                << 1
+            }
+            if (mt_ccall2(blk, fp_cv_init, m0_cv, 0) & 4294967295) != 0 {
+                _ := mt_ccall1(blk, fp_cv_destroy, cv)
+                _ := mt_ccall1(blk, fp_mu_destroy, mu)
+                free(m0_cv)
+                free(cv)
+                free(mu)
+                if blk_owned { free(blk) }
+                << 1
+            }
+            owned_sync = 1
+        }
+    }
+
+    if mt == 0 {
+        if blk_owned { free(blk) }
+        mt = alloc(MT_M_OFF + MT_MAX_M * MT_M_STRIDE)
+        t_main := ld(s + S_CUR)
+        st(mt + MT_MAIN_TASK, t_main)
+        g0 := alloc(T_SIZE)
+        g0_stk := map_pages(G0_STACK)
+        st(g0 + T_STACK, g0_stk)
+        st(g0 + T_X28, rt_globals())
+        st(g0 + T_LR, m0_entry)
+        st(g0 + T_SP, g0_stk + G0_STACK)
+        ms0 := m_slot(mt, 0)
+        st(ms0 + MT_M_GLOBALS, rt_globals())
+        st(ms0 + MT_M_WID, 0)
+        st(ms0 + MT_M_G0, g0)
+        atomic_store(c_ptr(ms0 + MT_M_CUR), t_main)
+        st(s + S_MT_STATE, mt)
+    } else {
+        t_main := ld(s + S_CUR)
+        st(mt + MT_MAIN_TASK, t_main)
+        ms0 := m_slot(mt, 0)
+        if ld(ms0 + MT_M_G0) == 0 {
+            g0 := alloc(T_SIZE)
+            g0_stk := map_pages(G0_STACK)
+            st(g0 + T_STACK, g0_stk)
+            st(g0 + T_X28, rt_globals())
+            st(g0 + T_LR, m0_entry)
+            st(g0 + T_SP, g0_stk + G0_STACK)
+            st(ms0 + MT_M_G0, g0)
+        }
+        atomic_store(c_ptr(ms0 + MT_M_CUR), t_main)
+    }
+
+    ms0 := m_slot(mt, 0)
+    if ld(ms0 + MT_M_RQ_BUF) == 0 {
+        atomic_store(c_ptr(ms0 + MT_M_RQ_BUF), alloc(MT_RQ_CAP * 8))
+    }
+    st(ms0 + MT_M_RUNNEXT, 0)
+    st(ms0 + MT_M_RQ_HEAD, 0)
+    st(ms0 + MT_M_RQ_TAIL, 0)
+    st(ms0 + MT_M_RAND, 0x1e3779b97f4a7c15)
+    st(ms0 + MT_M_TICK, 0)
+    mem_zero(ms0 + MT_M_FFI_BLK, 200)
+    atomic_store(c_ptr(ms0 + MT_M_PARK_STATE), 0)
+
+    if os == OS_LINUX {
+        // Ensure M0 has a non-zero hardware TLS pointer (tpidr_el0 / FS_BASE)
+        // on static-PIE Linux binaries while leaving libc's TCB untouched.
+        cur_tls := rt_syscall(SYS_SET_TLS, 0, 0, 0, 0, 0, 0)
+        if cur_tls == 0 {
+            ms0_tls := ms0 + MT_M_TLS_SELF
+            st(ms0_tls, ms0_tls)
+            _ := rt_syscall(SYS_SET_TLS, ms0_tls, 0, 0, 0, 0, 0)
+        }
+    }
+
+    mt_tid_clear_locked(mt)
+    mt_tid_register_locked(mt, rt_syscall(SYS_THREAD_ID, 0, 0, 0, 0, 0, 0), 0)
+
+    st(mt + MT_BACKEND, backend)
+    st(mt + MT_PARK_KIND, park_kind)
+    st(mt + MT_MU, mu)
+    st(mt + MT_CV, cv)
+    st(mt + MT_M0_CV, m0_cv)
+    st(mt + MT_OWNED_SYNC, owned_sync)
+    st(mt + MT_FP_CREATE, fp_create)
+    st(mt + MT_FP_JOIN, fp_join)
+    st(mt + MT_FP_LOCK, fp_mu_lock)
+    st(mt + MT_FP_UNLOCK, fp_mu_unlock)
+    st(mt + MT_FP_WAIT, fp_cv_wait)
+    st(mt + MT_FP_SIGNAL, fp_cv_signal)
+    st(mt + MT_FP_BROADCAST, fp_cv_bcast)
+    st(mt + MT_FP_DESTROY_MU, fp_mu_destroy)
+    st(mt + MT_FP_DESTROY_CV, fp_cv_destroy)
+    st(mt + MT_FP_YIELD, fp_yield)
+    st(mt + MT_FP_SEM_CREATE, fp_sem_create)
+    st(mt + MT_FP_SEM_WAIT, fp_sem_wait)
+    st(mt + MT_FP_SEM_SIGNAL, fp_sem_signal)
+    st(mt + MT_THREAD_ENTRY, thread_entry)
+    st(mt + MT_LAST_IDLE_WID, 0)
+    mt_ensure_park_prim(mt, 0)
+
+    atomic_store(c_ptr(mt + MT_SPAWNED_M), 1)
+    atomic_store(c_ptr(mt + MT_ACTIVE_M), 1)
+    atomic_store(c_ptr(mt + MT_SPAWNING), 0)
+    atomic_store(c_ptr(mt + MT_IDLE_MASK), 0)
+    atomic_store(c_ptr(mt + MT_SPINNING), 0)
+    atomic_store(c_ptr(mt + MT_STOP), 0)
+    atomic_store(c_ptr(mt + MT_DRAIN_WAITER), 0)
+    atomic_store(c_ptr(mt + MT_MAIN_READY), 0)
+    st(mt + MT_BLK_HEAD, 0)
+    st(mt + MT_BLK_TAIL, 0)
+    atomic_store(c_ptr(mt + MT_BLK_COUNT), 0)
+    ew := atomic_load(c_ptr(s + S_EPOCH_WATCHERS))
+    atomic_store(c_ptr(mt + MT_SEL_BLK_COUNT), 0)
+    atomic_store(c_ptr(mt + MT_EPOCH_WAITERS), ew)
+    atomic_store(c_ptr(mt + MT_EPOCH_NEED), ew)
+    atomic_store(c_ptr(mt + MT_TOTAL_RUNNABLE), ld(s + S_RUNQ_LEN))
+    atomic_store(c_ptr(mt + MT_POLLING), 0)
+
+    atomic_store(c_ptr(mt + MT_NPROCS), n)
+    rt_mt_enable()
+    << n
+}
+
+fn sched_maybe_auto_mt(s int) {
+    if ld(s + S_MT_INIT) != 0 { << }
+    st(s + S_MT_INIT, 1)
+    _ := sched_init_mt_n(s, 0)
+}
+
+pub fn sched_set_max_procs(nprocs int) int {
+    s := sched()
+    cur := sched_max_procs()
+    if cur > 1 { << cur }
+    st(s + S_MT_INIT, 1)
+    << sched_init_mt_n(s, nprocs)
+}
+
+pub fn sched_stop_mt_and_join() {
+    s := gword(G_SCHED)
+    if s == 0 { << }
+    mt := sched_m_state()
+    if mt == 0 { << }
+    if current_task_mt(s, mt) != ld(mt + MT_MAIN_TASK) { << }
+    // Drain any in-flight or runnable tasks before stopping workers so exiting
+    // tasks complete task_exit() cleanly and S_NTASKS stays accurate.
+    if atomic_load(c_ptr(s + S_NTASKS)) > 1 && atomic_load(c_ptr(s + S_DRAIN)) == 0 {
+        atomic_store(c_ptr(s + S_DRAIN), 1)
+        t := ld(mt + MT_MAIN_TASK)
+        m_park_switch(mt, t, PARK_DRAIN, 0)
+        atomic_store(c_ptr(s + S_DRAIN), 0)
+    }
+    while atomic_load(c_ptr(mt + MT_SPAWNING)) > 0 {
+        rt_syscall(SYS_CPU_PAUSE, 0, 0, 0, 0, 0, 0)
+    }
+    atomic_store(c_ptr(mt + MT_STOP), 1)
+    mt_wake_all(mt, 0)
+    spawned := atomic_load(c_ptr(mt + MT_SPAWNED_M))
+    backend := ld(mt + MT_BACKEND)
+    fp_join := ld(mt + MT_FP_JOIN)
+    blk0 := m_slot(mt, 0) + MT_M_FFI_BLK
+    for wid in 1:spawned {
+        ms := m_slot(mt, wid)
+        if backend == MT_BACKEND_LINUX_CLONE {
+            stk := ld(ms + MT_M_OS_STACK)
+            if stk != 0 {
+                while true {
+                    ctid := atomic_load(c_ptr(ms + MT_M_CTID)) & 4294967295
+                    if ctid == 0 { <- }
+                    // Kernel CLONE_CHILD_CLEARTID uses shared FUTEX_WAKE, so wait with FUTEX_WAIT=0.
+                    _ := rt_syscall(98, ms + MT_M_CTID, 0, ctid, 0, 0, 0)
+                }
+                unmap_pages(stk, G0_STACK)
+                st(ms + MT_M_OS_STACK, 0)
+            }
+        } else if backend == MT_BACKEND_WIN {
+            th := ld(ms + MT_M_PTHREAD)
+            if th != 0 {
+                _ := win_call(W_WAIT_FOR_SINGLE_OBJECT, th, 4294967295, 0, 0, 0, 0)
+                _ := win_call(W_CLOSE_HANDLE, th, 0, 0, 0, 0, 0)
+                st(ms + MT_M_PTHREAD, 0)
+            }
+        } else {
+            th := ld(ms + MT_M_PTHREAD)
+            if th != 0 && fp_join > 4096 {
+                _ := mt_ccall2(blk0, fp_join, th, 0)
+                st(ms + MT_M_PTHREAD, 0)
+            }
+        }
+    }
+    spin_lock(G_SCHED_LOCK)
+    for w in 0:spawned {
+        ms := m_slot(mt, w)
+        st(ms + MT_M_RUNNEXT, 0)
+        st(ms + MT_M_RQ_HEAD, 0)
+        st(ms + MT_M_RQ_TAIL, 0)
+        st(ms + MT_M_TICK, 0)
+        atomic_store(c_ptr(ms + MT_M_PARK_STATE), 0)
+        sched_flush_m_gfree_locked(s, ms)
+    }
+    spin_unlock(G_SCHED_LOCK)
+    ms0 := m_slot(mt, 0)
+    mcache_flush_all(ms0)
+    rt_mt_disable()
+    atomic_store(c_ptr(mt + MT_NPROCS), 1)
+    atomic_store(c_ptr(mt + MT_SPAWNED_M), 1)
+    atomic_store(c_ptr(mt + MT_STOP), 0)
+    atomic_store(c_ptr(mt + MT_ACTIVE_M), 0)
+    atomic_store(c_ptr(mt + MT_IDLE_MASK), 0)
+    atomic_store(c_ptr(mt + MT_SPINNING), 0)
+    atomic_store(c_ptr(mt + MT_DRAIN_WAITER), 0)
+    atomic_store(c_ptr(mt + MT_MAIN_READY), 0)
+    st(mt + MT_LAST_IDLE_WID, 0)
+    st(mt + MT_BLK_HEAD, 0)
+    st(mt + MT_BLK_TAIL, 0)
+    atomic_store(c_ptr(mt + MT_BLK_COUNT), 0)
+    atomic_store(c_ptr(mt + MT_SEL_BLK_COUNT), 0)
+    atomic_store(c_ptr(mt + MT_EPOCH_WAITERS), 0)
+    atomic_store(c_ptr(mt + MT_EPOCH_NEED), 0)
+    atomic_store(c_ptr(mt + MT_TOTAL_RUNNABLE), 0)
+    st(s + S_NTASKS, 1)
+    st(s + S_HEAD, 0)
+    st(s + S_TAIL, 0)
+    st(s + S_RUNQ_LEN, 0)
+    mt_tid_clear_locked(mt)
+    if ld(mt + MT_OWNED_SYNC) != 0 {
+        mu := ld(mt + MT_MU)
+        cv := ld(mt + MT_CV)
+        m0_cv := ld(mt + MT_M0_CV)
+        if backend == MT_BACKEND_WIN {
+            if m0_cv != 0 { free(m0_cv) }
+            if cv != 0 { free(cv) }
+            if mu != 0 { free(mu) }
+        } else {
+            if m0_cv != 0 {
+                _ := mt_ccall1(blk0, ld(mt + MT_FP_DESTROY_CV), m0_cv)
+                free(m0_cv)
+            }
+            if cv != 0 {
+                _ := mt_ccall1(blk0, ld(mt + MT_FP_DESTROY_CV), cv)
+                free(cv)
+            }
+            if mu != 0 {
+                _ := mt_ccall1(blk0, ld(mt + MT_FP_DESTROY_MU), mu)
+                free(mu)
+            }
+        }
+        st(mt + MT_OWNED_SYNC, 0)
+    }
+    st(mt + MT_MU, 0)
+    st(mt + MT_CV, 0)
+    st(mt + MT_M0_CV, 0)
+}
+
+// Legacy hooks retained for backwards compatibility with older callers.
+pub fn sched_prepare_mt() int {
+    << 0
+}
+
+pub fn sched_run_m0_g0() {
+    sched_m_loop(0)
+}
+
+pub fn sched_enable_mt(nprocs int, mu int, cv int, fp_lock int, fp_unlock int, fp_wait int, fp_broadcast int, fp_yield int) int {
+    << sched_set_max_procs(nprocs)
+}
+
+pub fn sched_stop_mt() {
+    sched_stop_mt_and_join()
+}
+
+pub fn sched_finish_stop_mt() {
+}
+
+pub fn sched_max_procs() int {
+    mt := sched_m_state()
+    if mt == 0 { << 1 }
+    << ld(mt + MT_NPROCS)
+}

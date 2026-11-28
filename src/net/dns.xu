@@ -1,5 +1,6 @@
 @net
 
+#crypto/rand
 #errors
 #os
 
@@ -56,6 +57,9 @@ struct DnsMsg {
     answer []DnsRR
 }
 
+// Maximum wire-encoded domain name length in bytes (RFC 1035 §2.3.4).
+const DNS_NAME_MAX_BYTES = 255
+
 fn dns_pack_name(name string) string {
     src := strip_trailing_dot(name + "")
     if src.len == 0 {
@@ -77,6 +81,9 @@ fn dns_pack_name(name string) string {
             if n <= 0 || n > DNS_LABEL_MAX_BYTES {
                 >> errors.new("dns: invalid name")
             }
+            if out.len + 1 + n + 1 > DNS_NAME_MAX_BYTES {
+                >> errors.new("dns: name too long")
+            }
             out.push_byte(n)
             for k in start:i {
                 out.push_byte(src[k] & 255)
@@ -97,9 +104,11 @@ fn dns_pack_name(name string) string {
 fn dns_unpack_name(msg &string, start int) DnsName {
     $off := start
     $name := ""
+    $wire_len := 0
     $hops := 0
     $jumped := false
     $end_off := start
+    $last_ptr := msg.len
     while hops < DNS_NAME_MAX_HOPS {
         hops = hops + 1
         if off >= msg.len {
@@ -107,6 +116,10 @@ fn dns_unpack_name(msg &string, start int) DnsName {
         }
         n := msg[off] & 255
         if n == 0 {
+            wire_len = wire_len + 1
+            if wire_len > DNS_NAME_MAX_BYTES {
+                >> errors.new("dns: name too long")
+            }
             off = off + 1
             if !jumped {
                 end_off = off
@@ -121,18 +134,23 @@ fn dns_unpack_name(msg &string, start int) DnsName {
                 >> errors.new("dns: pointer overflow")
             }
             ptr := ((n & DNS_COMPRESSION_OFFSET_MASK) << 8) | (msg[off + 1] & 255)
-            if ptr >= msg.len {
+            if ptr < DNS_HEADER_BYTES || ptr >= off || ptr >= last_ptr {
                 >> errors.new("dns: bad pointer")
             }
             if !jumped {
                 end_off = off + 2
                 jumped = true
             }
+            last_ptr = ptr
             off = ptr
             ->
         }
         if (n & DNS_COMPRESSION_TAG_MASK) != 0 {
             >> errors.new("dns: invalid label")
+        }
+        wire_len = wire_len + 1 + n
+        if wire_len >= DNS_NAME_MAX_BYTES {
+            >> errors.new("dns: name too long")
         }
         off = off + 1
         if off + n > msg.len {
@@ -217,6 +235,9 @@ fn dns_unpack_rr(msg &string, start int) DnsRR {
     } else {
         if typ == DNS_TYPE_CNAME || typ == DNS_TYPE_NS || typ == DNS_TYPE_PTR {
             dnm := dns_unpack_name(msg, off)
+            if dnm.off > next {
+                >> errors.new("dns: rdata name overflow")
+            }
             data = dnm.text + ""
         } else {
             if typ == DNS_TYPE_MX {
@@ -225,6 +246,9 @@ fn dns_unpack_rr(msg &string, start int) DnsRR {
                 }
                 pref := u16_be(msg, off)
                 dnm := dns_unpack_name(msg, off + 2)
+                if dnm.off > next {
+                    >> errors.new("dns: rdata name overflow")
+                }
                 data = be16(pref) + dnm.text
             } else {
                 if typ == DNS_TYPE_SRV {
@@ -235,6 +259,9 @@ fn dns_unpack_rr(msg &string, start int) DnsRR {
                     weight := u16_be(msg, off + 2)
                     port := u16_be(msg, off + 4)
                     dnm := dns_unpack_name(msg, off + 6)
+                    if dnm.off > next {
+                        >> errors.new("dns: rdata name overflow")
+                    }
                     data = be16(prio) + be16(weight) + be16(port) + dnm.text
                 } else {
                     data = append_bytes("", msg, off, off + rdlen)
@@ -257,38 +284,86 @@ fn dns_unpack_msg(msg &string) DnsMsg {
         >> errors.new("dns: bad header")
     }
     $off := DNS_HEADER_BYTES
+    $questions := []DnsRR{}
     $qi := 0
     while qi < qd {
-        nm := dns_unpack_name(msg, off)
-        off = nm.off + 4
-        if off > msg.len {
+        nm := dns_unpack_name(msg, off) >>>
+        if nm.off + 4 > msg.len {
             >> errors.new("dns: question overflow")
         }
+        qtyp := u16_be(msg, nm.off)
+        qcls := u16_be(msg, nm.off + 2)
+        questions.push(DnsRR{name: nm.text, typ: qtyp, class: qcls, ttl: 0, data: "", next: nm.off + 4})
+        off = nm.off + 4
         qi = qi + 1
     }
     $answers := []DnsRR{}
     $ai := 0
     while ai < an {
-        rr := dns_unpack_rr(msg, off)
+        rr := dns_unpack_rr(msg, off) >>>
         off = rr.next
         answers.push(rr)
         ai = ai + 1
     }
-    << DnsMsg{id: id, flags: flags, question: []DnsRR{}, answer: answers}
+    << DnsMsg{id: id, flags: flags, question: questions, answer: answers}
 }
 
-fn dns_exchange_tcp(ip4 string, port int, name string, qtype int) DnsMsg {
-    if ip4.len != 4 {
-        >> errors.new("dns: nameserver is not IPv4")
+fn dns_random_txid() int {
+    rb := rand.read(2) >>>
+    if rb.len < 2 {
+        >> errors.new("dns: random source failed")
     }
-    $id := now_ns() & DNS_QUERY_ID_MASK
+    $id := ((rb[0] & 255) << 8) | (rb[1] & 255)
     if id == 0 {
         id = 1
     }
-    q := dns_pack_query(id, name, qtype)
+    << id
+}
+
+fn dns_verify_response(msg &DnsMsg, id int, name &string, qtype int) int {
+    if msg.id != id {
+        >> errors.new("dns: id mismatch")
+    }
+    if (msg.flags & 32768) == 0 {
+        >> errors.new("dns: not a response")
+    }
+    if msg.question.len < 1 {
+        >> errors.new("dns: missing question")
+    }
+    want_raw := strip_trailing_dot(name + "")
+    $want := ascii_lower(&want_raw)
+    if want.len == 0 { want = "." }
+    q := &msg.question[0]
+    qraw := strip_trailing_dot(q.name + "")
+    $qname := ascii_lower(&qraw)
+    if qname.len == 0 { qname = "." }
+    if qname != want || q.typ != qtype || q.class != DNS_CLASS_IN {
+        >> errors.new("dns: question mismatch")
+    }
+    << 0
+}
+
+fn dns_dial_ns_tcp(ns_ip &string, port int) int {
+    v4 := ip_to4(ns_ip)
+    if v4.len == 4 {
+        << sys_dial_tcp4_timeout(v4[0] & 255, v4[1] & 255, v4[2] & 255, v4[3] & 255, port, 2000000000) >>>
+    }
+    if ns_ip.len == 16 {
+        << sys_dial_tcp6(ns_ip + "", port, 2000000000) >>>
+    }
+    >> errors.new("dns: invalid nameserver address")
+}
+
+fn dns_exchange_tcp(ns_ip string, port int, name string, qtype int) DnsMsg {
+    id := dns_random_txid() >>>
+    q := dns_pack_query(id, name + "", qtype) >>>
     frame := be16(q.len) + q
-    fd := sys_dial_tcp4_timeout(ip4[0] & 255, ip4[1] & 255, ip4[2] & 255, ip4[3] & 255, port, 2000000000)
-    os.set_sock_timeout(fd, 2000000000) >>> (err) {
+    fd := dns_dial_ns_tcp(&ns_ip, port) >>>
+    os.set_sock_read_timeout(fd, 2000000000) >>> (err) {
+        close_quiet(fd)
+        >> err
+    }
+    os.set_sock_write_timeout(fd, 2000000000) >>> (err) {
         close_quiet(fd)
         >> err
     }
@@ -310,10 +385,8 @@ fn dns_exchange_tcp(ip4 string, port int, name string, qtype int) DnsMsg {
         >> err
     }
     close_quiet(fd)
-    msg := dns_unpack_msg(&body)
-    if msg.id != id {
-        >> errors.new("dns: id mismatch")
-    }
+    msg := dns_unpack_msg(&body) >>>
+    dns_verify_response(&msg, id, &name, qtype) >>>
     rcode := msg.flags & 15
     if rcode == 3 {
         >> errors.new("no such host")
@@ -324,35 +397,61 @@ fn dns_exchange_tcp(ip4 string, port int, name string, qtype int) DnsMsg {
     << msg
 }
 
-fn dns_exchange_udp(ip4 string, port int, name string, qtype int) DnsMsg {
-    if ip4.len != 4 { >> errors.new("dns: nameserver is not IPv4") }
-    $id := now_ns() & DNS_QUERY_ID_MASK
-    if id == 0 { id = 1 }
-    query := dns_pack_query(id, name + "", qtype)
+fn close_packet_quiet(c $&PacketConn) {
+    c.close() >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn dns_exchange_udp(ns_ip string, port int, name string, qtype int) DnsMsg {
+    $netw := "udp4"
+    $remote_ip := ip_to4(&ns_ip)
+    if remote_ip.len != 4 {
+        if ns_ip.len != 16 { >> errors.new("dns: invalid nameserver address") }
+        netw = "udp6"
+        remote_ip = ns_ip + ""
+    }
+    id := dns_random_txid() >>>
+    query := dns_pack_query(id, name + "", qtype) >>>
     local := UDPAddr{ip: "", port: 0, zone: ""}
-    remote := UDPAddr{ip: ip4 + "", port: port, zone: ""}
-    $conn := dial_udp("udp4", local, remote) >>>
-    os.set_sock_timeout(conn.fd, 2000000000) >>>
-    written := conn.write(&query) >>>
-    if written != query.len { >> errors.new("dns: short datagram write") }
-    body := conn.read(DNS_MAX_TCP_PAYLOAD_BYTES) >>>
+    remote := UDPAddr{ip: remote_ip, port: port, zone: ""}
+    $conn := dial_udp(netw, local, remote) >>>
+    conn.set_deadline(now_ns() + 2000000000) >>>
+    written := conn.write(&query) >>> (err) {
+        close_packet_quiet($&conn)
+        >> err
+    }
+    if written != query.len {
+        close_packet_quiet($&conn)
+        >> errors.new("dns: short datagram write")
+    }
+    body := conn.read(DNS_MAX_TCP_PAYLOAD_BYTES) >>> (err) {
+        close_packet_quiet($&conn)
+        >> err
+    }
     conn.close() >>>
     if body.len < DNS_HEADER_BYTES { >> errors.new("dns: short header") }
     if u16_be(&body, 0) != id { >> errors.new("dns: id mismatch") }
     flags := u16_be(&body, 2)
     if (flags & 32768) == 0 { >> errors.new("dns: not a response") }
     if (flags & 512) != 0 {
-        << dns_exchange_tcp(ip4, port, name, qtype) >>>
+        << dns_exchange_tcp(ns_ip, port, name, qtype) >>>
     }
+    msg := dns_unpack_msg(&body) >>>
+    dns_verify_response(&msg, id, &name, qtype) >>>
     rcode := flags & 15
     if rcode == 3 { >> errors.new("no such host") }
     if rcode != 0 { >> errors.new("dns: rcode " + str(rcode)) }
-    << dns_unpack_msg(&body) >>>
+    << msg
 }
 
-fn dns_exchange(ip4 string, port int, name string, qtype int) DnsMsg {
-    << dns_exchange_udp(ip4 + "", port, name + "", qtype) >>> (err) {
-        << dns_exchange_tcp(ip4, port, name, qtype) >>>
+fn dns_exchange(ns_ip string, port int, name string, qtype int) DnsMsg {
+    << dns_exchange_udp(ns_ip + "", port, name + "", qtype) >>> (err) {
+        if err.msg() == "no such host" {
+            >> err
+        }
+        << dns_exchange_tcp(ns_ip, port, name, qtype) >>>
     }
 }
 
@@ -382,7 +481,7 @@ fn env_nameservers() []string {
         if i > start {
             tok := raw[start:i] + ""
             ip := parse_ip(&tok)
-            if ip.len == 4 {
+            if ip.len == 4 || ip.len == 16 {
                 out.push(tok)
             }
         }
@@ -427,9 +526,11 @@ fn read_nameservers() []string {
                     k := ascii_lower(&f0)
                     if k == "nameserver" {
                         addr := f[1] + ""
-                        ip := parse_ip(&addr)
-                        if ip.len == 4 {
-                            out.push(addr)
+                        hz := split_host_zone(addr)
+                        host_part := hz.host + ""
+                        ip := parse_ip(&host_part)
+                        if ip.len == 4 || ip.len == 16 {
+                            out.push(host_part)
                         }
                     }
                 }
@@ -458,6 +559,9 @@ fn dns_query(name string, qtype int) DnsMsg {
         addr := servers[i] + ""
         ip := parse_ip(&addr)
         msg := dns_exchange(ip, 53, name + "", qtype) >>> (err) {
+            if err.msg() == "no such host" {
+                >> err
+            }
             last = err.msg()
             i = i + 1
             ->

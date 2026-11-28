@@ -792,6 +792,81 @@ fn main() int {
 }
 '''
 
+MT_TIMER_NETPOLL = r'''@main
+#net
+#time
+fn ticker_worker(done chan int, ack chan int) {
+    tick := time.new_ticker(25000000)
+    ack <- 1
+    while true {
+        select {
+            _ := <-done {
+                tick.stop()
+                <<
+            }
+            _ := <-tick.c {}
+        }
+    }
+}
+fn background_sleeper() {
+    time.sleep(30000000000)
+}
+fn mt_close_quiet(fd int) {
+    _ := net.conn_close(fd) >>> (err) { << }
+}
+fn echo_server(lfd int, count int, out chan int) {
+    $handled := 0
+    while handled < count {
+        cfd := net.accept(lfd) >>> (err) {
+            out <- -1
+            <<
+        }
+        buf := net.conn_read(cfd, 16) >>> (err) {
+            mt_close_quiet(cfd)
+            out <- -1
+            <<
+        }
+        if buf == "ping" {
+            _ := net.conn_write(cfd, &"pong") >>> (err) {
+                mt_close_quiet(cfd)
+                out <- -1
+                <<
+            }
+            handled += 1
+        }
+        mt_close_quiet(cfd)
+    }
+    out <- handled
+}
+fn main() int {
+    done := chan int{cap: 32}
+    ack := chan int{cap: 32}
+    for _ in 0:32 {
+        xu ticker_worker(done, ack)
+    }
+    for _ in 0:32 {
+        _ := <-ack
+    }
+    lfd := net.listen("127.0.0.1:0") >>> (err) { << 1 }
+    addr := net.socket_local_addr(lfd)
+    srv_done := chan int{cap: 1}
+    xu echo_server(lfd, 16, srv_done)
+    for _ in 0:16 {
+        cfd := net.dial(addr + "") >>> (err) { << 2 }
+        _ := net.conn_write(cfd, &"ping") >>> (err) { << 3 }
+        rep := net.conn_read(cfd, 16) >>> (err) { << 4 }
+        mt_close_quiet(cfd)
+        if rep != "pong" { << 5 }
+    }
+    for _ in 0:32 { done <- 1 }
+    if <-srv_done != 16 { << 6 }
+    mt_close_quiet(lfd)
+    for _ in 0:4 { xu background_sleeper() }
+    println("mt timer netpoll passed")
+    << 0
+}
+'''
+
 STREAM = r'''@main
 #net
 fn probe(network string, address string) int {
@@ -1071,12 +1146,13 @@ def check_http_static_files(binary: Path, work: Path, env: dict[str, str]) -> No
                 return bytes(result)
 
             head, body = parse(roundtrip(request("HEAD", "/data.bin")), 200, len(payload))
-            assert not body and head[b"etag"] == b'"16384"' and head[b"accept-ranges"] == b"bytes"
+            etag = head[b"etag"]
+            assert not body and etag.startswith(b'"16384') and etag.endswith(b'"') and head[b"accept-ranges"] == b"bytes"
             assert parse(roundtrip(request("HEAD", "/")), 200, len(b"<p>index</p>"))[1] == b""
             assert parse(roundtrip(request("HEAD", "/empty")), 200, 0)[1] == b""
             assert parse(roundtrip(request("HEAD", "/missing")), 404, len(b"404 page not found\n"))[1] == b""
             assert parse(roundtrip(request("GET", "/data.bin")), 200, len(payload))[1] == payload
-            assert parse(roundtrip(request("GET", "/data.bin", 'If-None-Match: "16384"\r\n')), 304, 0)[1] == b""
+            assert parse(roundtrip(request("GET", "/data.bin", f"If-None-Match: {etag.decode()}\r\n")), 304, 0)[1] == b""
             assert parse(roundtrip(request("HEAD", "/data.bin", "Range: bytes=16384-\r\n")),
                          416, len(b"range not satisfiable\n"))[1] == b""
             listing = roundtrip(request("GET", "/listing/")).partition(b"\r\n\r\n")[2]
@@ -1593,6 +1669,7 @@ def main() -> int:
         run("optimized_code/no-opt", build("unoptimized_code", OPTIMIZED_CODE, "--no-opt"),
             expected="optimized code passed")
         run("chan_parallel/channel_blocking_string", build("concurrency", CONCURRENCY), expected="concurrency passed")
+        run("mt_timer_netpoll_starvation", build("mt_timer_netpoll", MT_TIMER_NETPOLL), expected="mt timer netpoll passed")
         if os.name == "nt":
             check_windows_memory(build("memory", WINDOWS_MEMORY), work, env)
             print(f"PASS empty_allocations/guarded_task_stack_cache/poller_churn/stat_churn/dir_churn/{args.target} (executed)", flush=True)

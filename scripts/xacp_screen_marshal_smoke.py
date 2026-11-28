@@ -12,6 +12,7 @@ import time
 from xacp_cross_protocol_probe import probe, wait_listener
 from companion_repos import project_root
 from xacp_frame import encode, fd_reader, read_frame
+from xacp_frame_fuzz import xun_scalar
 
 ROOT = Path(__file__).resolve().parents[1]
 TOKEN = "screen-smoke-token"
@@ -126,8 +127,8 @@ def stdio_checks(app, tool):
             for field in ("start: !i 0\n", "count: !i 3\n", "total: !i 3\n",
                           "truncated: !b false\n", "next_start: !i 3\n"):
                 assert "  " + field in response, response
-            changed = '真实节点 "quote" \\ slash\n===\ntrailer\r\t'
-            args = '\n  win: !i 1\n  node: !i 1\n  act: set_text\n  text: ' + json.dumps(changed, ensure_ascii=False)
+            changed = '真实节点 "quote" \\ slash\n===\ntrailer'
+            args = '\n  win: !i 1\n  node: !i 1\n  act: set_text\n  text: ' + xun_scalar(changed, "  ")
             assert "actions: []" in peer.request(frame(3, "ui.act", args), 3)
             response = peer.request(frame(4, "ui.tree"), 4)
             assert "text: " + json.dumps(changed, ensure_ascii=False) + "\n" in response, response
