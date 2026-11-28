@@ -101,7 +101,7 @@ En tant qu'ingénieurs concevant des systèmes et services haute performance, no
 | **Surcoût runtime** | Abstractions à coût nul | Lourd (moteur GC + ordonnanceur) | Abstractions à coût nul | **Coût nul (Sans moteur GC / Code machine natif pur)** |
 | **Charge cognitive** | Vulnérable aux UB et courses | Simple, mais paniques `nil` persistantes | Courbe abrupte (combats avec le borrow checker) | **Minimale (Sans annotations lifetime / Flux symbolique clair)** |
 | **Modèle de concurrence** | Threads OS / Bibliothèques externes | Coroutines CSP (`go`) + canaux (`chan`) | Threads / Runtimes Async (coloration de fonctions) | **Coroutines légères natives (`xu`) + `chan` typés** |
-| **Gestion d'erreurs** | Codes d'erreur / Exceptions *(Implicite)* | `if err != nil` *(Code répétitif)* | `Result<T, E>` + opérateur `?` | **Flux symbolique : `>>` levée + `or` obligatoire** |
+| **Gestion d'erreurs** | Codes d'erreur / Exceptions *(Implicite)* | `if err != nil` *(Code répétitif)* | `Result<T, E>` + opérateur `?` | **Flux symbolique : `>>` levée + `>>> (err)` obligatoire** |
 | **Contrôle de flux** | `return` / `break` / `continue` | `return` / `break` / `continue` | `return` / Expressions finales | **Flux symbolique : `<<` retour / `>>` erreur / `<-` rupture** |
 | **Cohésion des outils** | Fragmentée (CMake/Make/Conan) | Intégrée d'office | Intégrée (Cargo) | **Binaire unique (build/test/fmt/doc intégrés)** |
 | **Installation multiplateforme** | Dépendances complexes de toolchain/linker | Installeur officiel / PATH manuel | Nécessite rustup et scripts réseau externes | **Assistants GUI autonomes / Installation en un clic** |

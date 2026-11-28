@@ -101,7 +101,7 @@ Como ingenieros de software que construimos sistemas y servicios de alto rendimi
 | **Sobrecarga de runtime** | Abstracciones de coste cero | Pesada (motor GC + planificador) | Abstracciones de coste cero | **Coste cero (Sin motor GC / Código máquina nativo puro)** |
 | **Carga cognitiva** | Vulnerable a UB y condiciones de carrera | Sencillo, pero persisten pánicos por `nil` | Curva empinada (lucha con el borrow checker) | **Mínima (Sin anotaciones de lifetime / Flujo simbólico limpio)** |
 | **Modelo de concurrencia** | Hilos del SO / Bibliotecas externas | Corrutinas CSP (`go`) + canales (`chan`) | Hilos / Runtimes Async (coloreado de funciones) | **Corrutinas ligeras nativas (`xu`) + `chan` tipados** |
-| **Manejo de errores** | Códigos de error / Excepciones *(Implícito)* | `if err != nil` *(Código repetitivo)* | `Result<T, E>` + operador `?` | **Flujo simbólico: `>>` lanzar + manejo obligatorio `or`** |
+| **Manejo de errores** | Códigos de error / Excepciones *(Implícito)* | `if err != nil` *(Código repetitivo)* | `Result<T, E>` + operador `?` | **Flujo simbólico: `>>` lanzar + manejo obligatorio `>>> (err)`** |
 | **Control de flujo** | `return` / `break` / `continue` | `return` / `break` / `continue` | `return` / Expresiones finales | **Flujo simbólico: `<<` retornar / `>>` error / `<-` salir** |
 | **Cohesión de herramientas**| Fragmentada (CMake/Make/Conan) | Integrada de serie | Integrada (Cargo) | **Ciclo en un binario (build/test/fmt/doc integrados)** |
 | **Instalación multiplataforma**| Dependencias complejas de toolchain y linker | Instalador oficial / PATH manual | Requiere rustup y scripts de red externos | **Asistentes GUI autónomos / Instalación en un clic** |
