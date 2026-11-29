@@ -6,6 +6,14 @@
 
 ---
 
+## Xu 0.16.1
+
+- **Runtime (`os/signal`) — M:N Multi-Core Signal Delivery & Shutdown Reliability**:
+  - Wired `G_SIGNAL_EVENT` (`kqueue` on macOS, `signalfd4` on Linux) persistently into the M:N `netpoll` loop (`NP_FD` with sentinel `-2`), draining `rt_signal_poll(0)` outside `NP_LOCK` while holding `NP_POLLING` exclusion (PR #320).
+  - Added lock-free `rt_signal_has_waiters()` via `G_SIGNAL_ACTIVE_MASK` and `netpoll_has_mt_sources(s)` so M:N polling watches signal events even with zero socket/timer waiters, and wakes cleanly via `netpoll_wake(s)` during `task_drain()` / `sched_stop_mt_and_join()` (PR #320).
+  - Synchronized Linux per-M OS thread `rt_sigprocmask` via `MT_M_SIG_MASK` across `sched_worker_run`, `sched_m_loop`, `task_poll`, and `signal_sync_mt_after_hook`, updated Windows/fallback `sched_poll_waiters_mt_fallback` to poll `rt_signal_poll`, and refreshed hooks after `chan_close` (PR #320).
+  - Expanded `scripts/test_mn_scheduler.py` and `scripts/test_signal_step.py` with M:N and POSIX ST/MT `SIGTERM` delivery & drain regression coverage (PR #320).
+
 ## Xu 0.16.0
 
 - **Breaking Language Change — Top-of-File `const` Declaration Placement**:
