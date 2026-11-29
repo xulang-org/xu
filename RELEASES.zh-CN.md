@@ -6,6 +6,14 @@
 
 ---
 
+## Xu 0.16.1
+
+- **运行时（`os/signal`）— 修复 M:N 多核调度器信号投递与优雅停机可靠性**：
+  - 将 macOS `kqueue` 与 Linux `signalfd4` 的 `G_SIGNAL_EVENT` 持久化注册到 M:N `netpoll`（`NP_FD` 哨兵 `-2`），并在持有 `NP_POLLING` 互斥状态但释放 `NP_LOCK` 后排空 `rt_signal_poll(0)`（PR #320）。
+  - 通过 `G_SIGNAL_ACTIVE_MASK` 实现无锁 `rt_signal_has_waiters()` 与 `netpoll_has_mt_sources(s)`，在无 socket/定时器等待者时也能及时响应系统信号，并在 `task_drain()` / `sched_stop_mt_and_join()` 时通过 `netpoll_wake(s)` 立即唤醒退出（PR #320）。
+  - 在 Linux 平台通过 `MT_M_SIG_MASK` 与 `signal_sync_mt_after_hook` 跨 `sched_worker_run`、`sched_m_loop` 及 `task_poll` 同步所有工作线程的 `rt_sigprocmask`，补全 Windows/fallback `sched_poll_waiters_mt_fallback` 信号轮询，并在 `chan_close` 后刷新信号监听（PR #320）。
+  - 在 `scripts/test_mn_scheduler.py` 与 `scripts/test_signal_step.py` 中补充 M:N 及 POSIX ST/MT 真实 `SIGTERM` 端到端与排空退出回归测试（PR #320）。
+
 ## Xu 0.16.0
 
 - **破坏性语法变更 — 强制顶层 `const` 声明置于文件顶部**：
