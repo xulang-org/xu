@@ -6,6 +6,16 @@
 
 ---
 
+## Xu 0.16.2
+
+- **编译器、MIR、代码生成与运行时优化批次（阶段 1–6）**：
+  - **运行时与标准库**：MIR lowering 中的循环内切片赋值容量复用与空切片容量提升（`src/xu/mir/lower.xu`、`lower_chan.xu`、`lower_fnval.xu`）；`compress/lzw` 栈数组与 `string_reserve`（`src/compress/lzw/mod.xu`、`src/strings/storage.xu`）；512 字节 `copy_mem`/`zero_mem` 运行时调用阈值与 Tiny 栈默认值（`src/runtime/core/core.xu`）；Windows AFD/IOCP netpoller 与 M:N `os/signal` 唤醒联动（`host_win.xu`、`sched_netpoll.xu`）。
+  - **代码生成**：`x86-64-v3`（`VEX`/`AVX2`/`FMA3`/`BMI2`）支持（`src/xu/codegen/x64_base.xu`、`bits.xu`）；ARM64 `fcmp dN, #0.0` 与溢出 FP `MI_SELECT` → `fcsel`（`arm64_base.xu`）；Wu-Larus 循环提前退出与回边布局（`arm64_base.xu`、`opt_cfg.xu`）；SLP `MI_VEXTRACT` 与 FP 寄存器分配提示（`regalloc.xu`、`opt_slp.xu`）。
+  - **MIR 优化 Pass**：`opt_fold` 2 的幂 `FDIV` 与 FP 乘加下沉；`opt_addr` 索引指针重结合及 pair 数量守卫；批量切片追加循环版本化（`1B -> 8B` 并内联 `need > cap0` 快路径）与 if-conversion 之后的 push-loop Pass；GVN 嵌套 push-slice 长度事实；广义 if-conversion（嵌套 select 纯分支预算、多 select 与 FP 比较下沉、同地址指针存储菱形）及 GVN 之后的 `opt_ifconv_with` 重跑；`version_loop` / `clone_loop` 中条件感知的 BCE 上界（`hi_off`）钳制与常量索引 BCE；IV 常量替换全展开（最多 `trip=16` 并折叠 IV 分支）、等常量多前驱初始化与展开后 DSE 之前的 GVN；无环多主 `version_inv_len_dom` 与被覆盖的内层 `ver_guard` 消除（`src/xu/mir/opt_loop.xu`、`src/xu/driver/driver.xu`）。
+- **编译器正确性 — GVN 对逃逸栈槽的别名分析**：
+  - 跟踪地址发生逃逸（被传给调用、被间接写入或被取地址）的局部变量，并将 GVN 的栈槽不重叠推断与切片头事实限制在从不逃逸的栈槽上，避免 backing buffer 写入可能命中该栈槽自身时错误消除仍然有效的 load。
+  - 修复一处 `x86-64` 误编译：它导致 `#crypto/ecdh` 的 X25519 握手报 `crypto/ecdh: bad input point`，并使 "Native macOS Intel SDK and platform seeds" 门禁失败（`src/xu/mir/opt_gvn.xu`）。
+
 ## Xu 0.16.1
 
 - **运行时（`os/signal`）— 修复 M:N 多核调度器信号投递与优雅停机可靠性**：
