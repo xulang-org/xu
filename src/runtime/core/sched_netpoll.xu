@@ -22,7 +22,14 @@ const NP_WAIT_COUNT = 128
 const NP_POLLING = 192
 const NP_BLOCKING_WID = 256
 const NP_TIMER_COUNT = 280
-const NP_SIZE = 320
+const NP_IOCP_ENTRIES = 320
+const NP_REQ_FREE = 328
+const NP_FP_POST = 336
+const NP_FP_GETEX = 344
+const NP_FP_NTDEV = 352
+const NP_FP_NTCANCEL = 360
+const NP_FP_WSAIOC = 368
+const NP_SIZE = 448
 
 const PE_STRIDE = 32
 const PE_RWAITER = 0
@@ -30,9 +37,33 @@ const PE_WWAITER = 8
 const PE_FLAGS = 16
 const PE_EXTRA_HEAD = 24
 
+const IE_STRIDE = 32
+const IE_BASE_SOCK = 0
+const IE_ACTIVE_REQ = 8
+const IE_ARMED_MASK = 16
+const IE_GEN = 24
+
 const NP_KIND_POLL = 0
 const NP_KIND_KQUEUE = 1
 const NP_KIND_EPOLL = 2
+const NP_KIND_IOCP = 3
+
+const NP_IOCP_AFD_KEY = 0
+const NP_IOCP_WAKE_KEY = 1
+const NP_IOCTL_AFD_POLL = 0x00012024
+const NP_SIO_BASE_HANDLE = 0x48000022
+const NP_SIO_BSP_HANDLE_POLL = 0x4800001D
+const NP_AFD_RECEIVE = 0x0001
+const NP_AFD_RECEIVE_EXPEDITED = 0x0002
+const NP_AFD_SEND = 0x0004
+const NP_AFD_DISCONNECT = 0x0008
+const NP_AFD_ABORT = 0x0010
+const NP_AFD_LOCAL_CLOSE = 0x0020
+const NP_AFD_ACCEPT = 0x0080
+const NP_AFD_CONNECT_FAIL = 0x0100
+const NP_STATUS_PENDING = 259
+const NP_STATUS_CANCELLED = 3221225760
+const NP_REQ_SIZE = 64
 
 const NP_EVBUF_CAP = 64
 const NP_INIT_ENTRIES = 64
@@ -125,9 +156,65 @@ fn netpoll_blocking_wid(s int) int {
 
 // ===== Initialization & wakeup =====
 
+fn np_fd_slot(kind int, fd int) int {
+    if kind == NP_KIND_IOCP {
+        if !win_is_sock(fd) { << -1 }
+        raw := fd - WIN_SOCK_TAG
+        if raw < 0 { << -1 }
+        << raw >> 2
+    }
+    << fd
+}
+
+fn np_iocp_cancel_locked(np int, ie int) {
+    st(ie + IE_GEN, ld(ie + IE_GEN) + 1)
+    req := ld(ie + IE_ACTIVE_REQ)
+    if req == 0 { << }
+    st(ie + IE_ACTIVE_REQ, 0)
+    st(ie + IE_ARMED_MASK, 0)
+    $iosb := [2]int{0, 0}
+    _ := win_callp(ld(np + NP_FP_NTCANCEL), ld(np + NP_WAKE_FD), req, rt_addr($&iosb), 0, 0, 0)
+}
+
+fn np_iocp_req_alloc_locked(np int) int {
+    req := ld(np + NP_REQ_FREE)
+    if req != 0 {
+        st(np + NP_REQ_FREE, ld(req))
+        << req
+    }
+    << alloc(NP_REQ_SIZE)
+}
+
+fn np_iocp_req_free_locked(np int, req int) {
+    st(req, ld(np + NP_REQ_FREE))
+    st(np + NP_REQ_FREE, req)
+}
+
 fn netpoll_destroy(np int) {
     kind := ld(np + NP_KIND)
-    if kind != NP_KIND_POLL {
+    if kind == NP_KIND_IOCP {
+        fd := ld(np + NP_FD)
+        if fd != 0 && fd != WIN_INVALID_HANDLE { _ := win_call(W_CLOSE_HANDLE, fd, 0, 0, 0, 0, 0) }
+        wfd := ld(np + NP_WAKE_FD)
+        if wfd != 0 && wfd != WIN_INVALID_HANDLE { _ := win_call(W_CLOSE_HANDLE, wfd, 0, 0, 0, 0, 0) }
+        ie := ld(np + NP_IOCP_ENTRIES)
+        if ie != 0 {
+            cap := ld(np + NP_ENTRIES_CAP)
+            for slot in 0:cap {
+                req := ld(ie + slot * IE_STRIDE + IE_ACTIVE_REQ)
+                if req != 0 {
+                    free(req)
+                }
+            }
+            free(ie)
+        }
+        $rf := ld(np + NP_REQ_FREE)
+        while rf != 0 {
+            nx := ld(rf)
+            free(rf)
+            rf = nx
+        }
+    } else if kind != NP_KIND_POLL {
         fd := ld(np + NP_FD)
         if fd >= 0 { _ := es_close_fd(fd) }
         wfd := ld(np + NP_WAKE_FD)
@@ -142,6 +229,84 @@ fn netpoll_destroy(np int) {
     free(np)
 }
 
+fn np_init_iocp(np int) {
+    fp_ciocp := win_resolve_proc("kernel32.dll", "CreateIoCompletionPort")
+    fp_post := win_resolve_proc("kernel32.dll", "PostQueuedCompletionStatus")
+    fp_getex := win_resolve_proc("kernel32.dll", "GetQueuedCompletionStatusEx")
+    fp_setnotif := win_resolve_proc("kernel32.dll", "SetFileCompletionNotificationModes")
+    fp_ntcreat := win_resolve_proc("ntdll.dll", "NtCreateFile")
+    fp_ntdev := win_resolve_proc("ntdll.dll", "NtDeviceIoControlFile")
+    fp_ntcancel := win_resolve_proc("ntdll.dll", "NtCancelIoFileEx")
+    fp_wsaioc := win_wsa_resolve("WSAIoctl")
+    if fp_ciocp == 0 || fp_post == 0 || fp_getex == 0 || fp_ntcreat == 0 || fp_ntdev == 0 || fp_ntcancel == 0 || fp_wsaioc == 0 {
+        <<
+    }
+    iocp := win_callp(fp_ciocp, -1, 0, 0, 0, 0, 0)
+    if iocp == 0 || iocp == WIN_INVALID_HANDLE {
+        <<
+    }
+    // UTF-16LE "\Device\Afd\XuPoll" (18 chars = 36 bytes + NUL).
+    $wbuf := [5]int{0, 0, 0, 0, 0}
+    wbp := rt_addr($&wbuf)
+    rt_store(wbp + 0, 2, 92)
+    rt_store(wbp + 2, 2, 68)
+    rt_store(wbp + 4, 2, 101)
+    rt_store(wbp + 6, 2, 118)
+    rt_store(wbp + 8, 2, 105)
+    rt_store(wbp + 10, 2, 99)
+    rt_store(wbp + 12, 2, 101)
+    rt_store(wbp + 14, 2, 92)
+    rt_store(wbp + 16, 2, 65)
+    rt_store(wbp + 18, 2, 102)
+    rt_store(wbp + 20, 2, 100)
+    rt_store(wbp + 22, 2, 92)
+    rt_store(wbp + 24, 2, 88)
+    rt_store(wbp + 26, 2, 117)
+    rt_store(wbp + 28, 2, 80)
+    rt_store(wbp + 30, 2, 111)
+    rt_store(wbp + 32, 2, 108)
+    rt_store(wbp + 34, 2, 108)
+    rt_store(wbp + 36, 2, 0)
+
+    $uni := [2]int{0, wbp}
+    unip := rt_addr($&uni)
+    rt_store(unip, 2, 36)
+    rt_store(unip + 2, 2, 38)
+
+    $oa := [6]int{48, 0, unip, 0x40, 0, 0}
+    $iosb := [2]int{0, 0}
+    $afd_h := 0
+    cst := win_callp11(fp_ntcreat, rt_addr($&afd_h), 0x00100000, rt_addr($&oa), rt_addr($&iosb), 0, 0, 3, 1, 0, 0, 0) & 4294967295
+    if cst != 0 || afd_h == 0 || afd_h == WIN_INVALID_HANDLE {
+        _ := win_call(W_CLOSE_HANDLE, iocp, 0, 0, 0, 0, 0)
+        <<
+    }
+    assoc := win_callp(fp_ciocp, afd_h, iocp, NP_IOCP_AFD_KEY, 0, 0, 0)
+    if assoc == 0 {
+        _ := win_call(W_CLOSE_HANDLE, afd_h, 0, 0, 0, 0, 0)
+        _ := win_call(W_CLOSE_HANDLE, iocp, 0, 0, 0, 0, 0)
+        <<
+    }
+    if fp_setnotif != 0 {
+        // Skip setting internal event on handle; keep IOCP packet queuing even on sync success.
+        _ := win_callp(fp_setnotif, afd_h, 2, 0, 0, 0, 0)
+    }
+    st(np + NP_KIND, NP_KIND_IOCP)
+    st(np + NP_FD, iocp)
+    st(np + NP_WAKE_FD, afd_h)
+    st(np + NP_ENTRIES, alloc(NP_INIT_ENTRIES * PE_STRIDE))
+    st(np + NP_IOCP_ENTRIES, alloc(NP_INIT_ENTRIES * IE_STRIDE))
+    st(np + NP_ENTRIES_CAP, NP_INIT_ENTRIES)
+    st(np + NP_HEAP, alloc(NP_INIT_HEAP * 8))
+    st(np + NP_HEAP_CAP, NP_INIT_HEAP)
+    st(np + NP_EVBUF, alloc(NP_EVBUF_CAP * 32))
+    st(np + NP_FP_POST, fp_post)
+    st(np + NP_FP_GETEX, fp_getex)
+    st(np + NP_FP_NTDEV, fp_ntdev)
+    st(np + NP_FP_NTCANCEL, fp_ntcancel)
+    st(np + NP_FP_WSAIOC, fp_wsaioc)
+}
+
 fn netpoll_ensure(s int) int {
     existing := atomic_load(c_ptr(s + S_NETPOLL))
     if existing != 0 {
@@ -152,7 +317,7 @@ fn netpoll_ensure(s int) int {
     st(np + NP_WAKE_FD, -1)
     atomic_store(c_ptr(np + NP_BLOCKING_WID), -1)
 
-    // Guard native kqueue/epoll strictly by xu_target_os() so WASI/OS_NONE use poll fallback.
+    // Guard native kqueue/epoll/iocp strictly by xu_target_os() so WASI/OS_NONE use poll fallback.
     os := xu_target_os()
     if os == OS_MACOS {
         q := rt_syscall(362, 0, 0, 0, 0, 0, 0)
@@ -201,6 +366,8 @@ fn netpoll_ensure(s int) int {
                 _ := es_close_fd(q)
             }
         }
+    } else if os == OS_WINDOWS && !env_set("XU_NO_IOCP") {
+        np_init_iocp(np)
     }
 
     if !atomic_cas(c_ptr(s + S_NETPOLL), 0, np) {
@@ -216,6 +383,10 @@ fn netpoll_wake(s int) {
     kind := ld(np + NP_KIND)
     if kind == NP_KIND_POLL { << }
     if !atomic_cas(c_ptr(np + NP_WAKE_PENDING), 0, 1) {
+        <<
+    }
+    if kind == NP_KIND_IOCP {
+        _ := win_callp(ld(np + NP_FP_POST), ld(np + NP_FD), 0, NP_IOCP_WAKE_KEY, 0, 0, 0)
         <<
     }
     if kind == NP_KIND_KQUEUE {
@@ -364,16 +535,16 @@ fn np_chain_push(t int, out_head $&int, out_tail $&int) {
     *out_tail = t
 }
 
-fn np_ensure_fd_cap_locked(np int, fd int) bool {
-    if fd < 0 || fd >= NP_MAX_FD_TABLE {
+fn np_ensure_fd_cap_locked(np int, slot int) bool {
+    if slot < 0 || slot >= NP_MAX_FD_TABLE {
         << false
     }
     $cap := ld(np + NP_ENTRIES_CAP)
-    if fd < cap {
+    if slot < cap {
         << true
     }
     $ncap := max_int(cap, NP_INIT_ENTRIES)
-    while ncap <= fd {
+    while ncap <= slot {
         ncap = ncap * 2
     }
     old_entries := ld(np + NP_ENTRIES)
@@ -383,12 +554,21 @@ fn np_ensure_fd_cap_locked(np int, fd int) bool {
         free(old_entries)
     }
     st(np + NP_ENTRIES, nentries)
+    if ld(np + NP_KIND) == NP_KIND_IOCP {
+        old_ie := ld(np + NP_IOCP_ENTRIES)
+        nie := alloc(ncap * IE_STRIDE)
+        if old_ie != 0 && cap > 0 {
+            mem_copy(nie, old_ie, cap * IE_STRIDE)
+            free(old_ie)
+        }
+        st(np + NP_IOCP_ENTRIES, nie)
+    }
     st(np + NP_ENTRIES_CAP, ncap)
     << true
 }
 
-fn np_pe_insert_locked(np int, t int, fd int, events int) {
-    pe := ld(np + NP_ENTRIES) + fd * PE_STRIDE
+fn np_pe_insert_locked(np int, t int, slot int, events int) {
+    pe := ld(np + NP_ENTRIES) + slot * PE_STRIDE
     want_r := (events & 1) != 0
     want_w := (events & 4) != 0
     if want_r && !want_w && ld(pe + PE_RWAITER) == 0 {
@@ -447,12 +627,12 @@ fn np_pe_promote_locked(pe int) {
 fn np_pe_remove_locked(np int, t int) bool {
     dir := ld(t + T_WAIT_DIR)
     if dir == 0 { << false }
-    fd := ld(t + T_WAIT_FD)
-    if fd < 0 || fd >= ld(np + NP_ENTRIES_CAP) {
+    slot := np_fd_slot(ld(np + NP_KIND), ld(t + T_WAIT_FD))
+    if slot < 0 || slot >= ld(np + NP_ENTRIES_CAP) {
         st(t + T_WAIT_DIR, 0)
         << false
     }
-    pe := ld(np + NP_ENTRIES) + fd * PE_STRIDE
+    pe := ld(np + NP_ENTRIES) + slot * PE_STRIDE
     st(t + T_WAIT_DIR, 0)
     if dir == NP_DIR_READ {
         if ld(pe + PE_RWAITER) == t {
@@ -496,8 +676,76 @@ fn np_pe_interest_locked(pe int) int {
     << mask
 }
 
+fn np_iocp_arm_slot_locked(np int, slot int, raw_fd int, want_mask int) int {
+    if want_mask == 0 { << 0 }
+    ie := ld(np + NP_IOCP_ENTRIES) + slot * IE_STRIDE
+    if ld(ie + IE_ACTIVE_REQ) != 0 {
+        if (ld(ie + IE_ARMED_MASK) & want_mask) == want_mask {
+            << 0
+        }
+        np_iocp_cancel_locked(np, ie)
+    }
+    $base := ld(ie + IE_BASE_SOCK)
+    if base == 0 && raw_fd >= WIN_SOCK_TAG {
+        raw_sock := raw_fd - WIN_SOCK_TAG
+        $out_h := 0
+        $bytes_ret := 0
+        fp_wsaioc := ld(np + NP_FP_WSAIOC)
+        r1 := win_callp11(fp_wsaioc, raw_sock, NP_SIO_BASE_HANDLE, 0, 0, rt_addr($&out_h), 8, rt_addr($&bytes_ret), 0, 0, 0, 0) & 4294967295
+        if r1 == 0 && out_h != 0 && out_h != WIN_INVALID_HANDLE {
+            base = out_h
+        } else {
+            out_h = 0
+            r2 := win_callp11(fp_wsaioc, raw_sock, NP_SIO_BSP_HANDLE_POLL, 0, 0, rt_addr($&out_h), 8, rt_addr($&bytes_ret), 0, 0, 0, 0) & 4294967295
+            if r2 == 0 && out_h != 0 && out_h != WIN_INVALID_HANDLE {
+                base = out_h
+            } else {
+                base = raw_sock
+            }
+        }
+        st(ie + IE_BASE_SOCK, base)
+    }
+    if base == 0 {
+        << 0 - EBADF
+    }
+    $afd_mask := NP_AFD_ABORT | NP_AFD_LOCAL_CLOSE | NP_AFD_CONNECT_FAIL
+    if (want_mask & 1) != 0 {
+        afd_mask = afd_mask | NP_AFD_RECEIVE | NP_AFD_RECEIVE_EXPEDITED | NP_AFD_ACCEPT | NP_AFD_DISCONNECT
+    }
+    if (want_mask & 4) != 0 {
+        afd_mask = afd_mask | NP_AFD_SEND
+    }
+    req := np_iocp_req_alloc_locked(np)
+    rt_store(req, 8, 0)
+    rt_store(req + 8, 8, 0)
+    rt_store(req + 16, 8, 9223372036854775807)
+    rt_store(req + 24, 4, 1)
+    rt_store(req + 28, 4, 0)
+    rt_store(req + 32, 8, base)
+    rt_store(req + 40, 4, afd_mask)
+    rt_store(req + 44, 4, 0)
+    st(req + 48, slot)
+    st(req + 56, ld(ie + IE_GEN))
+
+    nst := win_callp11(ld(np + NP_FP_NTDEV), ld(np + NP_WAKE_FD), 0, 0, req, req, NP_IOCTL_AFD_POLL, req + 16, 32, req + 16, 32, 0) & 4294967295
+    if nst == 0 || nst == NP_STATUS_PENDING {
+        st(ie + IE_ACTIVE_REQ, req)
+        st(ie + IE_ARMED_MASK, want_mask)
+        << 0
+    }
+    np_iocp_req_free_locked(np, req)
+    << 0 - EBADF
+}
+
 fn np_arm_fd_locked(np int, fd int, want_mask int) int {
     kind := ld(np + NP_KIND)
+    if kind == NP_KIND_IOCP {
+        slot := np_fd_slot(kind, fd)
+        if slot < 0 || slot >= ld(np + NP_ENTRIES_CAP) {
+            << 0 - EBADF
+        }
+        << np_iocp_arm_slot_locked(np, slot, fd, want_mask)
+    }
     if kind == NP_KIND_KQUEUE {
         kq := ld(np + NP_FD)
         $kev2 := NpKev2{a0: 0, a1: 0, a2: 0, a3: 0, b0: 0, b1: 0, b2: 0, b3: 0}
@@ -583,11 +831,11 @@ fn np_wake_all_on_pe_locked(np int, pe int, err_rev int, out_whead $&int, out_wt
     << woken
 }
 
-fn np_dispatch_fd_event_locked(np int, fd int, revents int, out_whead $&int, out_wtail $&int) int {
-    if fd < 0 || fd >= ld(np + NP_ENTRIES_CAP) {
+fn np_dispatch_fd_event_locked(np int, slot int, revents int, out_whead $&int, out_wtail $&int) int {
+    if slot < 0 || slot >= ld(np + NP_ENTRIES_CAP) {
         << 0
     }
-    pe := ld(np + NP_ENTRIES) + fd * PE_STRIDE
+    pe := ld(np + NP_ENTRIES) + slot * PE_STRIDE
     wake_all := revents < 0 || (revents & 24) != 0
     $woken := 0
 
@@ -651,9 +899,15 @@ fn np_dispatch_fd_event_locked(np int, fd int, revents int, out_whead $&int, out
 
     np_pe_promote_locked(pe)
     rem_mask := np_pe_interest_locked(pe)
-    if rem_mask != 0 && ld(np + NP_KIND) == NP_KIND_EPOLL {
-        // EPOLLONESHOT disables the entire fd after any event; re-arm remaining direction(s).
-        arm_err := np_arm_fd_locked(np, fd, rem_mask)
+    kind := ld(np + NP_KIND)
+    if rem_mask != 0 && (kind == NP_KIND_EPOLL || kind == NP_KIND_IOCP) {
+        // EPOLLONESHOT and IOCTL_AFD_POLL disarm the fd after completion; re-arm remaining direction(s).
+        $arm_err := 0
+        if kind == NP_KIND_IOCP {
+            arm_err = np_iocp_arm_slot_locked(np, slot, 0, rem_mask)
+        } else {
+            arm_err = np_arm_fd_locked(np, slot, rem_mask)
+        }
         if arm_err < 0 {
             woken += np_wake_all_on_pe_locked(np, pe, arm_err, out_whead, out_wtail)
         }
@@ -663,17 +917,29 @@ fn np_dispatch_fd_event_locked(np int, fd int, revents int, out_whead $&int, out
 
 fn np_drain_expired_locked(np int, now int, out_whead $&int, out_wtail $&int) int {
     $woken := 0
+    kind := ld(np + NP_KIND)
     while ld(np + NP_HEAP_LEN) > 0 {
         top := rt_load(ld(np + NP_HEAP), 8)
         if ld(top + T_WAIT_DEADLINE) > now { <- }
         _ := np_heap_pop_locked(np)
-        if ld(top + T_WAIT_FD) < 0 {
+        tfd := ld(top + T_WAIT_FD)
+        if tfd < 0 {
             st(top + T_WAIT_REVENTS, 0)
             _ := atomic_add(c_ptr(np + NP_TIMER_COUNT), -1)
             _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), -1)
             np_chain_push(top, out_whead, out_wtail)
             woken += 1
         } else if np_pe_remove_locked(np, top) {
+            if kind == NP_KIND_IOCP {
+                slot := np_fd_slot(kind, tfd)
+                if slot >= 0 && slot < ld(np + NP_ENTRIES_CAP) {
+                    pe := ld(np + NP_ENTRIES) + slot * PE_STRIDE
+                    if np_pe_interest_locked(pe) == 0 {
+                        ie := ld(np + NP_IOCP_ENTRIES) + slot * IE_STRIDE
+                        np_iocp_cancel_locked(np, ie)
+                    }
+                }
+            }
             st(top + T_WAIT_REVENTS, 0)
             _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), -1)
             np_chain_push(top, out_whead, out_wtail)
@@ -683,7 +949,19 @@ fn np_drain_expired_locked(np int, now int, out_whead $&int, out_wtail $&int) in
     << woken
 }
 
-fn np_os_wait(kind int, fd int, evbuf int, max_ev int, timeout_ns int) int {
+fn np_os_wait(np int, kind int, fd int, evbuf int, max_ev int, timeout_ns int) int {
+    if kind == NP_KIND_IOCP {
+        $dw_ms := 4294967295
+        if timeout_ns == 0 {
+            dw_ms = 0
+        } else if timeout_ns > 0 {
+            dw_ms = min_int((timeout_ns + 999999) / 1000000, 2147483647)
+        }
+        $removed := 0
+        ok := win_callp(ld(np + NP_FP_GETEX), fd, evbuf, max_ev, rt_addr($&removed), dw_ms, 0) & 4294967295
+        if ok == 0 { << 0 }
+        << removed & 4294967295
+    }
     if kind == NP_KIND_KQUEUE {
         $tsv := HostTimespec{sec: 0, nsec: 0}
         $tsp := 0
@@ -707,6 +985,60 @@ fn np_os_wait(kind int, fd int, evbuf int, max_ev int, timeout_ns int) int {
 
 fn np_process_events_locked(np int, kind int, wfd int, evbuf int, n int, out_whead $&int, out_wtail $&int) int {
     $woken := 0
+    if kind == NP_KIND_IOCP {
+        cap := ld(np + NP_ENTRIES_CAP)
+        for i in 0:n {
+            e := evbuf + i * 32
+            key := rt_load(e, 8)
+            req := rt_load(e + 8, 8)
+            if key == NP_IOCP_WAKE_KEY {
+                atomic_store(c_ptr(np + NP_WAKE_PENDING), 0)
+            } else if req != 0 {
+                slot := ld(req + 48)
+                gen := ld(req + 56)
+                iosb_st := rt_load(req, 4)
+                num_h := rt_load(req + 24, 4)
+                afd_ev := rt_load(req + 40, 4)
+                np_iocp_req_free_locked(np, req)
+                if slot >= 0 && slot < cap {
+                    ie := ld(np + NP_IOCP_ENTRIES) + slot * IE_STRIDE
+                    if ld(ie + IE_ACTIVE_REQ) == req {
+                        st(ie + IE_ACTIVE_REQ, 0)
+                        st(ie + IE_ARMED_MASK, 0)
+                    }
+                    if gen == ld(ie + IE_GEN) && iosb_st != NP_STATUS_CANCELLED {
+                        $revents := 0
+                        if (iosb_st & 2147483648) != 0 || (afd_ev & NP_AFD_LOCAL_CLOSE) != 0 {
+                            revents = 0 - EBADF
+                        } else if num_h > 0 {
+                            if (afd_ev & (NP_AFD_RECEIVE | NP_AFD_RECEIVE_EXPEDITED | NP_AFD_ACCEPT)) != 0 {
+                                revents = revents | 1
+                            }
+                            if (afd_ev & NP_AFD_SEND) != 0 {
+                                revents = revents | 4
+                            }
+                            if (afd_ev & NP_AFD_DISCONNECT) != 0 {
+                                revents = revents | 1 | 16
+                            }
+                            if (afd_ev & NP_AFD_ABORT) != 0 {
+                                revents = revents | 1 | 4 | 8 | 16
+                            }
+                            if (afd_ev & NP_AFD_CONNECT_FAIL) != 0 {
+                                revents = revents | 4 | 8
+                            }
+                            if revents == 0 && afd_ev != 0 {
+                                revents = 8
+                            }
+                        }
+                        if revents != 0 {
+                            woken += np_dispatch_fd_event_locked(np, slot, revents, out_whead, out_wtail)
+                        }
+                    }
+                }
+            }
+        }
+        << woken
+    }
     if kind == NP_KIND_KQUEUE {
         for i in 0:n {
             e := evbuf + i * 32
@@ -811,6 +1143,7 @@ fn netpoll_park_waiter_mt(s int, mt int, wid int, t int) {
     $arm_err := 0
     $need_wake := false
 
+    slot := np_fd_slot(ld(np + NP_KIND), fd)
     spin_lock_addr(np + NP_LOCK)
     if fd < 0 {
         if deadline > 0 {
@@ -824,11 +1157,11 @@ fn netpoll_park_waiter_mt(s int, mt int, wid int, t int) {
                 need_wake = true
             }
         }
-    } else if !np_ensure_fd_cap_locked(np, fd) {
+    } else if !np_ensure_fd_cap_locked(np, slot) {
         arm_err = 0 - EBADF
     } else {
-        np_pe_insert_locked(np, t, fd, events)
-        pe := ld(np + NP_ENTRIES) + fd * PE_STRIDE
+        np_pe_insert_locked(np, t, slot, events)
+        pe := ld(np + NP_ENTRIES) + slot * PE_STRIDE
         want_mask := np_pe_interest_locked(pe)
         arm_err = np_arm_fd_locked(np, fd, want_mask)
         if arm_err < 0 {
@@ -920,7 +1253,7 @@ fn netpoll_poll_mt(s int, mt int, wid int, blocking bool) bool {
     wfd := ld(np + NP_WAKE_FD)
     spin_unlock_addr(np + NP_LOCK)
 
-    n := np_os_wait(kind, kq_or_ep, evbuf, NP_EVBUF_CAP, timeout_ns)
+    n := np_os_wait(np, kind, kq_or_ep, evbuf, NP_EVBUF_CAP, timeout_ns)
 
     spin_lock_addr(np + NP_LOCK)
     atomic_store(c_ptr(np + NP_BLOCKING_WID), -1)
@@ -978,7 +1311,7 @@ fn netpoll_poll_st(s int, blocking bool) {
                 timeout_ns = -1
             }
         }
-        n := np_os_wait(kind, kq_or_ep, evbuf, NP_EVBUF_CAP, timeout_ns)
+        n := np_os_wait(np, kind, kq_or_ep, evbuf, NP_EVBUF_CAP, timeout_ns)
         rt_signal_poll(0)
         if n > 0 {
             woken += np_process_events_locked(np, kind, wfd, evbuf, n, $&whead, $&wtail)
@@ -1080,11 +1413,18 @@ fn netpoll_fd_close(fd int) {
 
     $whead := 0
     $wtail := 0
+    kind := ld(np + NP_KIND)
+    slot := np_fd_slot(kind, fd)
     spin_lock_addr(np + NP_LOCK)
-    if fd >= 0 && fd < ld(np + NP_ENTRIES_CAP) {
-        pe := ld(np + NP_ENTRIES) + fd * PE_STRIDE
-        // Reset epoll registration state without touching kernel kqueue/epoll; OS close removes fd.
+    if slot >= 0 && slot < ld(np + NP_ENTRIES_CAP) {
+        pe := ld(np + NP_ENTRIES) + slot * PE_STRIDE
+        // Reset epoll/IOCP registration state without touching kqueue/epoll; cancel AFD poll if IOCP.
         st(pe + PE_FLAGS, 0)
+        if kind == NP_KIND_IOCP {
+            ie := ld(np + NP_IOCP_ENTRIES) + slot * IE_STRIDE
+            st(ie + IE_BASE_SOCK, 0)
+            np_iocp_cancel_locked(np, ie)
+        }
         _ := np_wake_all_on_pe_locked(np, pe, 0 - EBADF, $&whead, $&wtail)
     }
     spin_unlock_addr(np + NP_LOCK)
@@ -1411,11 +1751,12 @@ fn sched_poll_waiters_st_fallback(s int, blocking bool) {
 // ===== Task I/O wait & yield entry points =====
 
 fn np_park_st(np int, t int, fd int, events int, deadline int) int {
-    if !np_ensure_fd_cap_locked(np, fd) {
+    slot := np_fd_slot(ld(np + NP_KIND), fd)
+    if !np_ensure_fd_cap_locked(np, slot) {
         << 0 - EBADF
     }
-    np_pe_insert_locked(np, t, fd, events)
-    pe := ld(np + NP_ENTRIES) + fd * PE_STRIDE
+    np_pe_insert_locked(np, t, slot, events)
+    pe := ld(np + NP_ENTRIES) + slot * PE_STRIDE
     want_mask := np_pe_interest_locked(pe)
     arm_err := np_arm_fd_locked(np, fd, want_mask)
     if arm_err < 0 {
@@ -1456,6 +1797,25 @@ fn task_poll_wait_inner(fd int, events int, timeout_ms int, probe_first bool) in
     }
 
     mt := sched_m_state()
+    if host_win() && !win_is_sock(fd) && ld(netpoll_ensure(s) + NP_KIND) == NP_KIND_IOCP {
+        while true {
+            $step_ms := 1
+            if deadline > 0 {
+                rem := deadline - host_now_ns()
+                if rem <= 0 { << 0 }
+            }
+            if mt != 0 {
+                task_wait_timer_mt(0, host_now_ns() + step_ms * 1000000)
+            } else {
+                host_sleep_ns(step_ms * 1000000)
+            }
+            rr := win_poll(fd, events, 0)
+            if rr != 0 {
+                if rr > 0 { task_io_progress() }
+                << rr
+            }
+        }
+    }
     if mt != 0 {
         t := current_task_mt(s, mt)
         st(t + T_WAIT_FD, fd)

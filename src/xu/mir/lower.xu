@@ -44,9 +44,13 @@
 #xu/parser
 #xu/target
 #xu/types
+#os
 
 // Hook result for "this feature does not lower the node".
 const NOT_HANDLED = -1
+
+// Release hoisted loop slice backing buffers exceeding 1 MiB at iteration reset.
+const SLICE_REUSE_MAX_BYTES = 1048576
 
 struct Lw {
     f MFn
@@ -114,6 +118,8 @@ struct Lw {
     // Set while lowering the body of a clone glue function, so its own
     // type is cloned inline once instead of calling itself.
     in_clone_glue bool
+    no_slice_reuse bool
+    hoisted_slice []bool
     lscope []int
     slot_scope []int
     temp_scope []int
@@ -160,6 +166,8 @@ fn lw_new(name string, label string, fi int, tgt_os int, tgt_arch int) Lw {
         dyn_found: []int{},
         block_depth: 0,
         in_clone_glue: false,
+        no_slice_reuse: false,
+        hoisted_slice: []bool{},
         lscope: []int{},
         slot_scope: []int{},
         temp_scope: []int{},
@@ -481,6 +489,17 @@ fn is_wide(tp &types.TypedProgram, ty int) bool {
 
 // Copy n bytes between two addresses (words first, then bytes).
 fn (w $&Lw) copy_mem(dst int, src int, n int) {
+    if n > 512 {
+        lbl := w.core("mem_copy")
+        if lbl != "_runtime_core_missing_mem_copy" && w.f.label != lbl {
+            $args := []int{}
+            args.push(dst)
+            args.push(src)
+            args.push(w.konst(n))
+            w.call(lbl, &args)
+            <<
+        }
+    }
     $off := 0
     while off + 8 <= n {
         v := w.load_ptr(src, off, 8)
@@ -495,6 +514,16 @@ fn (w $&Lw) copy_mem(dst int, src int, n int) {
 }
 
 fn (w $&Lw) zero_mem(dst int, n int) {
+    if n > 512 {
+        lbl := w.core("mem_zero")
+        if lbl != "_runtime_core_missing_mem_zero" && w.f.label != lbl {
+            $args := []int{}
+            args.push(dst)
+            args.push(w.konst(n))
+            w.call(lbl, &args)
+            <<
+        }
+    }
     $off := 0
     zero := w.konst(0)
     while off + 8 <= n {
@@ -2121,24 +2150,62 @@ fn (w $&Lw) lower_array_lit(p &parser.Parser, tp &types.TypedProgram, n int) int
     << out
 }
 
+// Populate fixed-size array memory at `out` from AST array literal `n`.
+// In throwing functions with owning elements, each lowered element is held in a
+// drop-tracked temporary until all elements succeed so an element throw drops
+// prior initialized elements without touching uninitialized trailing slots.
+fn (w $&Lw) lower_fixed_array_elems_into(p &parser.Parser, tp &types.TypedProgram, n int, lty int, out int) {
+    ety := tp.elem_of(lty)
+    esize := tp.size_of(ety)
+    if w.okp >= 0 && w.needs_drop(tp, ety) {
+        $tslots := []int{}
+        $tids := []int{}
+        $ae := p.nodes[n].a
+        while ae >= 0 {
+            av := w.own_val(p, tp, ae, w.lower_expr(p, tp, ae), ety)
+            tslot := w.own_temp_slot(tp, ety, "arrtmp")
+            tid := w.lslot.len - 1
+            if is_wide(tp, ety) {
+                w.copy_mem(w.local_addr(tslot), av, esize)
+            } else {
+                w.store_local(tslot, 0, av)
+            }
+            tslots.push(tslot)
+            tids.push(tid)
+            ae = p.nodes[ae].next
+        }
+        for ak in 0:tslots.len {
+            ea := w.bin(BIN_ADD, out, w.konst(ak * esize))
+            if is_wide(tp, ety) {
+                w.copy_mem(ea, w.local_addr(tslots[ak]), esize)
+            } else {
+                w.store_ptr(ea, 0, w.load_local(tslots[ak], 0), width_of(tp, ety))
+            }
+            w.lmoved[tids[ak]] = true
+        }
+        <<
+    }
+    $ae := p.nodes[n].a
+    $ak := 0
+    while ae >= 0 {
+        av := w.own_val(p, tp, ae, w.lower_expr(p, tp, ae), ety)
+        ea := w.bin(BIN_ADD, out, w.konst(ak * esize))
+        if is_wide(tp, ety) {
+            w.copy_mem(ea, av, esize)
+        } else {
+            w.store_ptr(ea, 0, av, width_of(tp, ety))
+        }
+        ak += 1
+        ae = p.nodes[ae].next
+    }
+}
+
 // [N]T{...}: elements stored inline; missing trailing elements are zero.
 fn (w $&Lw) lower_fixed_array_lit(p &parser.Parser, tp &types.TypedProgram, n int, ty int) int {
     out := w.scratch(tp, ty)
     w.zero_mem(out, tp.size_of(ty))
-    ety := tp.elem_of(ty)
-    esize := tp.size_of(ety)
-    $e := p.nodes[n].a
-    $k := 0
-    while e >= 0 {
-        v := w.own_val(p, tp, e, w.lower_expr(p, tp, e), ety)
-        ea := w.bin(BIN_ADD, out, w.konst(k * esize))
-        if is_wide(tp, ety) {
-            w.copy_mem(ea, v, esize)
-        } else {
-            w.store_ptr(ea, 0, v, width_of(tp, ety))
-        }
-        k += 1
-        e = p.nodes[e].next
+    if p.nodes[n].kind == ast.NK_ARRAY_LIT {
+        w.lower_fixed_array_elems_into(p, tp, n, ty, out)
     }
     << out
 }
@@ -2784,6 +2851,221 @@ fn (w $&Lw) declare_local(tp &types.TypedProgram, id int, shared_scope int) int 
     << slot
 }
 
+fn (w &Lw) is_hoisted_slice(id int) bool {
+    << id >= 0 && id < w.hoisted_slice.len && w.hoisted_slice[id]
+}
+
+fn (w $&Lw) mark_hoisted_slice(id int) {
+    if id < 0 { << }
+    while w.hoisted_slice.len <= id {
+        w.hoisted_slice.push(false)
+    }
+    w.hoisted_slice[id] = true
+}
+
+fn sh_push(wk_n $&[]int, wk_p $&[]int, wk_gp $&[]int, wk_fn $&[]bool, n int, parent int, gparent int, in_fn bool) {
+    if n >= 0 {
+        wk_n.push(n)
+        wk_p.push(parent)
+        wk_gp.push(gparent)
+        wk_fn.push(in_fn)
+    }
+}
+
+fn sh_push_list(p &parser.Parser, wk_n $&[]int, wk_p $&[]int, wk_gp $&[]int, wk_fn $&[]bool, head int, parent int, gparent int, in_fn bool) {
+    $cur := head
+    $guard := 0
+    while cur >= 0 && guard < p.nodes.len {
+        wk_n.push(cur)
+        wk_p.push(parent)
+        wk_gp.push(gparent)
+        wk_fn.push(in_fn)
+        cur = p.nodes[cur].next
+        guard += 1
+    }
+}
+
+// True when loop-local slice `id` initialized by `let_stmt` is never moved, captured by a closure,
+// or escaped from `body`, so its backing buffer can be reused across loop iterations.
+fn (w &Lw) slice_hoist_safe(p &parser.Parser, tp &types.TypedProgram, body int, id int, let_stmt int) bool {
+    $wk_n := []int{}
+    $wk_p := []int{}
+    $wk_gp := []int{}
+    $wk_fn := []bool{}
+    $cur := body
+    $guard := 0
+    while cur >= 0 && guard < p.nodes.len {
+        if cur != let_stmt {
+            wk_n.push(cur)
+            wk_p.push(-1)
+            wk_gp.push(-1)
+            wk_fn.push(false)
+        }
+        cur = p.nodes[cur].next
+        guard += 1
+    }
+    $wi := 0
+    while wi < wk_n.len {
+        u := wk_n[wi]
+        parent := wk_p[wi]
+        gparent := wk_gp[wi]
+        in_fn := wk_fn[wi]
+        wi += 1
+        if u < 0 || u >= p.nodes.len { -> }
+        k := p.nodes[u].kind
+        if k == ast.NK_IDENT {
+            if tp.local_of(u) == id {
+                if in_fn || parent < 0 { << false }
+                pk := p.nodes[parent].kind
+                if pk == ast.NK_FIELD && p.nodes[parent].a == u {
+                    // `.len` / field read on slice
+                } else if pk == ast.NK_INDEX && p.nodes[parent].a == u {
+                    // indexing / element store `s[i]`
+                } else if pk == ast.NK_SLICE && p.nodes[parent].a == u {
+                    // slicing `s[lo:hi]` creates an independent slice value
+                } else if pk == ast.NK_METHOD_CALL && p.nodes[parent].a == u &&
+                          (tp.call_of(parent) == -4 || tp.call_of(parent) == -170 || tp.call_of(parent) == -171) {
+                    // mutating non-escaping builtins: push / reserve / resize_zero
+                } else if pk == ast.NK_CLONE && p.nodes[parent].a == u {
+                    // explicit clone `~s`
+                } else if pk == ast.NK_BORROW && p.nodes[parent].ival == 0 && p.nodes[parent].a == u &&
+                          gparent >= 0 && (p.nodes[gparent].kind == ast.NK_CALL || p.nodes[gparent].kind == ast.NK_METHOD_CALL) {
+                    // shared borrow `&s` passed as a call argument
+                } else if pk == ast.NK_ASSIGN && p.nodes[parent].a == u && p.nodes[parent].ival == ast.AS_ASSIGN &&
+                          p.nodes[parent].b >= 0 && p.nodes[p.nodes[parent].b].kind == ast.NK_EMPTY_ARRAY {
+                    // `s = []T{}` re-empty assignment
+                } else {
+                    << false
+                }
+            }
+            sh_push_list(p, $&wk_n, $&wk_p, $&wk_gp, $&wk_fn, p.nodes[u].a, u, parent, in_fn)
+            ->
+        }
+        a := p.nodes[u].a
+        b := p.nodes[u].b
+        c := p.nodes[u].c
+        if k == ast.NK_INT || k == ast.NK_BOOL || k == ast.NK_STR || k == ast.NK_FLOAT ||
+           k == ast.NK_BREAK || k == ast.NK_CONTINUE ||
+           k == ast.NT_INT || k == ast.NT_BOOL || k == ast.NT_STR || k == ast.NT_F64 ||
+           k == ast.NT_SELF || k == ast.NT_TEMP || k == ast.NT_ANY {
+            ->
+        } else if k == ast.NK_FIELD || k == ast.NK_TRY || k == ast.NK_UNWRAP || k == ast.NK_BORROW ||
+                  k == ast.NK_CLONE || k == ast.NK_UN_OP || k == ast.NK_S_FIELD || k == ast.NK_CAST ||
+                  k == ast.NK_EMPTY_ARRAY || k == ast.NK_LET || k == ast.NK_EXPR_STMT ||
+                  k == ast.NK_RETURN || k == ast.NK_THROW || k == ast.NK_EXIT || k == ast.NK_RECV ||
+                  k == ast.NK_TYPE_QUERY || k == ast.NK_STATIC_ASSERT || k == ast.NT_REF ||
+                  k == ast.NT_RAW_PTR || k == ast.NT_CHAN {
+            sh_push($&wk_n, $&wk_p, $&wk_gp, $&wk_fn, a, u, parent, in_fn)
+        } else if k == ast.NK_XU {
+            sh_push($&wk_n, $&wk_p, $&wk_gp, $&wk_fn, a, u, parent, true)
+        } else if k == ast.NK_INDEX || k == ast.NK_BIN_OP || k == ast.NK_TYPE_IS || k == ast.NK_TYPE_AS ||
+                  k == ast.NK_ASSIGN || k == ast.NK_CHAN_INIT || k == ast.NK_SEND ||
+                  k == ast.NT_RESULT || k == ast.NT_MAP {
+            sh_push($&wk_n, $&wk_p, $&wk_gp, $&wk_fn, a, u, parent, in_fn)
+            sh_push($&wk_n, $&wk_p, $&wk_gp, $&wk_fn, b, u, parent, in_fn)
+        } else if k == ast.NT_ARRAY {
+            sh_push($&wk_n, $&wk_p, $&wk_gp, $&wk_fn, a, u, parent, in_fn)
+            sh_push($&wk_n, $&wk_p, $&wk_gp, $&wk_fn, b, u, parent, in_fn)
+        } else if k == ast.NK_SLICE || k == ast.NK_TERNARY || k == ast.NK_MAP_INIT {
+            sh_push($&wk_n, $&wk_p, $&wk_gp, $&wk_fn, a, u, parent, in_fn)
+            sh_push($&wk_n, $&wk_p, $&wk_gp, $&wk_fn, b, u, parent, in_fn)
+            sh_push($&wk_n, $&wk_p, $&wk_gp, $&wk_fn, c, u, parent, in_fn)
+        } else if k == ast.NK_CALL || k == ast.NK_ARRAY_LIT || k == ast.NK_IF || k == ast.NK_INLINE_ASM || k == ast.NT_NAMED {
+            sh_push_list(p, $&wk_n, $&wk_p, $&wk_gp, $&wk_fn, a, u, parent, in_fn)
+        } else if k == ast.NK_STRUCT_INIT {
+            sh_push_list(p, $&wk_n, $&wk_p, $&wk_gp, $&wk_fn, a, u, parent, in_fn)
+            sh_push_list(p, $&wk_n, $&wk_p, $&wk_gp, $&wk_fn, b, u, parent, in_fn)
+        } else if k == ast.NK_METHOD_CALL || k == ast.NK_BRANCH || k == ast.NK_MATCH {
+            sh_push($&wk_n, $&wk_p, $&wk_gp, $&wk_fn, a, u, parent, in_fn)
+            sh_push_list(p, $&wk_n, $&wk_p, $&wk_gp, $&wk_fn, b, u, parent, in_fn)
+        } else if k == ast.NK_OR_CATCH {
+            sh_push($&wk_n, $&wk_p, $&wk_gp, $&wk_fn, a, u, parent, in_fn)
+            sh_push($&wk_n, $&wk_p, $&wk_gp, $&wk_fn, b, u, parent, in_fn)
+            sh_push_list(p, $&wk_n, $&wk_p, $&wk_gp, $&wk_fn, c, u, parent, in_fn)
+        } else if k == ast.NK_FOR {
+            sh_push($&wk_n, $&wk_p, $&wk_gp, $&wk_fn, a, u, parent, in_fn)
+            sh_push($&wk_n, $&wk_p, $&wk_gp, $&wk_fn, b, u, parent, in_fn)
+            sh_push_list(p, $&wk_n, $&wk_p, $&wk_gp, $&wk_fn, c, u, parent, in_fn)
+        } else if k == ast.NK_FOR_EACH || k == ast.NK_WHILE || k == ast.NK_SEL_RECV {
+            sh_push($&wk_n, $&wk_p, $&wk_gp, $&wk_fn, a, u, parent, in_fn)
+            sh_push_list(p, $&wk_n, $&wk_p, $&wk_gp, $&wk_fn, c, u, parent, in_fn)
+        } else if k == ast.NK_ARM_INT || k == ast.NK_ARM_RANGE || k == ast.NK_ARM_ELSE || k == ast.NK_ARM_STR {
+            sh_push_list(p, $&wk_n, $&wk_p, $&wk_gp, $&wk_fn, c, u, parent, in_fn)
+        } else if k == ast.NK_ARM_ENUM || k == ast.NK_SELECT {
+            sh_push_list(p, $&wk_n, $&wk_p, $&wk_gp, $&wk_fn, a, u, parent, in_fn)
+            sh_push_list(p, $&wk_n, $&wk_p, $&wk_gp, $&wk_fn, c, u, parent, in_fn)
+        } else if k == ast.NK_SEL_SEND {
+            sh_push($&wk_n, $&wk_p, $&wk_gp, $&wk_fn, a, u, parent, in_fn)
+            sh_push($&wk_n, $&wk_p, $&wk_gp, $&wk_fn, b, u, parent, in_fn)
+            sh_push_list(p, $&wk_n, $&wk_p, $&wk_gp, $&wk_fn, c, u, parent, in_fn)
+        } else if k == ast.NT_FN_LIT {
+            sh_push_list(p, $&wk_n, $&wk_p, $&wk_gp, $&wk_fn, a, u, parent, true)
+            sh_push($&wk_n, $&wk_p, $&wk_gp, $&wk_fn, b, u, parent, true)
+            sh_push_list(p, $&wk_n, $&wk_p, $&wk_gp, $&wk_fn, c, u, parent, true)
+        } else if k == ast.NT_FN {
+            sh_push_list(p, $&wk_n, $&wk_p, $&wk_gp, $&wk_fn, a, u, parent, in_fn)
+            sh_push($&wk_n, $&wk_p, $&wk_gp, $&wk_fn, b, u, parent, in_fn)
+        } else {
+            // Unrecognized node kind: bail conservatively so no alias or move can be missed.
+            << false
+        }
+    }
+    << true
+}
+
+fn (w $&Lw) emit_slice_reuse_reset(tp &types.TypedProgram, slot int, lty int) {
+    addr := w.local_addr(slot)
+    $esize := tp.size_of(tp.elem_of(lty))
+    if esize < 1 { esize = 1 }
+    $max_cap := SLICE_REUSE_MAX_BYTES / esize
+    if max_cap < 1 { max_cap = 1 }
+    cur_cap := w.load_ptr(addr, 16, 8)
+    keep_b := w.new_block()
+    drop_b := w.new_block()
+    done_b := w.new_block()
+    w.branch(w.bin(BIN_LE, cur_cap, w.konst(max_cap)), keep_b, drop_b)
+    w.f.active_bb = keep_b
+    w.store_ptr(addr, 8, w.konst(0), 8)
+    w.jump(done_b)
+    w.f.active_bb = drop_b
+    $dargs := []int{}
+    dargs.push(addr)
+    w.call_core("str_free", &dargs)
+    w.zero_mem(addr, 24)
+    w.jump(done_b)
+    w.f.active_bb = done_b
+}
+
+fn (w $&Lw) hoist_loop_empty_slices(p &parser.Parser, tp &types.TypedProgram, body int) {
+    if w.no_slice_reuse || body < 0 {
+        <<
+    }
+    $st := body
+    $guard := 0
+    while st >= 0 && guard < p.nodes.len {
+        if p.nodes[st].kind == ast.NK_LET {
+            id := tp.local_of(st)
+            e := p.nodes[st].a
+            if id >= 0 && e >= 0 && p.nodes[e].kind == ast.NK_EMPTY_ARRAY &&
+               !w.is_hoisted_slice(id) && !w.is_dynamic(id) {
+                lty := w.local_type(tp, id)
+                if types.is_array_type(lty) && fixed_len_of(tp, lty) == 0 &&
+                   w.needs_drop(tp, lty) && !w.needs_drop(tp, tp.elem_of(lty)) &&
+                   w.slice_hoist_safe(p, tp, body, id, st) {
+                    slot := w.declare_local(tp, id, 0)
+                    if !w.byref(slot) {
+                        w.zero_mem(w.local_addr(slot), 24)
+                        w.own_declare(tp, id)
+                        w.mark_hoisted_slice(id)
+                    }
+                }
+            }
+        }
+        st = p.nodes[st].next
+        guard += 1
+    }
+}
+
 fn (w $&Lw) lower_stmt(p &parser.Parser, tp &types.TypedProgram, s int) {
     k := p.nodes[s].kind
     if p.nodes[s].line > 0 {
@@ -2791,7 +3073,28 @@ fn (w $&Lw) lower_stmt(p &parser.Parser, tp &types.TypedProgram, s int) {
     }
     if k == ast.NK_LET {
         id := tp.local_of(s)
+        if id >= 0 && w.is_hoisted_slice(id) {
+            slot := w.ensure_local(tp, id)
+            w.emit_slice_reuse_reset(tp, slot, w.local_type(tp, id))
+            <<
+        }
         e := p.nodes[s].a
+        if id >= 0 {
+            ek := p.nodes[e].kind
+            lty := w.local_type(tp, id)
+            if (ek == ast.NK_ARRAY_LIT || ek == ast.NK_EMPTY_ARRAY) && fixed_len_of(tp, lty) > 0 && tp.type_of(e) == lty {
+                slot := w.declare_local(tp, id, 0)
+                if !w.byref(slot) {
+                    out := w.local_addr(slot)
+                    w.zero_mem(out, tp.size_of(lty))
+                    if ek == ast.NK_ARRAY_LIT {
+                        w.lower_fixed_array_elems_into(p, tp, e, lty, out)
+                    }
+                    w.own_declare(tp, id)
+                    <<
+                }
+            }
+        }
         $v := w.lower_expr(p, tp, e)
         if id >= 0 {
             v = w.own_val(p, tp, e, v, w.local_type(tp, id))
@@ -2872,6 +3175,7 @@ fn (w $&Lw) lower_stmt(p &parser.Parser, tp &types.TypedProgram, s int) {
         <<
     }
     if k == ast.NK_WHILE {
+        w.hoist_loop_empty_slices(p, tp, p.nodes[s].c)
         cond_b := w.new_block()
         body_b := w.new_block()
         done_b := w.new_block()
@@ -2906,6 +3210,7 @@ fn (w $&Lw) lower_stmt(p &parser.Parser, tp &types.TypedProgram, s int) {
         w.store_local(slot, 0, lo)
         hi_slot := w.new_local(1, 1, "hi")
         w.store_local(hi_slot, 0, w.lower_expr(p, tp, p.nodes[s].b))
+        w.hoist_loop_empty_slices(p, tp, p.nodes[s].c)
         cond_b := w.new_block()
         body_b := w.new_block()
         step_b := w.new_block()
@@ -3008,6 +3313,7 @@ fn (w $&Lw) lower_for_each(p &parser.Parser, tp &types.TypedProgram, s int) {
     islot := w.new_local(1, 1, "i")
     w.store_local(islot, 0, w.konst(0))
     id := tp.local_of(s)
+    w.hoist_loop_empty_slices(p, tp, p.nodes[s].c)
     cond_b := w.new_block()
     body_b := w.new_block()
     step_b := w.new_block()
@@ -3097,6 +3403,32 @@ fn (w $&Lw) lower_assign(p &parser.Parser, tp &types.TypedProgram, s int) {
             w.call_core("str_push", &args)
             w.drop_fresh_str(p, tp, p.nodes[s].b, rhs)
             <<
+        }
+        if aop == ast.AS_ASSIGN && w.loop_depth > 0 && w.owns(id) && !w.no_slice_reuse &&
+           p.nodes[p.nodes[s].b].kind == ast.NK_EMPTY_ARRAY &&
+           types.is_array_type(lty) && fixed_len_of(tp, lty) == 0 && !w.needs_drop(tp, tp.elem_of(lty)) {
+            slot := w.ensure_local(tp, id)
+            if !w.byref(slot) {
+                flag := w.flag_of(id)
+                if flag >= 0 {
+                    reuse_b := w.new_block()
+                    zero_b := w.new_block()
+                    next_b := w.new_block()
+                    w.branch(w.load_local(flag, 0), reuse_b, zero_b)
+                    w.f.active_bb = reuse_b
+                    w.emit_slice_reuse_reset(tp, slot, lty)
+                    w.jump(next_b)
+                    w.f.active_bb = zero_b
+                    w.zero_mem(w.local_addr(slot), 24)
+                    w.store_local(flag, 0, w.konst(1))
+                    w.jump(next_b)
+                    w.f.active_bb = next_b
+                    <<
+                } else if !w.lmoved[id] {
+                    w.emit_slice_reuse_reset(tp, slot, lty)
+                    <<
+                }
+            }
         }
         $v := w.own_val(p, tp, p.nodes[s].b, w.lower_expr(p, tp, p.nodes[s].b), lty)
         if aop > ast.AS_ASSIGN {
@@ -3272,13 +3604,13 @@ fn (w $&Lw) lower_assign(p &parser.Parser, tp &types.TypedProgram, s int) {
 // Lower function fi. A pass that finds locals needing a drop flag (see
 // Lw.dyn_ids) is repeated with those locals flagged from their declaration,
 // because the drops it already emitted for them were unconditional.
-fn lower_fn(p &parser.Parser, tp $&types.TypedProgram, fi int, tgt_os int, tgt_arch int, debug bool, task_poll bool, affine_tile bool, tensor_fusion bool, tensor_fast_math bool, core_names &[]string, core_labels &[]string, errs $&[]int) MFn {
+fn lower_fn(p &parser.Parser, tp $&types.TypedProgram, fi int, tgt_os int, tgt_arch int, debug bool, task_poll bool, affine_tile bool, tensor_fusion bool, tensor_fast_math bool, no_slice_reuse bool, core_names &[]string, core_labels &[]string, errs $&[]int) MFn {
     $dyn := []int{}
     $pass := 0
     while true {
         $found := []int{}
         $perrs := []int{}
-        f := lower_fn_pass(p, tp, fi, tgt_os, tgt_arch, debug, task_poll, affine_tile, tensor_fusion, tensor_fast_math, core_names, core_labels, &dyn, $&found, $&perrs)
+        f := lower_fn_pass(p, tp, fi, tgt_os, tgt_arch, debug, task_poll, affine_tile, tensor_fusion, tensor_fast_math, no_slice_reuse, core_names, core_labels, &dyn, $&found, $&perrs)
         $nerr := 0
         for i in 0:perrs.len {
             nerr += perrs[i]
@@ -3307,9 +3639,10 @@ fn lower_fn(p &parser.Parser, tp $&types.TypedProgram, fi int, tgt_os int, tgt_a
     << mfn_new("", "")
 }
 
-fn lower_fn_pass(p &parser.Parser, tp $&types.TypedProgram, fi int, tgt_os int, tgt_arch int, debug bool, task_poll bool, affine_tile bool, tensor_fusion bool, tensor_fast_math bool, core_names &[]string, core_labels &[]string, dyn &[]int, found $&[]int, errs $&[]int) MFn {
+fn lower_fn_pass(p &parser.Parser, tp $&types.TypedProgram, fi int, tgt_os int, tgt_arch int, debug bool, task_poll bool, affine_tile bool, tensor_fusion bool, tensor_fast_math bool, no_slice_reuse bool, core_names &[]string, core_labels &[]string, dyn &[]int, found $&[]int, errs $&[]int) MFn {
     tp.use_fn(fi)
     $w := lw_new(tp.fns[fi].name, tp.fns[fi].label, fi, tgt_os, tgt_arch)
+    w.no_slice_reuse = no_slice_reuse
     for i in 0:dyn.len {
         w.dyn_ids.push(dyn[i])
     }
@@ -3505,6 +3838,7 @@ pub fn lower_typed(p &parser.Parser, tp $&types.TypedProgram, tgt_os int, tgt_ar
             }
         }
     }
+    no_slice_reuse := os.getenv("XU_NO_SLICE_REUSE") == "1"
     $errs := []int{}
     $qi := 0
     while qi < queue.len {
@@ -3516,7 +3850,7 @@ pub fn lower_typed(p &parser.Parser, tp $&types.TypedProgram, tgt_os int, tgt_ar
         } else if fi >= tp.fns.len * 2 {
             f = lower_resource_drop(tp, resource_types[fi - tp.fns.len * 2], tgt_os, tgt_arch, &core_names, &core_labels)
         } else {
-            f = lower_queued(p, tp, fi, tgt_os, tgt_arch, debug, task_poll, affine_tile, tensor_fusion, tensor_fast_math, &core_names, &core_labels, $&errs)
+            f = lower_queued(p, tp, fi, tgt_os, tgt_arch, debug, task_poll, affine_tile, tensor_fusion, tensor_fast_math, no_slice_reuse, &core_names, &core_labels, $&errs)
         }
         $scan_pos := out.fns.len
         out.fns.push(f)
