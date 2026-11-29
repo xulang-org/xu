@@ -1652,12 +1652,16 @@ def main() -> int:
         work = Path(temporary)
         env.update(XU_CACHE=str(work / "cache"), HOME=str(work), USERPROFILE=str(work))
 
-        def build(name: str, source: str, *flags: str) -> Path:
+        def build(name: str, source: str, *flags: str, env_extra: dict[str, str] | None = None) -> Path:
             path = work / f"{name}.xu"
             path.write_text(source, encoding="utf-8", newline="\n")
             binary = work / (name + (".exe" if os.name == "nt" else ""))
+            build_env = env
+            if env_extra:
+                build_env = dict(env)
+                build_env.update(env_extra)
             subprocess.run([compiler, "build", *flags, str(path), "--target", args.target, "-o", str(binary)],
-                           cwd=work, env=env, check=True, timeout=180)
+                           cwd=work, env=build_env, check=True, timeout=180)
             return binary
 
         def run(name: str, binary: Path, *arguments: str, expected: str) -> None:
@@ -1671,7 +1675,10 @@ def main() -> int:
         run("chan_parallel/channel_blocking_string", build("concurrency", CONCURRENCY), expected="concurrency passed")
         run("mt_timer_netpoll_starvation", build("mt_timer_netpoll", MT_TIMER_NETPOLL), expected="mt timer netpoll passed")
         if os.name == "nt":
-            check_windows_memory(build("memory", WINDOWS_MEMORY), work, env)
+            # Bounded coroutines are routed to the 16KB tiny stack by default, and
+            # tiny stacks carry no guard page. This gate validates the Windows
+            # guarded task stack cache, so build the workload with full stacks.
+            check_windows_memory(build("memory", WINDOWS_MEMORY, env_extra={"XU_NO_TINY_STACK": "1"}), work, env)
             print(f"PASS empty_allocations/guarded_task_stack_cache/poller_churn/stat_churn/dir_churn/{args.target} (executed)", flush=True)
         run("net_http_event_set", build("http_event_set", HTTP_EVENT_SET), expected="http event set passed")
         check_http_static_files(build("http_static_files", HTTP_STATIC_FILES), work, env)
