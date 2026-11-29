@@ -4,9 +4,11 @@
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import subprocess
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 XU = ROOT / "bin" / "xu"
@@ -1698,6 +1700,136 @@ fn main() int {
     print(f"[HTTP concurrent I/O stress: 8x30 reqs via serve_listener] MT + 1T + XU_DEBUG_FREE (csum={expected_csum}) PASS")
 
 
+def test_mt_signal_delivery(work: Path):
+    if os.name == "nt":
+        return
+
+    def run_sig_case(name: str, src: str, expected: str):
+        exe = work / f"{name}_bin"
+        sfile = work / f"{name}.xu"
+        sfile.write_text(src, encoding="utf-8")
+        env = xu_env(work)
+        env.pop("XU_PROCS", None)
+        subprocess.run([str(XU), "build", str(sfile), "-o", str(exe)], env=env, check=True)
+        proc = subprocess.Popen(
+            [str(exe)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.time() + 5.0
+            ready = proc.stdout.readline().strip()
+            assert ready == "READY", (name, ready, proc.poll())
+            proc.send_signal(signal.SIGTERM)
+            out, err = proc.communicate(timeout=max(0.5, deadline - time.time()))
+            assert proc.returncode == 0, (name, proc.returncode, out, err)
+            assert expected in out, (name, out, err)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+    # Case 1: xu worker + TCP listener started BEFORE signal.notify(SIGTERM).
+    src_listener = r'''@main
+net #net
+signal #os/signal
+#time
+
+fn close_quiet(fd int) {
+    net.conn_close(fd) >>> (err) { << }
+}
+
+fn accept_idle(lfd int, stop chan int) {
+    while true {
+        select {
+            _ := <- stop { << }
+            else {}
+        }
+        cfd := net.accept(lfd) >>> (err) { << }
+        close_quiet(cfd)
+    }
+}
+
+fn main() int {
+    lfd := net.listen("127.0.0.1:0") >>> (err) { << 2 }
+    stop := chan int{cap: 1}
+    xu accept_idle(lfd, stop)
+    time.sleep(20000000)
+
+    sig_ch := chan int{cap: 4}
+    signal.notify(sig_ch, signal.SIGTERM) >>> (err) { << 3 }
+    println("READY")
+    s := <- sig_ch
+    stop <- 1
+    close_quiet(lfd)
+    signal.stop(sig_ch)
+    if s == signal.SIGTERM {
+        println("CAUGHT_SIGTERM")
+        << 0
+    }
+    << 4
+}
+'''
+    run_sig_case("sig_mt_listener", src_listener, "CAUGHT_SIGTERM")
+
+    # Case 2: M:N active with zero sockets/timers (NP_WAIT_COUNT == 0).
+    src_idle = r'''@main
+signal #os/signal
+
+fn noop(done chan int) {
+    done <- 1
+}
+
+fn main() int {
+    done := chan int{cap: 1}
+    xu noop(done)
+    _ := <- done
+
+    sig_ch := chan int{cap: 4}
+    signal.notify(sig_ch, signal.SIGTERM) >>> (err) { << 2 }
+    println("READY")
+    s := <- sig_ch
+    signal.stop(sig_ch)
+    if s == signal.SIGTERM {
+        println("CAUGHT_SIGTERM_IDLE")
+        << 0
+    }
+    << 3
+}
+'''
+    run_sig_case("sig_mt_idle", src_idle, "CAUGHT_SIGTERM_IDLE")
+
+    # Case 3: background task blocked on <-sig_ch while main() returns 0; task_drain must exit cleanly.
+    src_drain = r'''@main
+signal #os/signal
+#time
+
+fn watcher(sig_ch chan int) {
+    _ := <- sig_ch
+}
+
+fn main() int {
+    sig_ch := chan int{cap: 4}
+    signal.notify(sig_ch, signal.SIGTERM) >>> (err) { << 2 }
+    xu watcher(sig_ch)
+    time.sleep(20000000)
+    println("DRAIN_MAIN_EXIT")
+    << 0
+}
+'''
+    sfile = work / "sig_mt_drain.xu"
+    exe = work / "sig_mt_drain_bin"
+    sfile.write_text(src_drain, encoding="utf-8")
+    env = xu_env(work)
+    env.pop("XU_PROCS", None)
+    subprocess.run([str(XU), "build", str(sfile), "-o", str(exe)], env=env, check=True)
+    res = subprocess.run([str(exe)], env=env, text=True, capture_output=True, timeout=5, check=True)
+    assert "DRAIN_MAIN_EXIT" in res.stdout, res.stdout + res.stderr
+    print("[M:N os/signal delivery: listener + zero-waiter idle + clean drain] PASS")
+
+
 def main():
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
@@ -1717,6 +1849,7 @@ def main():
         test_select_contention_stress(work)
         test_thread_ring_throughput(work)
         test_http_io_concurrent_stress(work)
+        test_mt_signal_delivery(work)
 
 
 if __name__ == "__main__":
