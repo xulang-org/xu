@@ -22,6 +22,7 @@ const NP_WAIT_COUNT = 128
 const NP_POLLING = 192
 const NP_BLOCKING_WID = 256
 const NP_TIMER_COUNT = 280
+const NP_SIG_FD = 288
 const NP_IOCP_ENTRIES = 320
 const NP_REQ_FREE = 328
 const NP_FP_POST = 336
@@ -115,6 +116,10 @@ fn netpoll_has_waiters(s int) bool {
     }
     np := atomic_load(c_ptr(s + S_NETPOLL))
     << np != 0 && atomic_load(c_ptr(np + NP_WAIT_COUNT)) > 0
+}
+
+fn netpoll_has_mt_sources(s int) bool {
+    << netpoll_has_waiters(s) || (atomic_load(c_ptr(s + S_DRAIN)) == 0 && rt_signal_has_waiters())
 }
 
 fn netpoll_waiter_count(s int) int {
@@ -315,6 +320,7 @@ fn netpoll_ensure(s int) int {
     np := alloc(NP_SIZE)
     st(np + NP_FD, -1)
     st(np + NP_WAKE_FD, -1)
+    st(np + NP_SIG_FD, -1)
     atomic_store(c_ptr(np + NP_BLOCKING_WID), -1)
 
     // Guard native kqueue/epoll/iocp strictly by xu_target_os() so WASI/OS_NONE use poll fallback.
@@ -983,7 +989,40 @@ fn np_os_wait(np int, kind int, fd int, evbuf int, max_ev int, timeout_ns int) i
     << rt_syscall(22, fd, evbuf, max_ev, ms, 0, 0)
 }
 
-fn np_process_events_locked(np int, kind int, wfd int, evbuf int, n int, out_whead $&int, out_wtail $&int) int {
+fn np_ensure_sig_fd_locked(np int) {
+    ev := atomic_load(c_ptr(rt_globals() + G_SIGNAL_EVENT * 8))
+    if ev == 0 { << }
+    sig_fd := ev - 1
+    if sig_fd < 0 || ld(np + NP_SIG_FD) == sig_fd { << }
+    kind := ld(np + NP_KIND)
+    if kind == NP_KIND_KQUEUE {
+        kq := ld(np + NP_FD)
+        $kev := NpKev1{f0: 0, f1: 0, f2: 0, f3: 0}
+        ch := rt_addr($&kev)
+        es_kev(ch, sig_fd, -1, 5, 0, -2)
+        $r := es_kevent(kq, ch, 1, 0, 0, 0)
+        while r == 0 - EINTR {
+            r = es_kevent(kq, ch, 1, 0, 0, 0)
+        }
+        if r >= 0 {
+            st(np + NP_SIG_FD, sig_fd)
+        }
+        <<
+    }
+    if kind == NP_KIND_EPOLL {
+        ep := ld(np + NP_FD)
+        $evv := NpEpEv{f0: 0, f1: 0}
+        evp := rt_addr($&evv)
+        rt_store(evp, 4, 1)
+        rt_store(evp + ep_data_off(), 8, -2)
+        r := rt_syscall(21, ep, NP_EPOLL_CTL_ADD, sig_fd, evp, 0, 0)
+        if r == 0 || r == 0 - NP_EEXIST {
+            st(np + NP_SIG_FD, sig_fd)
+        }
+    }
+}
+
+fn np_process_events_locked(np int, kind int, wfd int, evbuf int, n int, out_whead $&int, out_wtail $&int, out_sig_ready $&bool) int {
     $woken := 0
     if kind == NP_KIND_IOCP {
         cap := ld(np + NP_ENTRIES_CAP)
@@ -1046,6 +1085,8 @@ fn np_process_events_locked(np int, kind int, wfd int, evbuf int, n int, out_whe
             filter_lo := rt_load(e + 8, 1)
             if filter_lo == 246 || udata == -1 {
                 atomic_store(c_ptr(np + NP_WAKE_PENDING), 0)
+            } else if udata == -2 {
+                *out_sig_ready = true
             } else {
                 hi := rt_load(e + 11, 1)
                 $revents := 0
@@ -1080,6 +1121,8 @@ fn np_process_events_locked(np int, kind int, wfd int, evbuf int, n int, out_whe
             $drain := 0
             _ := rt_syscall(63, wfd, rt_addr($&drain), 8, 0, 0, 0)
             atomic_store(c_ptr(np + NP_WAKE_PENDING), 0)
+        } else if tok == -2 {
+            *out_sig_ready = true
         } else {
             kbits := rt_load(e, 4)
             $revents := kbits & 29
@@ -1197,7 +1240,8 @@ fn netpoll_poll_mt(s int, mt int, wid int, blocking bool) bool {
     if ld(np + NP_KIND) == NP_KIND_POLL {
         << sched_poll_waiters_mt_fallback(s, mt, wid, blocking)
     }
-    if atomic_load(c_ptr(np + NP_WAIT_COUNT)) <= 0 || atomic_load(c_ptr(np + NP_POLLING)) != 0 {
+    $has_sig := atomic_load(c_ptr(s + S_DRAIN)) == 0 && rt_signal_has_waiters()
+    if (atomic_load(c_ptr(np + NP_WAIT_COUNT)) <= 0 && !has_sig) || atomic_load(c_ptr(np + NP_POLLING)) != 0 {
         << false
     }
 
@@ -1206,7 +1250,8 @@ fn netpoll_poll_mt(s int, mt int, wid int, blocking bool) bool {
     $woken := 0
 
     spin_lock_addr(np + NP_LOCK)
-    if atomic_load(c_ptr(np + NP_WAIT_COUNT)) <= 0 || atomic_load(c_ptr(np + NP_POLLING)) != 0 {
+    has_sig = atomic_load(c_ptr(s + S_DRAIN)) == 0 && rt_signal_has_waiters()
+    if (atomic_load(c_ptr(np + NP_WAIT_COUNT)) <= 0 && !has_sig) || atomic_load(c_ptr(np + NP_POLLING)) != 0 {
         spin_unlock_addr(np + NP_LOCK)
         << false
     }
@@ -1219,18 +1264,20 @@ fn netpoll_poll_mt(s int, mt int, wid int, blocking bool) bool {
         np_wake_list_mt(s, mt, wid, whead)
         << true
     }
-    if atomic_load(c_ptr(np + NP_WAIT_COUNT)) <= 0 {
+    has_sig = atomic_load(c_ptr(s + S_DRAIN)) == 0 && rt_signal_has_waiters()
+    if atomic_load(c_ptr(np + NP_WAIT_COUNT)) <= 0 && !has_sig {
         atomic_store(c_ptr(np + NP_POLLING), 0)
         spin_unlock_addr(np + NP_LOCK)
         << false
     }
+    np_ensure_sig_fd_locked(np)
 
     min_dl := np_heap_peek_deadline_locked(np)
     $timeout_ns := 0
     if blocking {
         st(np + NP_POLL_DEADLINE, min_dl)
         atomic_store(c_ptr(np + NP_BLOCKING_WID), wid)
-        if atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) > 0 || atomic_load(c_ptr(mt + MT_STOP)) != 0 || (wid == 0 && atomic_load(c_ptr(mt + MT_MAIN_READY)) != 0 && atomic_load(c_ptr(mt + MT_DRAIN_WAITER)) == 0) {
+        if atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) > 0 || atomic_load(c_ptr(mt + MT_STOP)) != 0 || (wid == 0 && atomic_load(c_ptr(mt + MT_MAIN_READY)) != 0 && atomic_load(c_ptr(mt + MT_DRAIN_WAITER)) == 0) || (atomic_load(c_ptr(np + NP_WAIT_COUNT)) <= 0 && atomic_load(c_ptr(s + S_DRAIN)) != 0) {
             atomic_store(c_ptr(np + NP_BLOCKING_WID), -1)
             st(np + NP_POLL_DEADLINE, 0)
             timeout_ns = 0
@@ -1251,26 +1298,36 @@ fn netpoll_poll_mt(s int, mt int, wid int, blocking bool) bool {
     kind := ld(np + NP_KIND)
     kq_or_ep := ld(np + NP_FD)
     wfd := ld(np + NP_WAKE_FD)
+    if blocking && kind == NP_KIND_IOCP && has_sig && (timeout_ns < 0 || timeout_ns > 5000000) {
+        timeout_ns = 5000000
+    }
     spin_unlock_addr(np + NP_LOCK)
 
     n := np_os_wait(np, kind, kq_or_ep, evbuf, NP_EVBUF_CAP, timeout_ns)
 
+    $sig_ready := kind == NP_KIND_IOCP && has_sig
     spin_lock_addr(np + NP_LOCK)
     atomic_store(c_ptr(np + NP_BLOCKING_WID), -1)
     st(np + NP_POLL_DEADLINE, 0)
     if n > 0 {
-        woken += np_process_events_locked(np, kind, wfd, evbuf, n, $&whead, $&wtail)
+        woken += np_process_events_locked(np, kind, wfd, evbuf, n, $&whead, $&wtail, $&sig_ready)
     }
     now = host_now_ns()
     woken += np_drain_expired_locked(np, now, $&whead, $&wtail)
-    atomic_store(c_ptr(np + NP_POLLING), 0)
+    if !sig_ready {
+        atomic_store(c_ptr(np + NP_POLLING), 0)
+    }
     spin_unlock_addr(np + NP_LOCK)
 
+    $sig_woke := false
+    if sig_ready {
+        sig_woke = rt_signal_poll(0)
+        atomic_store(c_ptr(np + NP_POLLING), 0)
+    }
     if woken > 0 {
         np_wake_list_mt(s, mt, wid, whead)
-        << true
     }
-    << false
+    << woken > 0 || sig_woke
 }
 
 fn netpoll_poll_st(s int, blocking bool) {
@@ -1288,6 +1345,7 @@ fn netpoll_poll_st(s int, blocking bool) {
         if ld(np + NP_WAIT_COUNT) <= 0 {
             <<
         }
+        np_ensure_sig_fd_locked(np)
         $whead := 0
         $wtail := 0
         $woken := 0
@@ -1314,7 +1372,8 @@ fn netpoll_poll_st(s int, blocking bool) {
         n := np_os_wait(np, kind, kq_or_ep, evbuf, NP_EVBUF_CAP, timeout_ns)
         rt_signal_poll(0)
         if n > 0 {
-            woken += np_process_events_locked(np, kind, wfd, evbuf, n, $&whead, $&wtail)
+            $sig_ready := false
+            woken += np_process_events_locked(np, kind, wfd, evbuf, n, $&whead, $&wtail, $&sig_ready)
         }
         now = host_now_ns()
         woken += np_drain_expired_locked(np, now, $&whead, $&wtail)
@@ -1465,7 +1524,8 @@ fn sched_poll_waiters_mt_fallback(s int, mt int, wid int, blocking bool) bool {
     $res := false
     spin_lock(G_SCHED_LOCK)
     cnt := atomic_load(c_ptr(s + S_WAIT_COUNT))
-    if cnt <= 0 || atomic_load(c_ptr(mt + MT_POLLING)) != 0 {
+    has_sig := atomic_load(c_ptr(s + S_DRAIN)) == 0 && rt_signal_has_waiters()
+    if (cnt <= 0 && !has_sig) || atomic_load(c_ptr(mt + MT_POLLING)) != 0 {
         spin_unlock(G_SCHED_LOCK)
         << false
     }
@@ -1520,6 +1580,14 @@ fn sched_poll_waiters_mt_fallback(s int, mt int, wid int, blocking bool) bool {
     st(s + S_WAIT_TAIL, 0)
     atomic_store(c_ptr(s + S_WAIT_COUNT), 0)
     if poll_cnt == 0 && timer_head == 0 {
+        if has_sig {
+            spin_unlock(G_SCHED_LOCK)
+            $sig_wait := 0
+            if blocking { sig_wait = 5 }
+            sig_woke := rt_signal_poll(sig_wait)
+            atomic_store(c_ptr(mt + MT_POLLING), 0)
+            << sig_woke
+        }
         atomic_store(c_ptr(mt + MT_POLLING), 0)
         spin_unlock(G_SCHED_LOCK)
         << false
@@ -1547,6 +1615,10 @@ fn sched_poll_waiters_mt_fallback(s int, mt int, wid int, blocking bool) bool {
         r = host_poll_batch(pfd, tasks, poll_cnt, timeout_ms)
     } else if blocking && timeout_ms > 0 {
         host_sleep_os(timeout_ms * 1000000)
+    }
+    $sig_woke := false
+    if rt_signal_has_waiters() {
+        sig_woke = rt_signal_poll(0)
     }
     spin_lock(G_SCHED_LOCK)
     atomic_store(c_ptr(mt + MT_POLLING), 0)
@@ -1618,7 +1690,7 @@ fn sched_poll_waiters_mt_fallback(s int, mt int, wid int, blocking bool) bool {
     if res {
         mt_wake_all(mt, wid)
     }
-    << res
+    << res || sig_woke
 }
 
 fn sched_poll_waiters_st_fallback(s int, blocking bool) {
