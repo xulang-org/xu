@@ -18,6 +18,10 @@ pub const ONCE_UNINIT = 0
 pub const ONCE_RUNNING = 1
 pub const ONCE_DONE = 2
 
+pub const WAIT_IDLE = 0
+pub const WAIT_QUEUED = 1
+pub const WAIT_WOKEN = 2
+
 pub fn compiler_fence() {
     arch.compiler_fence()
 }
@@ -965,4 +969,264 @@ pub fn (s $&Semaphore) release() {
 
 pub fn (s &Semaphore) available() u64 {
     << s.count.load()
+}
+
+// Cache-line-padded spinlock to avoid false sharing across SMP cores.
+@repr("C")
+@align(64)
+pub struct PaddedSpinlock {
+    pub inner Spinlock
+    pad0 u32
+    pad [7]u64
+}
+
+static_assert(sizeof(PaddedSpinlock) == 64, "PaddedSpinlock must fill one 64B cache line")
+static_assert(alignof(PaddedSpinlock) == 64, "PaddedSpinlock must be 64B aligned")
+
+pub fn padded_spinlock_new() PaddedSpinlock {
+    << PaddedSpinlock{inner: spinlock_new(), pad0: u32(0), pad: [7]u64{}}
+}
+
+pub fn (p $&PaddedSpinlock) try_lock() bool {
+    unsafe {
+        sp := (&p.inner) as *raw Spinlock
+        << (*sp).try_lock()
+    }
+}
+
+pub fn (p $&PaddedSpinlock) lock() {
+    unsafe {
+        sp := (&p.inner) as *raw Spinlock
+        (*sp).lock()
+    }
+}
+
+pub fn (p $&PaddedSpinlock) unlock() {
+    unsafe {
+        sp := (&p.inner) as *raw Spinlock
+        (*sp).unlock()
+    }
+}
+
+pub struct PaddedSpinGuard {
+    pub lock *raw PaddedSpinlock
+}
+
+pub fn (g $&PaddedSpinGuard) drop() {
+    if g.lock != 0 as *raw PaddedSpinlock {
+        unsafe {
+            (*g.lock).unlock()
+        }
+        g.lock = 0 as *raw PaddedSpinlock
+    }
+}
+
+pub fn (p $&PaddedSpinlock) acquire() PaddedSpinGuard {
+    p.lock()
+    << PaddedSpinGuard{lock: (&*p) as *raw PaddedSpinlock}
+}
+
+// Per-CPU preemption disable RAII guard (nested depth via *raw u32 counter).
+pub struct PreemptGuard {
+    pub counter *raw u32
+}
+
+pub fn preempt_disable(counter *raw u32) PreemptGuard {
+    if counter != 0 as *raw u32 {
+        unsafe {
+            _ := arch.atomic_fetch_add_u32(counter, u32(1))
+        }
+        arch.compiler_fence()
+    }
+    << PreemptGuard{counter: counter}
+}
+
+pub fn (g $&PreemptGuard) drop() {
+    if g.counter != 0 as *raw u32 {
+        arch.compiler_fence()
+        unsafe {
+            _ := arch.atomic_fetch_sub_u32(g.counter, u32(1))
+        }
+        g.counter = 0 as *raw u32
+    }
+}
+
+pub fn preempt_count(counter *raw u32) u32 {
+    if counter == 0 as *raw u32 {
+        << u32(0)
+    }
+    unsafe {
+        << arch.atomic_load_u32(counter)
+    }
+}
+
+// Intrusive zero-heap wait queue (IRQ-safe lock, O(1) enqueue/cancel/wake).
+@repr("C")
+pub struct WaitNode {
+    pub next *raw WaitNode
+    pub prev *raw WaitNode
+    pub task_id u64
+    pub wake_arg u64
+    pub state u32
+    pub pad u32
+}
+
+pub fn wait_node_new(task_id u64) WaitNode {
+    << WaitNode{
+        next: 0 as *raw WaitNode,
+        prev: 0 as *raw WaitNode,
+        task_id: task_id,
+        wake_arg: u64(0),
+        state: u32(WAIT_IDLE),
+        pad: u32(0)
+    }
+}
+
+@repr("C")
+pub struct WaitQueue {
+    pub lock IrqSpinlock
+    pub head *raw WaitNode
+    pub tail *raw WaitNode
+    pub count usize
+}
+
+pub fn wait_queue_new() WaitQueue {
+    << WaitQueue{
+        lock: irq_spinlock_new(),
+        head: 0 as *raw WaitNode,
+        tail: 0 as *raw WaitNode,
+        count: usize(0)
+    }
+}
+
+pub fn (wq $&WaitQueue) enqueue(node *raw WaitNode, task_id u64) bool {
+    if node == 0 as *raw WaitNode {
+        << false
+    }
+    unsafe {
+        lp := (&wq.lock) as *raw IrqSpinlock
+        (*lp).lock()
+        if (*node).state == u32(WAIT_QUEUED) {
+            (*lp).unlock()
+            << false
+        }
+        (*node).task_id = task_id
+        (*node).wake_arg = u64(0)
+        (*node).state = u32(WAIT_QUEUED)
+        (*node).next = 0 as *raw WaitNode
+        (*node).prev = wq.tail
+        if wq.tail != 0 as *raw WaitNode {
+            (*wq.tail).next = node
+        } else {
+            wq.head = node
+        }
+        wq.tail = node
+        wq.count += usize(1)
+        (*lp).unlock()
+    }
+    << true
+}
+
+pub fn (wq $&WaitQueue) remove(node *raw WaitNode) bool {
+    if node == 0 as *raw WaitNode {
+        << false
+    }
+    unsafe {
+        lp := (&wq.lock) as *raw IrqSpinlock
+        (*lp).lock()
+        if (*node).state != u32(WAIT_QUEUED) {
+            (*lp).unlock()
+            << false
+        }
+        prv := (*node).prev
+        nxt := (*node).next
+        if prv != 0 as *raw WaitNode {
+            (*prv).next = nxt
+        } else {
+            wq.head = nxt
+        }
+        if nxt != 0 as *raw WaitNode {
+            (*nxt).prev = prv
+        } else {
+            wq.tail = prv
+        }
+        (*node).next = 0 as *raw WaitNode
+        (*node).prev = 0 as *raw WaitNode
+        (*node).state = u32(WAIT_IDLE)
+        if wq.count > usize(0) {
+            wq.count -= usize(1)
+        }
+        (*lp).unlock()
+    }
+    << true
+}
+
+pub fn (wq $&WaitQueue) wake_one(wake_arg u64) *raw WaitNode {
+    $res := 0 as *raw WaitNode
+    unsafe {
+        lp := (&wq.lock) as *raw IrqSpinlock
+        (*lp).lock()
+        head := wq.head
+        if head != 0 as *raw WaitNode {
+            nxt := (*head).next
+            wq.head = nxt
+            if nxt != 0 as *raw WaitNode {
+                (*nxt).prev = 0 as *raw WaitNode
+            } else {
+                wq.tail = 0 as *raw WaitNode
+            }
+            (*head).next = 0 as *raw WaitNode
+            (*head).prev = 0 as *raw WaitNode
+            (*head).wake_arg = wake_arg
+            (*head).state = u32(WAIT_WOKEN)
+            if wq.count > usize(0) {
+                wq.count -= usize(1)
+            }
+            res = head
+        }
+        (*lp).unlock()
+    }
+    << res
+}
+
+pub fn (wq $&WaitQueue) wake_all(wake_arg u64, on_wake fn(*raw WaitNode)) usize {
+    $cur := 0 as *raw WaitNode
+    unsafe {
+        lp := (&wq.lock) as *raw IrqSpinlock
+        (*lp).lock()
+        cur = wq.head
+        wq.head = 0 as *raw WaitNode
+        wq.tail = 0 as *raw WaitNode
+        wq.count = usize(0)
+        (*lp).unlock()
+    }
+    $woken := usize(0)
+    unsafe {
+        while cur != 0 as *raw WaitNode {
+            nxt := (*cur).next
+            (*cur).next = 0 as *raw WaitNode
+            (*cur).prev = 0 as *raw WaitNode
+            (*cur).wake_arg = wake_arg
+            (*cur).state = u32(WAIT_WOKEN)
+            on_wake(cur)
+            woken += usize(1)
+            cur = nxt
+        }
+    }
+    << woken
+}
+
+pub fn (wq $&WaitQueue) len() usize {
+    $n := usize(0)
+    unsafe {
+        lp := (&wq.lock) as *raw IrqSpinlock
+        (*lp).lock()
+        n = wq.count
+        (*lp).unlock()
+    }
+    << n
+}
+
+pub fn (wq $&WaitQueue) is_empty() bool {
+    << wq.len() == usize(0)
 }
