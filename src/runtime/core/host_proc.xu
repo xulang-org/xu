@@ -542,15 +542,73 @@ fn signal_set_action(sig int, handler int) {
     }
 }
 
+fn signal_apply_linux_mask(cur int, want int) {
+    added := want & (0 - 1 ^ cur)
+    removed := cur & (0 - 1 ^ want)
+    if added != 0 {
+        $add_mask := signal_linux_mask(added)
+        _ := rt_syscall(135, 0, rt_addr($&add_mask), 0, 8, 0, 0) // SIG_BLOCK
+    }
+    if removed != 0 {
+        $rem_mask := signal_linux_mask(removed)
+        _ := rt_syscall(135, 1, rt_addr($&rem_mask), 0, 8, 0, 0) // SIG_UNBLOCK
+    }
+}
+
+fn signal_sync_linux_mask_m(ms int) {
+    if !signal_posix_linux() { << }
+    want := atomic_load(c_ptr(rt_globals() + G_SIGNAL_INTEREST * 8))
+    cur := atomic_load(c_ptr(ms + MT_M_SIG_MASK))
+    if cur != want {
+        signal_apply_linux_mask(cur, want)
+        atomic_store(c_ptr(ms + MT_M_SIG_MASK), want)
+    }
+}
+
+fn signal_sync_mt_after_hook() {
+    mt := sched_m_state()
+    if mt == 0 { << }
+    wid := current_m_strict(mt)
+    mt_wake_all(mt, wid)
+    if signal_posix_linux() {
+        want := atomic_load(c_ptr(rt_globals() + G_SIGNAL_INTEREST * 8))
+        dl := host_now_ns() + 50000000
+        while true {
+            $spawned := atomic_load(c_ptr(mt + MT_SPAWNED_M))
+            if spawned > MT_MAX_M { spawned = MT_MAX_M }
+            $all_synced := true
+            for w in 0:spawned {
+                ms := m_slot(mt, w)
+                if atomic_load(c_ptr(ms + MT_M_TID)) != 0 && atomic_load(c_ptr(ms + MT_M_SIG_MASK)) != want {
+                    all_synced = false
+                    <-
+                }
+            }
+            if all_synced || host_now_ns() >= dl { <- }
+            _ := rt_syscall(124, 0, 0, 0, 0, 0, 0) // sched_yield
+        }
+    }
+}
+
+fn rt_signal_refresh_after_close() {
+    mt := rt_mt_active()
+    if mt { spin_lock(G_IO_LOCK) }
+    signal_update_os_hook()
+    if mt { spin_unlock(G_IO_LOCK) }
+    signal_sync_mt_after_hook()
+}
+
 fn signal_update_os_hook() {
     st := gword(G_SIGNAL_STATE)
     if st == 0 { << }
     $interest := rt_load(st + 16, 8)
     count := rt_load(st + 8, 8)
     if host_win() {
+        $has_ch := false
         for i in 0:count {
             entry := st + 24 + i * 24
             if rt_load(entry + 16, 8) != 0 && rt_load(rt_load(entry, 8) + C_CLOSED, 8) == 0 {
+                has_ch = true
                 sig := rt_load(entry + 8, 8)
                 if sig == 0 {
                     interest = -1
@@ -560,6 +618,11 @@ fn signal_update_os_hook() {
             }
         }
         win_signal_configure(interest)
+        $active := 0
+        if has_ch && atomic_load(c_ptr(rt_globals() + G_SIGNAL_EVENT * 8)) != 0 {
+            active = 1
+        }
+        atomic_store(c_ptr(rt_globals() + G_SIGNAL_ACTIVE_MASK * 8), active)
         <<
     }
     if !signal_posix_macos() && !signal_posix_linux() { << }
@@ -582,18 +645,23 @@ fn signal_update_os_hook() {
         unwatchable = (1 << 9) | (1 << 19)
     }
     want := watched & (0 - 1 ^ ignored) & (0 - 1 ^ unwatchable)
-    prev := gword(G_SIGNAL_INTEREST)
-    if want == 0 && prev == 0 && gword(G_SIGNAL_EVENT) == 0 {
+    prev := atomic_load(c_ptr(rt_globals() + G_SIGNAL_INTEREST * 8))
+    $cur_ev := atomic_load(c_ptr(rt_globals() + G_SIGNAL_EVENT * 8))
+    if want == 0 && prev == 0 && cur_ev == 0 {
+        atomic_store(c_ptr(rt_globals() + G_SIGNAL_ACTIVE_MASK * 8), 0)
         <<
     }
     if signal_posix_macos() {
-        $ev := gword(G_SIGNAL_EVENT)
+        $ev := cur_ev
         if ev == 0 {
             kq := rt_syscall(362, 0, 0, 0, 0, 0, 0)
-            if kq < 0 { << }
+            if kq < 0 {
+                atomic_store(c_ptr(rt_globals() + G_SIGNAL_ACTIVE_MASK * 8), 0)
+                <<
+            }
             _ := rt_syscall(92, kq, 2, 1, 0, 0, 0) // FD_CLOEXEC
             ev = kq + 1
-            set_gword(G_SIGNAL_EVENT, ev)
+            atomic_store(c_ptr(rt_globals() + G_SIGNAL_EVENT * 8), ev)
         }
         kq := ev - 1
         for s in 1:32 {
@@ -614,31 +682,45 @@ fn signal_update_os_hook() {
                 }
             }
         }
-        set_gword(G_SIGNAL_INTEREST, want)
+        atomic_store(c_ptr(rt_globals() + G_SIGNAL_INTEREST * 8), want)
+        $active := 0
+        if want != 0 && ev != 0 {
+            active = 1
+        }
+        atomic_store(c_ptr(rt_globals() + G_SIGNAL_ACTIVE_MASK * 8), active)
         <<
     }
-    // Linux: rt_sigprocmask(135) + signalfd4(74, SFD_NONBLOCK | SFD_CLOEXEC = 0x80800).
-    added := want & (0 - 1 ^ prev)
-    removed := prev & (0 - 1 ^ want)
-    if added != 0 {
-        $add_mask := signal_linux_mask(added)
-        _ := rt_syscall(135, 0, rt_addr($&add_mask), 0, 8, 0, 0) // SIG_BLOCK
+    mt := sched_m_state()
+    $wid := -1
+    if mt != 0 {
+        wid = current_m_strict(mt)
     }
+    $cur_mask := prev
+    if mt != 0 && wid >= 0 {
+        cur_mask = atomic_load(c_ptr(m_slot(mt, wid) + MT_M_SIG_MASK))
+    }
+    // Linux: rt_sigprocmask(135) + signalfd4(74, SFD_NONBLOCK | SFD_CLOEXEC = 0x80800).
     $want_mask := signal_linux_mask(want)
-    $ev := gword(G_SIGNAL_EVENT)
+    $ev := cur_ev
     $sfd := -1
     if ev != 0 {
         sfd = ev - 1
     }
+    signal_apply_linux_mask(cur_mask, want)
     nsfd := rt_syscall(74, sfd, rt_addr($&want_mask), 8, 0x80800, 0, 0)
     if nsfd >= 0 && ev == 0 {
-        set_gword(G_SIGNAL_EVENT, nsfd + 1)
+        ev = nsfd + 1
+        atomic_store(c_ptr(rt_globals() + G_SIGNAL_EVENT * 8), ev)
     }
-    if removed != 0 {
-        $rem_mask := signal_linux_mask(removed)
-        _ := rt_syscall(135, 1, rt_addr($&rem_mask), 0, 8, 0, 0) // SIG_UNBLOCK
+    if mt != 0 && wid >= 0 {
+        atomic_store(c_ptr(m_slot(mt, wid) + MT_M_SIG_MASK), want)
     }
-    set_gword(G_SIGNAL_INTEREST, want)
+    atomic_store(c_ptr(rt_globals() + G_SIGNAL_INTEREST * 8), want)
+    $active := 0
+    if want != 0 && ev != 0 {
+        active = 1
+    }
+    atomic_store(c_ptr(rt_globals() + G_SIGNAL_ACTIVE_MASK * 8), active)
 }
 
 pub fn rt_signal_notify(c chan int, sig int) {
@@ -666,6 +748,7 @@ pub fn rt_signal_notify(c chan int, sig int) {
             free_idx = i
         }
     }
+    $did_update := false
     if found >= 0 {
         entry := st + 24 + found * 24
         if rt_load(entry + 16, 8) == 0 {
@@ -673,20 +756,16 @@ pub fn rt_signal_notify(c chan int, sig int) {
             chan_retain(ch)
         }
         signal_update_os_hook()
-        if mt { spin_unlock(G_IO_LOCK) }
-        <<
-    }
-    if free_idx >= 0 {
+        did_update = true
+    } else if free_idx >= 0 {
         entry := st + 24 + free_idx * 24
         rt_store(entry, 8, ch)
         rt_store(entry + 8, 8, sig)
         rt_store(entry + 16, 8, 1)
         chan_retain(ch)
         signal_update_os_hook()
-        if mt { spin_unlock(G_IO_LOCK) }
-        <<
-    }
-    if count < cap {
+        did_update = true
+    } else if count < cap {
         entry := st + 24 + count * 24
         rt_store(entry, 8, ch)
         rt_store(entry + 8, 8, sig)
@@ -694,10 +773,12 @@ pub fn rt_signal_notify(c chan int, sig int) {
         rt_store(st + 8, 8, count + 1)
         chan_retain(ch)
         signal_update_os_hook()
-        if mt { spin_unlock(G_IO_LOCK) }
-        <<
+        did_update = true
     }
     if mt { spin_unlock(G_IO_LOCK) }
+    if did_update {
+        signal_sync_mt_after_hook()
+    }
 }
 
 pub fn rt_signal_stop(c chan int) {
@@ -730,6 +811,7 @@ pub fn rt_signal_stop(c chan int) {
         // Signal channels carry ints, which need no element drops.
         chan_free(ch)
     }
+    signal_sync_mt_after_hook()
 }
 
 pub fn rt_signal_ignore(sig int) {
@@ -751,6 +833,7 @@ pub fn rt_signal_ignore(sig int) {
     }
     signal_update_os_hook()
     if mt { spin_unlock(G_IO_LOCK) }
+    signal_sync_mt_after_hook()
 }
 
 fn signal_try_send_nonclosed(ch int, src int) bool {
@@ -806,26 +889,10 @@ pub fn rt_signal_dispatch(sig int) bool {
 }
 
 pub fn rt_signal_has_waiters() bool {
-    if host_wasi() || xu_target_os() == OS_NONE || gword(G_SIGNAL_EVENT) == 0 {
+    if host_wasi() || xu_target_os() == OS_NONE {
         << false
     }
-    mt := rt_mt_active()
-    if mt { spin_lock(G_IO_LOCK) }
-    st := gword(G_SIGNAL_STATE)
-    if st == 0 {
-        if mt { spin_unlock(G_IO_LOCK) }
-        << false
-    }
-    count := rt_load(st + 8, 8)
-    for i in 0:count {
-        entry := st + 24 + i * 24
-        if rt_load(entry + 16, 8) != 0 && rt_load(rt_load(entry, 8) + C_CLOSED, 8) == 0 {
-            if mt { spin_unlock(G_IO_LOCK) }
-            << true
-        }
-    }
-    if mt { spin_unlock(G_IO_LOCK) }
-    << false
+    << atomic_load(c_ptr(rt_globals() + G_SIGNAL_EVENT * 8)) != 0 && atomic_load(c_ptr(rt_globals() + G_SIGNAL_ACTIVE_MASK * 8)) != 0
 }
 
 fn rt_signal_poll(wait_ms int) bool {
@@ -839,7 +906,7 @@ fn rt_signal_poll(wait_ms int) bool {
         }
         << true
     }
-    ev := gword(G_SIGNAL_EVENT)
+    ev := atomic_load(c_ptr(rt_globals() + G_SIGNAL_EVENT * 8))
     if ev == 0 { << false }
     if signal_posix_macos() {
         kq := ev - 1

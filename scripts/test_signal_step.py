@@ -21,10 +21,12 @@ Step-by-step verification for os/signal:
 
 import os
 import queue
+import signal
 import sys
 import subprocess
 import tempfile
 import threading
+import time
 
 XU_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 COMPILER = os.path.join(XU_ROOT, "bin", "xu.exe" if os.name == "nt" else "xu")
@@ -177,9 +179,78 @@ pub fn main() {
         if os.path.exists(tmp.name):
             os.remove(tmp.name)
 
+def test_posix_signal_delivery():
+    print("Testing POSIX SIGTERM delivery in ST and MT modes...")
+    src = """@main
+
+signal #os/signal
+#time
+
+fn spin_once(ch chan int) {
+    ch <- 1
+}
+
+pub fn main() {
+    ready := chan int{cap: 1}
+    xu spin_once(ready)
+    _ := <-ready
+    c := chan int{cap: 2}
+    signal.notify(c, signal.SIGTERM) >>> (err) {
+        eprintln("notify failed")
+        <<< 1
+    }
+    println("READY")
+    println(<-c)
+    time.sleep(70000000)
+    select {
+        duplicate := <-c {
+            eprintln("duplicate: " + str(duplicate))
+            <<< 2
+        }
+        else { println("single delivery") }
+    }
+    signal.stop(c)
+}
+"""
+    with tempfile.TemporaryDirectory(prefix="xu-posix-signal-") as work:
+        source = os.path.join(work, "main.xu")
+        child_exe = os.path.join(work, "child")
+        with open(source, "w", encoding="utf-8") as f:
+            f.write(src)
+        run([COMPILER, "build", source, "-o", child_exe])
+        for mode, procs in [("ST", "1"), ("MT", None)]:
+            e = os.environ.copy()
+            e["XU_STDLIB_ROOT"] = STDLIB_SRC
+            e["XU_ROOT"] = XU_ROOT
+            if procs is not None:
+                e["XU_PROCS"] = procs
+            else:
+                e.pop("XU_PROCS", None)
+            with subprocess.Popen(
+                [child_exe],
+                env=e,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            ) as child:
+                try:
+                    line = child.stdout.readline()
+                    if line.strip() != "READY":
+                        raise RuntimeError(f"{mode}: expected READY, got {line!r}")
+                    child.send_signal(signal.SIGTERM)
+                    out, err = child.communicate(timeout=5)
+                    if child.returncode != 0 or out.splitlines() != ["15", "single delivery"]:
+                        raise RuntimeError(f"{mode}: exit={child.returncode}, stdout={out!r}, stderr={err!r}")
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait()
+    print("OK: POSIX SIGTERM was delivered once in both ST and MT modes")
+
+
 def test_child_signal_process():
     if os.name != "nt":
-        print("Skipping console signal delivery outside Windows")
+        test_posix_signal_delivery()
         return
     print("Testing Windows console signal delivery...")
     child_src = """@main
