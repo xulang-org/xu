@@ -6,6 +6,13 @@
 
 ---
 
+## Xu 0.16.2
+
+- **Compiler, MIR, Codegen & Runtime Optimization Batch (Phases 1–6)**:
+  - **Runtime & Stdlib**: Loop-local slice-assignment capacity reuse and empty-slice capacity hoisting in MIR lowering (`src/xu/mir/lower.xu`, `lower_chan.xu`, `lower_fnval.xu`); `compress/lzw` stack arrays and `string_reserve` (`src/compress/lzw/mod.xu`, `src/strings/storage.xu`); a 512-byte `copy_mem`/`zero_mem` runtime-call cutoff with the Tiny stack default (`src/runtime/core/core.xu`); and the Windows AFD/IOCP netpoller integrated with M:N `os/signal` wakeup (`host_win.xu`, `sched_netpoll.xu`).
+  - **Codegen**: `x86-64-v3` (`VEX`/`AVX2`/`FMA3`/`BMI2`) support (`src/xu/codegen/x64_base.xu`, `bits.xu`); ARM64 `fcmp dN, #0.0` and spilled-FP `MI_SELECT` → `fcsel` (`arm64_base.xu`); Wu-Larus loop early-exit and backedge layout (`arm64_base.xu`, `opt_cfg.xu`); SLP `MI_VEXTRACT` plus FP register-allocation hints (`regalloc.xu`, `opt_slp.xu`).
+  - **MIR Optimization Passes**: `opt_fold` power-of-two `FDIV` and FP mul-add sinking; `opt_addr` indexed-pointer reassociation with a pair-count guard; bulk slice-append loop versioning (`1B -> 8B` plus an inline `need > cap0` fast path) and a post-if-conversion push-loop pass; GVN nested push-slice length facts; generalized if-conversion (nested-select pure-arm budget, multi-select and FP compare sinking, same-address pointer-store diamonds) with a post-GVN `opt_ifconv_with` re-run; condition-aware BCE upper-offset (`hi_off`) clamping and constant-index BCE in `version_loop` / `clone_loop`; IV-constant substitution full unrolling (up to `trip=16` with IV branch folding), equal-constant multi-predecessor init, and post-unroll GVN before DSE; cycle-free multi-primary `version_inv_len_dom` and subsumed inner `ver_guard` elimination (`src/xu/mir/opt_loop.xu`, `src/xu/driver/driver.xu`).
+
 ## Xu 0.16.1
 
 - **Runtime (`os/signal`) — M:N Multi-Core Signal Delivery & Shutdown Reliability**:
