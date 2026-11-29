@@ -138,8 +138,17 @@ fn (w $&Lw) fn_addr(label string) int {
     << t
 }
 
-fn collect_callees_in_node(p &parser.Parser, tp &types.TypedProgram, root int, callees $&[]int) {
-    if root < 0 || root >= p.nodes.len { << }
+fn tiny_type_disallowed(tp &types.TypedProgram, ty int) bool {
+    if ty <= 0 { << false }
+    << type_has_drop_hook_mir(tp, ty) ||
+       types.is_map_type(ty) ||
+       types.is_interface_type(ty) ||
+       types.is_fn_type(ty) ||
+       is_dyn_box_type(ty)
+}
+
+fn collect_callees_in_node(p &parser.Parser, tp &types.TypedProgram, root int, callees $&[]int, has_chan_op $&bool, extra_frame $&int) bool {
+    if root < 0 || root >= p.nodes.len { << true }
     $visited := []int{}
     for _ in 0:p.nodes.len {
         visited.push(0)
@@ -153,19 +162,52 @@ fn collect_callees_in_node(p &parser.Parser, tp &types.TypedProgram, root int, c
         head += 1
         if curr < 0 || curr >= p.nodes.len { -> }
         k := p.nodes[curr].kind
-        if k == ast.NK_CALL {
+        if k == ast.NK_INLINE_ASM || k == ast.NK_XU || k == ast.NK_SELECT || k == ast.NT_FN_LIT ||
+           k == ast.NK_TRY || k == ast.NK_OR_CATCH || k == ast.NK_CLONE || k == ast.NK_SLICE ||
+           k == ast.NK_MAP_INIT || k == ast.NK_CHAN_INIT {
+            << false
+        }
+        nty := tp.type_of(curr)
+        if tiny_type_disallowed(tp, nty) {
+            << false
+        }
+        if k == ast.NK_ARRAY_LIT || k == ast.NK_EMPTY_ARRAY {
+            if nty > 0 && types.is_array_type(nty) {
+                if fixed_len_of(tp, nty) > 0 {
+                    $sz := tp.size_of(nty)
+                    if sz < 8 { sz = 8 }
+                    *extra_frame += ((sz + 7) / 8) * 8 * 2
+                    if *extra_frame > 6144 { << false }
+                } else if k == ast.NK_ARRAY_LIT {
+                    << false
+                }
+            }
+        } else if k == ast.NK_STRUCT_INIT && nty > 0 {
+            $sz := tp.size_of(nty)
+            if sz < 8 { sz = 8 }
+            *extra_frame += ((sz + 7) / 8) * 8 * 2
+            if *extra_frame > 6144 { << false }
+        } else if k == ast.NK_BIN_OP && nty == 3 {
+            *extra_frame += 1024
+            if *extra_frame > 6144 { << false }
+        }
+        if k == ast.NK_SEND || k == ast.NK_RECV {
+            *has_chan_op = true
+        }
+        if k == ast.NK_CALL || k == ast.NK_METHOD_CALL {
             tgt := tp.call_of(curr)
-            if tgt >= 0 && tgt < tp.fns.len {
-                $already := false
-                for ci in 0:callees.len {
-                    if callees[ci] == tgt {
-                        already = true
-                        <-
-                    }
+            if tgt < 0 || tgt >= tp.fns.len {
+                << false
+            }
+            $already := false
+            for ci in 0:callees.len {
+                if callees[ci] == tgt {
+                    already = true
+                    <-
                 }
-                if !already {
-                    callees.push(tgt)
-                }
+            }
+            if !already {
+                callees.push(tgt)
             }
         }
         na := p.nodes[curr].a
@@ -189,6 +231,7 @@ fn collect_callees_in_node(p &parser.Parser, tp &types.TypedProgram, root int, c
             work.push(nn)
         }
     }
+    << true
 }
 
 fn compute_fn_stack_bound(p &parser.Parser, tp &types.TypedProgram, fi int, visited $&[]int, bounds $&[]int) int {
@@ -201,16 +244,44 @@ fn compute_fn_stack_bound(p &parser.Parser, tp &types.TypedProgram, fi int, visi
         << bounds[fi]
     }
     f := &tp.fns[fi]
-    if f.is_extern {
+    if f.is_extern || f.may_throw || f.is_inst {
         << 999999
     }
     visited[fi] = 1
-    // Estimate frame: locals + callee-saved registers + ABI scratch alignment
-    frame := f.locals.len * 8 + 64
+    for pi in 0:f.params.len {
+        if tiny_type_disallowed(tp, f.params[pi]) {
+            visited[fi] = 2
+            bounds[fi] = 999999
+            << 999999
+        }
+    }
+    // Conservative frame estimate from actual local sizes + ABI alignment/spill headroom.
+    $frame := 256
+    for li in 0:f.locals.len {
+        lty := f.locals[li]
+        if tiny_type_disallowed(tp, lty) {
+            visited[fi] = 2
+            bounds[fi] = 999999
+            << 999999
+        }
+        $sz := tp.size_of(lty)
+        if sz < 8 { sz = 8 }
+        frame += ((sz + 7) / 8) * 8 * 2
+    }
 
     $callees := []int{}
+    $has_chan_op := false
+    $extra_frame := 0
     if f.decl >= 0 && f.decl < p.nodes.len {
-        collect_callees_in_node(p, tp, p.nodes[f.decl].c, $&callees)
+        if !collect_callees_in_node(p, tp, p.nodes[f.decl].c, $&callees, $&has_chan_op, $&extra_frame) {
+            visited[fi] = 2
+            bounds[fi] = 999999
+            << 999999
+        }
+    }
+    frame += extra_frame
+    if has_chan_op {
+        frame += 2048
     }
 
     $max_callee := 0
@@ -265,15 +336,8 @@ fn (w $&Lw) loop_poll(slot int) {
 
 fn is_coroutine_tiny_bounded(p &parser.Parser, tp &types.TypedProgram, fi int) bool {
     if fi < 0 || fi >= tp.fns.len { << false }
-    if tp.fns[fi].may_throw { << false }
-    fn_name := ~tp.fns[fi].name
-    $explicit_tiny := os.getenv("XU_TINY_STACK") == "1"
-    if !explicit_tiny {
-        if str_ends_with(&fn_name, "_tiny") || str_ends_with(&fn_name, "_tiny_stack") {
-            explicit_tiny = true
-        }
-    }
-    if !explicit_tiny {
+    if tp.fns[fi].may_throw || tp.fns[fi].is_inst { << false }
+    if os.getenv("XU_NO_TINY_STACK") == "1" || os.getenv("XU_TINY_STACK") == "0" {
         << false
     }
     $visited := []int{}
@@ -283,8 +347,8 @@ fn is_coroutine_tiny_bounded(p &parser.Parser, tp &types.TypedProgram, fi int) b
         bounds.push(0)
     }
     b := compute_fn_stack_bound(p, tp, fi, $&visited, $&bounds)
-    // 16KB tiny slab has 16384 bytes. If total call-graph stack <= 12288, safe.
-    << b <= 12288
+    // 16KB tiny slab has 16384 bytes. Keep > 10KB margin under 6144-byte static bound.
+    << b <= 6144
 }
 
 // Calls with at most one incoming word can start directly from the saved
