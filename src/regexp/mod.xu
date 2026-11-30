@@ -2,8 +2,12 @@
 
 
 #errors
-// Minimal regexp subset (Go regexp-shaped API, not full RE2).
-// Flat node pool + iterative, bounded backtracking. No native recursion while matching.
+#unicode
+#unicode/utf8
+// Extended RE2-style regexp engine: flat AST pool + non-backtracking PikeVM.
+// Supports ASCII fast-path as well as Unicode properties (\p{...}/\P{...}),
+// POSIX character classes ([[:alpha:]]), inline/scoped flags ((?ims:...)),
+// non-capturing groups ((?:...)), word boundaries (\b/\B), and {m,n} quantifiers.
 
 const KIND_LIT = 1
 const KIND_ANY = 2
@@ -19,6 +23,14 @@ const KIND_EOL = 11
 const KIND_EMPTY = 12
 const KIND_CAP_START = 13
 const KIND_CAP_END = 14
+const KIND_RLIT = 15
+const KIND_RCLASS = 16
+const KIND_RNCLASS = 17
+const KIND_BOL_ML = 18
+const KIND_EOL_ML = 19
+const KIND_WB = 20
+const KIND_NWB = 21
+const KIND_ANY_NO_NL = 22
 
 const OP_LIT = 1
 const OP_ANY = 2
@@ -30,8 +42,21 @@ const OP_SAVE = 7
 const OP_SPLIT = 8
 const OP_JMP = 9
 const OP_MATCH = 10
+const OP_RLIT = 11
+const OP_RCLASS = 12
+const OP_RNCLASS = 13
+const OP_BOL_ML = 14
+const OP_EOL_ML = 15
+const OP_WB = 16
+const OP_NWB = 17
+const OP_ANY_NO_NL = 18
+
+const FLAG_I = 1
+const FLAG_M = 2
+const FLAG_S = 4
 
 const STEPS_DEFAULT = 16000000
+const MAX_REPEAT = 1000
 
 pub struct Regexp {
     pub nodes []Node
@@ -40,6 +65,8 @@ pub struct Regexp {
     pub steps_max int
     pub num_caps int
     classes []ClassSet
+    rclasses []RuneClass
+    use_unicode bool
     prog []Inst
     plan SearchPlan
 }
@@ -68,6 +95,9 @@ struct Parser {
     pos int
     nodes []Node
     classes []ClassSet
+    rclasses []RuneClass
+    flags int
+    use_unicode bool
     err string
     num_caps int
     depth int
@@ -99,7 +129,7 @@ pub fn quote_meta(s &string) string {
 
 pub fn compile(expr string) Regexp {
     if expr.len > 65536 { >> errors.new("regexp: expression exceeds 65536 bytes") }
-    $p := Parser{expr: expr, pos: 0, nodes: []Node{}, classes: []ClassSet{}, err: "", num_caps: 0, depth: 0}
+    $p := Parser{expr: expr, pos: 0, nodes: []Node{}, classes: []ClassSet{}, rclasses: []RuneClass{}, flags: FLAG_S, use_unicode: false, err: "", num_caps: 0, depth: 0}
     root := p.parse_alt()
     if p.err.len > 0 {
         >> errors.new(p.err + "")
@@ -117,11 +147,15 @@ pub fn compile(expr string) Regexp {
         cs := p.classes[i]
         classes.push(ClassSet{w0: cs.w0, w1: cs.w1, w2: cs.w2, w3: cs.w3})
     }
+    $rclasses := []RuneClass{}
+    for i in 0:p.rclasses.len {
+        rclasses.push(clone_rune_class(&p.rclasses[i]))
+    }
     $prog := []Inst{}
-    compile_ast(&nodes, root, $&prog)
+    compile_ast(&nodes, root, $&prog, p.use_unicode)
     prog.push(Inst{op: OP_MATCH, a: 0, b: 0})
     plan := make_search_plan(&nodes, root)
-    << Regexp{nodes: nodes, root: root, class_data: "", steps_max: STEPS_DEFAULT, num_caps: p.num_caps, classes: classes, prog: prog, plan: plan}
+    << Regexp{nodes: nodes, root: root, class_data: "", steps_max: STEPS_DEFAULT, num_caps: p.num_caps, classes: classes, rclasses: rclasses, use_unicode: p.use_unicode, prog: prog, plan: plan}
 }
 
 fn (p $&Parser) fail(msg string) {
@@ -185,6 +219,42 @@ fn (p $&Parser) parse_concat() int {
     << left
 }
 
+fn (p $&Parser) clone_ast(idx int) int {
+    n := p.nodes[idx]
+    if n.kind == KIND_CAT || n.kind == KIND_ALT {
+        ca := p.clone_ast(n.a)
+        cb := p.clone_ast(n.b)
+        << p.add(n.kind, ca, cb)
+    }
+    if n.kind == KIND_STAR || n.kind == KIND_PLUS || n.kind == KIND_QUEST {
+        ca := p.clone_ast(n.a)
+        << p.add(n.kind, ca, n.b)
+    }
+    << p.add(n.kind, n.a, n.b)
+}
+
+fn (p $&Parser) parse_repeat_num() int {
+    $digits := 0
+    $val := 0
+    while p.pos < p.expr.len {
+        c := p.peek()
+        if c < 48 || c > 57 {
+            <-
+        }
+        _ := p.next()
+        digits += 1
+        val = val * 10 + (c - 48)
+        if val > MAX_REPEAT {
+            p.fail("regexp: invalid repeat count")
+            << -1
+        }
+    }
+    if digits == 0 {
+        << -1
+    }
+    << val
+}
+
 fn (p $&Parser) parse_quant() int {
     n := p.parse_atom()
     if p.err.len > 0 {
@@ -193,17 +263,209 @@ fn (p $&Parser) parse_quant() int {
     c := p.peek()
     if c == 42 {
         _ := p.next()
+        if p.peek() == 63 { _ := p.next() }
         << p.add(KIND_STAR, n, 0)
     }
     if c == 43 {
         _ := p.next()
+        if p.peek() == 63 { _ := p.next() }
         << p.add(KIND_PLUS, n, 0)
     }
     if c == 63 {
         _ := p.next()
+        if p.peek() == 63 { _ := p.next() }
         << p.add(KIND_QUEST, n, 0)
     }
+    if c == 123 {
+        saved_pos := p.pos
+        _ := p.next()
+        min_v := p.parse_repeat_num()
+        if p.err.len > 0 { << 0 }
+        if min_v < 0 {
+            p.pos = saved_pos
+            << n
+        }
+        $max_v := min_v
+        $unbounded := false
+        if p.peek() == 44 {
+            _ := p.next()
+            if p.peek() == 125 {
+                unbounded = true
+            } else {
+                max_v = p.parse_repeat_num()
+                if p.err.len > 0 { << 0 }
+                if max_v < 0 {
+                    p.pos = saved_pos
+                    << n
+                }
+            }
+        }
+        if p.peek() != 125 {
+            p.pos = saved_pos
+            << n
+        }
+        _ := p.next()
+        if p.peek() == 63 { _ := p.next() }
+        if !unbounded && max_v < min_v {
+            p.fail("regexp: invalid repeat range")
+            << 0
+        }
+        $acc := p.add(KIND_EMPTY, 0, 0)
+        $has_acc := false
+        for rep_i in 0:min_v {
+            $piece := n
+            if rep_i > 0 {
+                piece = p.clone_ast(n)
+            }
+            if !has_acc {
+                acc = piece
+                has_acc = true
+            } else {
+                acc = p.add(KIND_CAT, acc, piece)
+            }
+        }
+        if unbounded {
+            $tail_atom := n
+            if min_v != 0 {
+                tail_atom = p.clone_ast(n)
+            }
+            star_n := p.add(KIND_STAR, tail_atom, 0)
+            if !has_acc {
+                << star_n
+            }
+            << p.add(KIND_CAT, acc, star_n)
+        }
+        extra := max_v - min_v
+        for ext_i in 0:extra {
+            $piece := n
+            if min_v > 0 || ext_i > 0 {
+                piece = p.clone_ast(n)
+            }
+            opt_n := p.add(KIND_QUEST, piece, 0)
+            if !has_acc {
+                acc = opt_n
+                has_acc = true
+            } else {
+                acc = p.add(KIND_CAT, acc, opt_n)
+            }
+        }
+        << acc
+    }
     << n
+}
+
+fn (p $&Parser) add_rclass(cs RuneClass, neg bool) int {
+    p.rclasses.push(cs)
+    p.use_unicode = true
+    $kind := KIND_RCLASS
+    if neg {
+        kind = KIND_RNCLASS
+    }
+    << p.add(kind, p.rclasses.len - 1, 0)
+}
+
+fn (p $&Parser) emit_lit_rune(r int) int {
+    fold := (p.flags & FLAG_I) != 0
+    if fold {
+        p.use_unicode = true
+        << p.add(KIND_RLIT, r, 1)
+    }
+    if r >= 128 {
+        << p.add(KIND_RLIT, r, 0)
+    }
+    << p.add(KIND_LIT, r, 0)
+}
+
+fn (p $&Parser) parse_group_question() int {
+    // Already consumed '(' and '?'
+    if p.peek() == 80 && p.pos + 1 < p.expr.len && (p.expr[p.pos + 1] & 255) == 60 {
+        // (?P<name>...) named capturing group
+        _ := p.next()
+        _ := p.next()
+        $name_len := 0
+        while p.pos < p.expr.len && p.peek() != 62 {
+            _ := p.next()
+            name_len += 1
+        }
+        if name_len == 0 || p.next() != 62 {
+            p.fail("regexp: invalid named capture")
+            << 0
+        }
+        idx := p.num_caps
+        p.num_caps = p.num_caps + 1
+        start_n := p.add(KIND_CAP_START, idx, 0)
+        inner := p.parse_alt()
+        p.depth -= 1
+        if p.next() != 41 {
+            p.fail("regexp: missing )")
+        }
+        end_n := p.add(KIND_CAP_END, idx, 0)
+        mid := p.add(KIND_CAT, inner, end_n)
+        << p.add(KIND_CAT, start_n, mid)
+    }
+
+    $new_flags := p.flags
+    $neg_mode := false
+    $saw_flag := false
+    while p.pos < p.expr.len {
+        fc := p.peek()
+        if fc == 58 || fc == 41 {
+            <-
+        }
+        _ := p.next()
+        if fc == 45 {
+            neg_mode = true
+        } else if fc == 105 {
+            saw_flag = true
+            if neg_mode { new_flags = new_flags & (FLAG_I ^ (-1)) } else { new_flags = new_flags | FLAG_I }
+        } else if fc == 109 {
+            saw_flag = true
+            if neg_mode { new_flags = new_flags & (FLAG_M ^ (-1)) } else { new_flags = new_flags | FLAG_M }
+        } else if fc == 115 {
+            saw_flag = true
+            if neg_mode { new_flags = new_flags & (FLAG_S ^ (-1)) } else { new_flags = new_flags | FLAG_S }
+        } else if fc == 85 {
+            // Ungreedy flag ignored cleanly or unsupported
+            p.fail("regexp: unsupported flag U")
+            p.depth -= 1
+            << 0
+        } else {
+            p.fail("regexp: invalid group flag")
+            p.depth -= 1
+            << 0
+        }
+    }
+    term := p.next()
+    if term == 41 {
+        if !saw_flag {
+            p.fail("regexp: empty (? group")
+            p.depth -= 1
+            << 0
+        }
+        p.flags = new_flags
+        if (new_flags & FLAG_I) != 0 || (new_flags & FLAG_M) != 0 || (new_flags & FLAG_S) == 0 {
+            p.use_unicode = true
+        }
+        p.depth -= 1
+        << p.add(KIND_EMPTY, 0, 0)
+    }
+    if term != 58 {
+        p.fail("regexp: expected : or ) in (? group")
+        p.depth -= 1
+        << 0
+    }
+    old_flags := p.flags
+    p.flags = new_flags
+    if (new_flags & FLAG_I) != 0 || (new_flags & FLAG_M) != 0 || (new_flags & FLAG_S) == 0 {
+        p.use_unicode = true
+    }
+    inner := p.parse_alt()
+    p.flags = old_flags
+    p.depth -= 1
+    if p.next() != 41 {
+        p.fail("regexp: missing )")
+    }
+    << inner
 }
 
 fn (p $&Parser) parse_atom() int {
@@ -219,6 +481,10 @@ fn (p $&Parser) parse_atom() int {
         }
         p.depth += 1
         _ := p.next()
+        if p.peek() == 63 {
+            _ := p.next()
+            << p.parse_group_question()
+        }
         idx := p.num_caps
         p.num_caps = p.num_caps + 1
         start_n := p.add(KIND_CAP_START, idx, 0)
@@ -236,14 +502,26 @@ fn (p $&Parser) parse_atom() int {
     }
     if c == 46 {
         _ := p.next()
+        if (p.flags & FLAG_S) == 0 {
+            p.use_unicode = true
+            << p.add(KIND_ANY_NO_NL, 0, 0)
+        }
         << p.add(KIND_ANY, 0, 0)
     }
     if c == 94 {
         _ := p.next()
+        if (p.flags & FLAG_M) != 0 {
+            p.use_unicode = true
+            << p.add(KIND_BOL_ML, 0, 0)
+        }
         << p.add(KIND_BOL, 0, 0)
     }
     if c == 36 {
         _ := p.next()
+        if (p.flags & FLAG_M) != 0 {
+            p.use_unicode = true
+            << p.add(KIND_EOL_ML, 0, 0)
+        }
         << p.add(KIND_EOL, 0, 0)
     }
     if c == 92 {
@@ -254,8 +532,93 @@ fn (p $&Parser) parse_atom() int {
         p.fail("regexp: unexpected metacharacter")
         << 0
     }
+    if c >= 128 {
+        dr := utf8.decode_rune(&p.expr, p.pos)
+        if dr.size > 1 && dr.rune_val != utf8.RUNE_ERROR {
+            p.pos = p.pos + dr.size
+            << p.emit_lit_rune(dr.rune_val)
+        }
+    }
     _ := p.next()
-    << p.add(KIND_LIT, c, 0)
+    << p.emit_lit_rune(c)
+}
+
+fn hex_val_re(c int) int {
+    if c >= 48 && c <= 57 { << c - 48 }
+    if c >= 65 && c <= 70 { << c - 55 }
+    if c >= 97 && c <= 102 { << c - 87 }
+    << -1
+}
+
+fn (p $&Parser) parse_hex_escape() int {
+    if p.peek() == 123 {
+        _ := p.next()
+        $val := 0
+        $cnt := 0
+        while p.pos < p.expr.len && p.peek() != 125 {
+            hv := hex_val_re(p.next())
+            if hv < 0 {
+                p.fail("regexp: invalid \\x{...} hex escape")
+                << -1
+            }
+            val = (val << 4) | hv
+            cnt += 1
+            if val > 0x10FFFF {
+                p.fail("regexp: hex rune out of range")
+                << -1
+            }
+        }
+        if cnt == 0 || p.next() != 125 {
+            p.fail("regexp: unclosed \\x{...} escape")
+            << -1
+        }
+        << val
+    }
+    h1 := hex_val_re(p.next())
+    h2 := hex_val_re(p.next())
+    if h1 < 0 || h2 < 0 {
+        p.fail("regexp: invalid \\xHH escape")
+        << -1
+    }
+    << (h1 << 4) | h2
+}
+
+fn (p $&Parser) parse_unicode_prop_id() int {
+    if p.pos >= p.expr.len {
+        p.fail("regexp: truncated \\p escape")
+        << 0
+    }
+    $name := ""
+    if p.peek() == 123 {
+        _ := p.next()
+        $neg_inner := false
+        if p.peek() == 94 {
+            _ := p.next()
+            neg_inner = true
+        }
+        while p.pos < p.expr.len && p.peek() != 125 {
+            name.push_byte(p.next())
+        }
+        if p.next() != 125 || name.len == 0 {
+            p.fail("regexp: invalid \\p{...} syntax")
+            << 0
+        }
+        pid := lookup_unicode_prop(&name)
+        if pid == 0 {
+            p.fail("regexp: unknown Unicode property: " + name)
+            << 0
+        }
+        if neg_inner { << -pid }
+        << pid
+    }
+    ch := p.next()
+    name.push_byte(ch)
+    pid := lookup_unicode_prop(&name)
+    if pid == 0 {
+        p.fail("regexp: unknown Unicode property: " + name)
+        << 0
+    }
+    << pid
 }
 
 fn (p $&Parser) parse_escape(in_class bool) int {
@@ -264,37 +627,52 @@ fn (p $&Parser) parse_escape(in_class bool) int {
         p.fail("regexp: trailing backslash")
         << 0
     }
-    if e == 110 {
-        << p.add(KIND_LIT, 10, 0)
+    if e == 110 { << p.emit_lit_rune(10) }
+    if e == 116 { << p.emit_lit_rune(9) }
+    if e == 114 { << p.emit_lit_rune(13) }
+    if e == 102 { << p.emit_lit_rune(12) }
+    if e == 118 { << p.emit_lit_rune(11) }
+    if e == 97 { << p.emit_lit_rune(7) }
+    if e == 98 && !in_class {
+        p.use_unicode = true
+        << p.add(KIND_WB, 0, 0)
     }
-    if e == 116 {
-        << p.add(KIND_LIT, 9, 0)
+    if e == 66 && !in_class {
+        p.use_unicode = true
+        << p.add(KIND_NWB, 0, 0)
     }
-    if e == 114 {
-        << p.add(KIND_LIT, 13, 0)
+    if e == 120 {
+        hv := p.parse_hex_escape()
+        if p.err.len > 0 { << 0 }
+        << p.emit_lit_rune(hv)
     }
-    if e == 100 {
-        << p.push_class_preset(false, true, false, false)
+    if e == 112 || e == 80 {
+        pid := p.parse_unicode_prop_id()
+        if p.err.len > 0 { << 0 }
+        $cs := empty_rune_class((p.flags & FLAG_I) != 0)
+        $actual_pid := pid
+        $is_neg := e == 80
+        if actual_pid < 0 {
+            actual_pid = -actual_pid
+            is_neg = !is_neg
+        }
+        cs.add_prop(actual_pid, false)
+        << p.add_rclass(cs, is_neg)
     }
-    if e == 68 {
-        << p.push_class_preset(true, true, false, false)
+    if e == 100 { << p.push_class_preset(false, true, false, false) }
+    if e == 68 { << p.push_class_preset(true, true, false, false) }
+    if e == 119 { << p.push_class_preset(false, false, true, false) }
+    if e == 87 { << p.push_class_preset(true, false, true, false) }
+    if e == 115 { << p.push_class_preset(false, false, false, true) }
+    if e == 83 { << p.push_class_preset(true, false, false, true) }
+    if e >= 128 {
+        dr := utf8.decode_rune(&p.expr, p.pos - 1)
+        if dr.size > 1 && dr.rune_val != utf8.RUNE_ERROR {
+            p.pos = p.pos + dr.size - 1
+            << p.emit_lit_rune(dr.rune_val)
+        }
     }
-    if e == 119 {
-        << p.push_class_preset(false, false, true, false)
-    }
-    if e == 87 {
-        << p.push_class_preset(true, false, true, false)
-    }
-    if e == 115 {
-        << p.push_class_preset(false, false, false, true)
-    }
-    if e == 83 {
-        << p.push_class_preset(true, false, false, true)
-    }
-    if in_class {
-        << p.add(KIND_LIT, e, 0)
-    }
-    << p.add(KIND_LIT, e, 0)
+    << p.emit_lit_rune(e)
 }
 
 fn (cs $&ClassSet) set_bit(ch int) {
@@ -378,11 +756,54 @@ fn (p $&Parser) parse_class_escape_endpoint() int {
     if e == 110 { << 10 }
     if e == 116 { << 9 }
     if e == 114 { << 13 }
-    if e == 100 || e == 119 || e == 115 || e == 68 || e == 87 || e == 83 {
+    if e == 102 { << 12 }
+    if e == 118 { << 11 }
+    if e == 97 { << 7 }
+    if e == 120 { << p.parse_hex_escape() }
+    if e == 100 || e == 119 || e == 115 || e == 68 || e == 87 || e == 83 || e == 112 || e == 80 {
         p.fail("regexp: preset escape unsupported as range endpoint")
         << -1
     }
+    if e >= 128 {
+        dr := utf8.decode_rune(&p.expr, p.pos - 1)
+        if dr.size > 1 && dr.rune_val != utf8.RUNE_ERROR {
+            p.pos = p.pos + dr.size - 1
+            << dr.rune_val
+        }
+    }
     << e
+}
+
+fn add_ascii_preset_to_rune_class(rc $&RuneClass, digit bool, word bool, space bool, neg bool) {
+    if !neg {
+        if digit { rc.add_range(48, 57) }
+        if word {
+            rc.add_range(48, 57)
+            rc.add_range(65, 90)
+            rc.add_range(97, 122)
+            rc.set_ascii_bit(95)
+        }
+        if space {
+            rc.set_ascii_bit(32)
+            rc.add_range(9, 13)
+        }
+        <<
+    }
+    // Negated \D, \W, \S inside [...]
+    if digit {
+        rc.add_range(0, 47)
+        rc.add_range(58, 0x10FFFF)
+    } else if word {
+        rc.add_range(0, 47)
+        rc.add_range(58, 64)
+        rc.add_range(91, 94)
+        rc.set_ascii_bit(96)
+        rc.add_range(123, 0x10FFFF)
+    } else if space {
+        rc.add_range(0, 8)
+        rc.add_range(14, 31)
+        rc.add_range(33, 0x10FFFF)
+    }
 }
 
 fn (p $&Parser) parse_class() int {
@@ -392,13 +813,49 @@ fn (p $&Parser) parse_class() int {
         _ := p.next()
         neg = true
     }
+    fold := (p.flags & FLAG_I) != 0
+    $needs_rune := fold
     $cs := ClassSet{w0: 0, w1: 0, w2: 0, w3: 0}
+    $rc := empty_rune_class(fold)
     if p.peek() == 93 {
         cs.set_bit(93)
+        rc.set_ascii_bit(93)
         _ := p.next()
     }
     while p.pos < p.expr.len && p.peek() != 93 {
+        // Check POSIX character class [:name:] or [:^name:]
+        if p.peek() == 91 && p.pos + 1 < p.expr.len && (p.expr[p.pos + 1] & 255) == 58 {
+            p.pos += 2
+            $pneg := false
+            if p.peek() == 94 {
+                _ := p.next()
+                pneg = true
+            }
+            $pname := ""
+            while p.pos < p.expr.len && !(p.peek() == 58 && p.pos + 1 < p.expr.len && (p.expr[p.pos + 1] & 255) == 93) {
+                pname.push_byte(p.next())
+            }
+            if p.pos + 1 >= p.expr.len || p.next() != 58 || p.next() != 93 {
+                p.fail("regexp: unclosed POSIX character class")
+                << 0
+            }
+            if !rc.add_posix_class(&pname, pneg) {
+                p.fail("regexp: unknown POSIX character class: " + pname)
+                << 0
+            }
+            needs_rune = true
+            ->
+        }
+
         $c := p.next()
+        if c >= 128 {
+            dr := utf8.decode_rune(&p.expr, p.pos - 1)
+            if dr.size > 1 && dr.rune_val != utf8.RUNE_ERROR {
+                p.pos = p.pos + dr.size - 1
+                c = dr.rune_val
+                needs_rune = true
+            }
+        }
         if c == 92 {
             e := p.next()
             if e < 0 {
@@ -411,18 +868,61 @@ fn (p $&Parser) parse_class() int {
                 c = 9
             } else if e == 114 {
                 c = 13
+            } else if e == 102 {
+                c = 12
+            } else if e == 118 {
+                c = 11
+            } else if e == 97 {
+                c = 7
+            } else if e == 120 {
+                c = p.parse_hex_escape()
+                if p.err.len > 0 { << 0 }
+                if c >= 128 { needs_rune = true }
+            } else if e == 112 || e == 80 {
+                pid := p.parse_unicode_prop_id()
+                if p.err.len > 0 { << 0 }
+                $actual_pid := pid
+                $p_neg := e == 80
+                if actual_pid < 0 {
+                    actual_pid = -actual_pid
+                    p_neg = !p_neg
+                }
+                rc.add_prop(actual_pid, p_neg)
+                needs_rune = true
+                ->
             } else if e == 100 {
                 cs.add_preset(true, false, false)
+                add_ascii_preset_to_rune_class($&rc, true, false, false, false)
                 ->
             } else if e == 119 {
                 cs.add_preset(false, true, false)
+                add_ascii_preset_to_rune_class($&rc, false, true, false, false)
                 ->
             } else if e == 115 {
                 cs.add_preset(false, false, true)
+                add_ascii_preset_to_rune_class($&rc, false, false, true, false)
                 ->
-            } else if e == 68 || e == 87 || e == 83 {
-                p.fail("regexp: negated preset escape unsupported inside []")
-                << 0
+            } else if e == 68 {
+                add_ascii_preset_to_rune_class($&rc, true, false, false, true)
+                needs_rune = true
+                ->
+            } else if e == 87 {
+                add_ascii_preset_to_rune_class($&rc, false, true, false, true)
+                needs_rune = true
+                ->
+            } else if e == 83 {
+                add_ascii_preset_to_rune_class($&rc, false, false, true, true)
+                needs_rune = true
+                ->
+            } else if e >= 128 {
+                dr2 := utf8.decode_rune(&p.expr, p.pos - 1)
+                if dr2.size > 1 && dr2.rune_val != utf8.RUNE_ERROR {
+                    p.pos = p.pos + dr2.size - 1
+                    c = dr2.rune_val
+                    needs_rune = true
+                } else {
+                    c = e
+                }
             } else {
                 c = e
             }
@@ -435,6 +935,12 @@ fn (p $&Parser) parse_class() int {
                 if p.err.len > 0 {
                     << 0
                 }
+            } else if hi >= 128 {
+                drh := utf8.decode_rune(&p.expr, p.pos - 1)
+                if drh.size > 1 && drh.rune_val != utf8.RUNE_ERROR {
+                    p.pos = p.pos + drh.size - 1
+                    hi = drh.rune_val
+                }
             }
             if hi < 0 {
                 p.fail("regexp: bad class range")
@@ -444,20 +950,37 @@ fn (p $&Parser) parse_class() int {
                 p.fail("regexp: inverted class range")
                 << 0
             }
-            cs.add_range(c, hi)
+            if c >= 128 || hi >= 128 {
+                needs_rune = true
+            } else {
+                cs.add_range(c, hi)
+            }
+            rc.add_range(c, hi)
         } else {
-            cs.set_bit(c)
+            if c < 128 {
+                cs.set_bit(c)
+            } else {
+                needs_rune = true
+            }
+            rc.add_rune(c)
         }
     }
     if p.next() != 93 {
         p.fail("regexp: missing ]")
         << 0
     }
+    if needs_rune || neg {
+        // Note: negated character classes `[^a]` in UTF-8 must advance by a full UTF-8 rune,
+        // wait: if pattern is pure ASCII byte-level, check if we want RuneClass only when needs_rune!
+        // Keeping pure ASCII `[^a]` on fast ClassSet when !needs_rune and !p.use_unicode preserves 100% byte-level compat!
+        if needs_rune {
+            << p.add_rclass(rc, neg)
+        }
+    }
     << p.add_class(cs, neg)
 }
 
-fn compile_ast(nodes &[]Node, root int, prog $&[]Inst) {
-    // Flatten KIND_CAT chains iteratively to avoid recursion on long patterns.
+fn compile_ast(nodes &[]Node, root int, prog $&[]Inst, use_unicode bool) {
     $cats := []int{}
     $cur := root
     while nodes[cur].kind == KIND_CAT {
@@ -474,16 +997,40 @@ fn compile_ast(nodes &[]Node, root int, prog $&[]Inst) {
             // emit nothing
         } else if kind == KIND_LIT {
             prog.push(Inst{op: OP_LIT, a: node.a, b: 0})
+        } else if kind == KIND_RLIT {
+            if use_unicode || node.b != 0 {
+                prog.push(Inst{op: OP_RLIT, a: node.a, b: node.b})
+            } else {
+                $enc := ""
+                utf8.append_rune_into($&enc, node.a)
+                for bi in 0:enc.len {
+                    prog.push(Inst{op: OP_LIT, a: enc[bi] & 255, b: 0})
+                }
+            }
         } else if kind == KIND_ANY {
             prog.push(Inst{op: OP_ANY, a: 0, b: 0})
+        } else if kind == KIND_ANY_NO_NL {
+            prog.push(Inst{op: OP_ANY_NO_NL, a: 0, b: 0})
         } else if kind == KIND_CLASS {
             prog.push(Inst{op: OP_CLASS, a: node.a, b: 0})
         } else if kind == KIND_NCLASS {
             prog.push(Inst{op: OP_NCLASS, a: node.a, b: 0})
+        } else if kind == KIND_RCLASS {
+            prog.push(Inst{op: OP_RCLASS, a: node.a, b: 0})
+        } else if kind == KIND_RNCLASS {
+            prog.push(Inst{op: OP_RNCLASS, a: node.a, b: 0})
         } else if kind == KIND_BOL {
             prog.push(Inst{op: OP_BOL, a: 0, b: 0})
         } else if kind == KIND_EOL {
             prog.push(Inst{op: OP_EOL, a: 0, b: 0})
+        } else if kind == KIND_BOL_ML {
+            prog.push(Inst{op: OP_BOL_ML, a: 0, b: 0})
+        } else if kind == KIND_EOL_ML {
+            prog.push(Inst{op: OP_EOL_ML, a: 0, b: 0})
+        } else if kind == KIND_WB {
+            prog.push(Inst{op: OP_WB, a: 0, b: 0})
+        } else if kind == KIND_NWB {
+            prog.push(Inst{op: OP_NWB, a: 0, b: 0})
         } else if kind == KIND_CAP_START {
             prog.push(Inst{op: OP_SAVE, a: node.a * 2, b: 0})
         } else if kind == KIND_CAP_END {
@@ -491,21 +1038,21 @@ fn compile_ast(nodes &[]Node, root int, prog $&[]Inst) {
         } else if kind == KIND_QUEST {
             split_pc := prog.len
             prog.push(Inst{op: OP_SPLIT, a: split_pc + 1, b: 0})
-            compile_ast(nodes, node.a, prog)
+            compile_ast(nodes, node.a, prog, use_unicode)
             prog[split_pc].b = prog.len
         } else if kind == KIND_STAR {
             split_pc := prog.len
             prog.push(Inst{op: OP_SPLIT, a: split_pc + 1, b: 0})
-            compile_ast(nodes, node.a, prog)
+            compile_ast(nodes, node.a, prog, use_unicode)
             prog.push(Inst{op: OP_JMP, a: split_pc, b: 0})
             prog[split_pc].b = prog.len
         } else if kind == KIND_PLUS {
             body_pc := prog.len
-            compile_ast(nodes, node.a, prog)
+            compile_ast(nodes, node.a, prog, use_unicode)
             split_pc := prog.len
             prog.push(Inst{op: OP_SPLIT, a: body_pc, b: split_pc + 1})
         } else if kind == KIND_CAT {
-            compile_ast(nodes, ni, prog)
+            compile_ast(nodes, ni, prog, use_unicode)
         } else if kind == KIND_ALT {
             $alts := []int{}
             $ac := ni
@@ -519,14 +1066,14 @@ fn compile_ast(nodes &[]Node, root int, prog $&[]Inst) {
             while k > 0 {
                 sp := prog.len
                 prog.push(Inst{op: OP_SPLIT, a: sp + 1, b: 0})
-                compile_ast(nodes, alts[k], prog)
+                compile_ast(nodes, alts[k], prog, use_unicode)
                 jp := prog.len
                 prog.push(Inst{op: OP_JMP, a: 0, b: 0})
                 jmps.push(jp)
                 prog[sp].b = prog.len
                 k = k - 1
             }
-            compile_ast(nodes, alts[0], prog)
+            compile_ast(nodes, alts[0], prog, use_unicode)
             end_pc := prog.len
             for ji in 0:jmps.len {
                 prog[jmps[ji]].a = end_pc
@@ -694,13 +1241,192 @@ fn (vm $&PikeVM) add_thread(prog &[]Inst, text &string, pos int, pc0 int, m_star
                 if wlen < vm.work.len { vm.work[wlen] = wi } else { vm.work.push(wi) }
                 wlen += 1
             }
+        } else if op == OP_BOL_ML {
+            if pos == 0 || ((*text)[pos - 1] & 255) == 10 {
+                wi := WorkItem{pc: pc + 1, caps_idx: item.caps_idx, owned: item.owned}
+                if wlen < vm.work.len { vm.work[wlen] = wi } else { vm.work.push(wi) }
+                wlen += 1
+            }
+        } else if op == OP_EOL_ML {
+            if pos == text.len || ((*text)[pos] & 255) == 10 {
+                wi := WorkItem{pc: pc + 1, caps_idx: item.caps_idx, owned: item.owned}
+                if wlen < vm.work.len { vm.work[wlen] = wi } else { vm.work.push(wi) }
+                wlen += 1
+            }
+        } else if op == OP_WB || op == OP_NWB {
+            prev_w := pos > 0 && is_word_boundary_char(text, pos, true)
+            next_w := pos < text.len && is_word_boundary_char(text, pos, false)
+            is_wb := prev_w != next_w
+            if (op == OP_WB && is_wb) || (op == OP_NWB && !is_wb) {
+                wi := WorkItem{pc: pc + 1, caps_idx: item.caps_idx, owned: item.owned}
+                if wlen < vm.work.len { vm.work[wlen] = wi } else { vm.work.push(wi) }
+                wlen += 1
+            }
         } else {
             vm.push_thread(dst_in_b, pc, m_start, item.caps_idx)
         }
     }
 }
 
+fn is_word_boundary_char(text &string, pos int, before bool) bool {
+    if before {
+        if pos <= 0 { << false }
+        b := (*text)[pos - 1] & 255
+        if b < 128 {
+            << is_ascii_word(b)
+        }
+        // Step back up to 4 bytes to find UTF-8 rune start
+        $s := pos - 1
+        while s > 0 && pos - s < 4 && (((*text)[s] & 192) == 128) {
+            s -= 1
+        }
+        dr := utf8.decode_rune(text, s)
+        if dr.rune_val == utf8.RUNE_ERROR { << false }
+        << unicode.is_letter(dr.rune_val) || unicode.is_number(dr.rune_val) || dr.rune_val == 95
+    }
+    if pos >= text.len { << false }
+    b := (*text)[pos] & 255
+    if b < 128 {
+        << is_ascii_word(b)
+    }
+    dr := utf8.decode_rune(text, pos)
+    if dr.rune_val == utf8.RUNE_ERROR { << false }
+    << unicode.is_letter(dr.rune_val) || unicode.is_number(dr.rune_val) || dr.rune_val == 95
+}
+
+fn (vm $&PikeVM) search_unicode_from(re &Regexp, text &string, plan &SearchPlan, from int) bool {
+    vm.len_a = 0
+    vm.len_b = 0
+    vm.caps_len = 0
+    vm.best_start = -1
+    vm.best_end = -1
+    for i in 0:vm.stride {
+        vm.best_caps[i] = -1
+    }
+    vm.step_id += 1
+    $clist_is_b := false
+    $matched := false
+    $pos := from
+    prog := &re.prog
+    while true {
+        $clen := vm.len_a
+        if clist_is_b { clen = vm.len_b }
+        if clen == 0 {
+            if matched { <- }
+            vm.caps_len = 0
+            if plan.anchored && pos > 0 { <- }
+            if plan.b0 >= 0 {
+                $found_pre := false
+                while pos + plan.prefix.len <= text.len {
+                    p := find_byte(text, plan.b0, pos)
+                    if p < 0 { <- }
+                    if prefix_matches_at(text, p, &plan.prefix) {
+                        pos = p
+                        found_pre = true
+                        <-
+                    }
+                    pos = p + 1
+                }
+                if !found_pre { <- }
+            }
+        }
+        if pos > text.len { <- }
+        if !matched && (!plan.anchored || pos == 0) {
+            vm.add_thread(prog, text, pos, 0, pos, -1, clist_is_b)
+        }
+        $cur_len := vm.len_a
+        if clist_is_b { cur_len = vm.len_b }
+        $r := 0
+        $step_w := 1
+        has_ch := pos < text.len
+        if has_ch {
+            dr := utf8.decode_rune(text, pos)
+            step_w = dr.size
+            if step_w <= 0 { step_w = 1 }
+            if dr.rune_val == utf8.RUNE_ERROR && dr.size == 1 {
+                r = (*text)[pos] & 255
+            } else {
+                r = dr.rune_val
+            }
+        }
+        if cur_len == 0 && !matched {
+            if plan.anchored { <- }
+            pos += step_w
+            vm.step_id += 1
+            ->
+        }
+        if clist_is_b {
+            vm.len_a = 0
+        } else {
+            vm.len_b = 0
+        }
+        vm.step_id += 1
+        for i in 0:cur_len {
+            $t := Thread{pc: 0, start: 0, caps_idx: -1}
+            if clist_is_b {
+                t = vm.list_b[i]
+            } else {
+                t = vm.list_a[i]
+            }
+            inst := prog[t.pc]
+            op := inst.op
+            if op == OP_MATCH {
+                matched = true
+                vm.best_start = t.start
+                vm.best_end = pos
+                if vm.stride > 0 && t.caps_idx >= 0 {
+                    base := t.caps_idx * vm.stride
+                    for k in 0:vm.stride {
+                        vm.best_caps[k] = vm.caps_pool[base + k]
+                    }
+                }
+                <-
+            }
+            if has_ch {
+                $ok := false
+                if op == OP_LIT {
+                    ok = step_w == 1 && r == inst.a
+                } else if op == OP_RLIT {
+                    if inst.b != 0 {
+                        ok = match_rune_fold(r, inst.a)
+                    } else {
+                        ok = r == inst.a
+                    }
+                } else if op == OP_ANY {
+                    ok = true
+                } else if op == OP_ANY_NO_NL {
+                    ok = r != 10
+                } else if op == OP_CLASS {
+                    ok = step_w == 1 && re.classes[inst.a].has(r)
+                } else if op == OP_NCLASS {
+                    ok = step_w > 1 || !re.classes[inst.a].has(r)
+                } else if op == OP_RCLASS {
+                    rc_idx := inst.a
+                    ok = class_matches(&re.rclasses[rc_idx], r)
+                } else if op == OP_RNCLASS {
+                    rc_idx := inst.a
+                    ok = !class_matches(&re.rclasses[rc_idx], r)
+                }
+                if ok {
+                    vm.add_thread(prog, text, pos + step_w, t.pc + 1, t.start, t.caps_idx, !clist_is_b)
+                }
+            }
+        }
+        clist_is_b = !clist_is_b
+        $next_len := vm.len_a
+        if clist_is_b { next_len = vm.len_b }
+        if next_len == 0 {
+            vm.step_id += 1
+        }
+        pos += step_w
+    }
+    << matched
+}
+
 fn (vm $&PikeVM) search_from(re &Regexp, text &string, plan &SearchPlan, from int) bool {
+    if re.use_unicode {
+        << vm.search_unicode_from(re, text, plan, from)
+    }
     vm.len_a = 0
     vm.len_b = 0
     vm.caps_len = 0
@@ -1062,6 +1788,8 @@ fn prefix_walk_nodes(nodes &[]Node, idx int, out0 string) PrefixWalk {
         n := nodes[stack[top]]
         if n.kind == KIND_LIT {
             out.push_byte(n.a)
+        } else if n.kind == KIND_RLIT && n.b == 0 {
+            utf8.append_rune_into($&out, n.a)
         } else if n.kind == KIND_CAT {
             if top < stack.len { stack[top] = n.b } else { stack.push(n.b) }
             top += 1
