@@ -1,14 +1,17 @@
 @net/smtp
 
 
+#crypto/md5
+#crypto/tls
+#encoding/base64
 #errors
 #net
 #net/textproto
+#strings
 
-// SMTP client subset aligned with Go `net/smtp` Client: Dial + EHLO/HELO
-// + MAIL + RCPT + DATA + QUIT over existing IPv4 TCP. No TLS, AUTH, or
-// SendMail STARTTLS. Client is filled in-place (no Result<Client> in this
-// subset — Dial still mutates a caller-owned client).
+// SMTP client aligned with Go `net/smtp` Client: Dial, DialTLS, StartTLS,
+// EHLO extension parsing, AUTH (PLAIN / LOGIN / CRAM-MD5), MAIL, RCPT,
+// DATA, RSET, NOOP, QUIT.
 
 // Bytes requested from the SMTP transport per read.
 const SMTP_READ_CHUNK_BYTES = 4096
@@ -18,6 +21,8 @@ const SMTP_MAX_RESPONSE_BYTES = 1048576
 const SMTP_MAX_LINE_READ_ROUNDS = 1024
 // Maximum lines in one multiline SMTP reply.
 const SMTP_MAX_REPLY_LINES = 64
+// Lowercase hex digits for CRAM-MD5 digest formatting.
+const HEX_LOWER = "0123456789abcdef"
 
 pub struct Client {
     fd int
@@ -25,10 +30,37 @@ pub struct Client {
     pub did_hello int
     pub local_name string
     pub sticky string
+    is_tls bool
+    tls_chan chan tls.Conn
+    ext_names []string
+    ext_params []string
+    allow_insecure_auth bool
+    is_local bool
+}
+
+struct CmdReply {
+    code int
+    lines []string
+    err string
+    ok bool
 }
 
 pub fn new_client() Client {
-    << Client{fd: -1, buf: "", did_hello: 0, local_name: "localhost", sticky: ""}
+    tc := chan tls.Conn{cap: 1}
+    tc <- tls.closed_conn()
+    << Client{
+        fd: -1,
+        buf: "",
+        did_hello: 0,
+        local_name: "localhost",
+        sticky: "",
+        is_tls: false,
+        tls_chan: tc,
+        ext_names: []string{},
+        ext_params: []string{},
+        allow_insecure_auth: false,
+        is_local: false
+    }
 }
 
 fn crlf() string {
@@ -56,7 +88,17 @@ fn validate_addr(s &string) bool {
 }
 
 fn (c $&Client) read_more() int {
-    chunk := net.conn_read(c.fd, SMTP_READ_CHUNK_BYTES) >>>
+    $chunk := ""
+    if c.is_tls {
+        $tc := <-c.tls_chan
+        chunk = tc.read(SMTP_READ_CHUNK_BYTES) >>> (err) {
+            c.tls_chan <- tc
+            >> err
+        }
+        c.tls_chan <- tc
+    } else {
+        chunk = net.conn_read(c.fd, SMTP_READ_CHUNK_BYTES) >>>
+    }
     if chunk.len == 0 {
         << 0
     }
@@ -101,14 +143,15 @@ fn (c $&Client) read_line() string {
 }
 
 fn (c &Client) require_open() int {
-    if c.fd < 0 {
+    if !c.is_tls && c.fd < 0 {
         >> errors.new("smtp: client is closed")
     }
     << 0
 }
 
-fn (c $&Client) read_expect(expect int) int {
+fn (c $&Client) read_expect_lines(expect int) []string {
     $first := -1
+    $lines := []string{}
     for round in 0:SMTP_MAX_REPLY_LINES {
         line := c.read_line() >>>
         cl := textproto.parse_code_line(&line) >>>
@@ -117,14 +160,21 @@ fn (c $&Client) read_expect(expect int) int {
         } else if cl.code != first {
             >> errors.new("smtp: inconsistent multiline reply code")
         }
+        lines.push(cl.msg + "")
         if !cl.cont {
             if cl.code != expect {
                 >> errors.new("smtp: unexpected code")
             }
-            << cl.code
+            << lines
         }
     }
     >> errors.new("smtp: too many lines")
+    << lines
+}
+
+fn (c $&Client) read_expect(expect int) int {
+    _ := c.read_expect_lines(expect) >>>
+    << expect
 }
 
 fn smtp_write_all(fd int, data &string) int {
@@ -148,12 +198,46 @@ fn smtp_write_all(fd int, data &string) int {
     << sent
 }
 
-fn (c $&Client) cmd(expect int, line &string) int {
+fn (c $&Client) transport_write_all(data &string) int {
+    if c.is_tls {
+        $tc := <-c.tls_chan
+        n := tc.write(data) >>> (err) {
+            c.tls_chan <- tc
+            >> err
+        }
+        c.tls_chan <- tc
+        << n
+    }
+    << smtp_write_all(c.fd, data) >>>
+}
+
+fn (c $&Client) cmd_lines(expect int, line &string) []string {
     c.require_open() >>>
     $msg := line + ""
     msg.push_str(crlf())
-    _ := smtp_write_all(c.fd, &msg) >>>
-    << c.read_expect(expect)
+    _ := c.transport_write_all(&msg) >>>
+    << c.read_expect_lines(expect) >>>
+}
+
+fn (c $&Client) cmd(expect int, line &string) int {
+    _ := c.cmd_lines(expect, line) >>>
+    << expect
+}
+
+fn is_local_smtp_addr(addr &string) bool {
+    hp := net.split_host_port(*addr + "") >>> (err) {
+        _ := err
+        << false
+    }
+    h := strings.to_lower(&hp.host)
+    if h.len == 0 || h == "localhost" {
+        << true
+    }
+    ip := net.parse_ip(&h)
+    if ip.len > 0 && net.ip_is_loopback(&ip) {
+        << true
+    }
+    << false
 }
 
 pub fn (c $&Client) dial(addr string) int {
@@ -171,16 +255,96 @@ pub fn (c $&Client) dial_timeout(addr string, timeout_ns int) int {
     if timeout_ns < 0 {
         >> errors.new("smtp: negative timeout")
     }
+    local_flag := is_local_smtp_addr(&addr)
     c.close() >>>
     fd := net.dial_ns(addr, timeout_ns) >>>
     c.fd = fd
     c.buf = ""
     c.did_hello = 0
     c.sticky = ""
+    c.is_tls = false
+    c.ext_names = []string{}
+    c.ext_params = []string{}
+    c.is_local = local_flag
     << c.read_expect(220) >>> (err) {
         c.close_quiet()
         >> err
     }
+}
+
+pub fn (c $&Client) dial_tls(addr string, cfg &tls.Config) int {
+    local_flag := is_local_smtp_addr(&addr)
+    c.close() >>>
+    tc := tls.dial("tcp", addr, cfg) >>>
+    old := <-c.tls_chan
+    _ := old
+    c.tls_chan <- tc
+    c.is_tls = true
+    c.fd = -1
+    c.buf = ""
+    c.did_hello = 0
+    c.sticky = ""
+    c.ext_names = []string{}
+    c.ext_params = []string{}
+    c.is_local = local_flag
+    << c.read_expect(220) >>> (err) {
+        c.close_quiet()
+        >> err
+    }
+}
+
+pub fn (c $&Client) set_allow_insecure_auth(allow bool) {
+    c.allow_insecure_auth = allow
+}
+
+pub fn (c &Client) extension(name string) bool {
+    want := strings.to_upper(&name)
+    for i in 0:c.ext_names.len {
+        if c.ext_names[i] == want {
+            << true
+        }
+    }
+    << false
+}
+
+pub fn (c &Client) extension_param(name string) string {
+    want := strings.to_upper(&name)
+    for i in 0:c.ext_names.len {
+        if c.ext_names[i] == want {
+            << c.ext_params[i] + ""
+        }
+    }
+    << ""
+}
+
+fn (c $&Client) store_ehlo_extensions(lines &[]string) {
+    c.ext_names = []string{}
+    c.ext_params = []string{}
+    for i in 1:lines.len {
+        raw := lines[i] + ""
+        line := strings.trim_space(&raw)
+        if line.len == 0 { -> }
+        sp := strings.index_of(&line, " ")
+        $name := ""
+        $param := ""
+        if sp < 0 {
+            name = strings.to_upper(&line)
+        } else {
+            npart := line[0:sp]
+            ppart := line[(sp + 1):line.len]
+            name = strings.to_upper(&npart)
+            param = strings.trim_space(&ppart)
+        }
+        c.ext_names.push(name)
+        c.ext_params.push(param)
+    }
+}
+
+fn (c $&Client) cmd_lines_safe(expect int, line &string) CmdReply {
+    lines := c.cmd_lines(expect, line) >>> (err) {
+        << CmdReply{code: 0, lines: []string{}, err: err.msg(), ok: false}
+    }
+    << CmdReply{code: expect, lines: lines, err: "", ok: true}
 }
 
 pub fn (c $&Client) hello(name &string) int {
@@ -204,15 +368,154 @@ fn (c $&Client) do_hello() int {
         << 250
     }
     eh := "EHLO " + (c.local_name + "")
-    er := c.cmd(250, &eh) >>> (err) {
-        _ := err
-        hh := "HELO " + (c.local_name + "")
-        hr := c.cmd(250, &hh) >>>
+    rep := c.cmd_lines_safe(250, &eh)
+    if rep.ok {
+        c.store_ehlo_extensions(&rep.lines)
         c.did_hello = 1
-        << hr
+        << 250
     }
+    c.ext_names = []string{}
+    c.ext_params = []string{}
+    hh := "HELO " + (c.local_name + "")
+    hr := c.cmd(250, &hh) >>>
     c.did_hello = 1
-    << er
+    << hr
+}
+
+pub fn (c $&Client) start_tls(cfg &tls.Config) int {
+    c.require_open() >>>
+    if c.is_tls {
+        >> errors.new("smtp: already using TLS")
+    }
+    c.do_hello() >>>
+    st_cmd := "STARTTLS"
+    c.cmd(220, &st_cmd) >>>
+    raw_fd := c.fd
+    c.fd = -1
+    nc := net.file_conn(raw_fd) >>> (err) {
+        net.conn_close(raw_fd) >>> (cerr) {
+            _ := cerr
+            >> err
+        }
+        >> err
+    }
+    tc := tls.client(nc, cfg) >>> (err) {
+        >> err
+    }
+    old := <-c.tls_chan
+    _ := old
+    c.tls_chan <- tc
+    c.is_tls = true
+    c.buf = ""
+    c.did_hello = 0
+    c.ext_names = []string{}
+    c.ext_params = []string{}
+    << c.do_hello() >>>
+}
+
+fn validate_auth_field(s &string) bool {
+    for i in 0:s.len {
+        c := (*s)[i] & 255
+        if c == 0 || c == 10 || c == 13 {
+            << false
+        }
+    }
+    << true
+}
+
+fn (c &Client) require_auth_transport() int {
+    if !c.is_tls && !c.is_local && !c.allow_insecure_auth {
+        >> errors.new("smtp: unencrypted connection")
+    }
+    << 0
+}
+
+fn md5_raw(data &string) string {
+    $d := md5.new()
+    d.write(data)
+    << d.sum_bytes()
+}
+
+fn hmac_md5_hex(key_in &string, msg &string) string {
+    $key := *key_in + ""
+    bsize := md5.new().block_size()
+    if key.len > bsize {
+        key = md5_raw(&key)
+    }
+    $ipad := ""
+    $opad := ""
+    for i in 0:bsize {
+        $kb := 0
+        if i < key.len {
+            kb = key[i] & 255
+        }
+        ipad.push_byte(kb ^ 54)
+        opad.push_byte(kb ^ 92)
+    }
+    ipad.push_str(*msg)
+    inner := md5_raw(&ipad)
+    opad.push_str(inner)
+    mac := md5_raw(&opad)
+    $hex := ""
+    for i in 0:mac.len {
+        b := mac[i] & 255
+        hex.push_byte(HEX_LOWER[(b >> 4) & 15] & 255)
+        hex.push_byte(HEX_LOWER[b & 15] & 255)
+    }
+    << hex
+}
+
+pub fn (c $&Client) auth_plain(identity string, username string, password string) int {
+    c.require_open() >>>
+    c.require_auth_transport() >>>
+    if !validate_auth_field(&identity) || !validate_auth_field(&username) || !validate_auth_field(&password) {
+        >> errors.new("smtp: invalid auth credential")
+    }
+    c.do_hello() >>>
+    $raw := identity + ""
+    raw.push_byte(0)
+    raw.push_str(username)
+    raw.push_byte(0)
+    raw.push_str(password)
+    b64 := base64.encode_to_string(raw)
+    cmd_s := "AUTH PLAIN " + b64
+    << c.cmd(235, &cmd_s) >>>
+}
+
+pub fn (c $&Client) auth_login(username string, password string) int {
+    c.require_open() >>>
+    c.require_auth_transport() >>>
+    if !validate_auth_field(&username) || !validate_auth_field(&password) {
+        >> errors.new("smtp: invalid auth credential")
+    }
+    c.do_hello() >>>
+    init_cmd := "AUTH LOGIN"
+    c.cmd(334, &init_cmd) >>>
+    u64 := base64.encode_to_string(username)
+    c.cmd(334, &u64) >>>
+    p64 := base64.encode_to_string(password)
+    << c.cmd(235, &p64) >>>
+}
+
+pub fn (c $&Client) auth_cram_md5(username string, secret string) int {
+    c.require_open() >>>
+    c.require_auth_transport() >>>
+    if !validate_auth_field(&username) || !validate_auth_field(&secret) {
+        >> errors.new("smtp: invalid auth credential")
+    }
+    c.do_hello() >>>
+    init_cmd := "AUTH CRAM-MD5"
+    chal_lines := c.cmd_lines(334, &init_cmd) >>>
+    $chal_b64 := ""
+    if chal_lines.len > 0 {
+        c0 := chal_lines[0] + ""
+        chal_b64 = strings.trim_space(&c0)
+    }
+    chal := base64.decode_string(chal_b64) >>>
+    digest := hmac_md5_hex(&secret, &chal)
+    resp := username + " " + digest
+    resp_b64 := base64.encode_to_string(resp)
+    << c.cmd(235, &resp_b64) >>>
 }
 
 pub fn (c $&Client) mail(from &string) int {
@@ -267,7 +570,7 @@ pub fn (c $&Client) data(body &string) int {
     }
     payload.push_byte(46)
     payload.push_str(nl)
-    _ := smtp_write_all(c.fd, &payload) >>>
+    _ := c.transport_write_all(&payload) >>>
     << c.read_expect(250) >>>
 }
 
@@ -277,6 +580,30 @@ pub fn (c $&Client) send_mail(from &string, to &string, body &string) int {
     << c.data(body) >>>
 }
 
+pub fn (c $&Client) send_mail_many(from &string, to &[]string, body &string) int {
+    if to.len == 0 {
+        >> errors.new("smtp: no recipients")
+    }
+    c.mail(from) >>>
+    for i in 0:to.len {
+        addr := to[i] + ""
+        c.rcpt(&addr) >>>
+    }
+    << c.data(body) >>>
+}
+
+pub fn (c $&Client) rset() int {
+    c.require_open() >>>
+    r := "RSET"
+    << c.cmd(250, &r) >>>
+}
+
+pub fn (c $&Client) noop() int {
+    c.require_open() >>>
+    n := "NOOP"
+    << c.cmd(250, &n) >>>
+}
+
 pub fn (c $&Client) quit() int {
     c.require_open() >>>
     q := "QUIT"
@@ -284,6 +611,21 @@ pub fn (c $&Client) quit() int {
 }
 
 pub fn (c $&Client) close() int {
+    c.ext_names = []string{}
+    c.ext_params = []string{}
+    c.is_local = false
+    if c.is_tls {
+        c.is_tls = false
+        $tc := <-c.tls_chan
+        tc.close() >>> (err) {
+            c.tls_chan <- tls.closed_conn()
+            c.fd = -1
+            >> err
+        }
+        c.tls_chan <- tls.closed_conn()
+        c.fd = -1
+        << 0
+    }
     if c.fd < 0 {
         << 0
     }

@@ -12,7 +12,20 @@ span #bytes/span
 // zero-length view with a null base pointer.
 
 const PROT_READ = 1
+const PROT_WRITE = 2
+const MAP_SHARED = 1
 const MAP_PRIVATE = 2
+const MS_SYNC_MAC = 16
+const MS_SYNC_LINUX = 4
+const PAGE_READONLY = 2
+const PAGE_READWRITE = 4
+const PAGE_WRITECOPY = 8
+const FILE_MAP_COPY = 1
+const FILE_MAP_WRITE = 2
+const FILE_MAP_READ = 4
+const EINTR = 4
+const ARCH_X64 = 1
+const ARCH_LOONG64 = 5
 pub const MADV_NORMAL = 0
 pub const MADV_RANDOM = 1
 pub const MADV_SEQUENTIAL = 2
@@ -21,14 +34,39 @@ pub const MADV_WILLNEED = 3
 extern "C" {
     fn c_mmap(addr c_ptr, length c_size, prot c_int, flags c_int, fd c_int, offset i64) c_ptr = "mmap"
     fn c_munmap(addr c_ptr, length c_size) c_int = "munmap"
+    fn c_msync(addr c_ptr, length c_size, flags c_int) c_int = "msync"
     fn c_madvise(addr c_ptr, length c_size, advice c_int) c_int = "madvise"
     fn c_write_fd(fd c_int, buf c_ptr, count c_size) i64 = "write"
+    fn c_fstat(fd c_int, buf c_ptr) c_int = "fstat"
+}
+extern "C" fn c_fstat_dyn(fn_ptr c_ptr, fd c_int, buf c_ptr) c_int = dynamic
+
+extern "C" link "kernel32" {
+    fn c_win_create_file_mapping_w(h_file c_ptr, lp_attr c_ptr, fl_protect u32, max_hi u32, max_lo u32, lp_name c_ptr) c_ptr = "CreateFileMappingW"
+    fn c_win_map_view_of_file(h_map c_ptr, access u32, off_hi u32, off_lo u32, num_bytes c_size) c_ptr = "MapViewOfFile"
+    fn c_win_unmap_view_of_file(base_addr c_ptr) c_int = "UnmapViewOfFile"
+    fn c_win_flush_view_of_file(base_addr c_ptr, num_bytes c_size) c_int = "FlushViewOfFile"
+    fn c_win_close_handle(h_obj c_ptr) c_int = "CloseHandle"
+}
+
+pub struct MmapOptions {
+    pub writable bool
+    pub shared bool
+    pub offset int
+    pub length int
+}
+
+pub fn default_options() MmapOptions {
+    << MmapOptions{writable: false, shared: false, offset: 0, length: 0}
 }
 
 pub struct Mapping {
     addr c_ptr
     size int
     active bool
+    writable bool
+    shared bool
+    win_map c_ptr
 }
 
 fn check_range(total int, off int, need int) int {
@@ -46,34 +84,119 @@ fn sign_extend_32(v int) int {
     << u
 }
 
-pub fn open(path string) Mapping {
-    if xu_target_os() == 2 {
-        >> errors.new("os/mmap: windows backend pending")
+fn close_quiet(f $&os.File) {
+    f.close() >>> (err) { << }
+}
+
+pub fn open_with(path string, opts &MmapOptions) Mapping {
+    if opts.offset < 0 || opts.length < 0 {
+        >> errors.new("os/mmap: invalid options")
     }
-    info := os.stat(path + "") >>>
-    if info.is_dir {
+    $open_flags := os.O_RDONLY
+    if opts.writable && opts.shared {
+        open_flags = os.O_RDWR
+    } else if opts.writable && xu_target_os() == 2 {
+        open_flags = os.O_RDWR
+    }
+    $f := os.open_file(path + "", open_flags, 0) >>>
+    st := f.stat_ex() >>> (err) {
+        close_quiet($&f)
+        >> err
+    }
+    if st.is_dir {
+        close_quiet($&f)
         >> errors.new("os/mmap: cannot map directory")
     }
-    if info.size < 0 {
+    if st.size < 0 {
+        close_quiet($&f)
         >> errors.new("os/mmap: invalid file size")
     }
-    if info.size == 0 {
-        // Verify the file is actually readable even when zero bytes long.
-        $f0 := os.open(path + "") >>>
-        f0.close() >>>
-        << Mapping{addr: ffi.null(), size: 0, active: true}
+    if opts.offset > st.size {
+        close_quiet($&f)
+        >> errors.new("os/mmap: offset beyond EOF")
     }
-    $f := os.open(path + "") >>>
-    fd := f.descriptor() >>>
+    avail := st.size - opts.offset
+    $map_len := opts.length
+    if map_len == 0 {
+        map_len = avail
+    }
+    if map_len > avail {
+        close_quiet($&f)
+        >> errors.new("os/mmap: range exceeds file size")
+    }
+    if st.size == 0 || map_len == 0 {
+        f.close() >>>
+        << Mapping{addr: ffi.null(), size: 0, active: true, writable: opts.writable, shared: opts.shared, win_map: ffi.null()}
+    }
+    fd := f.descriptor() >>> (err) {
+        close_quiet($&f)
+        >> err
+    }
+    if xu_target_os() == 2 {
+        $win_prot := PAGE_READONLY
+        $win_acc := FILE_MAP_READ
+        if opts.writable {
+            if opts.shared {
+                win_prot = PAGE_READWRITE
+                win_acc = FILE_MAP_WRITE | FILE_MAP_READ
+            } else {
+                win_prot = PAGE_WRITECOPY
+                win_acc = FILE_MAP_COPY
+            }
+        }
+        $hmap := ffi.null()
+        $vp := ffi.null()
+        unsafe {
+            hmap = c_win_create_file_mapping_w(c_ptr(fd), ffi.null(), u32(win_prot), u32(0), u32(0), ffi.null())
+            if !ffi.is_null(hmap) {
+                off_hi := (opts.offset >> 32) & 0xffffffff
+                off_lo := opts.offset & 0xffffffff
+                vp = c_win_map_view_of_file(hmap, u32(win_acc), u32(off_hi), u32(off_lo), u64(map_len))
+                if ffi.is_null(vp) {
+                    _ := c_win_close_handle(hmap)
+                    hmap = ffi.null()
+                }
+            }
+        }
+        if ffi.is_null(hmap) || ffi.is_null(vp) {
+            close_quiet($&f)
+            >> errors.new("os/mmap: windows file mapping failed")
+        }
+        f.close() >>> (err) {
+            unsafe {
+                _ := c_win_unmap_view_of_file(vp)
+                _ := c_win_close_handle(hmap)
+            }
+            >> err
+        }
+        << Mapping{addr: vp, size: map_len, active: true, writable: opts.writable, shared: opts.shared, win_map: hmap}
+    }
+    $prot := PROT_READ
+    if opts.writable {
+        prot = prot | PROT_WRITE
+    }
+    $flags := MAP_PRIVATE
+    if opts.shared {
+        flags = MAP_SHARED
+    }
     $p := ffi.null()
     unsafe {
-        p = c_mmap(ffi.null(), u64(info.size), i32(PROT_READ), i32(MAP_PRIVATE), i32(fd), i64(0))
+        p = c_mmap(ffi.null(), u64(map_len), i32(prot), i32(flags), i32(fd), i64(opts.offset))
     }
-    f.close() >>>
     if ffi.addr(p) == -1 {
+        close_quiet($&f)
         >> errors.new("os/mmap: mmap failed")
     }
-    << Mapping{addr: p, size: info.size, active: true}
+    f.close() >>> (err) {
+        unsafe { _ := c_munmap(p, u64(map_len)) }
+        >> err
+    }
+    << Mapping{addr: p, size: map_len, active: true, writable: opts.writable, shared: opts.shared, win_map: ffi.null()}
+}
+
+pub fn open(path string) Mapping {
+    opts := default_options()
+    << open_with(path, &opts) >>>
 }
 
 pub fn (m &Mapping) len() int {
@@ -93,8 +216,15 @@ pub fn (m &Mapping) advise(off int, n int, advice int) int {
     if !m.active { >> errors.new("os/mmap: mapping is closed") }
     if m.size == 0 || n == 0 { << 0 }
     check_range(m.size, off, n) >>>
+    if ffi.is_null(m.addr) { >> errors.new("os/mmap: null mapping") }
+    $pg := os.getpagesize()
+    if pg <= 0 { pg = 4096 }
+    delta := off % pg
+    aligned_off := off - delta
+    if delta > 9223372036854775807 - n { >> errors.new("os/mmap: advise length overflow") }
+    aligned_len := n + delta
     unsafe {
-        rc := c_madvise(ffi.offset(m.addr, off), u64(n), i32(advice))
+        rc := c_madvise(ffi.offset(m.addr, aligned_off), u64(aligned_len), i32(advice))
         if int(rc) != 0 {
             >> errors.new("os/mmap: madvise failed")
         }
@@ -222,13 +352,8 @@ pub fn (m &Mapping) read_bytes(off int, n int) []u8 {
     check_range(m.size, off, n) >>>
     $out := []u8{}
     if n == 0 { << out }
-    out.reserve(n)
-    // Extend length safely via bulk copy into preallocated backing buffer.
-    $i := 0
-    while i < n {
-        out.push(u8(0))
-        i += 1
-    }
+    if ffi.is_null(m.addr) { >> errors.new("os/mmap: null mapping") }
+    out.resize_zero(n)
     unsafe {
         ffi.copy_bytes_from($&out, 0, ffi.offset(m.addr, off), n)
     }
@@ -239,6 +364,7 @@ pub fn (m &Mapping) string_at(off int, n int) string {
     if !m.active { >> errors.new("os/mmap: mapping is closed") }
     check_range(m.size, off, n) >>>
     if n == 0 { << "" }
+    if ffi.is_null(m.addr) { >> errors.new("os/mmap: null mapping") }
     $s := make_string(n)
     unsafe {
         ffi.memcpy(ffi.string_ptr(&s), ffi.offset(m.addr, off), n)
@@ -251,6 +377,7 @@ pub fn (m &Mapping) write_to_file(dst &os.File, off int, n int) int {
     if !m.active { >> errors.new("os/mmap: mapping is closed") }
     check_range(m.size, off, n) >>>
     if n == 0 { << 0 }
+    if ffi.is_null(m.addr) { >> errors.new("os/mmap: null mapping") }
     fd := dst.descriptor() >>>
     $done := 0
     while done < n {
@@ -258,10 +385,13 @@ pub fn (m &Mapping) write_to_file(dst &os.File, off int, n int) int {
         // Keep single write calls <= 128 MiB for portability across POSIX kernels.
         if chunk > 134217728 { chunk = 134217728 }
         $w := 0
+        $err_no := 0
         unsafe {
             w = int(c_write_fd(i32(fd), ffi.offset(m.addr, off + done), u64(chunk)))
+            if w < 0 { err_no = ffi.errno() }
         }
         if w < 0 {
+            if err_no == EINTR { -> }
             >> errors.new("os/mmap: write_to_file failed")
         }
         if w == 0 {
@@ -275,6 +405,7 @@ pub fn (m &Mapping) write_to_file(dst &os.File, off int, n int) int {
 pub fn (m &Mapping) as_span() span.ByteSpan {
     if !m.active { >> errors.new("os/mmap: mapping is closed") }
     if m.size == 0 { << span.empty_bytes() }
+    if ffi.is_null(m.addr) { >> errors.new("os/mmap: null mapping") }
     unsafe { << span.from_raw(m.addr, m.size) >>> }
 }
 
@@ -282,7 +413,13 @@ pub fn (m &Mapping) span_at(off int, n int) span.ByteSpan {
     if !m.active { >> errors.new("os/mmap: mapping is closed") }
     check_range(m.size, off, n) >>>
     if n == 0 { << span.empty_bytes() }
+    if ffi.is_null(m.addr) { >> errors.new("os/mmap: null mapping") }
     unsafe { << span.from_raw(ffi.offset(m.addr, off), n) >>> }
+}
+
+pub fn (m &Mapping) with_span(f fn(&span.ByteSpan) int) int {
+    sp := m.as_span() >>>
+    << f(&sp)
 }
 
 pub unsafe fn (m &Mapping) raw_ptr() c_ptr {
@@ -290,13 +427,69 @@ pub unsafe fn (m &Mapping) raw_ptr() c_ptr {
     << m.addr
 }
 
+pub fn (m &Mapping) sync() int {
+    if !m.active { >> errors.new("os/mmap: mapping is closed") }
+    if m.size == 0 || ffi.is_null(m.addr) { << 0 }
+    if xu_target_os() == 2 {
+        unsafe {
+            if int(c_win_flush_view_of_file(m.addr, u64(m.size))) == 0 {
+                >> errors.new("os/mmap: FlushViewOfFile failed")
+            }
+        }
+        << 0
+    }
+    $flag := MS_SYNC_LINUX
+    if xu_target_os() == 0 {
+        flag = MS_SYNC_MAC
+    }
+    unsafe {
+        if int(c_msync(m.addr, u64(m.size), i32(flag))) != 0 {
+            >> errors.new("os/mmap: msync failed")
+        }
+    }
+    << 0
+}
+
+pub fn (m $&Mapping) write_bytes(off int, data &string) int {
+    if !m.active { >> errors.new("os/mmap: mapping is closed") }
+    if !m.writable { >> errors.new("os/mmap: mapping is read-only") }
+    check_range(m.size, off, data.len) >>>
+    if data.len == 0 { << 0 }
+    if ffi.is_null(m.addr) { >> errors.new("os/mmap: null mapping") }
+    unsafe {
+        ffi.memcpy(ffi.offset(m.addr, off), ffi.string_ptr(data), data.len)
+    }
+    << data.len
+}
+
 pub fn (m $&Mapping) close() int {
     if !m.active { << 0 }
     addr := m.addr
     size := m.size
+    win_map := m.win_map
     m.addr = ffi.null()
     m.size = 0
     m.active = false
+    m.win_map = ffi.null()
+    if xu_target_os() == 2 {
+        $ok := true
+        unsafe {
+            if size > 0 && !ffi.is_null(addr) {
+                if int(c_win_unmap_view_of_file(addr)) == 0 {
+                    ok = false
+                }
+            }
+            if !ffi.is_null(win_map) {
+                if int(c_win_close_handle(win_map)) == 0 {
+                    ok = false
+                }
+            }
+        }
+        if !ok {
+            >> errors.new("os/mmap: windows unmap failed")
+        }
+        << 0
+    }
     if size > 0 && !ffi.is_null(addr) {
         unsafe {
             rc := c_munmap(addr, u64(size))

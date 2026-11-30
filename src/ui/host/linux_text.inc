@@ -1,17 +1,25 @@
-// Private font map/context per layout: worker creation never accesses GTK's
+// Shared dedicated font map/context: worker creation never accesses GTK's
 // UI-thread font map. Retained layouts only populate caches under their mutex.
 #include "xu_ui_text.h"
 #include <pango/pangocairo.h>
 #include <mutex>
 #include <new>
 namespace {
+static std::mutex g_font_map_mutex;
+static PangoFontMap *shared_font_map() {
+  static PangoFontMap *map = []() -> PangoFontMap * {
+    PangoFontMap *m = pango_cairo_font_map_new();
+    if (m) pango_cairo_font_map_set_resolution(PANGO_CAIRO_FONT_MAP(m), 96);
+    return m;
+  }();
+  return map;
+}
 struct DrawTextLayout {
-  PangoFontMap *map = NULL;
   PangoLayout *layout = NULL;
   std::mutex mutex;
   std::string text;
   std::vector<unsigned> byte_offsets;
-  ~DrawTextLayout() { if (layout) g_object_unref(layout); if (map) g_object_unref(map); }
+  ~DrawTextLayout() { if (layout) g_object_unref(layout); }
 };
 static void *text_create_native(const char *family, unsigned family_len, const char *value, unsigned length,
                                  const double *v, double *metrics, unsigned *cost) {
@@ -21,9 +29,9 @@ static void *text_create_native(const char *family, unsigned family_len, const c
   for (const char *at = result->text.c_str(), *end = at + length; at < end; at = g_utf8_next_char(at))
     result->byte_offsets.push_back((unsigned)(at - result->text.c_str()));
   result->byte_offsets.push_back(length);
-  result->map = pango_cairo_font_map_new(); if (!result->map) return NULL;
-  pango_cairo_font_map_set_resolution(PANGO_CAIRO_FONT_MAP(result->map), 96);
-  PangoContext *context = pango_font_map_create_context(result->map); if (!context) return NULL;
+  std::lock_guard<std::mutex> font_lock(g_font_map_mutex);
+  PangoFontMap *map = shared_font_map(); if (!map) return NULL;
+  PangoContext *context = pango_font_map_create_context(map); if (!context) return NULL;
   result->layout = pango_layout_new(context); g_object_unref(context);
   if (!result->layout) return NULL;
   std::string name = family_len ? std::string(family, family_len) : "sans-serif";

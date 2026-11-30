@@ -7,19 +7,14 @@ const MAX_FRAME_BYTES = 16384
 const MAX_HEADER_BYTES = 65536
 const MAX_BODY_BYTES = 16777216
 const MAX_RESPONSE_FRAMES = 4096
-const FRAME_RST_STREAM = 3
-const FRAME_PING = 6
-const FRAME_PUSH_PROMISE = 5
-const FRAME_WINDOW_UPDATE = 8
-const FRAME_CONTINUATION = 9
-const FLAG_PADDED = 8
-const FLAG_PRIORITY = 32
+const WINDOW_UPDATE_BATCH_THRESHOLD = 16384
 
 struct ResponseState {
     status int
     body string
     headers string
     resp_headers []Header
+    resp_trailers []Header
     pending_headers bool
     pending_end bool
     final_headers bool
@@ -27,7 +22,17 @@ struct ResponseState {
 }
 
 fn response_state() ResponseState {
-    << ResponseState{status: 0, body: "", headers: "", resp_headers: []Header{}, pending_headers: false, pending_end: false, final_headers: false, frames: 0}
+    << ResponseState{
+        status: 0,
+        body: "",
+        headers: "",
+        resp_headers: []Header{},
+        resp_trailers: []Header{},
+        pending_headers: false,
+        pending_end: false,
+        final_headers: false,
+        frames: 0
+    }
 }
 
 fn clone_h2_headers(src &[]Header) []Header {
@@ -38,9 +43,35 @@ fn clone_h2_headers(src &[]Header) []Header {
     << out
 }
 
-fn response_result(state ResponseState, ok bool, message string) Response {
+fn response_result(state &ResponseState, ok bool, message string) Response {
     hdrs := clone_h2_headers(&state.resp_headers)
-    << Response{status: state.status, body: state.body, headers: hdrs, ok: ok, err: message}
+    trls := clone_h2_headers(&state.resp_trailers)
+    << Response{status: state.status, body: state.body + "", headers: hdrs, ok: ok, err: message, trailers: trls}
+}
+
+fn clone_response_state(s &ResponseState) ResponseState {
+    << ResponseState{
+        status: s.status,
+        body: s.body + "",
+        headers: s.headers + "",
+        resp_headers: clone_h2_headers(&s.resp_headers),
+        resp_trailers: clone_h2_headers(&s.resp_trailers),
+        pending_headers: s.pending_headers,
+        pending_end: s.pending_end,
+        final_headers: s.final_headers,
+        frames: s.frames
+    }
+}
+
+fn clone_response(r &Response) Response {
+    << Response{
+        status: r.status,
+        body: r.body + "",
+        headers: clone_h2_headers(&r.headers),
+        ok: r.ok,
+        err: r.err + "",
+        trailers: clone_h2_headers(&r.trailers)
+    }
 }
 
 fn frame_header(header &string) Frame {
@@ -73,6 +104,29 @@ fn validate_settings(f &Frame) int {
 fn initial_settings(f &Frame) int {
     if f.typ != FRAME_SETTINGS || (f.flags & FLAG_ACK) != 0 { >> errors.new("http2: expected initial SETTINGS") }
     << validate_settings(f) >>>
+}
+
+// encode_headers_frames splits a serialized HPACK block across HEADERS and
+// CONTINUATION frames according to max_frame_size.
+fn encode_headers_frames(sid int, blk &string, max_frame int, end_stream bool) string {
+    $limit := max_frame
+    if limit < MAX_FRAME_BYTES { limit = MAX_FRAME_BYTES }
+    $es_flag := 0
+    if end_stream { es_flag = FLAG_END_STREAM }
+    if blk.len <= limit {
+        << encode_frame(FRAME_HEADERS, es_flag | FLAG_END_HEADERS, sid, blk + "")
+    }
+    $out := encode_frame(FRAME_HEADERS, es_flag, sid, blk[0:limit])
+    $off := limit
+    while off < blk.len {
+        $end := off + limit
+        if end > blk.len { end = blk.len }
+        $cf := 0
+        if end == blk.len { cf = FLAG_END_HEADERS }
+        out.push_str(encode_frame(FRAME_CONTINUATION, cf, sid, blk[off:end]))
+        off = end
+    }
+    << out
 }
 
 // The caller writes this response before it considers the received frame done.
@@ -111,13 +165,14 @@ fn field_fragment(f &Frame) string {
     << f.payload[start:end]
 }
 
-fn (s $&ResponseState) finish_headers() bool {
+fn (s $&ResponseState) finish_headers_with_table(table $&HpackTable) bool {
     $hdrs := []Header{}
-    code := decode_response_headers_into(&s.headers, $&hdrs) >>>
+    code := decode_block_into(table, &s.headers, $&hdrs, false, s.final_headers) >>>
     s.headers = ""
     s.pending_headers = false
     if s.final_headers {
         if code != 0 || !s.pending_end { >> errors.new("http2: invalid trailers") }
+        s.resp_trailers = hdrs
         << true
     }
     if code == 0 || code == 101 { >> errors.new("http2: missing or invalid status") }
@@ -129,6 +184,11 @@ fn (s $&ResponseState) finish_headers() bool {
     s.resp_headers = hdrs
     s.final_headers = true
     << s.pending_end
+}
+
+fn (s $&ResponseState) finish_headers() bool {
+    $t := hpack_table_new(MAX_HPACK_DYNAMIC_UPDATE_SIZE)
+    << s.finish_headers_with_table($&t) >>>
 }
 
 fn (s $&ResponseState) append_headers(data string) int {

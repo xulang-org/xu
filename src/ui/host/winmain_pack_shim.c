@@ -26,14 +26,132 @@ static int write_bytes(const char *path, const void *data, DWORD n) {
   return ok && w == n;
 }
 
+static void sha256_compress(uint32_t state[8], const unsigned char block[64]) {
+  static const uint32_t k[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+  };
+  uint32_t w[64], a, b, c, d, e, f, g, h;
+  for (int i = 0; i < 16; i++) {
+    w[i] = ((uint32_t)block[i * 4] << 24) | ((uint32_t)block[i * 4 + 1] << 16) |
+           ((uint32_t)block[i * 4 + 2] << 8) | (uint32_t)block[i * 4 + 3];
+  }
+  for (int i = 16; i < 64; i++) {
+    uint32_t s0 = ((w[i - 15] >> 7) | (w[i - 15] << 25)) ^
+                  ((w[i - 15] >> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >> 3);
+    uint32_t s1 = ((w[i - 2] >> 17) | (w[i - 2] << 15)) ^
+                  ((w[i - 2] >> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >> 10);
+    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+  }
+  a = state[0]; b = state[1]; c = state[2]; d = state[3];
+  e = state[4]; f = state[5]; g = state[6]; h = state[7];
+  for (int i = 0; i < 64; i++) {
+    uint32_t S1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
+    uint32_t ch = (e & f) ^ ((~e) & g);
+    uint32_t t1 = h + S1 + ch + k[i] + w[i];
+    uint32_t S0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
+    uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+    uint32_t t2 = S0 + maj;
+    h = g; g = f; f = e; e = d + t1;
+    d = c; c = b; b = a; a = t1 + t2;
+  }
+  state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+  state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+}
+
+typedef struct {
+  uint32_t state[8];
+  uint64_t total;
+  unsigned char buf[64];
+  size_t fill;
+} XuSha256;
+
+static void sha256_init(XuSha256 *ctx) {
+  ctx->state[0] = 0x6a09e667u; ctx->state[1] = 0xbb67ae85u;
+  ctx->state[2] = 0x3c6ef372u; ctx->state[3] = 0xa54ff53au;
+  ctx->state[4] = 0x510e527fu; ctx->state[5] = 0x9b05688cu;
+  ctx->state[6] = 0x1f83d9abu; ctx->state[7] = 0x5be0cd19u;
+  ctx->total = 0;
+  ctx->fill = 0;
+}
+
+static void sha256_update(XuSha256 *ctx, const unsigned char *data, size_t len) {
+  ctx->total += (uint64_t)len;
+  while (len > 0) {
+    size_t take = 64 - ctx->fill;
+    if (take > len) take = len;
+    memcpy(ctx->buf + ctx->fill, data, take);
+    ctx->fill += take;
+    data += take;
+    len -= take;
+    if (ctx->fill == 64) {
+      sha256_compress(ctx->state, ctx->buf);
+      ctx->fill = 0;
+    }
+  }
+}
+
+static void sha256_final(XuSha256 *ctx, unsigned char digest[32]) {
+  uint64_t bits = ctx->total * 8ULL;
+  unsigned char pad = 0x80;
+  sha256_update(ctx, &pad, 1);
+  pad = 0;
+  while (ctx->fill != 56) sha256_update(ctx, &pad, 1);
+  unsigned char len_be[8];
+  for (int i = 0; i < 8; i++) len_be[i] = (unsigned char)(bits >> ((7 - i) * 8));
+  /* Append without modifying ctx->total again */
+  memcpy(ctx->buf + 56, len_be, 8);
+  sha256_compress(ctx->state, ctx->buf);
+  for (int i = 0; i < 8; i++) {
+    digest[i * 4] = (unsigned char)(ctx->state[i] >> 24);
+    digest[i * 4 + 1] = (unsigned char)(ctx->state[i] >> 16);
+    digest[i * 4 + 2] = (unsigned char)(ctx->state[i] >> 8);
+    digest[i * 4 + 3] = (unsigned char)ctx->state[i];
+  }
+}
+
+static int file_matches_loader_sha256(const char *path) {
+  HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                         FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h == INVALID_HANDLE_VALUE) return 0;
+  XuSha256 disk_ctx, mem_ctx;
+  unsigned char disk_hash[32], mem_hash[32], buf[4096];
+  DWORD total = 0, got = 0;
+  sha256_init(&disk_ctx);
+  while (ReadFile(h, buf, sizeof(buf), &got, NULL) && got > 0) {
+    if (total > xu_pack_webview2_loader_len || got > xu_pack_webview2_loader_len - total) {
+      CloseHandle(h);
+      return 0;
+    }
+    sha256_update(&disk_ctx, buf, got);
+    total += got;
+  }
+  CloseHandle(h);
+  if (total != xu_pack_webview2_loader_len) return 0;
+  sha256_final(&disk_ctx, disk_hash);
+  sha256_init(&mem_ctx);
+  sha256_update(&mem_ctx, xu_pack_webview2_loader, xu_pack_webview2_loader_len);
+  sha256_final(&mem_ctx, mem_hash);
+  return memcmp(disk_hash, mem_hash, 32) == 0;
+}
+
 static int write_loader_to(const char *dir) {
   char path[MAX_PATH];
   WIN32_FILE_ATTRIBUTE_DATA fad;
+  int n;
   if (!dir || !dir[0]) return 0;
-  snprintf(path, MAX_PATH, "%s\\WebView2Loader.dll", dir);
+  n = snprintf(path, MAX_PATH, "%s\\WebView2Loader.dll", dir);
+  if (n <= 0 || n >= MAX_PATH) return 0;
   if (GetFileAttributesExA(path, GetFileExInfoStandard, &fad) &&
       fad.nFileSizeHigh == 0 &&
-      fad.nFileSizeLow == xu_pack_webview2_loader_len) {
+      fad.nFileSizeLow == xu_pack_webview2_loader_len &&
+      file_matches_loader_sha256(path)) {
     return 1;
   }
   return write_bytes(path, xu_pack_webview2_loader, xu_pack_webview2_loader_len);
@@ -103,31 +221,27 @@ static void log_line(const char *s) {
 
 static void init_log_path(void) {
   char exe[MAX_PATH];
-  char *slash;
   char *dot;
   DWORD n = GetModuleFileNameA(NULL, exe, MAX_PATH);
   g_log_path[0] = 0;
   g_trace_path[0] = 0;
   if (n == 0 || n >= MAX_PATH) {
-    GetTempPathA(MAX_PATH, g_log_path);
-    strcat(g_log_path, "xu_ui.log");
-    snprintf(g_trace_path, MAX_PATH, "%s.trace.txt", g_log_path);
-    DeleteFileA(g_log_path);
-    DeleteFileA(g_trace_path);
-    SetEnvironmentVariableA("XU_PACK_TRACE", g_trace_path);
-    SetEnvironmentVariableA("XU_UI_LOG", g_log_path);
+    char tmp_dir[MAX_PATH];
+    DWORD tn = GetTempPathA(MAX_PATH, tmp_dir);
+    if (tn > 0 && tn < MAX_PATH) {
+      snprintf(g_log_path, sizeof(g_log_path), "%sxu_ui.log", tmp_dir);
+      snprintf(g_trace_path, sizeof(g_trace_path), "%sxu_ui.log.trace.txt", tmp_dir);
+    }
+    if (g_log_path[0]) DeleteFileA(g_log_path);
+    if (g_trace_path[0]) DeleteFileA(g_trace_path);
+    if (g_trace_path[0]) SetEnvironmentVariableA("XU_PACK_TRACE", g_trace_path);
+    if (g_log_path[0]) SetEnvironmentVariableA("XU_UI_LOG", g_log_path);
     return;
   }
-  slash = strrchr(exe, '\\');
-  if (!slash) slash = strrchr(exe, '/');
-  snprintf(g_log_path, MAX_PATH, "%s", exe);
-  dot = strrchr(g_log_path, '.');
-  if (dot && _stricmp(dot, ".exe") == 0) strcpy(dot, ".log");
-  else strcat(g_log_path, ".log");
-  snprintf(g_trace_path, MAX_PATH, "%s", exe);
-  dot = strrchr(g_trace_path, '.');
-  if (dot && _stricmp(dot, ".exe") == 0) strcpy(dot, ".trace.txt");
-  else strcat(g_trace_path, ".trace.txt");
+  dot = strrchr(exe, '.');
+  if (dot && _stricmp(dot, ".exe") == 0) *dot = 0;
+  snprintf(g_log_path, sizeof(g_log_path), "%.*s.log", (int)(sizeof(g_log_path) - 5), exe);
+  snprintf(g_trace_path, sizeof(g_trace_path), "%.*s.trace.txt", (int)(sizeof(g_trace_path) - 11), exe);
   DeleteFileA(g_log_path);
   DeleteFileA(g_trace_path);
   SetEnvironmentVariableA("XU_PACK_TRACE", g_trace_path);
@@ -157,6 +271,29 @@ static void log_ptr_module(const char *prefix, void *ptr) {
 
 void xu_trace(const char *msg) {
   log_line(msg);
+}
+
+static int can_read_mem(const void *ptr, size_t len) {
+  uintptr_t cur = (uintptr_t)ptr;
+  uintptr_t end;
+  if (!ptr || len == 0 || cur > UINTPTR_MAX - len) return 0;
+  end = cur + len;
+  while (cur < end) {
+    MEMORY_BASIC_INFORMATION mbi;
+    DWORD prot;
+    uintptr_t reg_end;
+    if (VirtualQuery((LPCVOID)cur, &mbi, sizeof(mbi)) != sizeof(mbi)) return 0;
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return 0;
+    prot = mbi.Protect & 0xFFu;
+    if (prot != PAGE_READONLY && prot != PAGE_READWRITE && prot != PAGE_WRITECOPY &&
+        prot != PAGE_EXECUTE_READ && prot != PAGE_EXECUTE_READWRITE && prot != PAGE_EXECUTE_WRITECOPY) {
+      return 0;
+    }
+    reg_end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+    if (reg_end <= cur) return 0;
+    cur = reg_end;
+  }
+  return 1;
 }
 
 static LONG WINAPI xu_veh(EXCEPTION_POINTERS *ep) {
@@ -231,7 +368,7 @@ static LONG WINAPI xu_veh(EXCEPTION_POINTERS *ep) {
       char prefix[64];
       void *next;
       void *ret;
-      if (IsBadReadPtr(frame, sizeof(void *) * 2)) {
+      if (!can_read_mem(frame, sizeof(void *) * 2)) {
         log_line("  frame: invalid rbp pointer");
         break;
       }
@@ -249,14 +386,16 @@ static LONG WINAPI xu_veh(EXCEPTION_POINTERS *ep) {
   if (rsp) {
     void **sp = (void **)rsp;
     char stack_msg[512];
-    snprintf(stack_msg, sizeof(stack_msg),
-             "stack: %p %p %p %p %p %p %p %p",
-             sp[0], sp[1], sp[2], sp[3], sp[4], sp[5], sp[6], sp[7]);
-    log_line(stack_msg);
+    if (can_read_mem(sp, sizeof(void *) * 8)) {
+      snprintf(stack_msg, sizeof(stack_msg),
+               "stack: %p %p %p %p %p %p %p %p",
+               sp[0], sp[1], sp[2], sp[3], sp[4], sp[5], sp[6], sp[7]);
+      log_line(stack_msg);
+    }
     for (int i = 0; i < 64; i++) {
       char prefix[64];
       HMODULE smod = NULL;
-      if (IsBadReadPtr(&sp[i], sizeof(void *))) break;
+      if (!can_read_mem(&sp[i], sizeof(void *))) break;
       if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)sp[i], &smod)) {
         snprintf(prefix, sizeof(prefix), "  stack[%02d]=%p -> ", i, sp[i]);
         log_ptr_module(prefix, sp[i]);

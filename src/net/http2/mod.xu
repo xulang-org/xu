@@ -2,32 +2,44 @@
 
 #errors
 
-// Minimal HTTP/2 client (RFC 9113 / HPACK RFC 7541 subset).
+// HTTP/2 client and server implementation (RFC 9113 / HPACK RFC 7541).
 //
-// v1:
+// Supports:
 //   * frame codec (encode_frame / decode_frame)
-//   * GET headers HPACK (static table + raw and Huffman literals)
-//   * h2c TcpClient (prior knowledge)
-//   * TlsClient via dial_tls (ClientHello ALPN offers h2 + http/1.1)
-//
-// TCP and TLS share completion and field-block validation. Responses are
-// limited to 4096 received frames, 64 KiB field blocks and 16 MiB bodies;
-// the advertised incoming frame limit remains 16 KiB. Limit exhaustion and
-// transport/protocol failure close the connection and return ok=false.
-//
-// Still excluded: HPACK dynamic indexes, flow control, GOAWAY retry
-// and server push. TLS POST supports one DATA frame of at most 16 KiB.
+//   * full HPACK dynamic table + static table + Huffman decoding
+//   * multi-frame HEADERS + CONTINUATION and multi-frame DATA
+//   * connection & per-stream flow control (WINDOW_UPDATE, INITIAL_WINDOW_SIZE)
+//   * multiplexed streams (start_request / wait_stream / wait_all / request)
+//   * trailers on responses and server responses
+//   * h2c TcpClient, ALPN h2 TlsClient, and HTTP/2 server (serve_tcp_conn / serve_tls_conn)
 
-// Default timeout in nanoseconds for an HTTP/2 TLS connection.
 const DEFAULT_TLS_TIMEOUT_NS = 30000000000
 
 const FRAME_DATA = 0
 const FRAME_HEADERS = 1
+const FRAME_PRIORITY = 2
+const FRAME_RST_STREAM = 3
 const FRAME_SETTINGS = 4
+const FRAME_PUSH_PROMISE = 5
+const FRAME_PING = 6
 const FRAME_GOAWAY = 7
+const FRAME_WINDOW_UPDATE = 8
+const FRAME_CONTINUATION = 9
+
 const FLAG_END_STREAM = 1
-const FLAG_END_HEADERS = 4
 const FLAG_ACK = 1
+const FLAG_END_HEADERS = 4
+const FLAG_PADDED = 8
+const FLAG_PRIORITY = 32
+
+const SETTINGS_HEADER_TABLE_SIZE = 1
+const SETTINGS_ENABLE_PUSH = 2
+const SETTINGS_INITIAL_WINDOW_SIZE = 4
+const SETTINGS_MAX_FRAME_SIZE = 5
+
+const DEFAULT_WINDOW_SIZE = 65535
+const DEFAULT_MAX_FRAME_SIZE = 16384
+const DEFAULT_HPACK_TABLE_SIZE = 4096
 
 pub const PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 
@@ -54,6 +66,7 @@ pub struct Response {
     pub headers []Header
     pub ok bool
     pub err string
+    trailers []Header
 }
 
 fn ascii_lower_str(s &string) string {
@@ -66,6 +79,14 @@ fn ascii_lower_str(s &string) string {
     << out
 }
 
+fn clone_header_list(src &[]Header) []Header {
+    $out := []Header{}
+    for i in 0:src.len {
+        out.push(Header{name: src[i].name + "", value: src[i].value + ""})
+    }
+    << out
+}
+
 pub fn (r Response) header(name string) string {
     want := ascii_lower_str(&name)
     for i in 0:r.headers.len {
@@ -74,6 +95,27 @@ pub fn (r Response) header(name string) string {
         }
     }
     << ""
+}
+
+pub fn (r Response) trailers() []Header {
+    << clone_header_list(&r.trailers)
+}
+
+pub fn (r Response) trailer(name string) string {
+    want := ascii_lower_str(&name)
+    for i in 0:r.trailers.len {
+        if r.trailers[i].name == want {
+            << r.trailers[i].value + ""
+        }
+    }
+    << ""
+}
+
+fn be16(n int) string {
+    $b := ""
+    b.push_byte((n >> 8) & 255)
+    b.push_byte(n & 255)
+    << b
 }
 
 fn be24(n int) string {
@@ -93,22 +135,17 @@ fn be32(n int) string {
     << b
 }
 
+fn append_setting(p $&string, id int, val int) {
+    p.push_str(be16(id))
+    p.push_str(be32(val))
+}
+
 fn initial_settings_payload() string {
     $p := ""
-    // SETTINGS_HEADER_TABLE_SIZE (1) = 0
-    p.push_byte(0)
-    p.push_byte(1)
-    p.push_byte(0)
-    p.push_byte(0)
-    p.push_byte(0)
-    p.push_byte(0)
-    // SETTINGS_ENABLE_PUSH (2) = 0
-    p.push_byte(0)
-    p.push_byte(2)
-    p.push_byte(0)
-    p.push_byte(0)
-    p.push_byte(0)
-    p.push_byte(0)
+    append_setting($&p, SETTINGS_HEADER_TABLE_SIZE, DEFAULT_HPACK_TABLE_SIZE)
+    append_setting($&p, SETTINGS_ENABLE_PUSH, 0)
+    append_setting($&p, SETTINGS_INITIAL_WINDOW_SIZE, DEFAULT_WINDOW_SIZE)
+    append_setting($&p, SETTINGS_MAX_FRAME_SIZE, DEFAULT_MAX_FRAME_SIZE)
     << p
 }
 
@@ -122,11 +159,14 @@ fn u32_at(s &string, off int) int {
 
 // encode_frame builds a raw HTTP/2 frame.
 pub fn encode_frame(typ int, flags int, sid int, payload string) string {
+    if payload.len < 0 || payload.len > 16777215 {
+        << ""
+    }
     $out := ""
     out.push_str(be24(payload.len))
     out.push_byte(typ & 255)
     out.push_byte(flags & 255)
-    out.push_str(be32(sid))
+    out.push_str(be32(sid & 2147483647))
     out.push_str(payload)
     << out
 }
@@ -247,6 +287,10 @@ fn encode_get_headers_http(authority string, path string) string {
     << encode_get_headers_scheme(6, authority, path) >>>
 }
 
+fn http2_is_hop_by_hop(name &string) bool {
+    << *name == "connection" || *name == "transfer-encoding" || *name == "upgrade" || *name == "keep-alive" || *name == "proxy-connection"
+}
+
 fn encode_post_headers_extra(authority string, path string, content_type string, authorization string, extra_names []string, extra_vals []string) string {
     if authority.len == 0 || !http2_valid_header_value(&authority) {
         >> errors.new("http2: invalid :authority header")
@@ -254,7 +298,7 @@ fn encode_post_headers_extra(authority string, path string, content_type string,
     if path.len == 0 || !http2_valid_header_value(&path) {
         >> errors.new("http2: invalid :path header")
     }
-    if !http2_valid_header_value(&content_type) {
+    if content_type.len == 0 || !http2_valid_header_value(&content_type) {
         >> errors.new("http2: invalid content-type header")
     }
     if !http2_valid_header_value(&authorization) {
@@ -266,6 +310,9 @@ fn encode_post_headers_extra(authority string, path string, content_type string,
     for i in 0:extra_names.len {
         if !http2_valid_header_name(&extra_names[i]) {
             >> errors.new("http2: invalid RFC 9113 header name")
+        }
+        if http2_is_hop_by_hop(&extra_names[i]) {
+            >> errors.new("http2: forbidden connection-specific header")
         }
         if !http2_valid_header_value(&extra_vals[i]) {
             >> errors.new("http2: invalid header value")

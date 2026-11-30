@@ -130,6 +130,11 @@ struct XuContentPlugin {
   DrawPrompt *prompt = NULL;
   std::shared_ptr<DrawTextInput> text_input;
   uint64_t text_input_id = 0;
+  HDC back_dc = NULL;
+  HBITMAP back_bmp = NULL;
+  HGDIOBJ back_old = NULL;
+  int back_w = 0;
+  int back_h = 0;
 };
 
 static void draw_metrics(XuContentPlugin *p, int width, int height, double scale) {
@@ -516,29 +521,44 @@ static void paint_content(XuContentPlugin *p, HDC hdc, int width, int height) {
   paint_ops(p,g);
 }
 
+static void free_backbuffer(XuContentPlugin *p) {
+  if (!p) return;
+  if (p->back_dc) {
+    if (p->back_old) SelectObject(p->back_dc, p->back_old);
+    if (p->back_bmp) DeleteObject(p->back_bmp);
+    DeleteDC(p->back_dc);
+  } else if (p->back_bmp) {
+    DeleteObject(p->back_bmp);
+  }
+  p->back_dc = NULL;
+  p->back_bmp = NULL;
+  p->back_old = NULL;
+  p->back_w = 0;
+  p->back_h = 0;
+}
+
 static void paint(XuContentPlugin *p, HDC hdc, int width, int height) {
   if (width <= 0 || height <= 0) return;
-  // Present a complete frame. Drawing the background and each operation
-  // directly to the window makes caret/hover updates flash the entire canvas.
-  HDC buffer = CreateCompatibleDC(hdc);
-  HBITMAP bitmap = buffer ? CreateCompatibleBitmap(hdc, width, height) : NULL;
-  if (!bitmap) {
-    if (buffer) DeleteDC(buffer);
-    paint_content(p, hdc, width, height);
-    return;
+  // Present a complete frame using a cached per-window offscreen HBITMAP+HDC.
+  if (p->back_w != width || p->back_h != height || !p->back_dc || !p->back_bmp) {
+    free_backbuffer(p);
+    HDC buffer = CreateCompatibleDC(hdc);
+    HBITMAP bitmap = buffer ? CreateCompatibleBitmap(hdc, width, height) : NULL;
+    HGDIOBJ previous = bitmap ? SelectObject(buffer, bitmap) : NULL;
+    if (!buffer || !bitmap || !previous || previous == HGDI_ERROR) {
+      if (bitmap) DeleteObject(bitmap);
+      if (buffer) DeleteDC(buffer);
+      paint_content(p, hdc, width, height);
+      return;
+    }
+    p->back_dc = buffer;
+    p->back_bmp = bitmap;
+    p->back_old = previous;
+    p->back_w = width;
+    p->back_h = height;
   }
-  HGDIOBJ previous = SelectObject(buffer, bitmap);
-  if (!previous || previous == HGDI_ERROR) {
-    DeleteObject(bitmap);
-    DeleteDC(buffer);
-    paint_content(p, hdc, width, height);
-    return;
-  }
-  paint_content(p, buffer, width, height);
-  BitBlt(hdc, 0, 0, width, height, buffer, 0, 0, SRCCOPY);
-  SelectObject(buffer, previous);
-  DeleteObject(bitmap);
-  DeleteDC(buffer);
+  paint_content(p, p->back_dc, width, height);
+  BitBlt(hdc, 0, 0, width, height, p->back_dc, 0, 0, SRCCOPY);
 }
 
 static unsigned input_modifiers() {
@@ -778,6 +798,7 @@ static XuContentPlugin *draw_create(XuContentHost *host) {
 static void draw_destroy(XuContentPlugin *p) {
   if (!p) return;
   close_canvas(p);
+  free_backbuffer(p);
   if (p->hwnd) DestroyWindow(p->hwnd);
   delete p;
 }

@@ -6,9 +6,10 @@
 #image
 #image/color
 
-// GIF87a/GIF89a first-frame decode + encode aligned with Go `image/gif`
-// Decode / Encode of a paletted 2-D image. No animation, no interlace,
-// no Image interface: pixels land in image.RGBA.
+// GIF87a/GIF89a decoder & encoder supporting single-frame, animated GIF
+// (GCE delays/transparency/disposal 0/1/2/3, local color tables, composite
+// canvas, NETSCAPE2.0 loop count), 4-pass interlacing, and median-cut
+// automatic palette quantization.
 
 const MAX_PIXELS = 67108864
 
@@ -16,6 +17,15 @@ pub struct GIF {
     pub width int
     pub height int
     pub img image.RGBA
+}
+
+pub struct AnimatedGIF {
+    pub width int
+    pub height int
+    pub frames []image.RGBA
+    pub delays []int
+    pub disposal []int
+    pub loop_count int
 }
 
 fn packed_size(n int) int {
@@ -50,6 +60,7 @@ fn read_color_table(data &string, off int, n int) []color.RGBA {
         >> errors.new("gif: truncated color table")
     }
     $pal := []color.RGBA{}
+    pal.reserve(n)
     $j := off
     for i in 0:n {
         pal.push(color.rgba8(data[j] & 255, data[j + 1] & 255, data[j + 2] & 255, 255))
@@ -59,7 +70,83 @@ fn read_color_table(data &string, off int, n int) []color.RGBA {
     << pal
 }
 
-pub fn decode(src &string) GIF {
+fn build_interlace_map(ih int) []int {
+    $row_map := make_ints(ih)
+    $src_row := 0
+    starts := [0, 4, 2, 1]
+    steps := [8, 8, 4, 2]
+    for pass in 0:4 {
+        $y := starts[pass]
+        while y < ih {
+            row_map[src_row] = y
+            src_row += 1
+            y += steps[pass]
+        }
+    }
+    << row_map
+}
+
+fn clone_rgba(src &image.RGBA) image.RGBA {
+    w := src.rect.dx()
+    h := src.rect.dy()
+    $out := image.new_rgba(src.rect)
+    for i in 0:out.pix.len {
+        if i < src.pix.len {
+            out.pix[i] = src.pix[i]
+        }
+    }
+    _ := w
+    _ := h
+    << out
+}
+
+fn copy_rgba_into(dst $&image.RGBA, src &image.RGBA) {
+    n := dst.pix.len
+    for i in 0:n {
+        if i < src.pix.len {
+            dst.pix[i] = src.pix[i]
+        }
+    }
+}
+
+fn clear_rgba_rect(dst $&image.RGBA, x0 int, y0 int, iw int, ih int, w int, h int) {
+    $cx0 := x0
+    $cy0 := y0
+    $cx1 := x0 + iw
+    $cy1 := y0 + ih
+    if cx0 < 0 { cx0 = 0 }
+    if cy0 < 0 { cy0 = 0 }
+    if cx1 > w { cx1 = w }
+    if cy1 > h { cy1 = h }
+    for y in cy0:cy1 {
+        row := y * dst.stride
+        for x in cx0:cx1 {
+            off := row + x * 4
+            dst.pix[off] = 0
+            dst.pix[off + 1] = 0
+            dst.pix[off + 2] = 0
+            dst.pix[off + 3] = 0
+        }
+    }
+}
+
+pub fn decode_config(src &string) image.Config {
+    if src.len < 13 {
+        >> errors.new("gif: truncated header")
+    }
+    sig := src[0:6]
+    if sig != "GIF87a" && sig != "GIF89a" {
+        >> errors.new("gif: unrecognized format")
+    }
+    width := (src[6] & 255) | ((src[7] & 255) * 256)
+    height := (src[8] & 255) | ((src[9] & 255) * 256)
+    if width <= 0 || height <= 0 || width > MAX_PIXELS / height {
+        >> errors.new("gif: invalid image dimensions")
+    }
+    << image.Config{width: width, height: height, color_model: "paletted"}
+}
+
+pub fn decode_all(src &string) AnimatedGIF {
     if src.len < 13 {
         >> errors.new("gif: truncated header")
     }
@@ -74,16 +161,22 @@ pub fn decode(src &string) GIF {
     }
     fields := src[10] & 255
     $p := 13
-    $pal := []color.RGBA{}
+    $gct := []color.RGBA{}
     if (fields & 128) != 0 {
         n := 1 << (1 + (fields & 7))
-        pal = read_color_table(src, p, n) >>>
+        gct = read_color_table(src, p, n) >>>
         p = p + 3 * n
     }
-    $got := 0
+    $frames := []image.RGBA{}
+    $delays := []int{}
+    $disposals := []int{}
+    $loop_count := -1
     $has_trans := false
     $trans_idx := 0
-    $img := image.new_rgba(image.rect(0, 0, width, height))
+    $delay := 0
+    $disp := 0
+    $canvas := image.new_rgba(image.rect(0, 0, width, height))
+    $prev_canvas := image.new_rgba(image.rect(0, 0, width, height))
     while p < src.len {
         b := src[p] & 255
         p = p + 1
@@ -98,8 +191,18 @@ pub fn decode(src &string) GIF {
             p = p + 1
             if label == 249 && p + 5 < src.len && (src[p] & 255) == 4 {
                 packed := src[p + 1] & 255
+                disp = (packed >> 2) & 7
                 has_trans = (packed & 1) != 0
+                delay = (src[p + 2] & 255) | ((src[p + 3] & 255) * 256)
                 trans_idx = src[p + 4] & 255
+            } else if label == 255 && p + 12 < src.len && (src[p] & 255) == 11 {
+                app_id := src[(p + 1):(p + 12)]
+                if app_id == "NETSCAPE2.0" || app_id == "ANIMEXTS1.0" {
+                    sub_off := p + 12
+                    if sub_off + 3 < src.len && (src[sub_off] & 255) >= 3 && (src[sub_off + 1] & 255) == 1 {
+                        loop_count = (src[sub_off + 2] & 255) | ((src[sub_off + 3] & 255) * 256)
+                    }
+                }
             }
             p = skip_sub_blocks(src, p) >>>
             ->
@@ -119,9 +222,7 @@ pub fn decode(src &string) GIF {
         if iw <= 0 || ih <= 0 || iw > MAX_PIXELS / ih {
             >> errors.new("gif: invalid frame dimensions")
         }
-        if (ifields & 64) != 0 {
-            >> errors.new("gif: interlaced images not supported")
-        }
+        $pal := gct
         if (ifields & 128) != 0 {
             n := 1 << (1 + (ifields & 7))
             pal = read_color_table(src, p, n) >>>
@@ -161,50 +262,76 @@ pub fn decode(src &string) GIF {
         if pix.len < need {
             >> errors.new("gif: not enough image data")
         }
-        $y := 0
-        while y < ih {
-            dy := top + y
+        if disp == 3 {
+            copy_rgba_into($&prev_canvas, &canvas)
+        }
+        interlaced := (ifields & 64) != 0
+        $imap := []int{}
+        if interlaced {
+            imap = build_interlace_map(ih)
+        }
+        for sy in 0:ih {
+            $fy := sy
+            if interlaced {
+                fy = imap[sy]
+            }
+            dy := top + fy
+            row_src := sy * iw
             if dy >= 0 && dy < height {
-                row_src := y * iw
                 row_dst := dy * width
-                $x := 0
-                while x < iw {
-                    idx := pix[row_src + x] & 255
+                for sx in 0:iw {
+                    idx := pix[row_src + sx] & 255
                     if idx >= pal.len {
                         >> errors.new("gif: invalid pixel value")
                     }
-                    dx := left + x
+                    dx := left + sx
                     if dx >= 0 && dx < width && (!has_trans || idx != trans_idx) {
                         c := pal[idx]
                         poff := (row_dst + dx) * 4
-                        img.pix[poff] = c.r
-                        img.pix[poff + 1] = c.g
-                        img.pix[poff + 2] = c.b
-                        img.pix[poff + 3] = c.a
+                        canvas.pix[poff] = c.r
+                        canvas.pix[poff + 1] = c.g
+                        canvas.pix[poff + 2] = c.b
+                        canvas.pix[poff + 3] = c.a
                     }
-                    x = x + 1
                 }
             } else {
-                row_src := y * iw
-                $x := 0
-                while x < iw {
-                    idx := pix[row_src + x] & 255
+                for sx in 0:iw {
+                    idx := pix[row_src + sx] & 255
                     if idx >= pal.len {
                         >> errors.new("gif: invalid pixel value")
                     }
-                    x = x + 1
                 }
             }
-            y = y + 1
+        }
+        frames.push(clone_rgba(&canvas))
+        delays.push(delay)
+        disposals.push(disp)
+        if disp == 2 {
+            clear_rgba_rect($&canvas, left, top, iw, ih, width, height)
+        } else if disp == 3 {
+            copy_rgba_into($&canvas, &prev_canvas)
         }
         has_trans = false
-        got = 1
-        <-
+        trans_idx = 0
+        delay = 0
+        disp = 0
     }
-    if got == 0 {
+    if frames.len == 0 {
         >> errors.new("gif: missing image data")
     }
-    << GIF{width: width, height: height, img: img}
+    << AnimatedGIF{
+        width: width,
+        height: height,
+        frames: frames,
+        delays: delays,
+        disposal: disposals,
+        loop_count: loop_count
+    }
+}
+
+pub fn decode(src &string) GIF {
+    all := decode_all(src) >>>
+    << GIF{width: all.width, height: all.height, img: all.frames[0]}
 }
 
 pub fn at(g &GIF, x int, y int) color.RGBA {
@@ -227,6 +354,211 @@ fn nearest(pal &[]color.RGBA, r int, g int, b int) int {
     << best
 }
 
+fn nearest_from(pal &[]color.RGBA, start_idx int, r int, g int, b int) int {
+    $best := start_idx
+    $bd := 195075
+    for i in start_idx:pal.len {
+        dr := (pal[i].r & 255) - r
+        dg := (pal[i].g & 255) - g
+        db := (pal[i].b & 255) - b
+        d := dr * dr + dg * dg + db * db
+        if d < bd {
+            bd = d
+            best = i
+        }
+    }
+    << best
+}
+
+struct QuantBucket {
+    start int
+    end int
+    axis int
+    span int
+}
+
+fn sort_colors_axis(cols $&[]int, wts $&[]int, lo int, hi int, axis int) {
+    // Insertion/shell sort on bucket slice [lo, hi)
+    $gap := (hi - lo) / 2
+    while gap > 0 {
+        for i in (lo + gap):hi {
+            c := cols[i]
+            w := wts[i]
+            key := (c >> ((2 - axis) * 8)) & 255
+            $j := i
+            while j >= lo + gap {
+                prev_k := (cols[j - gap] >> ((2 - axis) * 8)) & 255
+                if prev_k <= key {
+                    <-
+                }
+                cols[j] = cols[j - gap]
+                wts[j] = wts[j - gap]
+                j -= gap
+            }
+            cols[j] = c
+            wts[j] = w
+        }
+        gap = gap / 2
+    }
+}
+
+fn measure_bucket(cols &[]int, start int, end int) QuantBucket {
+    $rmin := 255
+    $rmax := 0
+    $gmin := 255
+    $gmax := 0
+    $bmin := 255
+    $bmax := 0
+    for i in start:end {
+        c := cols[i]
+        r := (c >> 16) & 255
+        g := (c >> 8) & 255
+        b := c & 255
+        if r < rmin { rmin = r }
+        if r > rmax { rmax = r }
+        if g < gmin { gmin = g }
+        if g > gmax { gmax = g }
+        if b < bmin { bmin = b }
+        if b > bmax { bmax = b }
+    }
+    dr := rmax - rmin
+    dg := gmax - gmin
+    db := bmax - bmin
+    $axis := 0
+    $span := dr
+    if dg > span {
+        span = dg
+        axis = 1
+    }
+    if db > span {
+        span = db
+        axis = 2
+    }
+    << QuantBucket{start: start, end: end, axis: axis, span: span}
+}
+
+struct AutoPal {
+    pal []color.RGBA
+    has_trans bool
+}
+
+fn quantize_image(img &image.RGBA) AutoPal {
+    w := img.rect.dx()
+    h := img.rect.dy()
+    $counts := map[int]int{}
+    $has_trans := false
+    for y in 0:h {
+        for x in 0:w {
+            c := img.at_rgba(img.rect.min.x + x, img.rect.min.y + y)
+            if (c.a & 255) < 128 {
+                has_trans = true
+            } else {
+                key := ((c.r & 255) << 16) | ((c.g & 255) << 8) | (c.b & 255)
+                if counts.has(key) {
+                    counts[key] = counts[key] + 1
+                } else {
+                    counts[key] = 1
+                }
+            }
+        }
+    }
+    $cols := []int{}
+    $wts := []int{}
+    for k, v in counts {
+        cols.push(k)
+        wts.push(v)
+    }
+    $pal := []color.RGBA{}
+    if has_trans {
+        pal.push(color.rgba8(0, 0, 0, 0))
+    }
+    if cols.len == 0 {
+        if pal.len == 0 {
+            pal.push(color.rgba8(0, 0, 0, 255))
+        }
+        << AutoPal{pal: pal, has_trans: has_trans}
+    }
+    $max_opaque := 256
+    if has_trans {
+        max_opaque = 255
+    }
+    if cols.len <= max_opaque {
+        for i in 0:cols.len {
+            c := cols[i]
+            pal.push(color.rgba8((c >> 16) & 255, (c >> 8) & 255, c & 255, 255))
+        }
+        << AutoPal{pal: pal, has_trans: has_trans}
+    }
+    $buckets := []QuantBucket{}
+    buckets.push(measure_bucket(&cols, 0, cols.len))
+    while buckets.len < max_opaque {
+        $best_bi := -1
+        $best_span := 0
+        for bi in 0:buckets.len {
+            bk := buckets[bi]
+            if bk.end - bk.start > 1 && bk.span > best_span {
+                best_span = bk.span
+                best_bi = bi
+            }
+        }
+        if best_bi < 0 {
+            <-
+        }
+        bk := buckets[best_bi]
+        sort_colors_axis($&cols, $&wts, bk.start, bk.end, bk.axis)
+        $tot_w := 0
+        for i in bk.start:bk.end {
+            tot_w += wts[i]
+        }
+        half := tot_w / 2
+        $acc := 0
+        $mid := bk.start + 1
+        for i in bk.start:(bk.end - 1) {
+            acc += wts[i]
+            if acc >= half {
+                mid = i + 1
+                <-
+            }
+        }
+        if mid <= bk.start { mid = bk.start + 1 }
+        if mid >= bk.end { mid = bk.end - 1 }
+        buckets[best_bi] = measure_bucket(&cols, bk.start, mid)
+        buckets.push(measure_bucket(&cols, mid, bk.end))
+    }
+    for bi in 0:buckets.len {
+        bk := buckets[bi]
+        $sr := 0
+        $sg := 0
+        $sb := 0
+        $sw := 0
+        for i in bk.start:bk.end {
+            c := cols[i]
+            wt := wts[i]
+            sr += ((c >> 16) & 255) * wt
+            sg += ((c >> 8) & 255) * wt
+            sb += (c & 255) * wt
+            sw += wt
+        }
+        if sw < 1 { sw = 1 }
+        pal.push(color.rgba8((sr / sw) & 255, (sg / sw) & 255, (sb / sw) & 255, 255))
+    }
+    << AutoPal{pal: pal, has_trans: has_trans}
+}
+
+fn write_sub_blocks(out $&string, lzwd &string) {
+    $off := 0
+    while off < lzwd.len {
+        $n := lzwd.len - off
+        if n > 255 {
+            n = 255
+        }
+        out.push_byte(n)
+        out.push_str(lzwd[off:(off + n)])
+        off = off + n
+    }
+    out.push_byte(0)
+}
+
 pub fn encode_rgba(img &image.RGBA, pal &[]color.RGBA) string {
     if pal.len < 1 || pal.len > 256 {
         >> errors.new("gif: palette size out of range")
@@ -242,11 +574,13 @@ pub fn encode_rgba(img &image.RGBA, pal &[]color.RGBA) string {
     if lit < 2 {
         lit = 2
     }
-    $pix := ""
+    $pix := make_string(w * h)
+    $pi := 0
     for y in 0:h {
         for x in 0:w {
             c := img.at_rgba(img.rect.min.x + x, img.rect.min.y + y)
-            pix.push_byte(nearest(pal, c.r & 255, c.g & 255, c.b & 255))
+            pix[pi] = nearest(pal, c.r & 255, c.g & 255, c.b & 255)
+            pi += 1
         }
     }
     lzwd := lzw.encode(&pix, lzw.LSB, lit) >>>
@@ -280,17 +614,134 @@ pub fn encode_rgba(img &image.RGBA, pal &[]color.RGBA) string {
     out.push_byte((h / 256) & 255)
     out.push_byte(0)
     out.push_byte(lit)
-    $off := 0
-    while off < lzwd.len {
-        $n := lzwd.len - off
-        if n > 255 {
-            n = 255
-        }
-        out.push_byte(n)
-        out.push_str(lzwd[off:(off + n)])
-        off = off + n
+    write_sub_blocks($&out, &lzwd)
+    out.push_byte(59)
+    << out
+}
+
+pub fn encode_rgba_auto(img &image.RGBA) string {
+    w := img.rect.dx()
+    h := img.rect.dy()
+    if w < 1 || h < 1 || w > 65535 || h > 65535 {
+        >> errors.new("gif: image size out of range")
     }
+    ap := quantize_image(img)
+    if !ap.has_trans {
+        << encode_rgba(img, &ap.pal) >>>
+    }
+    g := AnimatedGIF{
+        width: w,
+        height: h,
+        frames: [clone_rgba(img)],
+        delays: [0],
+        disposal: [0],
+        loop_count: -1
+    }
+    << encode_all(&g) >>>
+}
+
+pub fn encode_all(g &AnimatedGIF) string {
+    w := g.width
+    h := g.height
+    if w < 1 || h < 1 || w > 65535 || h > 65535 {
+        >> errors.new("gif: image size out of range")
+    }
+    if g.frames.len == 0 {
+        >> errors.new("gif: no frames to encode")
+    }
+    $out := "GIF89a"
+    out.push_byte(w & 255)
+    out.push_byte((w / 256) & 255)
+    out.push_byte(h & 255)
+    out.push_byte((h / 256) & 255)
+    // No global color table (use per-frame local color tables)
+    out.push_byte(0x70)
     out.push_byte(0)
+    out.push_byte(0)
+    if g.loop_count >= 0 {
+        out.push_byte(33)
+        out.push_byte(255)
+        out.push_byte(11)
+        out.push_str("NETSCAPE2.0")
+        out.push_byte(3)
+        out.push_byte(1)
+        out.push_byte(g.loop_count & 255)
+        out.push_byte((g.loop_count >> 8) & 255)
+        out.push_byte(0)
+    }
+    for fi in 0:g.frames.len {
+        fr := &g.frames[fi]
+        ap := quantize_image(fr)
+        pal := &ap.pal
+        bits := packed_size(pal.len)
+        nct := 1 << (1 + bits)
+        $lit := bits + 1
+        if lit < 2 {
+            lit = 2
+        }
+        $delay := 0
+        if fi < g.delays.len {
+            delay = g.delays[fi]
+        }
+        $disp := 0
+        if fi < g.disposal.len {
+            disp = g.disposal[fi] & 7
+        }
+        $packed_gce := (disp << 2)
+        if ap.has_trans {
+            packed_gce = packed_gce | 1
+        }
+        out.push_byte(33)
+        out.push_byte(249)
+        out.push_byte(4)
+        out.push_byte(packed_gce)
+        out.push_byte(delay & 255)
+        out.push_byte((delay >> 8) & 255)
+        out.push_byte(0)
+        out.push_byte(0)
+
+        out.push_byte(44)
+        out.push_byte(0)
+        out.push_byte(0)
+        out.push_byte(0)
+        out.push_byte(0)
+        out.push_byte(w & 255)
+        out.push_byte((w / 256) & 255)
+        out.push_byte(h & 255)
+        out.push_byte((h / 256) & 255)
+        out.push_byte(128 | bits)
+        for i in 0:nct {
+            if i < pal.len {
+                out.push_byte(pal[i].r & 255)
+                out.push_byte(pal[i].g & 255)
+                out.push_byte(pal[i].b & 255)
+            } else {
+                out.push_byte(0)
+                out.push_byte(0)
+                out.push_byte(0)
+            }
+        }
+        $pix := make_string(w * h)
+        $pi := 0
+        $opaque_start := 0
+        if ap.has_trans {
+            opaque_start = 1
+        }
+        for y in 0:h {
+            for x in 0:w {
+                c := fr.at_rgba(fr.rect.min.x + x, fr.rect.min.y + y)
+                if ap.has_trans && (c.a & 255) < 128 {
+                    pix[pi] = 0
+                } else {
+                    pix[pi] = nearest_from(pal, opaque_start, c.r & 255, c.g & 255, c.b & 255)
+                }
+                pi += 1
+            }
+        }
+        lzwd := lzw.encode(&pix, lzw.LSB, lit) >>>
+        out.push_byte(lit)
+        write_sub_blocks($&out, &lzwd)
+    }
     out.push_byte(59)
     << out
 }

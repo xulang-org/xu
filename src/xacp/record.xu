@@ -8,6 +8,8 @@
 
 const DEFAULT_RECORD_BYTES = 65536
 const DEFAULT_RECORD_COUNT = 64
+const MAX_RECORD_COUNT = 4096
+const MAX_RECORD_DURATION_MS = 30000
 const RECORD_INTERVAL_MS = 10
 
 // StreamWriter with all-or-error appends. Neither a failed write nor a
@@ -50,12 +52,24 @@ fn record_sample(s $&widgets.Screen,mode &string) string {
         "\tgeneration=" + str(s.xacp_generation()) + "\topen=" + str(s.is_open())
 }
 
+fn record_build_reply(mode &string, r &Recorder, sink &RecordBuffer, truncated bool, request_id int, l &Limits, started int) string {
+    payload := sink.text()
+    result := "  mode: " + *mode + "\n  records: !i " + str(r.sequence - 1) + "\n  bytes: !i " + str(r.bytes) +
+        "\n  truncated: !b " + str(truncated) + "\n  payload: " + control_string(&payload) + "\n"
+    overhead := ("id: !i " + str(request_id) + "\nok: !b true\ndata:\n").len
+    if result.len > l.max_frame_bytes - overhead { >> errors.new("xacp: recording response exceeds frame limit") }
+    if record_expired(started,l) { >> errors.new("xacp: recording request timed out") }
+    << result
+}
+
 fn record_segment(s $&widgets.Screen,d &xun.Doc,request &Request,l &Limits,r $&Recorder,started int) string {
     $sink := record_buffer(r.max_bytes) >>>
     $max_records := DEFAULT_RECORD_COUNT
     if has_field(d,request.args,"max_records") { max_records = require_int(d,d.get(request.args,"max_records"),"max_records") }
+    if max_records > MAX_RECORD_COUNT { max_records = MAX_RECORD_COUNT }
     $duration_ms := 0
     if has_field(d,request.args,"duration_ms") { duration_ms = require_int(d,d.get(request.args,"duration_ms"),"duration_ms") }
+    if duration_ms > MAX_RECORD_DURATION_MS { duration_ms = MAX_RECORD_DURATION_MS }
     mode := r.mode + ""
     $kind := "event"
     if mode == "frames" { kind = "frame" }
@@ -89,13 +103,181 @@ fn record_segment(s $&widgets.Screen,d &xun.Doc,request &Request,l &Limits,r $&R
         time.sleep(delay)
         if time.since(sampling_started) >= duration_ms * time.millisecond() { <- }
     }
-    payload := sink.text()
-    result := "  mode: " + mode + "\n  records: !i " + str(r.sequence - 1) + "\n  bytes: !i " + str(r.bytes) +
-        "\n  truncated: !b " + str(truncated) + "\n  payload: " + control_string(&payload) + "\n"
-    overhead := ("id: !i " + str(request.id) + "\nok: !b true\ndata:\n").len
-    if result.len > l.max_frame_bytes - overhead { >> errors.new("xacp: recording response exceeds frame limit") }
-    if record_expired(started,l) { >> errors.new("xacp: recording request timed out") }
-    << result
+    << record_build_reply(&mode, r, &sink, truncated, request.id, l, started) >>>
+}
+
+struct ActiveRecord {
+    active bool
+    job ControlJob
+    recorder Recorder
+    sink RecordBuffer
+    session Session
+    limits Limits
+    mode string
+    kind string
+    max_records int
+    duration_ms int
+    sampling_started int
+    next_sample_at int
+    truncated bool
+}
+
+fn empty_active_record() ActiveRecord {
+    empty_job := ControlJob{id: 0, op: "", body: "", permissions: 0, generation: 0, started: 0, timeout_ms: 0, reply: chan ControlReply{cap: 1}}
+    empty_rec := Recorder{mode: "events", max_bytes: 1, bytes: 0, sequence: 1, closed: true, request_id: 0, session_generation: 0}
+    empty_sink := RecordBuffer{data: "", limit: 1}
+    << ActiveRecord{
+        active: false,
+        job: empty_job,
+        recorder: empty_rec,
+        sink: empty_sink,
+        session: open_session(),
+        limits: default_limits(),
+        mode: "events",
+        kind: "event",
+        max_records: 0,
+        duration_ms: 0,
+        sampling_started: 0,
+        next_sample_at: 0,
+        truncated: false
+    }
+}
+
+fn clone_limits(l &Limits) Limits {
+    << Limits{
+        max_frame_bytes: l.max_frame_bytes,
+        max_string_bytes: l.max_string_bytes,
+        max_fields: l.max_fields,
+        max_table_rows: l.max_table_rows,
+        max_node_id: l.max_node_id,
+        request_timeout_ms: l.request_timeout_ms,
+        write_timeout_ms: l.write_timeout_ms,
+        hello_timeout_ms: l.hello_timeout_ms,
+        idle_timeout_ms: l.idle_timeout_ms
+    }
+}
+
+fn finish_active_record_error(ar $&ActiveRecord, code string, msg string) bool {
+    abort_recorder($&ar.session, $&ar.recorder)
+    ar.active = false
+    ar.job.reply <- screen_failure(code, msg)
+    << true
+}
+
+fn start_active_record(s $&widgets.Screen, session Session, d &xun.Doc, l &Limits, request &Request, job ControlJob) ActiveRecord {
+    mode := require_string(d, d.get(request.args, "mode"), "mode") >>>
+    $max_bytes := DEFAULT_RECORD_BYTES
+    if has_field(d, request.args, "max_bytes") { max_bytes = require_int(d, d.get(request.args, "max_bytes"), "max_bytes") >>> }
+    frame_budget := (l.max_frame_bytes - 256) / 2
+    if max_bytes > frame_budget { max_bytes = frame_budget }
+    $max_records := DEFAULT_RECORD_COUNT
+    if has_field(d, request.args, "max_records") { max_records = require_int(d, d.get(request.args, "max_records"), "max_records") >>> }
+    if max_records > MAX_RECORD_COUNT { max_records = MAX_RECORD_COUNT }
+    $duration_ms := 0
+    if has_field(d, request.args, "duration_ms") { duration_ms = require_int(d, d.get(request.args, "duration_ms"), "duration_ms") >>> }
+    if duration_ms > MAX_RECORD_DURATION_MS { duration_ms = MAX_RECORD_DURATION_MS }
+    $sess := session
+    $recorder := start_recorder($&sess, request.id, mode + "", max_bytes, l) >>>
+    if !s.is_open() || !screen_window_matches(&*s, d, request.args, true) {
+        abort_recorder($&sess, $&recorder)
+        >> errors.new("stale_window: stale or foreign screen window")
+    }
+    sink := record_buffer(recorder.max_bytes) >>> (err) {
+        abort_recorder($&sess, $&recorder)
+        >> err
+    }
+    $kind := "event"
+    if mode == "frames" { kind = "frame" }
+    now := time.now()
+    << ActiveRecord{
+        active: true,
+        job: job,
+        recorder: recorder,
+        sink: sink,
+        session: sess,
+        limits: clone_limits(l),
+        mode: mode,
+        kind: kind,
+        max_records: max_records,
+        duration_ms: duration_ms,
+        sampling_started: now,
+        next_sample_at: now,
+        truncated: false
+    }
+}
+
+fn step_active_record(ar $&ActiveRecord, s $&widgets.Screen) bool {
+    if record_expired(ar.job.started, &ar.limits) {
+        abort_recorder($&ar.session, $&ar.recorder)
+        ar.active = false
+        ar.job.reply <- screen_timeout(ar.limits.request_timeout_ms)
+        << true
+    }
+    if time.now() < ar.next_sample_at {
+        << false
+    }
+    // Bound per-poll event draining so the UI event loop remains responsive.
+    $steps := 0
+    $done_sampling := false
+    while steps < 64 {
+        steps += 1
+        if record_expired(ar.job.started, &ar.limits) {
+            abort_recorder($&ar.session, $&ar.recorder)
+            ar.active = false
+            ar.job.reply <- screen_timeout(ar.limits.request_timeout_ms)
+            << true
+        }
+        data := record_sample(&*s, &ar.mode) >>> (err) {
+            << finish_active_record_error(ar, "adapter_error", err.msg())
+        }
+        size := ("XAR1\t" + str(ar.recorder.sequence) + "\t" + ar.kind + "\t" + str(data.len) + "\n").len + data.len + 1
+        if size > ar.recorder.max_bytes - ar.recorder.bytes {
+            if ar.recorder.sequence == 1 {
+                << finish_active_record_error(ar, "adapter_error", "xacp: first record exceeds byte budget")
+            }
+            ar.truncated = true
+            done_sampling = true
+            <-
+        }
+        _ := write_record($&ar.recorder, $&ar.sink, ar.kind + "", data) >>> (err) {
+            << finish_active_record_error(ar, "adapter_error", err.msg())
+        }
+        if ar.recorder.bytes == ar.recorder.max_bytes || ar.recorder.sequence - 1 >= ar.max_records {
+            ar.truncated = true
+            done_sampling = true
+            <-
+        }
+        if ar.mode == "events" && s.xacp_has_events() {
+            if ar.duration_ms == 0 || time.since(ar.sampling_started) < ar.duration_ms * time.millisecond() {
+                ->
+            }
+        }
+        if ar.duration_ms == 0 || time.since(ar.sampling_started) >= ar.duration_ms * time.millisecond() {
+            done_sampling = true
+            <-
+        }
+        ar.next_sample_at = time.now() + RECORD_INTERVAL_MS * time.millisecond()
+        << false
+    }
+    if !done_sampling {
+        ar.next_sample_at = time.now()
+        << false
+    }
+    data := record_build_reply(&ar.mode, &ar.recorder, &ar.sink, ar.truncated, ar.job.id, &ar.limits, ar.job.started) >>> (err) {
+        if record_expired(ar.job.started, &ar.limits) {
+            abort_recorder($&ar.session, $&ar.recorder)
+            ar.active = false
+            ar.job.reply <- screen_timeout(ar.limits.request_timeout_ms)
+            << true
+        }
+        << finish_active_record_error(ar, "adapter_error", err.msg())
+    }
+    _ := finish_recorder($&ar.session, $&ar.recorder) >>> (err) {
+        << finish_active_record_error(ar, "adapter_error", err.msg())
+    }
+    ar.active = false
+    ar.job.reply <- screen_reply(pass(ar.job.id), data)
+    << true
 }
 
 fn dispatch_screen_record(s $&widgets.Screen,session $&Session,d &xun.Doc,l &Limits,request &Request,started int) ControlReply {

@@ -3,33 +3,62 @@
 #context
 #errors
 #os
+#time
 
 // Dialer / ListenConfig and Go-shaped Dial/Listen (network, address).
 // Context is for Dial/Listen (Go DialContext / ListenConfig.Listen), not
 // for Conn.Read/Write — those use SetDeadline like Go.
 // The fd-level dial(addr)/listen(addr) in mod.xu stay for http/smtp.
 
+const DEFAULT_FALLBACK_DELAY_NS = 250000000
+
 pub struct Dialer {
-    // timeout_ns is a relative connect bound (SO_SNDTIMEO). 0 means
-    // no extra bound; context.deadline_ns still applies. dual_stack /
-    // local_ip / local_port are stored for API shape and ignored by the
-    // stream dialer; UDP callers pass explicit local addresses.
     pub timeout_ns int
     pub dual_stack bool
     pub local_ip string
     pub local_port int
+    fallback_delay_ns int
 }
 
 pub struct ListenConfig {
     pub reuse bool
+    pub reuse_port bool
+    pub backlog int
+}
+
+struct DialAttemptResult {
+    fd int
+    ip string
+    err string
+    ok bool
 }
 
 pub fn new_dialer() Dialer {
-    << Dialer{timeout_ns: 0, dual_stack: true, local_ip: "", local_port: 0}
+    << Dialer{timeout_ns: 0, dual_stack: true, local_ip: "", local_port: 0, fallback_delay_ns: 0}
+}
+
+pub fn (d $&Dialer) set_fallback_delay(ns int) {
+    d.fallback_delay_ns = ns
 }
 
 pub fn new_listen_config() ListenConfig {
-    << ListenConfig{reuse: true}
+    << ListenConfig{reuse: true, reuse_port: false, backlog: 0}
+}
+
+pub fn (c $&ListenConfig) set_reuse_port(on bool) {
+    c.reuse_port = on
+}
+
+pub fn (c $&ListenConfig) set_backlog(n int) {
+    c.backlog = n
+}
+
+pub fn (c ListenConfig) with_reuse_port(on bool) ListenConfig {
+    << ListenConfig{reuse: c.reuse, reuse_port: on, backlog: c.backlog}
+}
+
+pub fn (c ListenConfig) with_backlog(n int) ListenConfig {
+    << ListenConfig{reuse: c.reuse, reuse_port: c.reuse_port, backlog: n}
 }
 
 fn ip4_or_throw(ip string, what string) string {
@@ -171,6 +200,10 @@ pub fn dial_tcp(network string, laddr TCPAddr, raddr TCPAddr) Conn {
 }
 
 pub fn listen_tcp_config(network string, laddr TCPAddr, reuse bool) Listener {
+    << listen_tcp_opts(network, laddr, reuse, false, LISTEN_BACKLOG) >>>
+}
+
+fn listen_tcp_opts(network string, laddr TCPAddr, reuse bool, reuse_port bool, backlog int) Listener {
     kind := parse_network_kind(&network)
     if kind != "tcp" {
         >> errors.new("unknown network " + network)
@@ -190,9 +223,11 @@ pub fn listen_tcp_config(network string, laddr TCPAddr, reuse bool) Listener {
     }
     $fd := 0
     if use6 {
-        fd = listen_tcp6_config_raw(ip, laddr.port, reuse)
+        v6 := ip6_or_throw(ip, "listen") >>>
+        fd = sys_listen_tcp6_opts_backlog(v6, laddr.port, reuse, reuse_port, backlog) >>>
     } else {
-        fd = listen_tcp4_config_raw(ip, laddr.port, reuse)
+        v4 := ip4_or_throw(ip, "listen") >>>
+        fd = sys_listen_tcp4_opts_backlog(v4[0] & 255, v4[1] & 255, v4[2] & 255, v4[3] & 255, laddr.port, reuse, reuse_port, backlog) >>>
     }
     $loc := laddr.to_string()
     if laddr.port == 0 && fd >= 0 {
@@ -281,17 +316,68 @@ fn connect_ns(ctx &context.Context, extra_ns int) int {
     << ns
 }
 
-fn try_dial_ip(ip string, port int, rem_ns int, first_err $&string, has_err $&bool) int {
-    if ip.len == 16 && ip_to4(&ip).len == 0 {
-        << dial_tcp6_raw_timeout(ip, port, rem_ns) >>> (err) {
-            if !*has_err {
-                *first_err = err.msg()
-                *has_err = true
-            }
-            << -1
-        }
+fn parse_local_ip_bytes(s &string) string {
+    if s.len == 0 {
+        << ""
     }
-    << dial_tcp4_raw_timeout(ip, port, rem_ns) >>> (err) {
+    parsed := parse_ip(s)
+    if parsed.len == 4 || parsed.len == 16 {
+        << parsed
+    }
+    if s.len == 4 || s.len == 16 {
+        << *s + ""
+    }
+    >> errors.new("net: invalid local address")
+    << ""
+}
+
+fn is_ip6_raw(ip &string) bool {
+    << ip.len == 16 && ip_to4(ip).len == 0
+}
+
+fn conn_new_tcp(fd int, ip string, port int, zone string, bind_local bool) Conn {
+    $loc := ""
+    if bind_local {
+        loc = socket_local_addr(fd)
+    }
+    rem := TCPAddr{ip: ip, port: port, zone: zone}.to_string()
+    << conn_new(fd, "tcp", loc, rem)
+}
+
+fn dial_candidate_bound(ip string, port int, rem_ns int, local_ip string, local_port int, bind_local bool) int {
+    if is_ip6_raw(&ip) {
+        $lip := local_ip + ""
+        if bind_local {
+            if lip.len == 0 {
+                lip = ipv6_unspecified()
+            } else if !is_ip6_raw(&lip) {
+                >> errors.new("net: local IP family mismatch")
+            }
+        }
+        << sys_dial_tcp6_bound(lip, local_port, bind_local, ip, port, rem_ns) >>>
+    }
+    v4 := ip4_or_throw(ip, "dial") >>>
+    $la := 0
+    $lb := 0
+    $lc := 0
+    $ld := 0
+    if bind_local {
+        $lip := local_ip + ""
+        if lip.len == 0 {
+            lip = ipv4_zero()
+        } else {
+            lip = ip4_or_throw(lip, "local") >>>
+        }
+        la = lip[0] & 255
+        lb = lip[1] & 255
+        lc = lip[2] & 255
+        ld = lip[3] & 255
+    }
+    << sys_dial_tcp4_bound(la, lb, lc, ld, local_port, bind_local, v4[0] & 255, v4[1] & 255, v4[2] & 255, v4[3] & 255, port, rem_ns) >>>
+}
+
+fn try_dial_ip_bound(ip string, port int, rem_ns int, local_ip string, local_port int, bind_local bool, first_err $&string, has_err $&bool) int {
+    << dial_candidate_bound(ip, port, rem_ns, local_ip, local_port, bind_local) >>> (err) {
         if !*has_err {
             *first_err = err.msg()
             *has_err = true
@@ -300,7 +386,225 @@ fn try_dial_ip(ip string, port int, rem_ns int, first_err $&string, has_err $&bo
     }
 }
 
-fn dial_tcp_candidates(network string, address string, ns int) Conn {
+fn interleave_candidates(cands &[]string) []string {
+    $v6 := []string{}
+    $v4 := []string{}
+    for i in 0:cands.len {
+        ip := cands[i] + ""
+        if is_ip6_raw(&ip) {
+            v6.push(ip)
+        } else {
+            v4.push(ip)
+        }
+    }
+    if v6.len == 0 || v4.len == 0 {
+        $copy := []string{}
+        for i in 0:cands.len {
+            copy.push(cands[i] + "")
+        }
+        << copy
+    }
+    $out := []string{}
+    $i := 0
+    while i < v6.len || i < v4.len {
+        if i < v6.len { out.push(v6[i] + "") }
+        if i < v4.len { out.push(v4[i] + "") }
+        i = i + 1
+    }
+    << out
+}
+
+fn happy_eyeballs_worker(ip string, port int, rem_ns int, local_ip string, local_port int, bind_local bool, claim_ch chan int, res_ch chan DialAttemptResult) {
+    fd := dial_candidate_bound(ip + "", port, rem_ns, local_ip + "", local_port, bind_local) >>> (err) {
+        res_ch <- DialAttemptResult{fd: -1, ip: "", err: err.msg(), ok: false}
+        <<
+    }
+    $won := false
+    select {
+        tok := <-claim_ch {
+            _ := tok
+            won = true
+        }
+        else {
+            won = false
+        }
+    }
+    if won {
+        res_ch <- DialAttemptResult{fd: fd, ip: ip + "", err: "", ok: true}
+    } else {
+        close_fd_ignore(fd)
+        res_ch <- DialAttemptResult{fd: -1, ip: "", err: "canceled", ok: false}
+    }
+}
+
+fn cancel_happy_eyeballs(claim_ch chan int, res_ch chan DialAttemptResult, active int) {
+    $claimed := false
+    select {
+        tok := <-claim_ch {
+            _ := tok
+            claimed = true
+        }
+        else {
+            claimed = false
+        }
+    }
+    if claimed {
+        <<
+    }
+    // A worker just claimed the winning token before we canceled; drain until it arrives and close its fd.
+    $left := active
+    while left > 0 {
+        r := <-res_ch
+        left = left - 1
+        if r.ok && r.fd >= 0 {
+            close_fd_ignore(r.fd)
+            <<
+        }
+    }
+}
+
+fn calc_rem_ns(deadline int) int {
+    if deadline <= 0 {
+        << 0
+    }
+    rem := deadline - now_ns()
+    if rem <= 0 {
+        << 1
+    }
+    << rem
+}
+
+fn dial_happy_eyeballs(ctx &context.Context, cands []string, port int, zone string, ns int, delay_ns int, local_ip string, local_port int, bind_local bool) Conn {
+    ordered := interleave_candidates(&cands)
+    res_ch := chan DialAttemptResult{cap: ordered.len}
+    claim_ch := chan int{cap: 1}
+    claim_ch <- 1
+    $deadline := 0
+    if ns > 0 {
+        deadline = now_ns() + ns
+    }
+    $started := 0
+    $active := 0
+    $first_err := "no suitable address found"
+    $has_err := false
+
+    xu happy_eyeballs_worker(ordered[0] + "", port, calc_rem_ns(deadline), local_ip + "", local_port, bind_local, claim_ch, res_ch)
+    started = 1
+    active = 1
+
+    while started < ordered.len || active > 0 {
+        context.err(ctx) >>> (err) {
+            cancel_happy_eyeballs(claim_ch, res_ch, active)
+            >> err
+        }
+        if deadline > 0 && now_ns() >= deadline {
+            cancel_happy_eyeballs(claim_ch, res_ch, active)
+            if has_err { >> errors.new(first_err) }
+            >> errors.new("i/o timeout")
+        }
+        if started < ordered.len {
+            $wait_ns := delay_ns
+            if deadline > 0 {
+                rem_total := deadline - now_ns()
+                if rem_total < wait_ns { wait_ns = rem_total }
+            }
+            if wait_ns < 0 { wait_ns = 0 }
+            timer := time.new_timer(wait_ns)
+            select {
+                r := <-res_ch {
+                    timer.stop()
+                    if r.ok {
+                        << conn_new_tcp(r.fd, r.ip + "", port, zone + "", bind_local)
+                    }
+                    active = active - 1
+                    if !has_err && r.err.len > 0 {
+                        first_err = r.err
+                        has_err = true
+                    }
+                    if active == 0 && started < ordered.len {
+                        xu happy_eyeballs_worker(ordered[started] + "", port, calc_rem_ns(deadline), local_ip + "", local_port, bind_local, claim_ch, res_ch)
+                        started = started + 1
+                        active = active + 1
+                    }
+                }
+                _ := <-timer.c {
+                    if started < ordered.len {
+                        xu happy_eyeballs_worker(ordered[started] + "", port, calc_rem_ns(deadline), local_ip + "", local_port, bind_local, claim_ch, res_ch)
+                        started = started + 1
+                        active = active + 1
+                    }
+                }
+                _ := <-ctx.done {
+                    timer.stop()
+                    cancel_happy_eyeballs(claim_ch, res_ch, active)
+                    context.err(ctx) >>>
+                    >> errors.new("context canceled")
+                }
+            }
+        } else if deadline > 0 {
+            rem_total := deadline - now_ns()
+            if rem_total <= 0 {
+                cancel_happy_eyeballs(claim_ch, res_ch, active)
+                if has_err { >> errors.new(first_err) }
+                >> errors.new("i/o timeout")
+            }
+            dtimer := time.new_timer(rem_total)
+            select {
+                r := <-res_ch {
+                    dtimer.stop()
+                    if r.ok {
+                        << conn_new_tcp(r.fd, r.ip + "", port, zone + "", bind_local)
+                    }
+                    active = active - 1
+                    if !has_err && r.err.len > 0 {
+                        first_err = r.err
+                        has_err = true
+                    }
+                }
+                _ := <-dtimer.c {
+                    cancel_happy_eyeballs(claim_ch, res_ch, active)
+                    if has_err { >> errors.new(first_err) }
+                    >> errors.new("i/o timeout")
+                }
+                _ := <-ctx.done {
+                    dtimer.stop()
+                    cancel_happy_eyeballs(claim_ch, res_ch, active)
+                    context.err(ctx) >>>
+                    >> errors.new("context canceled")
+                }
+            }
+        } else {
+            select {
+                r := <-res_ch {
+                    if r.ok {
+                        << conn_new_tcp(r.fd, r.ip + "", port, zone + "", bind_local)
+                    }
+                    active = active - 1
+                    if !has_err && r.err.len > 0 {
+                        first_err = r.err
+                        has_err = true
+                    }
+                }
+                _ := <-ctx.done {
+                    cancel_happy_eyeballs(claim_ch, res_ch, active)
+                    context.err(ctx) >>>
+                    >> errors.new("context canceled")
+                }
+            }
+        }
+    }
+    >> errors.new(first_err)
+}
+
+fn dial_tcp_candidates(d &Dialer, ctx &context.Context, network string, address string, ns int) Conn {
+    if d.local_port < 0 || d.local_port > 65535 {
+        >> errors.new("net: invalid local port")
+    }
+    local_ip_bytes := parse_local_ip_bytes(&d.local_ip) >>>
+    bind_local := local_ip_bytes.len > 0 || d.local_port > 0
+    local_v4 := local_ip_bytes.len > 0 && !is_ip6_raw(&local_ip_bytes)
+    local_v6 := local_ip_bytes.len > 0 && is_ip6_raw(&local_ip_bytes)
+
     $hp := new_host_port()
     hp.split(address + "") >>> (err) {
         >> err
@@ -314,47 +618,57 @@ fn dial_tcp_candidates(network string, address string, ns int) Conn {
     hz := host_with_zone(host)
     h := hz.host + ""
     ver := network_ip_version(&network)
+    if ver == 4 && local_v6 {
+        >> errors.new("net: local IP family mismatch")
+    }
+    if ver == 6 && local_v4 {
+        >> errors.new("net: local IP family mismatch")
+    }
     if h.len == 0 {
-        $ip := ipv4_zero()
-        if ver == 6 { ip = ipv6_unspecified() }
-        $fd := 0
-        if ver == 6 {
-            fd = dial_tcp6_raw_timeout(ip, port, ns) >>>
-        } else {
-            fd = dial_tcp4_raw_timeout(ip, port, ns) >>>
+        $use6 := ver == 6
+        if ver == 0 && local_v6 {
+            use6 = true
         }
-        rem := TCPAddr{ip: ip, port: port, zone: ""}.to_string()
-        << conn_new(fd, "tcp", "", rem)
+        $ip := ipv4_zero()
+        if use6 { ip = ipv6_unspecified() }
+        fd := dial_candidate_bound(ip + "", port, ns, local_ip_bytes, d.local_port, bind_local) >>>
+        << conn_new_tcp(fd, ip, port, "", bind_local)
     }
     lit := parse_ip(&h)
     if lit.len > 0 {
         a := resolve_tcp_addr(network, address) >>>
-        $fd := 0
-        if ver == 6 || (ver == 0 && a.ip.len == 16 && ip_to4(&a.ip).len == 0) {
-            fd = dial_tcp6_raw_timeout(a.ip + "", a.port, ns) >>>
-        } else {
-            fd = dial_tcp4_raw_timeout(a.ip + "", a.port, ns) >>>
-        }
-        rem := a.to_string()
-        << conn_new(fd, "tcp", "", rem)
+        fd := dial_candidate_bound(a.ip + "", a.port, ns, local_ip_bytes, d.local_port, bind_local) >>>
+        << conn_new_tcp(fd, a.ip + "", a.port, a.zone + "", bind_local)
     }
-    addrs := lookup_host(h) >>>
+    addrs := lookup_host_with_context(ctx, h) >>>
     $cands := []string{}
     for i in 0:addrs.len {
         a := addrs[i] + ""
         raw := parse_ip(&a)
         if raw.len == 0 { -> }
+        $cand := ""
         if ver == 4 {
             v4 := ip_to4(&raw)
-            if v4.len == 4 { cands.push(v4) }
+            if v4.len == 4 { cand = v4 }
         } else if ver == 6 {
-            if raw.len == 16 && ip_to4(&raw).len == 0 { cands.push(raw) }
+            if is_ip6_raw(&raw) { cand = raw }
         } else {
-            cands.push(raw)
+            cand = raw
         }
+        if cand.len == 0 { -> }
+        if local_v4 && is_ip6_raw(&cand) { -> }
+        if local_v6 && !is_ip6_raw(&cand) { -> }
+        cands.push(cand)
     }
     if cands.len == 0 {
         >> errors.new("no suitable address found")
+    }
+    if d.dual_stack && d.fallback_delay_ns >= 0 && cands.len > 1 {
+        $eff_delay := d.fallback_delay_ns
+        if eff_delay == 0 {
+            eff_delay = DEFAULT_FALLBACK_DELAY_NS
+        }
+        << dial_happy_eyeballs(ctx, cands, port, hz.port + "", ns, eff_delay, local_ip_bytes, d.local_port, bind_local) >>>
     }
     $deadline := 0
     if ns > 0 {
@@ -363,6 +677,7 @@ fn dial_tcp_candidates(network string, address string, ns int) Conn {
     $first_err := "no suitable address found"
     $has_err := false
     for i in 0:cands.len {
+        context.err(ctx) >>>
         ip := cands[i] + ""
         $rem_ns := 0
         if ns > 0 {
@@ -372,19 +687,18 @@ fn dial_tcp_candidates(network string, address string, ns int) Conn {
                 >> errors.new("i/o timeout")
             }
         }
-        fd := try_dial_ip(ip + "", port, rem_ns, $&first_err, $&has_err)
+        fd := try_dial_ip_bound(ip + "", port, rem_ns, local_ip_bytes, d.local_port, bind_local, $&first_err, $&has_err)
         if fd >= 0 {
-            rem := TCPAddr{ip: ip, port: port, zone: hz.port + ""}.to_string()
-            << conn_new(fd, "tcp", "", rem)
+            << conn_new_tcp(fd, ip, port, hz.port + "", bind_local)
         }
     }
     >> errors.new(first_err)
 }
 
-fn dial_to_timeout(network string, address string, ns int) Conn {
+fn dial_to_timeout(d &Dialer, ctx &context.Context, network string, address string, ns int) Conn {
     kind := parse_network_kind(&network)
     if kind == "tcp" {
-        << dial_tcp_candidates(network, address, ns) >>>
+        << dial_tcp_candidates(d, ctx, network, address, ns) >>>
     }
     if kind == "unix" {
         _ := require_unix_stream(network + "") >>>
@@ -401,14 +715,14 @@ fn dial_to_timeout(network string, address string, ns int) Conn {
     << dial_to(network, address)
 }
 
-fn dial_context_once(ctx &context.Context, network string, address string) Conn {
+fn dial_context_once(d &Dialer, ctx &context.Context, network string, address string) Conn {
     ns := connect_ns(ctx, 0) >>>
-    << dial_to_timeout(network, address, ns)
+    << dial_to_timeout(d, ctx, network, address, ns)
 }
 
-fn dial_context_timeout(ctx &context.Context, extra_ns int, network string, address string) Conn {
+fn dial_context_timeout(d &Dialer, ctx &context.Context, extra_ns int, network string, address string) Conn {
     ns := connect_ns(ctx, extra_ns) >>>
-    << dial_to_timeout(network, address, ns)
+    << dial_to_timeout(d, ctx, network, address, ns)
 }
 
 // dial_context is Go net.DialContext.
@@ -426,9 +740,9 @@ pub fn (d Dialer) dial_context(ctx &context.Context, network string, address str
         >> errors.new("net: negative timeout")
     }
     if d.timeout_ns > 0 {
-        << dial_context_timeout(ctx, d.timeout_ns, network, address)
+        << dial_context_timeout(&d, ctx, d.timeout_ns, network, address)
     }
-    << dial_context_once(ctx, network, address)
+    << dial_context_once(&d, ctx, network, address)
 }
 
 pub fn dial_timeout(network string, address string, timeout_ns int) Conn {
@@ -437,13 +751,58 @@ pub fn dial_timeout(network string, address string, timeout_ns int) Conn {
     << d.dial(network, address) >>>
 }
 
+fn listen_udp_opts(network string, laddr UDPAddr, reuse bool, reuse_port bool) PacketConn {
+    kind := parse_network_kind(&network)
+    if kind != "udp" {
+        >> errors.new("unknown network " + network)
+    }
+    if laddr.port < 0 {
+        >> errors.new("net: invalid address")
+    }
+    ver := network_ip_version(&network)
+    $use6 := ver == 6
+    if ver == 0 && laddr.ip.len == 16 && ip_to4(&laddr.ip).len == 0 {
+        use6 = true
+    }
+    $fd := -1
+    if use6 {
+        $ip := laddr.ip + ""
+        if ip.len == 0 {
+            ip = ipv6_unspecified()
+        }
+        if ip.len != 16 {
+            >> errors.new("net: UDP needs IPv6")
+        }
+        fd = sys_listen_udp6_opts(ip, laddr.port, reuse, reuse_port) >>>
+    } else {
+        $ip := laddr.ip + ""
+        if ip.len == 0 {
+            ip = ipv4_zero()
+        }
+        v4 := ip_to4(&ip)
+        if v4.len != 4 {
+            >> errors.new("net: UDP needs IPv4")
+        }
+        fd = sys_listen_udp4_opts(v4[0] & 255, v4[1] & 255, v4[2] & 255, v4[3] & 255, laddr.port, reuse, reuse_port) >>>
+    }
+    $loc := laddr.to_string()
+    if laddr.port == 0 && fd >= 0 {
+        raw := getsockname_safe(fd)
+        if raw.len > 0 {
+            addr := unpack_sockaddr(raw)
+            if addr.len > 0 { loc = addr }
+        }
+    }
+    << packet_conn_new(fd, network + "", loc, "")
+}
+
 // listen is Go ListenConfig.Listen(ctx, network, address).
 pub fn (c ListenConfig) listen(ctx &context.Context, network string, address string) Listener {
     context.err(ctx) >>>
     kind := parse_network_kind(&network)
     if kind == "tcp" {
         a := resolve_tcp_addr(network, address)
-        << listen_tcp_config(network, a, c.reuse)
+        << listen_tcp_opts(network, a, c.reuse, c.reuse_port, c.backlog)
     }
     if kind == "udp" {
         >> errors.new("net: UDP listen is listen_udp, not Listen")
@@ -464,7 +823,7 @@ pub fn (c ListenConfig) listen_packet(ctx &context.Context, network string, addr
     kind := parse_network_kind(&network)
     if kind == "udp" {
         a := resolve_udp_addr(network, address)
-        << listen_udp_config(network, a, c.reuse)
+        << listen_udp_opts(network, a, c.reuse, c.reuse_port)
     }
     if kind == "unix" {
         >> errors.new("net: unix sockets are not available on this target")

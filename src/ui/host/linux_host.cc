@@ -71,6 +71,7 @@ static int g_menu_n = 0;
 static int g_tray_n = 0;
 static GMenu *g_menubar_model = NULL;
 static guint g_sni_reg_id = 0;
+static guint g_sni_name_id = 0;
 static gchar *g_sni_bus_name = NULL;
 static GDBusConnection *g_sni_conn = NULL;
 static GtkWidget *g_tray_popover = NULL;
@@ -153,22 +154,28 @@ static void apply_frameless(gboolean on) {
   if (g_win) gtk_window_set_decorated(g_win, !on);
 }
 
+static GtkCssProvider *g_trans_prov = NULL;
+
 static void apply_transparent(gboolean on) {
   g_transparent = on;
   if (!g_win) return;
-  GtkCssProvider *prov = gtk_css_provider_new();
+  GdkDisplay *disp = gdk_display_get_default();
+  if (!disp) return;
+  if (!g_trans_prov) {
+    g_trans_prov = gtk_css_provider_new();
+    if (!g_trans_prov) return;
+    gtk_style_context_add_provider_for_display(
+      disp, GTK_STYLE_PROVIDER(g_trans_prov),
+      GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+  }
   const char *css = on
     ? "window, drawingarea { background-color: rgba(0,0,0,0); }"
     : "window { background-color: @theme_bg_color; }";
 #if GTK_CHECK_VERSION(4, 12, 0)
-  gtk_css_provider_load_from_string(prov, css);
+  gtk_css_provider_load_from_string(g_trans_prov, css);
 #else
-  gtk_css_provider_load_from_data(prov, css, -1);
+  gtk_css_provider_load_from_data(g_trans_prov, css, -1);
 #endif
-  gtk_style_context_add_provider_for_display(
-    gdk_display_get_default(), GTK_STYLE_PROVIDER(prov),
-    GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-  g_object_unref(prov);
 }
 
 static void clear_input_region(void) {
@@ -380,6 +387,26 @@ static void do_quit(void) {
   desktop_files_poll();
   if(g_poll_id){g_source_remove(g_poll_id);g_poll_id=0;}
   xu_ui_host_set_kick(NULL);
+  if (g_sni_conn) {
+    if (g_sni_reg_id) {
+      g_dbus_connection_unregister_object(g_sni_conn, g_sni_reg_id);
+      g_sni_reg_id = 0;
+    }
+    if (g_sni_name_id) {
+      g_bus_unown_name(g_sni_name_id);
+      g_sni_name_id = 0;
+    }
+    g_object_unref(g_sni_conn);
+    g_sni_conn = NULL;
+  }
+  if (g_sni_bus_name) { g_free(g_sni_bus_name); g_sni_bus_name = NULL; }
+  if (g_trans_prov) {
+    GdkDisplay *disp = gdk_display_get_default();
+    if (disp) gtk_style_context_remove_provider_for_display(disp, GTK_STYLE_PROVIDER(g_trans_prov));
+    g_object_unref(g_trans_prov);
+    g_trans_prov = NULL;
+  }
+  if (g_menubar_model) { g_object_unref(g_menubar_model); g_menubar_model = NULL; }
   if(g_win){gtk_window_destroy(g_win);g_win=NULL;g_content_box=NULL;g_area=NULL;}
   append_shell_event("exit");if(g_app)g_application_quit(G_APPLICATION(g_app));
 }
@@ -441,16 +468,25 @@ static void write_state(void) {
 
 static void take_screenshot(void) {
   char path[1200];
-  if (g_tmp[0])
+  if (g_tmp[0]) {
     snprintf(path, sizeof(path), "%s/xu_ui_shot.png", g_tmp);
-  else
-    snprintf(path, sizeof(path), "/tmp/xu_ui_shot_%d.png", (int)getpid());
+  } else {
+    snprintf(path, sizeof(path), "/tmp/xu_ui_shot_XXXXXX.png");
+    int fd = mkstemps(path, 4);
+    if (fd < 0) {
+      write_tmp("xu_ui_shot.png", "");
+      append_shell_event("screenshot\t");
+      return;
+    }
+    close(fd);
+  }
   int w = gtk_widget_get_width(GTK_WIDGET(g_win));
   int h = gtk_widget_get_height(GTK_WIDGET(g_win));
   if (w < 1) w = 1;
   if (h < 1) h = 1;
   if (!g_area) {
     /* Content plugin occupies the window — write empty PNG marker path only. */
+    if (!g_tmp[0]) unlink(path);
     write_tmp("xu_ui_shot.png", "");
     append_shell_event("screenshot\t");
     return;
@@ -467,8 +503,31 @@ static void take_screenshot(void) {
     write_tmp("xu_ui_shot.png", path);
     append_shell_event("screenshot\tok");
   } else {
+    if (!g_tmp[0]) unlink(path);
     append_shell_event("screenshot\t");
   }
+}
+
+static bool allowed_external_uri(const char *raw) {
+  if (!raw || !raw[0]) return false;
+  for (const unsigned char *p = (const unsigned char *)raw; *p; ++p) {
+    if (*p < 0x20 || *p == 0x7f) return false;
+  }
+  if ((raw[0] == '\\' && raw[1] == '\\') || (raw[0] == '/' && raw[1] == '/')) return false;
+  GUri *uri = g_uri_parse(raw, G_URI_FLAGS_NONE, NULL);
+  if (!uri) return false;
+  const char *scheme = g_uri_get_scheme(uri);
+  const char *host = g_uri_get_host(uri);
+  bool ok = false;
+  if (scheme) {
+    if (g_ascii_strcasecmp(scheme, "mailto") == 0) {
+      ok = true;
+    } else if (g_ascii_strcasecmp(scheme, "http") == 0 || g_ascii_strcasecmp(scheme, "https") == 0) {
+      ok = host && host[0] != 0;
+    }
+  }
+  g_uri_unref(uri);
+  return ok;
 }
 
 static void open_uri(const char *uri) {
@@ -727,11 +786,12 @@ static void handle_shell_cmd(const char *s) {
     char path[1200];
     read_trim_file("xu_ui_shot.png", path, sizeof(path));
     if (!path[0]) {
-      if (g_tmp[0]) snprintf(path, sizeof(path), "%s/xu_ui_shot.png", g_tmp);
-      else snprintf(path, sizeof(path), "/tmp/xu_ui_shot_%d.png", (int)getpid());
+      append_shell_event("screenshot\t");
+      return;
     }
     GError *err = NULL;
     GdkPixbuf *pb = gdk_pixbuf_new_from_file(path, &err);
+    if (!g_tmp[0]) unlink(path);
     if (!pb) {
       if (err) g_error_free(err);
       append_shell_event("screenshot\t");
@@ -740,12 +800,19 @@ static void handle_shell_cmd(const char *s) {
     GdkTexture *tex = gdk_texture_new_for_pixbuf(pb);
     g_object_unref(pb);
     if (tex) {
-      GdkClipboard *clip = gdk_display_get_clipboard(gdk_display_get_default());
-      GdkContentProvider *cp = gdk_content_provider_new_typed(GDK_TYPE_TEXTURE, tex);
-      gdk_clipboard_set_content(clip, cp);
-      g_object_unref(cp);
-      g_object_unref(tex);
-      append_shell_event("screenshot\tclipboard");
+      GdkDisplay *disp = gdk_display_get_default();
+      GdkClipboard *clip = disp ? gdk_display_get_clipboard(disp) : NULL;
+      GdkContentProvider *cp = clip ? gdk_content_provider_new_typed(GDK_TYPE_TEXTURE, tex) : NULL;
+      if (clip && cp) {
+        gdk_clipboard_set_content(clip, cp);
+        g_object_unref(cp);
+        g_object_unref(tex);
+        append_shell_event("screenshot\tclipboard");
+      } else {
+        if (cp) g_object_unref(cp);
+        g_object_unref(tex);
+        append_shell_event("screenshot\t");
+      }
     } else {
       append_shell_event("screenshot\t");
     }
@@ -793,7 +860,7 @@ static void handle_shell_cmd(const char *s) {
   if (strcmp(s, "open_external") == 0) {
     char url[2048];
     read_trim_file("xu_ui_open_url.txt", url, sizeof(url));
-    open_uri(url);
+    if (allowed_external_uri(url)) open_uri(url);
     return;
   }
   if (strcmp(s, "open_path") == 0 || strcmp(s, "reveal_path") == 0) {
@@ -804,19 +871,21 @@ static void handle_shell_cmd(const char *s) {
                      p, sizeof(p));
     }
     if (p[0]) {
+      const char *target = p;
+      char parent[2048];
       if (strcmp(s, "reveal_path") == 0) {
-        char parent[2048];
         snprintf(parent, sizeof(parent), "%s", p);
         char *slash = strrchr(parent, '/');
         if (slash && slash != parent) *slash = 0;
-        char uri[2200];
-        snprintf(uri, sizeof(uri), "file://%s", parent[0] ? parent : "/");
-        open_uri(uri);
-      } else {
-        char uri[2200];
-        snprintf(uri, sizeof(uri), "file://%s", p);
-        open_uri(uri);
+        target = parent[0] ? parent : "/";
       }
+      GError *err = NULL;
+      gchar *uri = g_filename_to_uri(target, NULL, &err);
+      if (uri) {
+        open_uri(uri);
+        g_free(uri);
+      }
+      if (err) g_error_free(err);
     }
     return;
   }
@@ -1005,9 +1074,10 @@ static void menu_install_or_update(void) {
       const char *label = (tab && tab[1]) ? tab + 1 : line;
       if (tab) *tab = 0;
       snprintf(g_menu_ids[g_menu_n], sizeof(g_menu_ids[0]), "%s", line);
-      char detailed[160];
-      snprintf(detailed, sizeof(detailed), "app.xu_menu('%s')", line);
-      g_menu_append(app, label, detailed);
+      GMenuItem *mitem = g_menu_item_new(label, NULL);
+      g_menu_item_set_action_and_target_value(mitem, "app.xu_menu", g_variant_new_string(line));
+      g_menu_append_item(app, mitem);
+      g_object_unref(mitem);
       g_menu_n++;
     }
   }
@@ -1066,9 +1136,10 @@ static void tray_show_menu_at_pointer(void) {
   GMenu *menu = g_menu_new();
   for (int i = 0; i < g_tray_n; i++) {
     const char *label = g_tray_labels[i][0] ? g_tray_labels[i] : g_tray_ids[i];
-    char detailed[160];
-    snprintf(detailed, sizeof(detailed), "app.xu_tray('%s')", g_tray_ids[i]);
-    g_menu_append(menu, label, detailed);
+    GMenuItem *titem = g_menu_item_new(label, NULL);
+    g_menu_item_set_action_and_target_value(titem, "app.xu_tray", g_variant_new_string(g_tray_ids[i]));
+    g_menu_append_item(menu, titem);
+    g_object_unref(titem);
   }
   if (g_tray_popover) {
     gtk_widget_unparent(g_tray_popover);
@@ -1223,10 +1294,13 @@ static void tray_ensure_sni(void) {
   }
   g_sni_bus_name = g_strdup_printf("org.kde.StatusNotifierItem-%d-1", (int)getpid());
   GBusNameOwnerFlags flags = G_BUS_NAME_OWNER_FLAGS_NONE;
-  g_bus_own_name_on_connection(g_sni_conn, g_sni_bus_name, flags, NULL, NULL, NULL, NULL);
+  g_sni_name_id = g_bus_own_name_on_connection(g_sni_conn, g_sni_bus_name, flags, NULL, NULL, NULL, NULL);
   GDBusNodeInfo *info = g_dbus_node_info_new_for_xml(g_sni_xml, &err);
   if (!info) {
     if (err) g_error_free(err);
+    if (g_sni_name_id) { g_bus_unown_name(g_sni_name_id); g_sni_name_id = 0; }
+    g_object_unref(g_sni_conn); g_sni_conn = NULL;
+    g_free(g_sni_bus_name); g_sni_bus_name = NULL;
     return;
   }
   g_sni_reg_id = g_dbus_connection_register_object(
@@ -1234,6 +1308,9 @@ static void tray_ensure_sni(void) {
   g_dbus_node_info_unref(info);
   if (!g_sni_reg_id) {
     if (err) g_error_free(err);
+    if (g_sni_name_id) { g_bus_unown_name(g_sni_name_id); g_sni_name_id = 0; }
+    g_object_unref(g_sni_conn); g_sni_conn = NULL;
+    g_free(g_sni_bus_name); g_sni_bus_name = NULL;
     return;
   }
   g_dbus_connection_call(g_sni_conn, "org.kde.StatusNotifierWatcher",

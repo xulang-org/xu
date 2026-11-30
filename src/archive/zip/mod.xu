@@ -1,19 +1,21 @@
 @archive/zip
 
-
 #errors
 #compress/flate
 #hash/crc32
+#io
 
-// ZIP subset aligned with Go `archive/zip` Reader/Writer common path.
-// Archives are owning strings (no io.Reader). Writer emits Store or
-// deflate (via compress.flate). Reader inflates method 8. No ZIP64,
-// data descriptor, encryption, or disk spanning.
+// ZIP archive Reader/Writer aligned with Go `archive/zip`.
+// Supports STORE and DEFLATE, ZIP64 (EOCD64, Locator, 0x0001 extra field),
+// Data Descriptors (flags & 8), Unix mode (external_attr >> 16), DOS timestamps
+// and Extended Timestamp (0x5455), plus streaming StreamWriter#W:io.StreamWriter.
 
 // Fixed end-of-central-directory record length, excluding its comment.
 const EOCD_HEADER_BYTES = 22
 // Fixed local-file header length, excluding its name and extra fields.
 const LOCAL_HEADER_BYTES = 30
+const ZIP64_EOCD_BYTES = 56
+const ZIP64_LOCATOR_BYTES = 20
 
 pub const STORE = 0
 pub const DEFLATE = 8
@@ -22,12 +24,24 @@ const LOCAL_SIG = 67324752
 const CD_SIG = 33639248
 const EOCD_SIG = 101010256
 const DD_SIG = 134695760
+const ZIP64_EOCD_SIG = 101075792
+const ZIP64_LOCATOR_SIG = 117853008
+const ZIP64_EXTRA_ID = 1
+const EXT_TIME_ID = 21589
+
 const U16MAX = 65535
 const UTF8_FLAG = 2048
+const DD_FLAG = 8
 const MAX_EOCD_SCAN = 65557
 const MAX_UNCOMPRESSED = 268435456
+const MAX_TOTAL_UNCOMPRESSED = 268435456
 
 const U32_MAX = 4294967295
+const CREATOR_UNIX = 3
+const DEFAULT_FILE_MODE = 420
+const DEFAULT_DIR_MODE = 493
+const S_IFMT = 61440
+const S_IFDIR = 16384
 
 pub struct File {
     pub name string
@@ -36,6 +50,19 @@ pub struct File {
     pub compressed_size int
     pub uncompressed_size int
     pub body string
+    pub mode int
+    pub modified_sec int
+    pub comment string
+    pub is_zip64 bool
+}
+
+pub struct FileHeader {
+    pub name string
+    pub method int
+    pub mode int
+    pub modified_sec int
+    pub comment string
+    pub force_zip64 bool
 }
 
 pub struct Reader {
@@ -47,6 +74,11 @@ pub struct Reader {
     cd_entries int
     cd_seen int
     cd_ready bool
+    total_uncompressed int
+    last_end int
+    seen_starts []int
+    seen_ends []int
+    is_zip64 bool
 }
 
 pub struct Writer {
@@ -59,6 +91,32 @@ pub struct Writer {
     pub offsets []int
     pub closed int
     pub comment string
+    modes []int
+    mtimes []int
+    comments []string
+    force_zip64s []bool
+}
+
+pub fn (f &File) is_dir() bool {
+    if f.name.len > 0 && (f.name[f.name.len - 1] & 255) == 47 {
+        << true
+    }
+    << (f.mode & S_IFMT) == S_IFDIR
+}
+
+pub fn new_file_header(name string) FileHeader {
+    $mode := DEFAULT_FILE_MODE
+    if name.len > 0 && (name[name.len - 1] & 255) == 47 {
+        mode = DEFAULT_DIR_MODE
+    }
+    << FileHeader{
+        name: name,
+        method: STORE,
+        mode: mode,
+        modified_sec: 0,
+        comment: "",
+        force_zip64: false
+    }
 }
 
 pub fn new_reader(data &string) Reader {
@@ -70,7 +128,12 @@ pub fn new_reader(data &string) Reader {
         cd_base: 0,
         cd_entries: 0,
         cd_seen: 0,
-        cd_ready: false
+        cd_ready: false,
+        total_uncompressed: 0,
+        last_end: 0,
+        seen_starts: []int{},
+        seen_ends: []int{},
+        is_zip64: false
     }
 }
 
@@ -84,7 +147,11 @@ pub fn new_writer() Writer {
         uncomps: []int{},
         offsets: []int{},
         closed: 0,
-        comment: ""
+        comment: "",
+        modes: []int{},
+        mtimes: []int{},
+        comments: []string{},
+        force_zip64s: []bool{}
     }
 }
 
@@ -94,6 +161,141 @@ pub fn (w $&Writer) set_comment(s string) {
 
 pub fn (w &Writer) file_count() int {
     << w.names.len
+}
+
+fn push_u16(b $&[]int, v int) {
+    b.push(v & 255)
+    b.push((v >> 8) & 255)
+}
+
+fn push_u32(b $&[]int, v int) {
+    b.push(v & 255)
+    b.push((v >> 8) & 255)
+    b.push((v >> 16) & 255)
+    b.push((v >> 24) & 255)
+}
+
+fn push_u64(b $&[]int, v int) {
+    push_u32(b, v & U32_MAX)
+    push_u32(b, (v >> 32) & U32_MAX)
+}
+
+fn get_u16(s &string, off int) int {
+    << (s[off] & 255) | ((s[off + 1] & 255) << 8)
+}
+
+fn get_u32(s &string, off int) int {
+    << (s[off] & 255) | ((s[off + 1] & 255) << 8) | ((s[off + 2] & 255) << 16) | ((s[off + 3] & 255) << 24)
+}
+
+fn get_u64(s &string, off int) int {
+    lo := get_u32(s, off)
+    hi := get_u32(s, off + 4)
+    << lo | (hi << 32)
+}
+
+fn get_i32(s &string, off int) int {
+    u := get_u32(s, off)
+    if u >= 2147483648 {
+        << u - 4294967296
+    }
+    << u
+}
+
+fn unix_to_dos(sec int) []int {
+    if sec == 0 {
+        << [0, 0]
+    }
+    $days := sec / 86400
+    $rem := sec % 86400
+    if rem < 0 {
+        rem += 86400
+        days -= 1
+    }
+    $hour := rem / 3600
+    $minute := (rem % 3600) / 60
+    $second := rem % 60
+    z := days + 719468
+    $era := z / 146097
+    if z < 0 {
+        era = (z - 146096) / 146097
+    }
+    doe := z - era * 146097
+    yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    y := yoe + era * 400
+    doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp := (5 * doy + 2) / 153
+    $day := doy - (153 * mp + 2) / 5 + 1
+    $month := mp + 3
+    if mp >= 10 {
+        month = mp - 9
+    }
+    $year := y
+    if month <= 2 {
+        year += 1
+    }
+    if year < 1980 {
+        year = 1980
+        month = 1
+        day = 1
+        hour = 0
+        minute = 0
+        second = 0
+    } else if year > 2107 {
+        year = 2107
+        month = 12
+        day = 31
+        hour = 23
+        minute = 59
+        second = 58
+    }
+    dos_time := ((hour & 31) << 11) | ((minute & 63) << 5) | ((second / 2) & 31)
+    dos_date := (((year - 1980) & 127) << 9) | ((month & 15) << 5) | (day & 31)
+    << [dos_time, dos_date]
+}
+
+fn dos_to_unix(dos_time int, dos_date int) int {
+    if dos_time == 0 && dos_date == 0 {
+        << 0
+    }
+    second := (dos_time & 31) * 2
+    minute := (dos_time >> 5) & 63
+    hour := (dos_time >> 11) & 31
+    day := dos_date & 31
+    month := (dos_date >> 5) & 15
+    year := ((dos_date >> 9) & 127) + 1980
+    if month < 1 || month > 12 || day < 1 || day > 31 {
+        << 0
+    }
+    $y := year
+    if month <= 2 {
+        y -= 1
+    }
+    era := y / 400
+    yoe := y - era * 400
+    $m_adj := month + 9
+    if month > 2 {
+        m_adj = month - 3
+    }
+    doy := (153 * m_adj + 2) / 5 + day - 1
+    doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
+    days := era * 146097 + doe - 719468
+    << days * 86400 + hour * 3600 + minute * 60 + second
+}
+
+fn has_valid_zip64_locator(src &string, eocd int) bool {
+    if eocd < ZIP64_LOCATOR_BYTES + ZIP64_EOCD_BYTES {
+        << false
+    }
+    loc := eocd - ZIP64_LOCATOR_BYTES
+    if get_u32(src, loc) != ZIP64_LOCATOR_SIG {
+        << false
+    }
+    eocd64_off := get_u64(src, loc + 8)
+    if eocd64_off < 0 || eocd64_off + ZIP64_EOCD_BYTES > loc {
+        << false
+    }
+    << get_u32(src, eocd64_off) == ZIP64_EOCD_SIG
 }
 
 fn find_eocd(src &string) int {
@@ -109,6 +311,9 @@ fn find_eocd(src &string) int {
         if get_u32(src, i) == EOCD_SIG {
             clen := get_u16(src, i + 20)
             if clen == src.len - (i + EOCD_HEADER_BYTES) {
+                if has_valid_zip64_locator(src, i) {
+                    << i
+                }
                 cd_size := get_u32(src, i + 12)
                 cd_off := get_u32(src, i + 16)
                 if cd_size >= 0 && cd_off >= 0 && cd_size <= i && cd_off <= i - cd_size {
@@ -138,62 +343,117 @@ pub fn comment(data &string) string {
     >> errors.new("zip: missing end of central directory")
 }
 
-fn push_u16(b $&[]int, v int) {
-    b.push(v & 255)
-    b.push((v >> 8) & 255)
+fn make_ext_time_extra(mtime int) string {
+    if mtime == 0 {
+        << ""
+    }
+    $b := []int{}
+    push_u16($&b, EXT_TIME_ID)
+    push_u16($&b, 5)
+    b.push(1)
+    push_u32($&b, mtime & U32_MAX)
+    << string_from_bytes(b)
 }
 
-fn push_u32(b $&[]int, v int) {
-    b.push(v & 255)
-    b.push((v >> 8) & 255)
-    b.push((v >> 16) & 255)
-    b.push((v >> 24) & 255)
+fn make_zip64_local_extra(usize int, csize int) string {
+    $b := []int{}
+    push_u16($&b, ZIP64_EXTRA_ID)
+    push_u16($&b, 16)
+    push_u64($&b, usize)
+    push_u64($&b, csize)
+    << string_from_bytes(b)
 }
 
-fn get_u16(s &string, off int) int {
-    << (s[off] & 255) | ((s[off + 1] & 255) << 8)
+fn make_zip64_cd_extra(usize int, csize int, off int, need_u bool, need_c bool, need_o bool) string {
+    $payload_len := 0
+    if need_u { payload_len += 8 }
+    if need_c { payload_len += 8 }
+    if need_o { payload_len += 8 }
+    if payload_len == 0 {
+        << ""
+    }
+    $b := []int{}
+    push_u16($&b, ZIP64_EXTRA_ID)
+    push_u16($&b, payload_len)
+    if need_u { push_u64($&b, usize) }
+    if need_c { push_u64($&b, csize) }
+    if need_o { push_u64($&b, off) }
+    << string_from_bytes(b)
 }
 
-fn get_u32(s &string, off int) int {
-    << (s[off] & 255) | ((s[off + 1] & 255) << 8) | ((s[off + 2] & 255) << 16) | ((s[off + 3] & 255) << 24)
-}
-
-fn local_hdr(method int, crc int, csize int, usize int, nlen int) string {
+fn build_local_hdr(ver int, flags int, method int, dos_time int, dos_date int, crc int, csize int, usize int, nlen int, elen int) string {
     $b := []int{}
     push_u32($&b, LOCAL_SIG)
-    push_u16($&b, 20)
-    push_u16($&b, UTF8_FLAG)
+    push_u16($&b, ver)
+    push_u16($&b, flags)
     push_u16($&b, method)
-    push_u16($&b, 0)
-    push_u16($&b, 0)
+    push_u16($&b, dos_time)
+    push_u16($&b, dos_date)
     push_u32($&b, crc)
     push_u32($&b, csize)
     push_u32($&b, usize)
     push_u16($&b, nlen)
-    push_u16($&b, 0)
+    push_u16($&b, elen)
     << string_from_bytes(b)
 }
 
-fn cd_hdr(method int, crc int, csize int, usize int, nlen int, off int) string {
+fn build_cd_hdr(ver_made int, ver_need int, flags int, method int, dos_time int, dos_date int, crc int, csize int, usize int, nlen int, elen int, clen int, ext_attr int, off int) string {
     $b := []int{}
     push_u32($&b, CD_SIG)
-    push_u16($&b, 20)
-    push_u16($&b, 20)
-    push_u16($&b, UTF8_FLAG)
+    push_u16($&b, ver_made)
+    push_u16($&b, ver_need)
+    push_u16($&b, flags)
     push_u16($&b, method)
-    push_u16($&b, 0)
-    push_u16($&b, 0)
+    push_u16($&b, dos_time)
+    push_u16($&b, dos_date)
     push_u32($&b, crc)
     push_u32($&b, csize)
     push_u32($&b, usize)
     push_u16($&b, nlen)
+    push_u16($&b, elen)
+    push_u16($&b, clen)
     push_u16($&b, 0)
     push_u16($&b, 0)
-    push_u16($&b, 0)
-    push_u16($&b, 0)
-    push_u32($&b, 0)
+    push_u32($&b, ext_attr)
     push_u32($&b, off)
     << string_from_bytes(b)
+}
+
+fn build_zip64_eocd(n int, cd_size int, cd_off int) string {
+    $b := []int{}
+    push_u32($&b, ZIP64_EOCD_SIG)
+    push_u64($&b, 44)
+    push_u16($&b, (CREATOR_UNIX << 8) | 45)
+    push_u16($&b, 45)
+    push_u32($&b, 0)
+    push_u32($&b, 0)
+    push_u64($&b, n)
+    push_u64($&b, n)
+    push_u64($&b, cd_size)
+    push_u64($&b, cd_off)
+    << string_from_bytes(b)
+}
+
+fn build_zip64_locator(eocd64_off int) string {
+    $b := []int{}
+    push_u32($&b, ZIP64_LOCATOR_SIG)
+    push_u32($&b, 0)
+    push_u64($&b, eocd64_off)
+    push_u32($&b, 1)
+    << string_from_bytes(b)
+}
+
+fn build_eocd(n_entries int, cd_size int, cd_off int, clen int) string {
+    $e := []int{}
+    push_u32($&e, EOCD_SIG)
+    push_u16($&e, 0)
+    push_u16($&e, 0)
+    push_u16($&e, n_entries)
+    push_u16($&e, n_entries)
+    push_u32($&e, cd_size)
+    push_u32($&e, cd_off)
+    push_u16($&e, clen)
+    << string_from_bytes(e)
 }
 
 pub fn (w &Writer) bytes() string {
@@ -201,57 +461,82 @@ pub fn (w &Writer) bytes() string {
 }
 
 pub fn (w $&Writer) write_file(name &string, body &string) int {
-    << w.write_file_method(name, body, STORE)
+    h := new_file_header(name + "")
+    << w.write_header(&h, body) >>>
 }
 
 pub fn (w $&Writer) write_file_deflate(name &string, body &string) int {
-    << w.write_file_method(name, body, DEFLATE)
+    $h := new_file_header(name + "")
+    h.method = DEFLATE
+    << w.write_header(&h, body) >>>
 }
 
-fn (w $&Writer) write_file_method(name &string, body &string, method int) int {
+pub fn (w $&Writer) write_header(h &FileHeader, body &string) int {
     if w.closed != 0 {
         >> errors.new("zip: write after close")
     }
-    nm := name + ""
-    if nm.len == 0 {
+    if h.name.len == 0 {
         >> errors.new("zip: empty name")
     }
-    if nm.len > U16MAX {
+    if h.name.len > U16MAX {
         >> errors.new("zip: FileHeader.Name too long")
     }
-    if body.len > U32_MAX {
-        >> errors.new("zip: file exceeds 4 GiB limit")
+    if h.comment.len > U16MAX {
+        >> errors.new("zip: FileHeader.Comment too long")
     }
-    raw := body + ""
-    crc := crc32.checksum_ieee(&raw)
-    $payload := raw + ""
-    $meth := method
-    if method == DEFLATE {
-        dr := flate.deflate(&raw)
-        payload = dr
+    if h.method != STORE && h.method != DEFLATE {
+        >> errors.new("zip: unsupported compression")
+    }
+    crc := crc32.checksum_ieee(body)
+    $payload := ""
+    $meth := STORE
+    $comp_len := body.len
+    if h.method == DEFLATE {
+        payload = flate.deflate(body)
         meth = DEFLATE
-    } else {
-        meth = STORE
-    }
-    if payload.len > U32_MAX {
-        >> errors.new("zip: compressed file exceeds 4 GiB limit")
+        comp_len = payload.len
     }
     off := w.buf.len
-    if off > U32_MAX || off + LOCAL_HEADER_BYTES + nm.len + payload.len > U32_MAX {
-        >> errors.new("zip: archive exceeds 4 GiB limit")
+    dos := unix_to_dos(h.modified_sec)
+    dos_time := dos[0]
+    dos_date := dos[1]
+    need_z64_sizes := h.force_zip64 || body.len >= U32_MAX || comp_len >= U32_MAX
+    $lh_extra := ""
+    $ver_need := 20
+    $lh_csize := comp_len
+    $lh_usize := body.len
+    if need_z64_sizes {
+        ver_need = 45
+        lh_csize = U32_MAX
+        lh_usize = U32_MAX
+        lh_extra.push_str(make_zip64_local_extra(body.len, comp_len))
     }
-    hdr := local_hdr(meth, crc, payload.len, raw.len, nm.len)
+    if h.modified_sec != 0 {
+        lh_extra.push_str(make_ext_time_extra(h.modified_sec))
+    }
+    hdr := build_local_hdr(ver_need, UTF8_FLAG, meth, dos_time, dos_date, crc, lh_csize, lh_usize, h.name.len, lh_extra.len)
     r := $&w.buf
     r.push_str(hdr)
-    r.push_str(nm)
-    r.push_str(payload)
-    w.names.push(nm + "")
+    r.push_str(h.name)
+    if lh_extra.len > 0 {
+        r.push_str(lh_extra)
+    }
+    if meth == DEFLATE {
+        r.push_str(payload)
+    } else {
+        r.push_str(*body)
+    }
+    w.names.push(h.name + "")
     w.methods.push(meth)
     w.crcs.push(crc)
-    w.comps.push(payload.len)
-    w.uncomps.push(raw.len)
+    w.comps.push(comp_len)
+    w.uncomps.push(body.len)
     w.offsets.push(off)
-    << raw.len
+    w.modes.push(h.mode)
+    w.mtimes.push(h.modified_sec)
+    w.comments.push(h.comment + "")
+    w.force_zip64s.push(h.force_zip64)
+    << body.len
 }
 
 pub fn (w $&Writer) close() int {
@@ -259,45 +544,81 @@ pub fn (w $&Writer) close() int {
         << 0
     }
     n := w.names.len
-    if n > U16MAX {
-        >> errors.new("zip: too many files")
-    }
-    cd_off := w.buf.len
-    if cd_off > U32_MAX {
-        >> errors.new("zip: archive exceeds 4 GiB limit")
-    }
-    $i := 0
-    while i < n {
-        nm := w.names[i] + ""
-        hdr := cd_hdr(w.methods[i], w.crcs[i], w.comps[i], w.uncomps[i], nm.len, w.offsets[i])
-        r := $&w.buf
-        r.push_str(hdr)
-        r.push_str(nm)
-        i = i + 1
-    }
-    cd_size := w.buf.len - cd_off
-    if cd_size > U32_MAX {
-        >> errors.new("zip: central directory exceeds 4 GiB limit")
-    }
-    $e := []int{}
-    push_u32($&e, EOCD_SIG)
-    push_u16($&e, 0)
-    push_u16($&e, 0)
-    push_u16($&e, n)
-    push_u16($&e, n)
-    push_u32($&e, cd_size)
-    push_u32($&e, cd_off)
-    cmt := w.comment + ""
-    clen := cmt.len
+    clen := w.comment.len
     if clen > U16MAX {
         >> errors.new("zip: comment too long")
     }
-    push_u16($&e, clen)
-    tail := string_from_bytes(e)
+    cd_off := w.buf.len
+    $any_zip64 := n >= U16MAX || cd_off >= U32_MAX
+    $i := 0
+    while i < n {
+        nm := &w.names[i]
+        csize := w.comps[i]
+        usize := w.uncomps[i]
+        off := w.offsets[i]
+        mode := w.modes[i]
+        mtime := w.mtimes[i]
+        fcomment := &w.comments[i]
+        fz64 := w.force_zip64s[i]
+
+        need_u := fz64 || usize >= U32_MAX
+        need_c := fz64 || csize >= U32_MAX
+        need_o := fz64 || off >= U32_MAX
+        need_z64 := need_u || need_c || need_o
+        if need_z64 {
+            any_zip64 = true
+        }
+        $cd_extra := ""
+        if need_z64 {
+            cd_extra.push_str(make_zip64_cd_extra(usize, csize, off, need_u, need_c, need_o))
+        }
+        if mtime != 0 {
+            cd_extra.push_str(make_ext_time_extra(mtime))
+        }
+        $ver_need := 20
+        if need_z64 {
+            ver_need = 45
+        }
+        ver_made := (CREATOR_UNIX << 8) | ver_need
+        dos := unix_to_dos(mtime)
+        $out_usize := usize
+        $out_csize := csize
+        $out_off := off
+        if need_u { out_usize = U32_MAX }
+        if need_c { out_csize = U32_MAX }
+        if need_o { out_off = U32_MAX }
+        ext_attr := (mode & 65535) << 16
+        hdr := build_cd_hdr(ver_made, ver_need, UTF8_FLAG, w.methods[i], dos[0], dos[1], w.crcs[i], out_csize, out_usize, nm.len, cd_extra.len, fcomment.len, ext_attr, out_off)
+        r := $&w.buf
+        r.push_str(hdr)
+        r.push_str(*nm)
+        if cd_extra.len > 0 {
+            r.push_str(cd_extra)
+        }
+        if fcomment.len > 0 {
+            r.push_str(*fcomment)
+        }
+        i = i + 1
+    }
+    cd_size := w.buf.len - cd_off
+    if cd_size >= U32_MAX {
+        any_zip64 = true
+    }
     r2 := $&w.buf
-    r2.push_str(tail)
+    if any_zip64 {
+        eocd64_off := w.buf.len
+        r2.push_str(build_zip64_eocd(n, cd_size, cd_off))
+        r2.push_str(build_zip64_locator(eocd64_off))
+    }
+    $eocd_n := n
+    if n >= U16MAX || any_zip64 { eocd_n = U16MAX }
+    $eocd_sz := cd_size
+    if cd_size >= U32_MAX || any_zip64 { eocd_sz = U32_MAX }
+    $eocd_off := cd_off
+    if cd_off >= U32_MAX || any_zip64 { eocd_off = U32_MAX }
+    r2.push_str(build_eocd(eocd_n, eocd_sz, eocd_off, clen))
     if clen > 0 {
-        r2.push_str(cmt)
+        r2.push_str(w.comment)
     }
     w.closed = 1
     << 0
@@ -311,6 +632,55 @@ fn (r $&Reader) init_cd() int {
     if eocd < 0 {
         >> errors.new("zip: missing end of central directory")
     }
+    if has_valid_zip64_locator(&r.data, eocd) {
+        loc := eocd - ZIP64_LOCATOR_BYTES
+        loc_disk := get_u32(&r.data, loc + 4)
+        eocd64_off := get_u64(&r.data, loc + 8)
+        total_disks := get_u32(&r.data, loc + 16)
+        if loc_disk != 0 || total_disks > 1 || eocd64_off < 0 || eocd64_off + ZIP64_EOCD_BYTES > loc {
+            >> errors.new("zip: invalid zip64 locator")
+        }
+        if get_u32(&r.data, eocd64_off) != ZIP64_EOCD_SIG {
+            >> errors.new("zip: invalid zip64 end of central directory")
+        }
+        rec_size := get_u64(&r.data, eocd64_off + 4)
+        if rec_size < 44 {
+            >> errors.new("zip: invalid zip64 end of central directory")
+        }
+        disk_no := get_u32(&r.data, eocd64_off + 16)
+        cd_disk := get_u32(&r.data, eocd64_off + 20)
+        disk_entries := get_u64(&r.data, eocd64_off + 24)
+        cd_entries := get_u64(&r.data, eocd64_off + 32)
+        cd_size := get_u64(&r.data, eocd64_off + 40)
+        cd_off := get_u64(&r.data, eocd64_off + 48)
+        if disk_no != 0 || cd_disk != 0 || disk_entries != cd_entries {
+            >> errors.new("zip: multi-disk archives not supported")
+        }
+        if cd_off < 0 || cd_size < 0 || cd_size > eocd64_off || cd_off > eocd64_off - cd_size {
+            >> errors.new("zip: invalid zip64 central directory")
+        }
+        if cd_size == 0 {
+            r.cd_start = eocd64_off
+            r.cd_end = eocd64_off
+            r.cd_base = 0
+        } else if get_u32(&r.data, cd_off) == CD_SIG {
+            r.cd_start = cd_off
+            r.cd_end = cd_off + cd_size
+            r.cd_base = 0
+        } else if get_u32(&r.data, eocd64_off - cd_size) == CD_SIG {
+            r.cd_start = eocd64_off - cd_size
+            r.cd_end = eocd64_off
+            r.cd_base = (eocd64_off - cd_size) - cd_off
+        } else {
+            >> errors.new("zip: invalid zip64 central directory")
+        }
+        r.pos = r.cd_start
+        r.cd_entries = cd_entries
+        r.cd_seen = 0
+        r.cd_ready = true
+        r.is_zip64 = true
+        << 0
+    }
     disk_no := get_u16(&r.data, eocd + 4)
     cd_disk := get_u16(&r.data, eocd + 6)
     disk_entries := get_u16(&r.data, eocd + 8)
@@ -320,6 +690,9 @@ fn (r $&Reader) init_cd() int {
     }
     cd_size := get_u32(&r.data, eocd + 12)
     cd_off := get_u32(&r.data, eocd + 16)
+    if disk_entries == U16MAX || cd_entries == U16MAX || cd_size == U32_MAX || cd_off == U32_MAX {
+        >> errors.new("zip: missing zip64 end of central directory")
+    }
     if cd_off < 0 || cd_size < 0 || cd_size > eocd || cd_off > eocd - cd_size {
         >> errors.new("zip: invalid central directory")
     }
@@ -345,11 +718,64 @@ fn (r $&Reader) init_cd() int {
     << 0
 }
 
+struct ExtraParsed {
+    usize int
+    csize int
+    rel_off int
+    has_zip64 bool
+    has_mtime bool
+    mtime int
+}
+
+fn parse_extra(data &string, start int, elen int, cur_usize int, cur_csize int, cur_off int) ExtraParsed {
+    $res := ExtraParsed{
+        usize: cur_usize,
+        csize: cur_csize,
+        rel_off: cur_off,
+        has_zip64: false,
+        has_mtime: false,
+        mtime: 0
+    }
+    $p := start
+    end := start + elen
+    while p + 4 <= end {
+        tag := get_u16(data, p)
+        sz := get_u16(data, p + 2)
+        p += 4
+        if p + sz > end {
+            <-
+        }
+        if tag == ZIP64_EXTRA_ID {
+            res.has_zip64 = true
+            $q := p
+            if res.usize == U32_MAX && q + 8 <= p + sz {
+                res.usize = get_u64(data, q)
+                q += 8
+            }
+            if res.csize == U32_MAX && q + 8 <= p + sz {
+                res.csize = get_u64(data, q)
+                q += 8
+            }
+            if res.rel_off == U32_MAX && q + 8 <= p + sz {
+                res.rel_off = get_u64(data, q)
+                q += 8
+            }
+        } else if tag == EXT_TIME_ID {
+            if sz >= 5 && (((*data)[p] & 1) != 0) {
+                res.has_mtime = true
+                res.mtime = get_i32(data, p + 1)
+            }
+        }
+        p += sz
+    }
+    << res
+}
+
 pub fn (r $&Reader) next() File {
     if !r.cd_ready {
         r.init_cd() >>>
     }
-    if r.pos >= r.cd_end || (r.cd_entries < U16MAX && r.cd_seen >= r.cd_entries) {
+    if r.pos >= r.cd_end || ((r.is_zip64 || r.cd_entries < U16MAX) && r.cd_seen >= r.cd_entries) {
         >> errors.new("EOF")
     }
     if r.pos + 46 > r.cd_end {
@@ -358,19 +784,32 @@ pub fn (r $&Reader) next() File {
     if get_u32(&r.data, r.pos) != CD_SIG {
         >> errors.new("zip: invalid central directory entry")
     }
+    ver_made := get_u16(&r.data, r.pos + 4)
     flags := get_u16(&r.data, r.pos + 8)
     method := get_u16(&r.data, r.pos + 10)
+    dos_time := get_u16(&r.data, r.pos + 12)
+    dos_date := get_u16(&r.data, r.pos + 14)
     crc := get_u32(&r.data, r.pos + 16)
-    csize := get_u32(&r.data, r.pos + 20)
-    usize := get_u32(&r.data, r.pos + 24)
+    $csize := get_u32(&r.data, r.pos + 20)
+    $usize := get_u32(&r.data, r.pos + 24)
     nlen := get_u16(&r.data, r.pos + 28)
     elen := get_u16(&r.data, r.pos + 30)
     clen := get_u16(&r.data, r.pos + 32)
-    rel_off := get_u32(&r.data, r.pos + 42)
+    ext_attr := get_u32(&r.data, r.pos + 38)
+    $rel_off := get_u32(&r.data, r.pos + 42)
     if nlen < 0 || elen < 0 || clen < 0 || 46 + nlen + elen + clen > r.cd_end - r.pos {
         >> errors.new("zip: truncated central directory entry")
     }
     nm := r.data[(r.pos + 46):(r.pos + 46 + nlen)]
+    cd_extra_off := r.pos + 46 + nlen
+    cd_extra := parse_extra(&r.data, cd_extra_off, elen, usize, csize, rel_off)
+    usize = cd_extra.usize
+    csize = cd_extra.csize
+    rel_off = cd_extra.rel_off
+    $fcomment := ""
+    if clen > 0 {
+        fcomment = r.data[(cd_extra_off + elen):(cd_extra_off + elen + clen)]
+    }
     r.pos = r.pos + 46 + nlen + elen + clen
     r.cd_seen = r.cd_seen + 1
 
@@ -379,6 +818,9 @@ pub fn (r $&Reader) next() File {
     }
     if usize < 0 || usize > MAX_UNCOMPRESSED {
         >> errors.new("zip: uncompressed size exceeds limit")
+    }
+    if usize > MAX_TOTAL_UNCOMPRESSED - r.total_uncompressed {
+        >> errors.new("zip: total uncompressed size exceeds limit")
     }
     lh_off := r.cd_base + rel_off
     if lh_off < 0 || lh_off + LOCAL_HEADER_BYTES > r.cd_start {
@@ -393,23 +835,47 @@ pub fn (r $&Reader) next() File {
     if lh_nlen < 0 || lh_elen < 0 || csize < 0 || lh_nlen + lh_elen > r.cd_start - start {
         >> errors.new("zip: unexpected EOF")
     }
+    lh_extra := parse_extra(&r.data, start + lh_nlen, lh_elen, 0, 0, 0)
     data_off := start + lh_nlen + lh_elen
     if csize > r.cd_start - data_off {
         >> errors.new("zip: unexpected EOF")
     }
-    $comp := ""
-    if csize > 0 {
-        comp = r.data[data_off:(data_off + csize)]
+    end_off := data_off + csize
+    if lh_off < r.last_end {
+        for j in 0:r.seen_starts.len {
+            if !(end_off <= r.seen_starts[j] || lh_off >= r.seen_ends[j]) {
+                >> errors.new("zip: overlapping entries")
+            }
+        }
     }
+    if end_off > r.last_end {
+        r.last_end = end_off
+    }
+    r.seen_starts.push(lh_off)
+    r.seen_ends.push(end_off)
+    r.total_uncompressed += usize
+
     $body := ""
     if method == DEFLATE {
         $lim := usize
         if lim == 0 {
             lim = 1
         }
-        body = flate.inflate_limit(&comp, lim) >>>
+        if csize == 0 {
+            >> errors.new("flate: unexpected EOF")
+        }
+        res := flate.inflate_from_limit(&r.data, data_off, lim) >>>
+        if res.next_pos > end_off {
+            >> errors.new("zip: deflate stream exceeds compressed size")
+        }
+        body = res.data
     } else if method == STORE {
-        body = comp
+        if csize != usize {
+            >> errors.new("zip: uncompressed size mismatch")
+        }
+        if csize > 0 {
+            body = r.data[data_off:end_off]
+        }
     } else {
         >> errors.new("zip: unsupported compression")
     }
@@ -420,12 +886,37 @@ pub fn (r $&Reader) next() File {
     if got != crc {
         >> errors.new("zip: checksum error")
     }
+
+    is_dir_entry := (nm.len > 0 && (nm[nm.len - 1] & 255) == 47) || ((ver_made >> 8) == 0 && (ext_attr & 16) != 0)
+    creator_os := (ver_made >> 8) & 255
+    $mode := DEFAULT_FILE_MODE
+    if is_dir_entry {
+        mode = DEFAULT_DIR_MODE
+    }
+    if creator_os == CREATOR_UNIX {
+        raw_mode := (ext_attr >> 16) & 65535
+        if raw_mode != 0 {
+            mode = raw_mode
+        }
+    }
+    $mtime := dos_to_unix(dos_time, dos_date)
+    if lh_extra.has_mtime {
+        mtime = lh_extra.mtime
+    } else if cd_extra.has_mtime {
+        mtime = cd_extra.mtime
+    }
+    entry_zip64 := r.is_zip64 || cd_extra.has_zip64 || lh_extra.has_zip64
+
     << File{
         name: nm,
         method: method,
         crc32: crc,
         compressed_size: csize,
         uncompressed_size: usize,
-        body: body
+        body: body,
+        mode: mode,
+        modified_sec: mtime,
+        comment: fcomment,
+        is_zip64: entry_zip64
     }
 }

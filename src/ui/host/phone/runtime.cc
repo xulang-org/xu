@@ -45,6 +45,8 @@ extern char **environ;
 #ifndef XU_PHONE_GAME
 extern "C" void xu_draw_text_init();
 static std::atomic<bool> started{false}, stopped{false}, active{true};
+static void free_environ(char **envp);
+static thread_local char **worker_env = nullptr;
 static thread_local void *state;
 extern "C" void *xu_phone_state() {
   state = calloc(1, 65536);
@@ -54,6 +56,7 @@ extern "C" void *xu_phone_state() {
 extern "C" [[noreturn]] void xu_phone_finish(long status) {
   fprintf(stderr, "Xu Phone worker finished: %ld\n", status);
   free(state); state = nullptr;
+  free_environ(worker_env); worker_env = nullptr;
   pthread_exit(nullptr);
 }
 #else
@@ -130,8 +133,12 @@ extern "C" long xu_phone_syscall(long nr, long a, long b, long c, long d, long e
     case 92: result = fcntl((int)a, (int)b, c); break;
     case 93: { // Runtime select-based sleep, a timeval in the fifth argument.
       auto *tv = (timeval *)e;
-      if (!tv) return -EINVAL;
-      timespec ts{tv->tv_sec, tv->tv_usec * 1000};
+      if (!tv || tv->tv_sec < 0 || tv->tv_usec < 0) return -EINVAL;
+      long sec = (long)tv->tv_sec;
+      long usec = (long)tv->tv_usec;
+      long extra_sec = usec / 1000000L;
+      if (sec > LONG_MAX - extra_sec) return -EINVAL;
+      timespec ts{sec + extra_sec, (usec % 1000000L) * 1000L};
       result = nanosleep(&ts, nullptr); break;
     }
     case 97: result = socket((int)a, (int)b, (int)c); break;
@@ -176,7 +183,7 @@ extern "C" long xu_phone_syscall(long nr, long a, long b, long c, long d, long e
         size_t nlen = strlen(ent->d_name);
         if (nlen > 1023) nlen = 1023;
         size_t rec = (21 + nlen + 1 + 7) & ~size_t(7);
-        if (used + rec > bufsize) {
+        if (rec > bufsize || rec > bufsize - used) {
           if (used == 0) { closedir(dir); return -EINVAL; }
           break;
         }
@@ -384,8 +391,10 @@ static void *worker(void *) {
   char **raw_env = environ;
 #endif
   char **env = clone_environ(raw_env);
+  worker_env = env;
   xu_app_start(1, args, env ? env : raw_env);
-  free_environ(env);
+  free_environ(worker_env);
+  worker_env = nullptr;
   return nullptr;
 }
 extern "C" void xu_phone_set_paths(const char *data_root, const char *resource_root) {
@@ -420,7 +429,7 @@ extern "C" void xu_phone_start(const char *platform) {
   if (started.exchange(true)) { xu_phone_redraw(); return; }
   setenv("XU_UI_PACK", "1", 1);
   setenv("XU_UI_WWW", ":mem:", 1);
-  setenv("XU_PHONE_OS", platform, 1);
+  setenv("XU_PHONE_OS", (platform && *platform) ? platform : "unknown", 1);
   unsetenv("XU_UI_TMP");
   xu_draw_text_init();
   pthread_attr_t attr;

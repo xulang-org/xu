@@ -2,23 +2,37 @@
 
 #errors
 #time
+#context
 
-// Token-bucket rate limiter (single task; S6 — no `$&` across `xu`).
-//
-//     $lim := rate.new(100, 100)   // 100 events/s, burst 100
-//     if lim.allow() { ... }
-//
-// For per-peer limits keep one Limiter per peer on the coordinator task.
+// Token-bucket rate limiter (channel-backed state; safe in single-task and
+// multi-task programs). Supports integer and fractional (f64) rates,
+// burst/rate updates, reservations with cancellation, and context-aware waits.
 
 const NS_PER_SEC = 1000000000
 const MAX_I64 = 9223372036854775807
 
-pub struct Limiter {
+struct LimiterState {
     rate_per_sec int
+    rate_f64 f64
+    use_f64 bool
     burst int
     tokens int
+    tokens_f64 f64
     last_ns int
     rem int
+}
+
+pub struct Limiter {
+    state chan LimiterState
+}
+
+pub struct Reservation {
+    state chan LimiterState
+    ok_flag bool
+    tokens int
+    delay int
+    time_to_act int
+    cancelled bool
 }
 
 struct RefillState {
@@ -36,7 +50,41 @@ pub fn new(events_per_sec int, burst int) Limiter {
     if b < 1 {
         b = 1
     }
-    << Limiter{rate_per_sec: r, burst: b, tokens: b, last_ns: time.now(), rem: 0}
+    ch := chan LimiterState{cap: 1}
+    ch <- LimiterState{
+        rate_per_sec: r,
+        rate_f64: f64(r),
+        use_f64: false,
+        burst: b,
+        tokens: b,
+        tokens_f64: f64(b),
+        last_ns: time.now(),
+        rem: 0
+    }
+    << Limiter{state: ch}
+}
+
+pub fn new_limiter_f64(r f64, burst int) Limiter {
+    $rf := r
+    if rf < 0.0 {
+        rf = 0.0
+    }
+    $b := burst
+    if b < 0 {
+        b = 0
+    }
+    ch := chan LimiterState{cap: 1}
+    ch <- LimiterState{
+        rate_per_sec: int(rf),
+        rate_f64: rf,
+        use_f64: true,
+        burst: b,
+        tokens: b,
+        tokens_f64: f64(b),
+        last_ns: time.now(),
+        rem: 0
+    }
+    << Limiter{state: ch}
 }
 
 fn sat_add(a int, b int) int {
@@ -46,95 +94,341 @@ fn sat_add(a int, b int) int {
     << a + b
 }
 
-fn compute_refill(l &Limiter, now int) RefillState {
-    dt := now - l.last_ns
+fn compute_refill(st &LimiterState, now int) RefillState {
+    dt := now - st.last_ns
     if dt <= 0 {
-        << RefillState{tokens: l.tokens, rem: l.rem}
+        << RefillState{tokens: st.tokens, rem: st.rem}
     }
-    if l.tokens >= l.burst {
-        << RefillState{tokens: l.burst, rem: 0}
+    if st.tokens >= st.burst {
+        << RefillState{tokens: st.burst, rem: 0}
     }
     dt_sec := dt / NS_PER_SEC
     dt_ns := dt % NS_PER_SEC
 
     $add := 0
     if dt_sec > 0 {
-        if l.rate_per_sec > MAX_I64 / dt_sec {
-            << RefillState{tokens: l.burst, rem: 0}
+        if st.rate_per_sec > MAX_I64 / dt_sec {
+            << RefillState{tokens: st.burst, rem: 0}
         }
-        add = dt_sec * l.rate_per_sec
+        add = dt_sec * st.rate_per_sec
     }
 
-    q_r := l.rate_per_sec / NS_PER_SEC
-    r_r := l.rate_per_sec % NS_PER_SEC
+    q_r := st.rate_per_sec / NS_PER_SEC
+    r_r := st.rate_per_sec % NS_PER_SEC
     if dt_ns > 0 && q_r > 0 {
         if q_r > MAX_I64 / dt_ns {
-            << RefillState{tokens: l.burst, rem: 0}
+            << RefillState{tokens: st.burst, rem: 0}
         }
         add = sat_add(add, dt_ns * q_r)
     }
 
     // dt_ns < 1e9, r_r < 1e9, rem < 1e9 => sub < 1e18 + 1e9 < MAX_I64
-    sub := dt_ns * r_r + l.rem
+    sub := dt_ns * r_r + st.rem
     add = sat_add(add, sub / NS_PER_SEC)
     $new_rem := sub % NS_PER_SEC
 
-    $toks := sat_add(l.tokens, add)
-    if toks >= l.burst {
-        toks = l.burst
+    $toks := sat_add(st.tokens, add)
+    if toks >= st.burst {
+        toks = st.burst
         new_rem = 0
     }
     << RefillState{tokens: toks, rem: new_rem}
 }
 
-fn refill(l $&Limiter) {
-    now := time.now()
-    if now <= l.last_ns {
+fn compute_refill_f64(st &LimiterState, now int) f64 {
+    dt := now - st.last_ns
+    $toks := st.tokens_f64
+    if dt > 0 && st.rate_f64 > 0.0 {
+        toks = toks + (f64(dt) / 1000000000.0) * st.rate_f64
+    }
+    if toks > f64(st.burst) {
+        toks = f64(st.burst)
+    }
+    << toks
+}
+
+fn refill_state(st $&LimiterState, now int) {
+    if now <= st.last_ns {
         <<
     }
-    st := compute_refill(l, now)
-    l.tokens = st.tokens
-    l.rem = st.rem
-    l.last_ns = now
+    if st.use_f64 {
+        st.tokens_f64 = compute_refill_f64(st, now)
+        st.last_ns = now
+        <<
+    }
+    rs := compute_refill(st, now)
+    st.tokens = rs.tokens
+    st.rem = rs.rem
+    st.last_ns = now
+}
+
+pub fn (l $&Limiter) set_limit_f64(r f64) {
+    $rf := r
+    if rf < 0.0 {
+        rf = 0.0
+    }
+    now := time.now()
+    $st := <-l.state
+    refill_state($&st, now)
+    if !st.use_f64 {
+        st.tokens_f64 = f64(st.tokens) + f64(st.rem) / f64(NS_PER_SEC)
+        if st.tokens_f64 > f64(st.burst) {
+            st.tokens_f64 = f64(st.burst)
+        }
+        st.use_f64 = true
+    }
+    st.rate_f64 = rf
+    st.rate_per_sec = int(rf)
+    l.state <- st
+}
+
+pub fn (l $&Limiter) set_burst(b int) {
+    $nb := b
+    if nb < 0 {
+        nb = 0
+    }
+    now := time.now()
+    $st := <-l.state
+    refill_state($&st, now)
+    st.burst = nb
+    if st.use_f64 {
+        if st.tokens_f64 > f64(nb) {
+            st.tokens_f64 = f64(nb)
+        }
+    } else {
+        if st.tokens > nb {
+            st.tokens = nb
+            st.rem = 0
+        }
+    }
+    l.state <- st
+}
+
+pub fn (l &Limiter) burst() int {
+    st := <-l.state
+    b := st.burst
+    l.state <- st
+    << b
 }
 
 // allow consumes one token if available.
 pub fn (l $&Limiter) allow() bool {
-    refill(l)
-    if l.tokens >= 1 {
-        l.tokens = l.tokens - 1
-        << true
-    }
-    << false
+    << l.allow_n(1)
 }
 
 // allow_n consumes n tokens or none (all-or-nothing).
 pub fn (l $&Limiter) allow_n(n int) bool {
-    refill(l)
-    if n <= 0 {
+    if n < 0 {
+        << false
+    }
+    now := time.now()
+    $st := <-l.state
+    refill_state($&st, now)
+    if n == 0 {
+        l.state <- st
         << true
     }
-    if l.tokens >= n {
-        l.tokens = l.tokens - n
+    if st.use_f64 {
+        if st.tokens_f64 >= f64(n) {
+            st.tokens_f64 = st.tokens_f64 - f64(n)
+            l.state <- st
+            << true
+        }
+        l.state <- st
+        << false
+    }
+    if st.tokens >= n {
+        st.tokens = st.tokens - n
+        l.state <- st
         << true
     }
+    l.state <- st
     << false
 }
 
+pub fn (l $&Limiter) reserve_n(n int) Reservation {
+    now := time.now()
+    if n < 0 {
+        << Reservation{state: l.state, ok_flag: false, tokens: 0, delay: 0, time_to_act: now, cancelled: false}
+    }
+    $st := <-l.state
+    refill_state($&st, now)
+    if n == 0 {
+        l.state <- st
+        << Reservation{state: l.state, ok_flag: true, tokens: 0, delay: 0, time_to_act: now, cancelled: false}
+    }
+    if n > st.burst {
+        l.state <- st
+        << Reservation{state: l.state, ok_flag: false, tokens: n, delay: 0, time_to_act: now, cancelled: false}
+    }
+    if st.use_f64 {
+        if st.rate_f64 <= 0.0 && st.tokens_f64 < f64(n) {
+            l.state <- st
+            << Reservation{state: l.state, ok_flag: false, tokens: n, delay: 0, time_to_act: now, cancelled: false}
+        }
+        rem_toks := st.tokens_f64 - f64(n)
+        $wait_ns := 0
+        rf := st.rate_f64
+        if rem_toks < 0.0 && rf > 0.0 {
+            need := 0.0 - rem_toks
+            raw_ns := (need / rf) * 1000000000.0
+            wait_ns = int(raw_ns)
+            if f64(wait_ns) < raw_ns {
+                wait_ns = wait_ns + 1
+            }
+            if wait_ns < 1 {
+                wait_ns = 1
+            }
+        }
+        st.tokens_f64 = rem_toks
+        l.state <- st
+        << Reservation{state: l.state, ok_flag: true, tokens: n, delay: wait_ns, time_to_act: sat_add(now, wait_ns), cancelled: false}
+    }
+    if st.rate_per_sec <= 0 && st.tokens < n {
+        l.state <- st
+        << Reservation{state: l.state, ok_flag: false, tokens: n, delay: 0, time_to_act: now, cancelled: false}
+    }
+    rem_toks := st.tokens - n
+    $wait_ns := 0
+    if rem_toks < 0 {
+        need_sub := (0 - rem_toks) * NS_PER_SEC - st.rem
+        if need_sub > 0 && st.rate_per_sec > 0 {
+            wait_ns = (need_sub - 1) / st.rate_per_sec + 1
+        }
+    }
+    st.tokens = rem_toks
+    l.state <- st
+    << Reservation{state: l.state, ok_flag: true, tokens: n, delay: wait_ns, time_to_act: sat_add(now, wait_ns), cancelled: false}
+}
+
+pub fn (l $&Limiter) reserve() Reservation {
+    << l.reserve_n(1)
+}
+
+pub fn (r &Reservation) ok() bool {
+    << r.ok_flag
+}
+
+pub fn (r &Reservation) delay_ns() int {
+    if !r.ok_flag {
+        << MAX_I64
+    }
+    << r.delay
+}
+
+pub fn (r $&Reservation) cancel() {
+    if !r.ok_flag || r.cancelled || r.tokens <= 0 {
+        <<
+    }
+    now := time.now()
+    if now >= r.time_to_act {
+        r.cancelled = true
+        <<
+    }
+    $st := <-r.state
+    refill_state($&st, now)
+    if st.use_f64 {
+        st.tokens_f64 = st.tokens_f64 + f64(r.tokens)
+        if st.tokens_f64 > f64(st.burst) {
+            st.tokens_f64 = f64(st.burst)
+        }
+    } else {
+        st.tokens = sat_add(st.tokens, r.tokens)
+        if st.tokens >= st.burst {
+            st.tokens = st.burst
+            st.rem = 0
+        }
+    }
+    r.state <- st
+    r.cancelled = true
+}
+
+pub fn (l $&Limiter) wait_n(ctx &context.Context, n int) int {
+    context.err(ctx) >>>
+    b := l.burst()
+    if n < 0 {
+        >> errors.new("rate: negative token count")
+    }
+    if n > b {
+        >> errors.new("rate: Wait(n) exceeds limiter's burst")
+    }
+    if n == 0 {
+        << 0
+    }
+    $r := l.reserve_n(n)
+    if !r.ok() {
+        >> errors.new("rate: Wait(n) exceeds limiter's burst")
+    }
+    delay := r.delay_ns()
+    if delay <= 0 {
+        << 0
+    }
+    if ctx.deadline_ns > 0 && time.now() + delay > ctx.deadline_ns {
+        r.cancel()
+        >> errors.new("rate: Wait(n) would exceed context deadline")
+    }
+    if sys_wait_cancel(ctx.done, delay) {
+        r.cancel()
+        context.err(ctx) >>>
+        >> errors.new("context canceled")
+    }
+    context.err(ctx) >>>
+    << 0
+}
+
+pub fn (l $&Limiter) wait(ctx &context.Context) int {
+    << l.wait_n(ctx, 1) >>>
+}
+
 pub fn (l Limiter) available() int {
-    st := compute_refill(&l, time.now())
-    << st.tokens
+    now := time.now()
+    st := <-l.state
+    $avail := 0
+    if st.use_f64 {
+        toks := compute_refill_f64(&st, now)
+        if toks > 0.0 {
+            avail = int(toks)
+        }
+    } else {
+        rs := compute_refill(&st, now)
+        if rs.tokens > 0 {
+            avail = rs.tokens
+        }
+    }
+    l.state <- st
+    << avail
 }
 
 // sleep_for_hint returns a rough ns until one token exists (0 if ready).
 pub fn (l Limiter) sleep_for_hint() int {
-    st := compute_refill(&l, time.now())
-    if st.tokens >= 1 {
-        << 0
+    now := time.now()
+    st := <-l.state
+    $hint := 0
+    if st.use_f64 {
+        toks := compute_refill_f64(&st, now)
+        if toks < 1.0 {
+            rf := st.rate_f64
+            if rf > 0.0 {
+                need := 1.0 - toks
+                raw_ns := (need / rf) * 1000000000.0
+                hint = int(raw_ns)
+                if f64(hint) < raw_ns { hint = hint + 1 }
+                if hint < 1 { hint = 1 }
+            } else {
+                hint = MAX_I64
+            }
+        }
+    } else {
+        rs := compute_refill(&st, now)
+        if rs.tokens < 1 {
+            need_sub := (1 - rs.tokens) * NS_PER_SEC - rs.rem
+            if need_sub <= 0 || st.rate_per_sec <= 0 {
+                hint = 1
+            } else {
+                hint = (need_sub - 1) / st.rate_per_sec + 1
+            }
+        }
     }
-    need_sub := (1 - st.tokens) * NS_PER_SEC - st.rem
-    if need_sub <= 0 || l.rate_per_sec <= 0 {
-        << 1
-    }
-    << (need_sub - 1) / l.rate_per_sec + 1
+    l.state <- st
+    << hint
 }

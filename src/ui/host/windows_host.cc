@@ -221,11 +221,19 @@ static void read_file_raw(const char *name, char *out, size_t n) {
 }
 
 static void utf8_to_wide(const char *src, wchar_t *dst, int dstn) {
-  MultiByteToWideChar(CP_UTF8, 0, src, -1, dst, dstn);
+  if (!dst || dstn <= 0) return;
+  dst[0] = 0;
+  if (!src) return;
+  int written = MultiByteToWideChar(CP_UTF8, 0, src, -1, dst, dstn);
+  if (written <= 0) dst[dstn - 1] = 0;
 }
 
 static void wide_to_utf8(const wchar_t *src, char *dst, int dstn) {
-  WideCharToMultiByte(CP_UTF8, 0, src, -1, dst, dstn, NULL, NULL);
+  if (!dst || dstn <= 0) return;
+  dst[0] = 0;
+  if (!src) return;
+  int written = WideCharToMultiByte(CP_UTF8, 0, src, -1, dst, dstn, NULL, NULL);
+  if (written <= 0) dst[dstn - 1] = 0;
 }
 
 static void apply_frameless(BOOL on) {
@@ -307,13 +315,14 @@ static void paint_mask_layered(void) {
 
 static IStream *g_mask_stream = NULL;
 
-static Bitmap *bitmap_from_pack(const char *path_utf8) {
+static Bitmap *bitmap_from_pack(const char *path_utf8, IStream **out_stream) {
   const unsigned char *p = NULL;
   unsigned n = 0;
   IStream *st = NULL;
   HGLOBAL h = NULL;
   void *locked = NULL;
   Bitmap *nb = NULL;
+  if (out_stream) *out_stream = NULL;
   if (!xu_pack_file_for_path(path_utf8, &p, &n) || !p || !n) return NULL;
   // Copy into an HGLOBAL-backed stream. GDI+ may keep reading the stream for
   // the Bitmap lifetime — releasing early yields an empty (fully transparent)
@@ -337,12 +346,8 @@ static Bitmap *bitmap_from_pack(const char *path_utf8) {
     st->Release();
     return NULL;
   }
-  // Transfer stream ownership to apply_mask via g_mask_stream.
-  if (g_mask_stream) {
-    g_mask_stream->Release();
-    g_mask_stream = NULL;
-  }
-  g_mask_stream = st;
+  if (out_stream) *out_stream = st;
+  else st->Release();
   return nb;
 }
 
@@ -351,33 +356,35 @@ static void apply_mask(const char *path_utf8) {
   wchar_t wpath[1024];
   utf8_to_wide(path_utf8, wpath, 1024);
   Bitmap *nb = NULL;
+  IStream *new_stream = NULL;
   // Prefer in-PE pack when XU_UI_PACK=1 (TEMP has no brand/ tree).
   const char *pack = getenv("XU_UI_PACK");
   if (pack && pack[0] == '1') {
-    nb = bitmap_from_pack(path_utf8);
+    nb = bitmap_from_pack(path_utf8, &new_stream);
   }
   if (!nb) {
     nb = Bitmap::FromFile(wpath, FALSE);
     if (!nb || nb->GetLastStatus() != Ok) {
       delete nb;
-      nb = bitmap_from_pack(path_utf8);
-    } else if (g_mask_stream) {
-      g_mask_stream->Release();
-      g_mask_stream = NULL;
+      nb = bitmap_from_pack(path_utf8, &new_stream);
     }
   }
   if (!nb) {
+    if (new_stream) new_stream->Release();
     append_shell_event("mask_failed");
     host_trace("mask_failed");
     fprintf(stderr, "xu_ui_host: mask_failed path=%s\n", path_utf8);
     fflush(stderr);
     return;
   }
+  // Delete old GDI+ Bitmap BEFORE releasing its backing IStream.
+  delete g_mask;
+  g_mask = NULL;
   if (g_mask_stream) {
     g_mask_stream->Release();
     g_mask_stream = NULL;
   }
-  delete g_mask;
+  g_mask_stream = new_stream;
   g_mask = nb;
   g_mask_active = TRUE;
   if (!g_frameless) apply_frameless(TRUE);
@@ -545,7 +552,7 @@ static HICON hicon_from_ico_bytes_sized(const unsigned char *p, unsigned n, int 
     int h = e[1] ? (int)e[1] : 256;
     DWORD bytes = *(const DWORD *)(e + 8);
     DWORD off = *(const DWORD *)(e + 12);
-    if (off >= n || bytes == 0 || off + bytes > n) continue;
+    if ((size_t)off >= (size_t)n || bytes == 0 || (size_t)bytes > (size_t)n - (size_t)off) continue;
     int score = abs(w - cx) + abs(h - cy);
     if (score < best_score) {
       best_score = score;
@@ -911,7 +918,7 @@ static void apply_appearance(const char *mode) {
   BOOL dark = (_stricmp(mode, "dark") == 0);
   // DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Win10 1903+)
   BOOL val = dark ? TRUE : FALSE;
-  HMODULE dwm = LoadLibraryA("dwmapi.dll");
+  HMODULE dwm = LoadLibraryExA("dwmapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (dwm) {
     typedef HRESULT(WINAPI *DwmSetWindowAttributeFn)(HWND, DWORD, LPCVOID, DWORD);
     auto fn = (DwmSetWindowAttributeFn)GetProcAddress(dwm, "DwmSetWindowAttribute");
@@ -1401,17 +1408,31 @@ static void screenshot_to_clipboard(void) {
   if (w < 1) w = 1;
   if (h < 1) h = 1;
   HDC hdc = GetDC(g_hwnd);
+  if (!hdc) {
+    append_shell_event("screenshot\t");
+    return;
+  }
   HDC mem = CreateCompatibleDC(hdc);
-  HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
-  HGDIOBJ old = SelectObject(mem, bmp);
+  HBITMAP bmp = mem ? CreateCompatibleBitmap(hdc, w, h) : NULL;
+  HGDIOBJ old = bmp ? SelectObject(mem, bmp) : NULL;
+  if (!mem || !bmp || !old || old == HGDI_ERROR) {
+    if (bmp) DeleteObject(bmp);
+    if (mem) DeleteDC(mem);
+    ReleaseDC(g_hwnd, hdc);
+    append_shell_event("screenshot\t");
+    return;
+  }
   BitBlt(mem, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
   SelectObject(mem, old);
   if (OpenClipboard(g_hwnd)) {
     EmptyClipboard();
-    SetClipboardData(CF_BITMAP, bmp); // ownership transferred on success
+    if (SetClipboardData(CF_BITMAP, bmp)) {
+      bmp = NULL; // ownership transferred on success
+      append_shell_event("screenshot\tclipboard");
+    } else {
+      append_shell_event("screenshot\t");
+    }
     CloseClipboard();
-    bmp = NULL;
-    append_shell_event("screenshot\tclipboard");
   } else {
     append_shell_event("screenshot\t");
   }
@@ -1525,12 +1546,17 @@ static void clipboard_set(void) {
     return;
   }
   void *p = GlobalLock(h);
+  if (!p) {
+    GlobalFree(h);
+    free(w);
+    return;
+  }
   memcpy(p, w, bytes);
   GlobalUnlock(h);
   free(w);
   if (OpenClipboard(g_hwnd)) {
     EmptyClipboard();
-    SetClipboardData(CF_UNICODETEXT, h);
+    if (!SetClipboardData(CF_UNICODETEXT, h)) GlobalFree(h);
     CloseClipboard();
   } else {
     GlobalFree(h);
@@ -1712,9 +1738,26 @@ static void handle_shell_cmd(const char *s) {
     char url[2048];
     read_trim_file("xu_ui_open_url.txt", url, sizeof(url));
     if (url[0]) {
-      wchar_t wurl[2048];
-      utf8_to_wide(url, wurl, 2048);
-      ShellExecuteW(NULL, L"open", wurl, NULL, NULL, SW_SHOWNORMAL);
+      bool ok = true;
+      for (const unsigned char *q = (const unsigned char *)url; *q; ++q) {
+        if (*q < 0x20 || *q == 0x7f) { ok = false; break; }
+      }
+      if (ok && ((url[0] == '\\' && url[1] == '\\') || (url[0] == '/' && url[1] == '/'))) ok = false;
+      if (ok) {
+        if (_strnicmp(url, "mailto:", 7) == 0) {
+          ok = url[7] != 0;
+        } else if (_strnicmp(url, "http://", 7) == 0 || _strnicmp(url, "https://", 8) == 0) {
+          const char *hs = strstr(url, "://") + 3;
+          ok = hs && *hs && *hs != '/' && *hs != '?' && *hs != '#';
+        } else {
+          ok = false;
+        }
+      }
+      if (ok) {
+        wchar_t wurl[2048];
+        utf8_to_wide(url, wurl, 2048);
+        ShellExecuteW(NULL, L"open", wurl, NULL, NULL, SW_SHOWNORMAL);
+      }
     }
     return;
   }
@@ -1730,9 +1773,11 @@ static void handle_shell_cmd(const char *s) {
       wchar_t wp[2048];
       utf8_to_wide(p, wp, 2048);
       if (strcmp(s, "reveal_path") == 0) {
-        wchar_t params[2200];
-        _snwprintf(params, 2200, L"/select,\"%s\"", wp);
-        ShellExecuteW(NULL, L"open", L"explorer.exe", params, NULL, SW_SHOWNORMAL);
+        PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(wp);
+        if (pidl) {
+          SHOpenFolderAndSelectItems(pidl, 0, NULL, 0);
+          ILFree(pidl);
+        }
       } else {
         ShellExecuteW(NULL, L"open", wp, NULL, NULL, SW_SHOWNORMAL);
       }
@@ -2259,7 +2304,28 @@ extern "C" int xu_ui_host_run_cooperative(const char *tmp_dir, XuTaskPump pump,
 extern "C" __declspec(dllexport) int xu_ui_host_run_cooperative(const char *tmp_dir, XuTaskPump pump,
                                                                 void *state, XuYieldTask yield_task) {
 #endif
+#if defined(__x86_64__)
+  int ret;
+  int (*impl)(const char *, XuTaskPump, void *, XuYieldTask) = xu_ui_host_run_cooperative_impl;
+  __asm__ __volatile__(
+      "pushq %%rbp\n\t"
+      "movq %%rsp, %%rbp\n\t"
+      "andq $-16, %%rsp\n\t"
+      "subq $32, %%rsp\n\t"
+      "movq %[a0], %%rcx\n\t"
+      "movq %[a1], %%rdx\n\t"
+      "movq %[a2], %%r8\n\t"
+      "movq %[a3], %%r9\n\t"
+      "call *%[impl]\n\t"
+      "movl %%eax, %[ret]\n\t"
+      "leave\n\t"
+      : [ret] "=r"(ret)
+      : [a0] "r"(tmp_dir), [a1] "r"(pump), [a2] "r"(state), [a3] "r"(yield_task), [impl] "r"(impl)
+      : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "cc", "memory");
+  return ret;
+#else
   return xu_ui_host_run_cooperative_impl(tmp_dir, pump, state, yield_task);
+#endif
 }
 
 // In-process entry (statically linked via libxu_ui_host.a). tmp_dir may be NULL → env/TEMP.
