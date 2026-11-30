@@ -191,7 +191,13 @@ def check(archive):
                 assert private.stat().st_mode & 0o777 == 0o700
                 assert (prefix / "external-data").is_symlink()
             saved, = set(work.glob(".xu-setup-backup-*")) - before
-            assert (saved / "src/obsolete.xu").read_text() == "obsolete"
+            # The installer keeps ownership of the backup directory and moves
+            # the replaced installation into it, so the previous tree sits in a
+            # child directory instead of at the backup root.
+            previous = saved / "previous"
+            if not previous.is_dir():
+                previous = saved
+            assert (previous / "src/obsolete.xu").read_text() == "obsolete"
         # Reject a corrupt incoming payload before publishing it, even when
         # preserving a user symlink. Its external target must remain intact.
         bad = json.loads(original_manifest)
