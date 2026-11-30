@@ -6,6 +6,36 @@
 
 ---
 
+## Xu 0.16.3
+
+- **OS 底座（阶段 0–3）— 用 Xu 编写裸机内核**：
+  - **语言与工具链**：OS 属性、`@section` 自定义段、`@interrupt("machine" | "supervisor")` 中断处理与特权级返回、`cfg` 标签，以及带显式操作数的内联 `asm!` / `asm` 块（`src/xu/parser/ffi.xu`、`src/xu/parser/expressions.xu`、`src/xu/checker/expr.xu`、`src/xu/types/schema.xu`）；裸机目标的裸指针索引与算术，以及 freestanding 运行时钩子（`src/xu/checker/stmt.xu`、`src/xu/mir/lower.xu`）。
+  - **内核库**：C-ABI 无字段枚举、ARM64 GICv3 SGI 与 distributor 访问、RISC-V 与通用缓存屏障（`cbo`）桩（`src/core/arch/gicv3_arm64.xu`、`src/core/arch/cbo_rv64.xu`）、ACPI SRAT/DMAR 表发现，以及 PCI MSI-X / BAR64 解码（`src/core/acpi/mod.xu`、`src/core/pci/mod.xu`）。
+  - **健全性**：对齐与 GVN 屏障健全性修正，使内核代码路径保持优化器所依赖的保证（`src/xu/mir/opt_gvn.xu`、`src/xu/mir/opt_local.xu`）。
+- **标准库 Phase 5 — 压缩、密码学、PKIX、Unicode 正则与图像编解码**：
+  - **`compress/zstd`**：RFC 8878 压缩块编解码 —— 1-Stream / 4-Stream Huffman 字面量编解码、FSE 状态表（Predefined / RLE / FSE_Compressed / Repeat_Mode）序列解码、`rep[0..2]` 重复偏移状态机与跨块 `RingWindow` 滑动窗口；压缩等级 `0 / 1 / 3 / 9`，并提供流式 `StreamEncoder#W` / `StreamDecoder#R`，与系统 `zstd` CLI 双向零字节差异互操作验证（`src/compress/zstd/`）。
+  - **`compress/bzip2`**：原生 Burrows–Wheeler 变换（16-bit 基数计数加循环倍增后缀排序，最坏 `O(N log N)`）、RLE1、MTF、双射 `RUNA`/`RUNB` 零游程编码，以及 17-bit 限长 2~6 表迭代 Canonical Huffman 编码与流级滚动 CRC-32；新增 `StreamEncoder#W`、`StreamDecoder#R`、`copy_stream` 与 `decompress_stream`，与系统 `/usr/bin/bzip2` 双向零字节差异对拍（`src/compress/bzip2/`）。
+  - **`crypto/pbkdf2` / `crypto/password`**：为 SHA-1/SHA-256/SHA-384/SHA-512/SHA3-256/SM3 提供多哈希 Midstate 快速路径与泛型 `key_with_digests#H:Hash`；新增 `$pbkdf2-sha384$` 与 `$pbkdf2-sha512$` 密码哈希生成与常量时间校验（`src/crypto/pbkdf2/midstate.xu`、`src/crypto/password/`）。
+  - **`crypto/x509/pkix`**：RFC 4514 / RFC 5280 编解码 —— `RDNSequence`、`AttributeTypeAndValue`、`AlgorithmIdentifier`、`Extension`、RFC 4514 字符串转义与解析，以及 UTF8String / PrintableString / IA5String / TeletexString / BMPString 的双向 DER 编解码；`crypto/x509` 的 DN 编解码与扩展封装收敛至 `pkix`，新增证书 `subject_rdns` / `issuer_rdns` / `extensions` 读取与自定义 `[]pkix.Extension` 签发接口（`src/crypto/x509/pkix/`）。
+  - **`regexp` / `image`**：Unicode 属性类完整接入 PikeVM（`\p{...}` / `\P{...}`、POSIX 字符类、内联与局部作用域标志 `(?ims:...)`、非捕获组与命名捕获组、词边界、`{m,n}` 量词）；新增零循环依赖的 `image/codec` 统一 PNG / JPEG / GIF / BMP / WebP `decode`、`decode_config`、`encode` 分发器，底层为 `image.detect_format` 魔数识别（`src/regexp/`、`src/image/`）。
+  - **清理**：`strconv`、`math/big`、`time`、`crypto/argon2`、`crypto/scrypt`、`image/*` 的全部 `possible division by zero` 静态告警清零，并加固自举与产品构建脚本（`src/`、`scripts/`）。
+- **后量子与隐私友好密码学**：
+  - **`crypto/ristretto255`**：RFC 9496 素数阶群，基于 10-limb GF(2^255-19)，零 `math/big` 分配；规范编码/解码、Elligator 2 双映射 `uniform_bytes`、`hash_to_element`、定形标量乘与 4-bit 窗口验证（`src/crypto/ristretto255/mod.xu`）。
+  - **`crypto/ring`**：基于 ristretto255 的紧凑不可链接 SAG 与域隔离的 Scoped bLSAG，常量时间签名者索引查找、oblivious 环遍历，以及重复/身份成员拒绝（`src/crypto/ring/mod.xu`）。
+  - **`crypto/mlkem` / `crypto/kem`**：NIST FIPS 203 ML-KEM-768 与 ML-KEM-1024（隐式拒绝），以及 X25519 + ML-KEM-768 混合后量子 KEM（`src/crypto/mlkem/mod.xu`、`src/crypto/kem/mod.xu`）。
+  - **`crypto/subtle` / `crypto/sha3`**：无分支辅助函数按 `XU-CT-CONTRACT` v1 四函数集合同步，并新增 SHA3-384/512 与 SHAKE256 辅助函数（`src/crypto/subtle/`、`src/crypto/sha3/`）。
+- **MIR 与代码生成优化（Wave 2–3）**：
+  - **边界与 GVN**：`opt_gvn` 的局部与算术常量区间传播及切片元素边界（`src/xu/mir/opt_gvn.xu`）；`opt_divc` 跨不逃逸 int 切片与字节读取的非负性传播（`src/xu/mir/opt_divc.xu`）；`opt_loop` 在主检查位移下收紧支配版本化长度守卫，并将多切片 push reserve/fill 推广到结构体字段切片（`src/xu/mir/opt_loop.xu`）。
+  - **循环与内联**：单调用点循环内联，以及带字节切片收窄的计数切片长度/元素边界（`src/xu/mir/opt_inl.xu`、`src/xu/mir/opt_local.xu`、`src/xu/driver/driver.xu`）。
+  - **代码生成**：直接寄存器的无符号 `div`/`mod` 并消除冗余局部栈流量、SIB FP 载入折叠进 FMA、溢出临时量在内存中比较（`src/xu/codegen/x64_base.xu`）。
+  - **运行时**：小通道环内联并引入 per-M 通道空闲链表、Windows 上非阻塞 `connect` 配合 netpoller/`select`，以及 `compress/lzw` 紧凑小输入 LSB-8 快速路径（`src/runtime/core/chan.xu`、`src/runtime/core/host_win.xu`、`src/net/runtime.xu`、`src/compress/lzw/mod.xu`）。
+- **正确性与自举加固**：
+  - 计数 push 长度 DP 放松为跨内层循环回边的定点算法，修复 Wave 3 回归（`src/xu/mir/lower.xu`）。
+  - 环分析中区分别名的模块调用与接收者调用，消除 checker 与风险分析器的误报（`src/xu/checker/checker.xu`、`src/xu/risks/risks.xu`）。
+  - 删除破坏自举链路的重复 `string_reserve` 定义（`src/runtime/core/core.xu`）。
+- **仓库布局 — companion examples 扁平化**：
+  - `xulang-org/examples` 仓库扁平化（移除 `examples/` 前缀），并接收从核心仓库迁入的 `baremetal`、`esp32`、`llm_engine`、`phone` 与 `xacp` 示例；核心仓库不再携带 `examples/` 目录。companion 解析同时兼容扁平布局与旧布局（`scripts/companion_repos.py`）。
+
 ## Xu 0.16.2
 
 - **编译器、MIR、代码生成与运行时优化批次（阶段 1–6）**：
