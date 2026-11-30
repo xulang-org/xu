@@ -18,8 +18,10 @@ import sys
 import tempfile
 from pathlib import Path
 
+from companion_repos import examples_source_root
+
 ROOT = Path(__file__).resolve().parents[1]
-CYD = ROOT / "examples/esp32/idf_cyd"
+CYD = examples_source_root() / "esp32/idf_cyd"
 XU = ROOT / "bin/xu"
 
 sys.path.insert(0, str(CYD / "scripts"))

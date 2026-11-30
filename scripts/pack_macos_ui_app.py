@@ -291,8 +291,10 @@ def main() -> None:
             xu_compiler = (ROOT / xu_compiler).resolve()
         build_oneexe(args.app, bin_path, www, arch, xu_compiler)
 
+        from companion_repos import examples_source_root
+
         icns = td / "AppIcon.icns"
-        xu_src = pathlib.Path(os.environ.get("XU_EXAMPLES_ROOT", ROOT.parent / "xu-examples")).expanduser().resolve() / "examples" / "16_ui_webview" / args.app / "main.xu"
+        xu_src = examples_source_root() / "16_ui_webview" / args.app / "main.xu"
         icon_png = resolve_project_icon(xu_src) if xu_src.is_file() else ICON_PNG
         print(f"build icns from {icon_png}")
         png_to_icns(icon_png, icns, td)

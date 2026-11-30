@@ -47,7 +47,7 @@ help:
 	@echo "  make xu-native       native C module tool → $(BIN)/xu-native"
 	@echo "  make xu-xacp         XACP inspect/run/debug/record tool → $(BIN)/xu-xacp"
 	@echo "  make tools           xu-desktop + xu-phone + xu-fmt + xu-doctor + xu-map + xu-doc + xu-setup + xu-update + xu-lsp + xu-native + xu-xacp (needs $(XU))"
-	@echo "  make server-build-local  build xu-examples/examples/11_http_server for this host"
+	@echo "  make server-build-local  build ../examples/11_http_server for this host"
 	@echo "  make server-build-linux  cross-build Xu HTTP server for linux-x64"
 	@echo "  make server-check-linux  build + verify linux-x64 ELF"
 	@echo "  make server-start        run local Xu HTTP server in foreground"

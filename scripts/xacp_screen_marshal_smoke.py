@@ -10,7 +10,7 @@ import tempfile
 import time
 
 from xacp_cross_protocol_probe import probe, wait_listener
-from companion_repos import project_root
+from companion_repos import examples_source_root
 from xacp_frame import encode, fd_reader, read_frame
 from xacp_frame_fuzz import xun_scalar
 
@@ -19,11 +19,7 @@ TOKEN = "screen-smoke-token"
 
 
 def example_path(relative):
-    companion = project_root("examples") / "examples/xacp" / relative
-    if os.environ.get("XU_EXAMPLES_ROOT"):
-        return companion
-    local = ROOT / "examples/xacp" / relative
-    return local if local.is_file() else companion
+    return examples_source_root() / "xacp" / relative
 
 
 def frame(i, op, args="{}"):

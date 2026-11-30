@@ -43,14 +43,14 @@ WebView 插件见同目录 `macos_webview.swift` / `linux_webview.cc` / `windows
 xu doctor --desktop --webview --target macos-arm64
 xu build App --target macos-arm64 --desktop -o XuApp
 # → XuApp.app（App 目录含 main.xu；项目配置用 xu.xun，图标用 brand/<icon>.png；可选 www/）
-xu build ../examples/examples/16_ui_webview/open --target macos-arm64 --desktop -o XuApp
-xu build ../examples/examples/16_ui_webview/shaped --target macos-arm64 --desktop -o XuShaped
+xu build ../examples/16_ui_webview/open --target macos-arm64 --desktop -o XuApp
+xu build ../examples/16_ui_webview/shaped --target macos-arm64 --desktop -o XuShaped
 
 # 在具备对应工具链的宿主上分别执行：
 xu doctor --desktop --webview --target windows-x64
-xu build ../examples/examples/16_ui_webview/open --target windows-x64 --desktop -o XuApp.exe
+xu build ../examples/16_ui_webview/open --target windows-x64 --desktop -o XuApp.exe
 xu doctor --desktop --webview --target linux-x64
-xu build ../examples/examples/16_ui_webview/open --target linux-x64 --desktop -o XuApp
+xu build ../examples/16_ui_webview/open --target linux-x64 --desktop -o XuApp
 ```
 
 产品入口为 `xu build --desktop`，转交伴生工具 `xu-desktop pack`；分派与实现位于 [`src/cmd/desktop/`](../../cmd/desktop/main.xu) 的 `main.xu`、`pack_macos.xu`、`pack_windows.xu`、`pack_linux.xu`。从源码使用时，以已验证的 hosted Xu seed（`bin/xu`，或通过 `XU_SEED=/path/to/xu` 指定）运行 `make xu-desktop xu-doctor`，将仓库的 `bin/` 加入 `PATH` 后执行上面的命令。打包还需要可定位的 Xu checkout（含 `src/ui/host`；可用 `XU_ROOT` 指定）。

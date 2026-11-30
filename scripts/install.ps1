@@ -311,12 +311,43 @@ try {
 
     # 6. Official examples (examples/)
     $ExSrc = "$SourceDir\examples"
-    if (-not (Test-Path $ExSrc) -and $env:XU_EXAMPLES_ROOT) { $ExSrc = "$env:XU_EXAMPLES_ROOT\examples" }
+    $ExFlat = $false
+    if (-not (Test-Path $ExSrc)) {
+        $ExCheckout = $null
+        if ($env:XU_EXAMPLES_ROOT) {
+            $ExCheckout = $env:XU_EXAMPLES_ROOT
+        } elseif (Test-Path "$SourceDir\..\examples") {
+            $ExCheckout = "$SourceDir\..\examples"
+        } elseif (Test-Path "$SourceDir\..\xu-examples") {
+            $ExCheckout = "$SourceDir\..\xu-examples"
+        }
+        if ($ExCheckout -and (Test-Path "$ExCheckout\examples")) {
+            $ExSrc = "$ExCheckout\examples"
+        } elseif ($ExCheckout -and (Test-Path $ExCheckout)) {
+            $ExSrc = $ExCheckout
+            $ExFlat = $true
+        }
+    }
     if (Test-Path $ExSrc) {
         Write-Color "[INFO] Copying official examples..." -Color Blue
         $ExDest = "$Prefix\examples"
         if (Test-Path $ExDest) { Remove-Item -Path $ExDest -Recurse -Force }
-        Copy-Item -Path $ExSrc -Destination $ExDest -Recurse -Force
+        if ($ExFlat) {
+            $SkipNames = @(
+                ".git", ".github", ".gitignore", ".gitattributes", ".DS_Store", ".xu-deps.lck",
+                "AGENTS.md", "CLAUDE.md", "REPOSITORIES.md", "GITHUB_IDENTITY.local.md",
+                "CONTRIBUTING.md", "LICENSE", "Makefile", "VERSION",
+                "build", "dist", "docs", "notes", "reports", "scripts", "tmp", "__pycache__"
+            )
+            New-Item -ItemType Directory -Path $ExDest -Force | Out-Null
+            Get-ChildItem -Path $ExSrc -Force | Where-Object {
+                $SkipNames -notcontains $_.Name -and -not $_.Name.EndsWith(".local.md")
+            } | ForEach-Object {
+                Copy-Item -Path $_.FullName -Destination $ExDest -Recurse -Force
+            }
+        } else {
+            Copy-Item -Path $ExSrc -Destination $ExDest -Recurse -Force
+        }
         $Base = [System.IO.Path]::GetFullPath($ExDest).TrimEnd([char[]]@('\', '/')) + [System.IO.Path]::DirectorySeparatorChar
         $Utf8 = New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false
         Get-ChildItem -Path $ExDest -Filter xu.xun -File -Recurse | ForEach-Object {

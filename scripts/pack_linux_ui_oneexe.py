@@ -26,16 +26,17 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-EXAMPLES_ROOT = pathlib.Path(os.environ.get("XU_EXAMPLES_ROOT", ROOT.parent / "xu-examples")).expanduser().resolve()
 HOST_SEED_RESOLVER = ROOT / "scripts" / "xu_host_seed.sh"
 PRODUCT_COMPILER_RUNNER = ROOT / "scripts" / "run_product_compiler.sh"
 AR_HOST = ROOT / "scripts" / "ar_xu_host.py"
 XUOBJ_TO_ELF = ROOT / "scripts" / "xuobj_to_elf_o.py"
 OUT_DIR = ROOT / "dist" / "linux-ui"
 sys.path.insert(0, str(ROOT / "scripts"))
+from companion_repos import examples_source_root  # noqa: E402
 from xu_brand import brand_www_extras, resolve_project_icon  # noqa: E402
 
-DEFAULT_WWW = EXAMPLES_ROOT / "examples" / "16_ui_webview" / "open" / "www"
+EXAMPLES_DIR = examples_source_root()
+DEFAULT_WWW = EXAMPLES_DIR / "16_ui_webview" / "open" / "www"
 
 
 def write_blob_c(data: bytes, out_c: pathlib.Path, *, symbol: str, comment: str) -> None:
@@ -86,12 +87,12 @@ def write_www_blob_c(
 
 APPS = {
     "shaped": {
-        "xu_src": str(EXAMPLES_ROOT / "examples/16_ui_webview/shaped/main.xu"),
+        "xu_src": str(EXAMPLES_DIR / "16_ui_webview/shaped/main.xu"),
         "out_default": "xu_shaped",
         "need_webview": False,
     },
     "open": {
-        "xu_src": str(EXAMPLES_ROOT / "examples/16_ui_webview/open/main.xu"),
+        "xu_src": str(EXAMPLES_DIR / "16_ui_webview/open/main.xu"),
         "out_default": "xu_open_win",
         "need_webview": True,
     },

@@ -302,7 +302,7 @@ def nonce_tcp_checks(app, port):
     print("XACP cross-connection nonce replay smoke: PASS")
 
 
-# The full example lives in https://github.com/xulang-org/examples/tree/main/examples/xacp.
+# The full example lives in https://github.com/xulang-org/examples/tree/main/xacp.
 # Keep only the launcher fixture and core session checks here so standalone Xu
 # checkouts can still exercise control/TCP without fetching a companion repo.
 FALLBACK_MAIN = """@main
@@ -381,7 +381,7 @@ def example_sources(tmp):
         return main, core
     if os.environ.get("XU_EXAMPLES_ROOT"):
         raise FileNotFoundError(
-            f"XU_EXAMPLES_ROOT needs examples/xacp/main.xu and core/main.xu: {project_root('examples')}")
+            f"XU_EXAMPLES_ROOT needs xacp/main.xu and core/main.xu: {project_root('examples')}")
     fixture = Path(tmp) / "fixture"
     (fixture / "core").mkdir(parents=True)
     main = fixture / "main.xu"

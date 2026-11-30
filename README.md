@@ -176,7 +176,7 @@ xu build main.xu -o myapp
 - [CLI reference](https://xulang.org/docs/cli/), including optimization, testing, and XACP
 - [Standard library and package API](https://xulang.org/api/)
 - [Native modules and borrowed spans](https://xulang.org/docs/native/)
-- [Local LLM inference example](examples/llm_engine/README.md) for the development compiler
+- [Local LLM inference example](https://github.com/xulang-org/examples/blob/main/llm_engine/README.md) for the development compiler
 - [Security Policy](SECURITY.md) — Vulnerability reporting, hardening, and `XU-CT-CONTRACT v1`
 - [Stability & Compatibility](STABILITY.md) — v1.0 SemVer promise, platform tiers, and API guarantees
 
@@ -200,7 +200,7 @@ scaffolds, cards, grouped rows and bottom sheets. The UI profile renders Draw
 frames in a local system WebView Canvas and supports text input through the
 system IME.
 See [Phone prerequisites and boundaries](src/ui/host/phone/README.md) and the
-[mobile design gallery](examples/phone_gallery/README.md).
+[mobile design gallery](https://github.com/xulang-org/examples/blob/main/phone_gallery/README.md).
 
 ---
 
