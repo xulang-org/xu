@@ -26,7 +26,7 @@ PRODUCT_RUN="$PWD/scripts/run_product_compiler.sh"
 }
 mkdir -p "$OUT"
 tools_staged=$(mktemp -d "$OUT/.product-tools.XXXXXX")
-trap 'rm -rf "$tools_staged"' EXIT
+trap 'python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$tools_staged"' EXIT
 
 install_one() {
     bash ./scripts/install_product_executable.sh "$1" "$2"
