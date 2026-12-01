@@ -1,0 +1,1876 @@
+@compress/brotli
+
+// Pure-Xu RFC 7932 Brotli Compressed Data Format codec (encoder + decoder).
+// Wire-format compliant with IETF RFC 7932:
+//   - LSB-first bitstream with MSB-first Canonical Huffman prefix codewords
+//   - Full WBITS (10..24) header decoding & encoding
+//   - Uncompressed, metadata, empty-last, and compressed meta-blocks
+//   - Simple Prefix Codes (1..4 symbols, including 4-symbol tree-select) and
+//     Complex Prefix Codes (18-symbol 2nd-level code-length Huffman + RLE 16/17)
+//   - 704-symbol Insert-and-Copy length table (with implicit distance 0 for 0..127)
+//   - 4-entry distance ring buffer (16 short codes + direct + extra-bit distances)
+//   - Multi-level LZ77 hash-chain match finder + length-limited (<= 15-bit)
+//     Canonical Huffman meta-block encoder with automatic incompressible fallback.
+
+#errors
+
+pub const LEVEL_STORE = 0
+pub const LEVEL_FAST = 1
+pub const LEVEL_DEFAULT = 6
+pub const LEVEL_BEST = 9
+
+pub const DEFAULT_MAX_OUTPUT = 268435456
+const ENC_META_MAX = 65536
+const HASH_BITS = 15
+const HASH_SIZE = 32768
+const HASH_MASK = 32767
+const MAX_HUFF_BITS = 15
+const LUT_BITS = 9
+const LUT_SIZE = 512
+const LUT_MASK = 511
+const IC_ALPHABET_SIZE = 704
+const DIST_ALPHABET_NPOSTFIX0_NDIRECT0 = 64
+
+pub struct BitReader {
+    data string
+    pos int
+    buf int
+    nbits int
+}
+
+pub struct BitWriter {
+    pub out string
+    buf int
+    nbits int
+}
+
+struct PrefixTree {
+    single_sym int
+    max_len int
+    lut []int
+    counts []int
+    first_code []int
+    base_idx []int
+    syms []int
+}
+
+struct EncodedPrefix {
+    lens []int
+    codes []int
+}
+
+struct Cmd {
+    lit_start int
+    lit_len int
+    copy_len int
+    dist int
+    dist_sym int
+    dist_extra_bits int
+    dist_extra_val int
+    ic_sym int
+    ins_extra_bits int
+    ins_extra_val int
+    copy_extra_bits int
+    copy_extra_val int
+}
+
+pub fn br_push_str(dst $&string, s string) {
+    dst.push_str(s)
+}
+
+fn br_push_byte(dst $&string, b int) {
+    dst.push_byte(b)
+}
+
+fn br_new(src &string) BitReader {
+    << BitReader{data: *src + "", pos: 0, buf: 0, nbits: 0}
+}
+
+fn (b $&BitReader) fill24() {
+    while b.nbits <= 32 && b.pos < b.data.len {
+        byte_val := b.data[b.pos] & 255
+        b.buf = b.buf | (byte_val << b.nbits)
+        b.pos = b.pos + 1
+        b.nbits = b.nbits + 8
+    }
+}
+
+fn (b $&BitReader) read_bits(n int) int {
+    if n <= 0 { << 0 }
+    b.fill24()
+    if b.nbits < n {
+        >> errors.new("compress/brotli: unexpected EOF in bitstream")
+    }
+    mask := (1 << n) - 1
+    val := b.buf & mask
+    b.buf = (b.buf >> n) & 9223372036854775807
+    b.nbits = b.nbits - n
+    << val
+}
+
+fn (b $&BitReader) align_byte_zero_pad() int {
+    rem := b.nbits & 7
+    if rem > 0 {
+        pad := b.read_bits(rem) >>>
+        if pad != 0 {
+            >> errors.new("compress/brotli: non-zero padding bits before byte alignment")
+        }
+    }
+    << 0
+}
+
+fn (b $&BitReader) read_aligned_bytes(count int) string {
+    _ := b.align_byte_zero_pad() >>>
+    $out := make_string(count)
+    $idx := 0
+    while b.nbits >= 8 && idx < count {
+        out[idx] = b.buf & 255
+        b.buf = (b.buf >> 8) & 9223372036854775807
+        b.nbits = b.nbits - 8
+        idx = idx + 1
+    }
+    rem := count - idx
+    if rem > 0 {
+        if b.pos + rem > b.data.len {
+            >> errors.new("compress/brotli: unexpected EOF in uncompressed block")
+        }
+        for i in 0:rem {
+            out[idx + i] = b.data[b.pos + i] & 255
+        }
+        b.pos = b.pos + rem
+    }
+    << out
+}
+
+fn (b $&BitReader) verify_stream_end() int {
+    if b.nbits > 7 {
+        extra_bytes := b.nbits >> 3
+        rem_bits := b.nbits & 7
+        if rem_bits > 0 {
+            pad := b.read_bits(rem_bits) >>>
+            if pad != 0 {
+                >> errors.new("compress/brotli: non-zero trailing bits at end of stream")
+            }
+        }
+        if extra_bytes > 0 || b.pos != b.data.len {
+            >> errors.new("compress/brotli: trailing bytes after final meta-block")
+        }
+        << 0
+    }
+    if b.nbits > 0 {
+        pad := b.read_bits(b.nbits) >>>
+        if pad != 0 {
+            >> errors.new("compress/brotli: non-zero trailing bits at end of stream")
+        }
+    }
+    if b.pos != b.data.len {
+        >> errors.new("compress/brotli: trailing bytes after final meta-block")
+    }
+    << 0
+}
+
+fn bw_new() BitWriter {
+    << BitWriter{out: "", buf: 0, nbits: 0}
+}
+
+fn (w $&BitWriter) write_bits(val int, n int) {
+    if n <= 0 { << }
+    mask := (1 << n) - 1
+    w.buf = w.buf | ((val & mask) << w.nbits)
+    w.nbits = w.nbits + n
+    while w.nbits >= 8 {
+        low := w.buf & 255
+        br_push_byte($&w.out, low)
+        w.buf = (w.buf >> 8) & 9223372036854775807
+        w.nbits = w.nbits - 8
+    }
+}
+
+// Write a Canonical Huffman codeword MSB-first into the LSB-first stream.
+fn (w $&BitWriter) write_huff_code(code int, length int) {
+    $i := length - 1
+    while i >= 0 {
+        bit := (code >> i) & 1
+        w.write_bits(bit, 1)
+        i = i - 1
+    }
+}
+
+fn (w $&BitWriter) align_zero() {
+    rem := w.nbits & 7
+    if rem > 0 {
+        w.write_bits(0, 8 - rem)
+    }
+}
+
+fn (w $&BitWriter) write_raw_bytes(s &string, off int, count int) {
+    w.align_zero()
+    part := (*s)[off:(off + count)]
+    br_push_str($&w.out, part)
+}
+
+fn (w $&BitWriter) finish_byte() {
+    if w.nbits > 0 {
+        low := w.buf & 255
+        br_push_byte($&w.out, low)
+        w.buf = 0
+        w.nbits = 0
+    }
+}
+
+fn bit_reverse(val int, bits int) int {
+    $r := 0
+    $v := val
+    for _ in 0:bits {
+        r = (r << 1) | (v & 1)
+        v = v >> 1
+    }
+    << r
+}
+
+fn alphabet_bit_width(alphabet_size int) int {
+    $w := 0
+    $cap := 1
+    while cap < alphabet_size {
+        w = w + 1
+        cap = cap << 1
+    }
+    << w
+}
+
+// Build Canonical Huffman decoder (with 9-bit reversed LSB-first fast table)
+fn build_prefix_tree(lens &[]int, max_bits int) PrefixTree {
+    $counts := make_ints(max_bits + 1)
+    $max_len := 0
+    $nonzero := 0
+    $only_sym := 0
+    for s in 0:lens.len {
+        ln := lens[s]
+        if ln < 0 || ln > max_bits {
+            >> errors.new("compress/brotli: invalid prefix code length")
+        }
+        if ln > 0 {
+            counts[ln] = counts[ln] + 1
+            nonzero = nonzero + 1
+            only_sym = s
+            if ln > max_len { max_len = ln }
+        }
+    }
+    if nonzero == 0 {
+        >> errors.new("compress/brotli: empty prefix tree")
+    }
+    if nonzero == 1 && max_len == 0 {
+        << PrefixTree{
+            single_sym: only_sym,
+            max_len: 0,
+            lut: []int{},
+            counts: counts,
+            first_code: []int{},
+            base_idx: []int{},
+            syms: []int{}
+        }
+    }
+
+    $first_code := make_ints(max_bits + 1)
+    $next_code := make_ints(max_bits + 1)
+    $base_idx := make_ints(max_bits + 1)
+    $offs := make_ints(max_bits + 1)
+    $code := 0
+    $sum := 0
+    for ln in 1:(max_bits + 1) {
+        code = (code + counts[ln - 1]) << 1
+        first_code[ln] = code
+        next_code[ln] = code
+        base_idx[ln] = sum
+        offs[ln] = sum
+        sum = sum + counts[ln]
+    }
+    if (code + counts[max_bits]) != (1 << max_bits) {
+        if nonzero != 1 {
+            >> errors.new("compress/brotli: incomplete or oversubscribed prefix tree")
+        }
+    }
+
+    $syms := make_ints(sum)
+    $lut := make_ints(LUT_SIZE)
+    for i in 0:LUT_SIZE {
+        lut[i] = 0 - 1
+    }
+
+    for s in 0:lens.len {
+        ln := lens[s]
+        if ln > 0 {
+            pos := offs[ln]
+            syms[pos] = s
+            offs[ln] = pos + 1
+            cw := next_code[ln]
+            next_code[ln] = cw + 1
+            if ln <= LUT_BITS {
+                rev := bit_reverse(cw, ln)
+                step := 1 << ln
+                packed := (s << 5) | ln
+                $idx := rev
+                while idx < LUT_SIZE {
+                    lut[idx] = packed
+                    idx = idx + step
+                }
+            }
+        }
+    }
+
+    << PrefixTree{
+        single_sym: 0 - 1,
+        max_len: max_len,
+        lut: lut,
+        counts: counts,
+        first_code: first_code,
+        base_idx: base_idx,
+        syms: syms
+    }
+}
+
+fn single_symbol_tree(sym int) PrefixTree {
+    << PrefixTree{
+        single_sym: sym,
+        max_len: 0,
+        lut: []int{},
+        counts: []int{},
+        first_code: []int{},
+        base_idx: []int{},
+        syms: []int{}
+    }
+}
+
+fn decode_symbol(t &PrefixTree, b $&BitReader) int {
+    if t.single_sym >= 0 {
+        << t.single_sym
+    }
+    b.fill24()
+    if b.nbits >= LUT_BITS {
+        entry := t.lut[b.buf & LUT_MASK]
+        if entry >= 0 {
+            clen := entry & 31
+            b.buf = (b.buf >> clen) & 9223372036854775807
+            b.nbits = b.nbits - clen
+            << entry >> 5
+        }
+    }
+    $code := 0
+    for ln in 1:(t.max_len + 1) {
+        bit := b.read_bits(1) >>>
+        code = (code << 1) | bit
+        cnt := t.counts[ln]
+        diff := code - t.first_code[ln]
+        if diff >= 0 && diff < cnt {
+            << t.syms[t.base_idx[ln] + diff]
+        }
+    }
+    >> errors.new("compress/brotli: invalid Huffman codeword")
+}
+
+// RFC 7932 Section 3.5 fixed 2nd-level prefix code over {0..5}: lengths [2, 4, 3, 2, 2, 4]
+fn read_cl_code_len(b $&BitReader) int {
+    if b.pos < 0 {
+        >> errors.new("compress/brotli: invalid bit reader position")
+    }
+    b0 := b.read_bits(1) >>>
+    b1 := b.read_bits(1) >>>
+    p2 := (b0 << 1) | b1
+    if p2 == 0 { << 0 }
+    if p2 == 1 { << 3 }
+    if p2 == 2 { << 4 }
+    b2 := b.read_bits(1) >>>
+    if b2 == 0 { << 2 }
+    b3 := b.read_bits(1) >>>
+    if b3 == 0 { << 1 }
+    << 5
+}
+
+fn cl_order_at(i int) int {
+    order := [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    << order[i]
+}
+
+// RFC 7932 Section 3.4 & 3.5 ReadPrefixCode
+fn read_prefix_code(b $&BitReader, alphabet_size int) PrefixTree {
+    hskip := b.read_bits(2) >>>
+    if hskip == 1 {
+        nsym := (b.read_bits(2) >>>) + 1
+        abits := alphabet_bit_width(alphabet_size)
+        $syms := make_ints(nsym)
+        for i in 0:nsym {
+            s := b.read_bits(abits) >>>
+            if s >= alphabet_size {
+                >> errors.new("compress/brotli: simple prefix symbol out of range")
+            }
+            for j in 0:i {
+                if syms[j] == s {
+                    >> errors.new("compress/brotli: duplicate symbol in simple prefix code")
+                }
+            }
+            syms[i] = s
+        }
+        if nsym == 1 {
+            << single_symbol_tree(syms[0])
+        }
+        $lens := make_ints(alphabet_size)
+        if nsym == 2 {
+            lens[syms[0]] = 1
+            lens[syms[1]] = 1
+            << build_prefix_tree(&lens, MAX_HUFF_BITS) >>>
+        }
+        if nsym == 3 {
+            lens[syms[0]] = 1
+            lens[syms[1]] = 2
+            lens[syms[2]] = 2
+            << build_prefix_tree(&lens, MAX_HUFF_BITS) >>>
+        }
+        tsel := b.read_bits(1) >>>
+        if tsel == 0 {
+            for i in 0:4 { lens[syms[i]] = 2 }
+        } else {
+            lens[syms[0]] = 1
+            lens[syms[1]] = 2
+            lens[syms[2]] = 3
+            lens[syms[3]] = 3
+        }
+        << build_prefix_tree(&lens, MAX_HUFF_BITS) >>>
+    }
+
+    // Complex prefix code
+    $cl_lens := make_ints(18)
+    $space := 32
+    $num_codes := 0
+    $idx := hskip
+    while idx < 18 && space > 0 {
+        sym := cl_order_at(idx)
+        v := read_cl_code_len(b) >>>
+        cl_lens[sym] = v
+        if v != 0 {
+            space = space - (32 >> v)
+            num_codes = num_codes + 1
+        }
+        idx = idx + 1
+    }
+    if num_codes != 1 && space != 0 {
+        >> errors.new("compress/brotli: invalid 2nd-level code-length Kraft sum")
+    }
+    $cl_tree := single_symbol_tree(0)
+    if num_codes == 1 {
+        for s in 0:18 {
+            if cl_lens[s] != 0 {
+                cl_tree = single_symbol_tree(s)
+            }
+        }
+    } else {
+        cl_tree = build_prefix_tree(&cl_lens, 5) >>>
+    }
+
+    $lens := make_ints(alphabet_size)
+    $sym_idx := 0
+    $prev_len := 8
+    $repeat := 0
+    $repeat_len := 0
+    $kspace := 32768
+    while sym_idx < alphabet_size && kspace > 0 {
+        code_val := decode_symbol(&cl_tree, b) >>>
+        if code_val < 16 {
+            repeat = 0
+            lens[sym_idx] = code_val
+            sym_idx = sym_idx + 1
+            if code_val != 0 {
+                prev_len = code_val
+                kspace = kspace - (32768 >> code_val)
+            }
+        } else if code_val == 16 {
+            extra := b.read_bits(2) >>>
+            if repeat_len != prev_len {
+                repeat = 0
+                repeat_len = prev_len
+            }
+            old_rep := repeat
+            if repeat > 0 {
+                repeat = (repeat - 2) << 2
+            }
+            repeat = repeat + extra + 3
+            delta := repeat - old_rep
+            if sym_idx + delta > alphabet_size {
+                >> errors.new("compress/brotli: code-length repeat 16 overflow")
+            }
+            for _ in 0:delta {
+                lens[sym_idx] = prev_len
+                sym_idx = sym_idx + 1
+                kspace = kspace - (32768 >> prev_len)
+            }
+        } else {
+            extra := b.read_bits(3) >>>
+            if repeat_len != 0 {
+                repeat = 0
+                repeat_len = 0
+            }
+            old_rep := repeat
+            if repeat > 0 {
+                repeat = (repeat - 2) << 3
+            }
+            repeat = repeat + extra + 3
+            delta := repeat - old_rep
+            if sym_idx + delta > alphabet_size {
+                >> errors.new("compress/brotli: code-length repeat 17 overflow")
+            }
+            sym_idx = sym_idx + delta
+        }
+    }
+    if kspace != 0 {
+        >> errors.new("compress/brotli: main prefix tree Kraft sum mismatch")
+    }
+    << build_prefix_tree(&lens, MAX_HUFF_BITS) >>>
+}
+
+// RFC 7932 Section 9.1 WBITS decoding
+fn decode_wbits(b $&BitReader) int {
+    b0 := b.read_bits(1) >>>
+    if b0 == 0 {
+        << 16
+    }
+    n := b.read_bits(3) >>>
+    if n != 0 {
+        << 17 + n
+    }
+    m := b.read_bits(3) >>>
+    if m == 1 {
+        >> errors.new("compress/brotli: reserved WBITS bit pattern")
+    }
+    if m == 0 {
+        << 17
+    }
+    << 8 + m
+}
+
+// RFC 7932 variable-length count (for NBLTYPES and NTREES)
+fn decode_var_count(b $&BitReader) int {
+    if b.pos < 0 {
+        >> errors.new("compress/brotli: invalid bit reader position")
+    }
+    first := b.read_bits(1) >>>
+    if first == 0 {
+        << 1
+    }
+    n := b.read_bits(3) >>>
+    if n == 0 {
+        << 2
+    }
+    extra := b.read_bits(n) >>>
+    << 1 + (1 << n) + extra
+}
+
+fn ins_base(code int) int {
+    tab := [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594]
+    << tab[code]
+}
+
+fn ins_extra(code int) int {
+    tab := [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24]
+    << tab[code]
+}
+
+fn copy_base(code int) int {
+    tab := [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118]
+    << tab[code]
+}
+
+fn copy_extra(code int) int {
+    tab := [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24]
+    << tab[code]
+}
+
+fn decode_ic_symbol(ic_sym int, ins_code_out $&int, copy_code_out $&int, implicit_dist0 $&bool) {
+    ins_hi_tab := [0, 0, 0, 0, 1, 1, 0, 2, 1, 2, 2]
+    copy_hi_tab := [0, 1, 0, 1, 0, 1, 2, 0, 2, 1, 2]
+    cell := ic_sym >> 6
+    *implicit_dist0 = cell < 2
+    *ins_code_out = ins_hi_tab[cell] * 8 + ((ic_sym >> 3) & 7)
+    *copy_code_out = copy_hi_tab[cell] * 8 + (ic_sym & 7)
+}
+
+fn encode_ic_symbol(ins_code int, copy_code int, use_dist0 bool) int {
+    ih := ins_code >> 3
+    ch := copy_code >> 3
+    low := ((ins_code & 7) << 3) | (copy_code & 7)
+    if use_dist0 && ih == 0 && ch <= 1 {
+        << (ch << 6) | low
+    }
+    $cell := 2
+    if ih == 0 && ch == 0 { cell = 2 }
+    else if ih == 0 && ch == 1 { cell = 3 }
+    else if ih == 1 && ch == 0 { cell = 4 }
+    else if ih == 1 && ch == 1 { cell = 5 }
+    else if ih == 0 && ch == 2 { cell = 6 }
+    else if ih == 2 && ch == 0 { cell = 7 }
+    else if ih == 1 && ch == 2 { cell = 8 }
+    else if ih == 2 && ch == 1 { cell = 9 }
+    else { cell = 10 }
+    << (cell << 6) | low
+}
+
+// RFC 7932 Section 7.3 Context Map decoding
+fn decode_context_map(b $&BitReader, map_size int, ntrees_out $&int) []int {
+    ntrees := decode_var_count(b) >>>
+    *ntrees_out = ntrees
+    $cmap := make_ints(map_size)
+    if ntrees == 1 {
+        << cmap
+    }
+    use_rle := b.read_bits(1) >>>
+    $max_rle := 0
+    if use_rle == 1 {
+        max_rle = (b.read_bits(4) >>>) + 1
+    }
+    tree := read_prefix_code(b, ntrees + max_rle) >>>
+    $i := 0
+    while i < map_size {
+        code := decode_symbol(&tree, b) >>>
+        if code == 0 {
+            cmap[i] = 0
+            i = i + 1
+        } else if code <= max_rle {
+            extra := b.read_bits(code) >>>
+            reps := (1 << code) + extra
+            if i + reps > map_size {
+                >> errors.new("compress/brotli: context map RLE overflow")
+            }
+            for _ in 0:reps {
+                cmap[i] = 0
+                i = i + 1
+            }
+        } else {
+            cmap[i] = code - max_rle
+            i = i + 1
+        }
+    }
+    imtf := b.read_bits(1) >>>
+    if imtf == 1 {
+        $mtf := make_ints(ntrees)
+        for k in 0:ntrees { mtf[k] = k }
+        for k in 0:map_size {
+            idx := cmap[k]
+            val := mtf[idx]
+            cmap[k] = val
+            $m := idx
+            while m > 0 {
+                prev := m - 1
+                mtf[m] = mtf[prev]
+                m = prev
+            }
+            mtf[0] = val
+        }
+    }
+    << cmap
+}
+
+// RFC 7932 Section 7.1 Literal Context ID for LSB6(0) and MSB6(1) and Signed(3)
+fn literal_context_id(mode int, p1 int, p2 int) int {
+    if mode == 0 {
+        << p1 & 63
+    }
+    if mode == 1 {
+        << (p1 >> 2) & 63
+    }
+    _ := p2
+    << (p1 >> 2) & 63
+}
+
+fn resolve_distance(dist_sym int, ndirect int, npostfix int, ring &[4]int, ring_head int, b $&BitReader) int {
+    r0 := ring_head & 3
+    r1 := (ring_head - 1) & 3
+    r2 := (ring_head - 2) & 3
+    r3 := (ring_head - 3) & 3
+    last0 := ring[r0]
+    last1 := ring[r1]
+    last2 := ring[r2]
+    last3 := ring[r3]
+
+    if dist_sym < 16 {
+        $d := 0
+        if dist_sym == 0 { d = last0 }
+        else if dist_sym == 1 { d = last1 }
+        else if dist_sym == 2 { d = last2 }
+        else if dist_sym == 3 { d = last3 }
+        else if dist_sym == 4 { d = last0 - 1 }
+        else if dist_sym == 5 { d = last0 + 1 }
+        else if dist_sym == 6 { d = last0 - 2 }
+        else if dist_sym == 7 { d = last0 + 2 }
+        else if dist_sym == 8 { d = last0 - 3 }
+        else if dist_sym == 9 { d = last0 + 3 }
+        else if dist_sym == 10 { d = last1 - 1 }
+        else if dist_sym == 11 { d = last1 + 1 }
+        else if dist_sym == 12 { d = last1 - 2 }
+        else if dist_sym == 13 { d = last1 + 2 }
+        else if dist_sym == 14 { d = last1 - 3 }
+        else { d = last1 + 3 }
+        if d <= 0 {
+            >> errors.new("compress/brotli: non-positive short distance")
+        }
+        << d
+    }
+    if dist_sym < 16 + ndirect {
+        << dist_sym - 15
+    }
+    dcode := dist_sym - ndirect - 16
+    ndistbits := 1 + (dcode >> (npostfix + 1))
+    if ndistbits > 24 {
+        >> errors.new("compress/brotli: distance extra bits exceed 24")
+    }
+    hcode := dcode >> npostfix
+    lcode := dcode & ((1 << npostfix) - 1)
+    offset := ((2 + (hcode & 1)) << ndistbits) - 4
+    extra := b.read_bits(ndistbits) >>>
+    << ((offset + extra) << npostfix) + lcode + ndirect + 1
+}
+
+// RFC 7932 Section 6 Block-Count Length Code (26 symbols)
+fn read_block_len(tree &PrefixTree, b $&BitReader) int {
+    base_tab := [1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625]
+    extra_tab := [2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24]
+    sym := decode_symbol(tree, b) >>>
+    if sym < 0 || sym >= 26 {
+        >> errors.new("compress/brotli: block length symbol out of range")
+    }
+    ex := b.read_bits(extra_tab[sym]) >>>
+    << base_tab[sym] + ex
+}
+
+pub fn decompress_limit(src &string, max_out int) string {
+    if max_out < 0 {
+        >> errors.new("compress/brotli: negative output limit")
+    }
+    if src.len == 0 {
+        >> errors.new("compress/brotli: empty input stream")
+    }
+    $b := br_new(src)
+    wbits := decode_wbits($&b) >>>
+    max_win := (1 << wbits) - 16
+
+    $out := ""
+    $dist_ring := [4]int{}
+    dist_ring[0] = 16
+    dist_ring[1] = 15
+    dist_ring[2] = 11
+    dist_ring[3] = 4
+    $ring_head := 3
+
+    $is_last := 0
+    while is_last == 0 {
+        is_last = b.read_bits(1) >>>
+        if is_last == 1 {
+            is_empty := b.read_bits(1) >>>
+            if is_empty == 1 {
+                _ := b.verify_stream_end() >>>
+                << out
+            }
+        }
+        mnib_code := b.read_bits(2) >>>
+        if mnib_code == 3 {
+            rsv := b.read_bits(1) >>>
+            if rsv != 0 {
+                >> errors.new("compress/brotli: non-zero reserved bit in metadata header")
+            }
+            mskiplen := b.read_bits(2) >>>
+            if mskiplen > 0 {
+                $mskip := 0
+                for k in 0:mskiplen {
+                    bv := b.read_bits(8) >>>
+                    if k + 1 == mskiplen && mskiplen > 1 && bv == 0 {
+                        >> errors.new("compress/brotli: non-canonical metadata skip length")
+                    }
+                    mskip = mskip | (bv << (8 * k))
+                }
+                _ := b.read_aligned_bytes(mskip + 1) >>>
+            } else {
+                _ := b.align_byte_zero_pad() >>>
+            }
+            ->
+        }
+
+        mnibbles := mnib_code + 4
+        mlen_m1 := b.read_bits(mnibbles * 4) >>>
+        if mnibbles > 4 && (mlen_m1 >> ((mnibbles - 1) * 4)) == 0 {
+            >> errors.new("compress/brotli: non-canonical meta-block length encoding")
+        }
+        mlen := mlen_m1 + 1
+        if max_out > 0 && mlen > max_out - out.len {
+            >> errors.new("compress/brotli: decompressed output exceeds max_out limit")
+        }
+
+        if is_last == 0 {
+            is_uncomp := b.read_bits(1) >>>
+            if is_uncomp == 1 {
+                raw := b.read_aligned_bytes(mlen) >>>
+                out.push_str(raw)
+                ->
+            }
+        }
+
+        // Compressed meta-block
+        nbl_l := decode_var_count($&b) >>>
+        $bt_tree_l := single_symbol_tree(0)
+        $bl_tree_l := single_symbol_tree(0)
+        $blen_l := 16777216
+        if nbl_l >= 2 {
+            bt_tree_l = read_prefix_code($&b, nbl_l + 2) >>>
+            bl_tree_l = read_prefix_code($&b, 26) >>>
+            blen_l = read_block_len(&bl_tree_l, $&b) >>>
+        }
+
+        nbl_i := decode_var_count($&b) >>>
+        $bt_tree_i := single_symbol_tree(0)
+        $bl_tree_i := single_symbol_tree(0)
+        $blen_i := 16777216
+        if nbl_i >= 2 {
+            bt_tree_i = read_prefix_code($&b, nbl_i + 2) >>>
+            bl_tree_i = read_prefix_code($&b, 26) >>>
+            blen_i = read_block_len(&bl_tree_i, $&b) >>>
+        }
+
+        nbl_d := decode_var_count($&b) >>>
+        $bt_tree_d := single_symbol_tree(0)
+        $bl_tree_d := single_symbol_tree(0)
+        $blen_d := 16777216
+        if nbl_d >= 2 {
+            bt_tree_d = read_prefix_code($&b, nbl_d + 2) >>>
+            bl_tree_d = read_prefix_code($&b, 26) >>>
+            blen_d = read_block_len(&bl_tree_d, $&b) >>>
+        }
+
+        npostfix := b.read_bits(2) >>>
+        ndirect := (b.read_bits(4) >>>) << npostfix
+        $cmodes := make_ints(nbl_l)
+        for k in 0:nbl_l {
+            cmodes[k] = b.read_bits(2) >>>
+        }
+
+        $ntrees_l := 1
+        cmap_l := decode_context_map($&b, nbl_l * 64, $&ntrees_l) >>>
+        $ntrees_d := 1
+        cmap_d := decode_context_map($&b, nbl_d * 4, $&ntrees_d) >>>
+
+        $htrees_l := []PrefixTree{}
+        for _ in 0:ntrees_l {
+            htrees_l.push(read_prefix_code($&b, 256) >>>)
+        }
+        $htrees_i := []PrefixTree{}
+        for _ in 0:nbl_i {
+            htrees_i.push(read_prefix_code($&b, IC_ALPHABET_SIZE) >>>)
+        }
+        dist_alpha := 16 + ndirect + (48 << npostfix)
+        $htrees_d := []PrefixTree{}
+        for _ in 0:ntrees_d {
+            htrees_d.push(read_prefix_code($&b, dist_alpha) >>>)
+        }
+
+        $btype_l := 0
+        $prev_btype_l := 1
+        $btype_i := 0
+        $prev_btype_i := 1
+        $btype_d := 0
+        $prev_btype_d := 1
+
+        $produced := 0
+        while produced < mlen {
+            if blen_i == 0 {
+                bsym := decode_symbol(&bt_tree_i, $&b) >>>
+                $next_bt := 0
+                if bsym == 0 { next_bt = prev_btype_i }
+                else if bsym == 1 {
+                    if nbl_i > 0 { next_bt = (btype_i + 1) % nbl_i }
+                } else { next_bt = bsym - 2 }
+                prev_btype_i = btype_i
+                btype_i = next_bt
+                blen_i = read_block_len(&bl_tree_i, $&b) >>>
+            }
+            blen_i = blen_i - 1
+            ic_sym := decode_symbol(&htrees_i[btype_i], $&b) >>>
+
+            $ins_code := 0
+            $copy_code := 0
+            $imp_d0 := false
+            decode_ic_symbol(ic_sym, $&ins_code, $&copy_code, $&imp_d0)
+            ins_len := ins_base(ins_code) + (b.read_bits(ins_extra(ins_code)) >>>)
+            copy_len := copy_base(copy_code) + (b.read_bits(copy_extra(copy_code)) >>>)
+
+            if produced + ins_len > mlen {
+                >> errors.new("compress/brotli: literal insert exceeds meta-block length")
+            }
+
+            for _ in 0:ins_len {
+                if blen_l == 0 {
+                    bsym := decode_symbol(&bt_tree_l, $&b) >>>
+                    $next_bt := 0
+                    if bsym == 0 { next_bt = prev_btype_l }
+                    else if bsym == 1 {
+                        if nbl_l > 0 { next_bt = (btype_l + 1) % nbl_l }
+                    } else { next_bt = bsym - 2 }
+                    prev_btype_l = btype_l
+                    btype_l = next_bt
+                    blen_l = read_block_len(&bl_tree_l, $&b) >>>
+                }
+                blen_l = blen_l - 1
+                $p1 := 0
+                $p2 := 0
+                if out.len >= 1 { p1 = out[out.len - 1] & 255 }
+                if out.len >= 2 { p2 = out[out.len - 2] & 255 }
+                cid := literal_context_id(cmodes[btype_l], p1, p2)
+                ltree_idx := cmap_l[btype_l * 64 + cid]
+                lit_byte := decode_symbol(&htrees_l[ltree_idx], $&b) >>>
+                out.push_byte(lit_byte)
+            }
+            produced = produced + ins_len
+            if produced == mlen {
+                <-
+            }
+
+            $dist_sym := 0
+            if !imp_d0 {
+                if blen_d == 0 {
+                    bsym := decode_symbol(&bt_tree_d, $&b) >>>
+                    $next_bt := 0
+                    if bsym == 0 { next_bt = prev_btype_d }
+                    else if bsym == 1 {
+                        if nbl_d > 0 { next_bt = (btype_d + 1) % nbl_d }
+                    } else { next_bt = bsym - 2 }
+                    prev_btype_d = btype_d
+                    btype_d = next_bt
+                    blen_d = read_block_len(&bl_tree_d, $&b) >>>
+                }
+                blen_d = blen_d - 1
+                $dctx := 3
+                if copy_len == 2 { dctx = 0 }
+                else if copy_len == 3 { dctx = 1 }
+                else if copy_len == 4 { dctx = 2 }
+                dtree_idx := cmap_d[btype_d * 4 + dctx]
+                dist_sym = decode_symbol(&htrees_d[dtree_idx], $&b) >>>
+            }
+
+            dist := resolve_distance(dist_sym, ndirect, npostfix, &dist_ring, ring_head, $&b) >>>
+            $max_dist := out.len
+            if max_win < max_dist { max_dist = max_win }
+            if dist <= 0 || dist > max_dist {
+                >> errors.new("compress/brotli: backward distance exceeds sliding window")
+            }
+            if dist_sym != 0 {
+                ring_head = (ring_head + 1) & 3
+                dist_ring[ring_head] = dist
+            }
+            if produced + copy_len > mlen {
+                >> errors.new("compress/brotli: copy length exceeds meta-block length")
+            }
+            for _ in 0:copy_len {
+                src_pos := out.len - dist
+                out.push_byte(out[src_pos] & 255)
+            }
+            produced = produced + copy_len
+        }
+    }
+    _ := b.verify_stream_end() >>>
+    << out
+}
+
+pub fn decompress(src &string) string {
+    if DEFAULT_MAX_OUTPUT < 0 {
+        >> errors.new("compress/brotli: invalid default output limit")
+    }
+    << decompress_limit(src, DEFAULT_MAX_OUTPUT) >>>
+}
+
+pub fn decode(src string) string {
+    if DEFAULT_MAX_OUTPUT < 0 {
+        >> errors.new("compress/brotli: invalid default output limit")
+    }
+    << decompress_limit(&src, DEFAULT_MAX_OUTPUT) >>>
+}
+
+// ---------------------------------------------------------------------------
+// RFC 7932 Encoder (Store + LZ77 + Canonical Huffman Meta-Block Encoder)
+// ---------------------------------------------------------------------------
+
+fn find_ins_code(ins_len int, code_out $&int, ebits_out $&int, eval_out $&int) {
+    $c := 23
+    while c > 0 {
+        if ins_len >= ins_base(c) {
+            <-
+        }
+        c = c - 1
+    }
+    *code_out = c
+    *ebits_out = ins_extra(c)
+    *eval_out = ins_len - ins_base(c)
+}
+
+fn find_copy_code(copy_len int, code_out $&int, ebits_out $&int, eval_out $&int) {
+    $c := 23
+    while c > 0 {
+        if copy_len >= copy_base(c) {
+            <-
+        }
+        c = c - 1
+    }
+    *code_out = c
+    *ebits_out = copy_extra(c)
+    *eval_out = copy_len - copy_base(c)
+}
+
+// Encode distance with NPOSTFIX=0, NDIRECT=0
+fn encode_distance_n0(dist int, last_dist int, sym_out $&int, ebits_out $&int, eval_out $&int) {
+    if dist == last_dist {
+        *sym_out = 0
+        *ebits_out = 0
+        *eval_out = 0
+        <<
+    }
+    $dcode := 0
+    while dcode < 48 {
+        ndbits := 1 + (dcode >> 1)
+        offset := ((2 + (dcode & 1)) << ndbits) - 4
+        lo := offset + 1
+        hi := offset + (1 << ndbits)
+        if dist >= lo && dist <= hi {
+            *sym_out = 16 + dcode
+            *ebits_out = ndbits
+            *eval_out = dist - lo
+            <<
+        }
+        dcode = dcode + 1
+    }
+    *sym_out = 16
+    *ebits_out = 1
+    *eval_out = 0
+}
+
+// Length-limited Canonical Huffman code builder (max_bits <= 15) satisfying exact Kraft sum = 2^max_bits
+fn build_huff_lengths(freqs &[]int, max_bits int) []int {
+    n := freqs.len
+    $lens := make_ints(n)
+    $syms := []int{}
+    $wts := []int{}
+    for i in 0:n {
+        if freqs[i] > 0 {
+            syms.push(i)
+            wts.push(freqs[i])
+        }
+    }
+    m := syms.len
+    if m <= 1 {
+        if m == 1 { lens[syms[0]] = 1 }
+        << lens
+    }
+    for i in 1:m {
+        sw := wts[i]
+        ss := syms[i]
+        $j := i
+        while j > 0 {
+            prev := j - 1
+            if wts[prev] <= sw { <- }
+            wts[j] = wts[prev]
+            syms[j] = syms[prev]
+            j = prev
+        }
+        wts[j] = sw
+        syms[j] = ss
+    }
+
+    total_nodes := 2 * m - 1
+    $parent := make_ints(total_nodes)
+    for i in 0:total_nodes { parent[i] = 0 - 1 }
+    $internal_w := make_ints(m - 1)
+    $leaf_p := 0
+    $int_p := 0
+    for node_i in 0:(m - 1) {
+        $a_idx := 0
+        $a_w := 0
+        if leaf_p < m && (int_p >= node_i || wts[leaf_p] <= internal_w[int_p]) {
+            a_idx = leaf_p
+            a_w = wts[leaf_p]
+            leaf_p = leaf_p + 1
+        } else {
+            a_idx = m + int_p
+            a_w = internal_w[int_p]
+            int_p = int_p + 1
+        }
+        $b_idx := 0
+        $b_w := 0
+        if leaf_p < m && (int_p >= node_i || wts[leaf_p] <= internal_w[int_p]) {
+            b_idx = leaf_p
+            b_w = wts[leaf_p]
+            leaf_p = leaf_p + 1
+        } else {
+            b_idx = m + int_p
+            b_w = internal_w[int_p]
+            int_p = int_p + 1
+        }
+        internal_w[node_i] = a_w + b_w
+        parent[a_idx] = m + node_i
+        parent[b_idx] = m + node_i
+    }
+
+    $depths := make_ints(m)
+    $overflow := false
+    for i in 0:m {
+        $d := 0
+        $cur := i
+        while parent[cur] >= 0 {
+            d = d + 1
+            cur = parent[cur]
+        }
+        if d > max_bits {
+            d = max_bits
+            overflow = true
+        }
+        depths[i] = d
+    }
+
+    if overflow {
+        target := 1 << max_bits
+        $kraft := 0
+        for i in 0:m {
+            kraft = kraft + (1 << (max_bits - depths[i]))
+        }
+        while kraft > target {
+            for i in 0:m {
+                if depths[i] < max_bits {
+                    gain := 1 << (max_bits - depths[i] - 1)
+                    depths[i] = depths[i] + 1
+                    kraft = kraft - gain
+                    if kraft <= target { <- }
+                }
+            }
+        }
+        $k := m - 1
+        while kraft < target && k >= 0 {
+            if depths[k] > 1 {
+                need := 1 << (max_bits - depths[k])
+                if kraft + need <= target {
+                    depths[k] = depths[k] - 1
+                    kraft = kraft + need
+                    ->
+                }
+            }
+            k = k - 1
+        }
+    }
+
+    for i in 0:m {
+        lens[syms[i]] = depths[i]
+    }
+    << lens
+}
+
+fn canonical_codewords(lens &[]int, max_bits int) []int {
+    $counts := make_ints(max_bits + 1)
+    for i in 0:lens.len {
+        ln := lens[i]
+        if ln > 0 { counts[ln] = counts[ln] + 1 }
+    }
+    $next_code := make_ints(max_bits + 1)
+    $code := 0
+    for ln in 1:(max_bits + 1) {
+        code = (code + counts[ln - 1]) << 1
+        next_code[ln] = code
+    }
+    $codes := make_ints(lens.len)
+    for s in 0:lens.len {
+        ln := lens[s]
+        if ln > 0 {
+            codes[s] = next_code[ln]
+            next_code[ln] = next_code[ln] + 1
+        }
+    }
+    << codes
+}
+
+// Write a Prefix Tree per RFC 7932 Section 3.4 (Simple 1..4) or Section 3.5 (Complex >= 5)
+fn write_prefix_code(w $&BitWriter, freqs &[]int, alphabet_size int) EncodedPrefix {
+    $active := []int{}
+    for s in 0:alphabet_size {
+        if freqs[s] > 0 {
+            active.push(s)
+        }
+    }
+    if active.len == 0 {
+        active.push(0)
+    }
+
+    for i in 1:active.len {
+        cur_s := active[i]
+        cur_f := freqs[cur_s]
+        $j := i
+        while j > 0 {
+            prev := j - 1
+            ps := active[prev]
+            if freqs[ps] >= cur_f { <- }
+            active[j] = ps
+            j = prev
+        }
+        active[j] = cur_s
+    }
+
+    abits := alphabet_bit_width(alphabet_size)
+    if active.len <= 4 {
+        w.write_bits(1, 2) // HSSKIP == 1 -> Simple prefix code
+        nsym := active.len
+        w.write_bits(nsym - 1, 2)
+        $lens := make_ints(alphabet_size)
+        if nsym == 1 {
+            w.write_bits(active[0], abits)
+            << EncodedPrefix{lens: lens, codes: make_ints(alphabet_size)}
+        }
+        if nsym == 2 {
+            $s0 := active[0]
+            $s1 := active[1]
+            if s0 > s1 {
+                tmp := s0
+                s0 = s1
+                s1 = tmp
+            }
+            w.write_bits(s0, abits)
+            w.write_bits(s1, abits)
+            lens[s0] = 1
+            lens[s1] = 1
+            codes := canonical_codewords(&lens, MAX_HUFF_BITS)
+            << EncodedPrefix{lens: lens, codes: codes}
+        }
+        if nsym == 3 {
+            s0 := active[0]
+            $s1 := active[1]
+            $s2 := active[2]
+            if s1 > s2 {
+                tmp := s1
+                s1 = s2
+                s2 = tmp
+            }
+            w.write_bits(s0, abits)
+            w.write_bits(s1, abits)
+            w.write_bits(s2, abits)
+            lens[s0] = 1
+            lens[s1] = 2
+            lens[s2] = 2
+            codes := canonical_codewords(&lens, MAX_HUFF_BITS)
+            << EncodedPrefix{lens: lens, codes: codes}
+        }
+        cost_flat := 2 * (freqs[active[0]] + freqs[active[1]] + freqs[active[2]] + freqs[active[3]])
+        cost_skew := freqs[active[0]] + 2 * freqs[active[1]] + 3 * (freqs[active[2]] + freqs[active[3]])
+        if cost_skew < cost_flat {
+            s0 := active[0]
+            s1 := active[1]
+            $s2 := active[2]
+            $s3 := active[3]
+            if s2 > s3 {
+                tmp := s2
+                s2 = s3
+                s3 = tmp
+            }
+            w.write_bits(s0, abits)
+            w.write_bits(s1, abits)
+            w.write_bits(s2, abits)
+            w.write_bits(s3, abits)
+            w.write_bits(1, 1)
+            lens[s0] = 1
+            lens[s1] = 2
+            lens[s2] = 3
+            lens[s3] = 3
+        } else {
+            for a in 1:4 {
+                v := active[a]
+                $b := a
+                while b > 0 {
+                    pb := b - 1
+                    if active[pb] <= v { <- }
+                    active[b] = active[pb]
+                    b = pb
+                }
+                active[b] = v
+            }
+            for a in 0:4 {
+                w.write_bits(active[a], abits)
+                lens[active[a]] = 2
+            }
+            w.write_bits(0, 1)
+        }
+        codes := canonical_codewords(&lens, MAX_HUFF_BITS)
+        << EncodedPrefix{lens: lens, codes: codes}
+    }
+
+    // Complex Prefix Code (>= 5 symbols):
+    lens := build_huff_lengths(freqs, MAX_HUFF_BITS)
+    codes := canonical_codewords(&lens, MAX_HUFF_BITS)
+
+    $last_nz := 0
+    for i in 0:alphabet_size {
+        if lens[i] > 0 { last_nz = i }
+    }
+    emit_cnt := last_nz + 1
+
+    $cl_seq := []int{}
+    $cl_ex_bits := []int{}
+    $cl_ex_val := []int{}
+    $p := 0
+    $last_was_17 := false
+    while p < emit_cnt {
+        if !last_was_17 && lens[p] == 0 {
+            $zrun := 0
+            while p + zrun < emit_cnt && lens[p + zrun] == 0 && zrun < 10 {
+                zrun = zrun + 1
+            }
+            if zrun >= 3 {
+                cl_seq.push(17)
+                cl_ex_bits.push(3)
+                cl_ex_val.push(zrun - 3)
+                p = p + zrun
+                last_was_17 = true
+                ->
+            }
+        }
+        cl_seq.push(lens[p])
+        cl_ex_bits.push(0)
+        cl_ex_val.push(0)
+        last_was_17 = false
+        p = p + 1
+    }
+
+    $cl_freqs := make_ints(18)
+    for i in 0:cl_seq.len {
+        cl_freqs[cl_seq[i]] = cl_freqs[cl_seq[i]] + 1
+    }
+    cl_lens := build_huff_lengths(&cl_freqs, 5)
+    cl_codes := canonical_codewords(&cl_lens, 5)
+    $num_cl_codes := 0
+    for s in 0:18 {
+        if cl_lens[s] > 0 { num_cl_codes = num_cl_codes + 1 }
+    }
+
+    lvl2_code := [0, 14, 6, 1, 2, 15]
+    lvl2_len := [2, 4, 3, 2, 2, 4]
+
+    w.write_bits(0, 2) // HSSKIP = 0
+    $rem_space := 32
+    for i in 0:18 {
+        if rem_space <= 0 { <- }
+        sym := cl_order_at(i)
+        lv := cl_lens[sym]
+        w.write_huff_code(lvl2_code[lv], lvl2_len[lv])
+        if lv != 0 {
+            rem_space = rem_space - (32 >> lv)
+        }
+    }
+
+    if num_cl_codes > 1 {
+        for i in 0:cl_seq.len {
+            cs := cl_seq[i]
+            w.write_huff_code(cl_codes[cs], cl_lens[cs])
+            if cl_ex_bits[i] > 0 {
+                w.write_bits(cl_ex_val[i], cl_ex_bits[i])
+            }
+        }
+    }
+
+    << EncodedPrefix{lens: lens, codes: codes}
+}
+
+fn write_uncompressed_metablock(w $&BitWriter, src &string, off int, mlen int) {
+    w.write_bits(0, 1) // ISLAST = 0
+    if mlen <= 65536 {
+        w.write_bits(0, 2) // MNIBBLES = 4 (16 bits)
+        w.write_bits(mlen - 1, 16)
+    } else {
+        w.write_bits(1, 2) // MNIBBLES = 5 (20 bits)
+        w.write_bits(mlen - 1, 20)
+    }
+    w.write_bits(1, 1) // ISUNCOMPRESSED = 1
+    w.write_raw_bytes(src, off, mlen)
+}
+
+fn hash4_at(s &string, p int) int {
+    v := (s[p] & 255) | ((s[p + 1] & 255) << 8) | ((s[p + 2] & 255) << 16) | ((s[p + 3] & 255) << 24)
+    << ((v * 506832829) >> 17) & HASH_MASK
+}
+
+fn encode_compressed_metablock(src &string, off int, mlen int, max_chain int, is_last bool, include_wbits bool) string {
+    $cmds := []Cmd{}
+    $htab := make_ints(HASH_SIZE)
+    $prev_chain := make_ints(mlen)
+    for i in 0:HASH_SIZE { htab[i] = 0 - 1 }
+    for i in 0:mlen { prev_chain[i] = 0 - 1 }
+
+    $last_dist := 4
+    $lit_start := 0
+    $pos := 0
+    limit := mlen - 4
+
+    while pos <= limit {
+        abs_p := off + pos
+        $best_len := 0
+        $best_dist := 0
+
+        if pos >= last_dist {
+            ref_abs := abs_p - last_dist
+            if (src[ref_abs] & 255) == (src[abs_p] & 255) &&
+               (src[ref_abs + 1] & 255) == (src[abs_p + 1] & 255) &&
+               (src[ref_abs + 2] & 255) == (src[abs_p + 2] & 255) &&
+               (src[ref_abs + 3] & 255) == (src[abs_p + 3] & 255) {
+                $ml := 4
+                max_ml := mlen - pos
+                while ml < max_ml && (src[ref_abs + ml] & 255) == (src[abs_p + ml] & 255) {
+                    ml = ml + 1
+                }
+                best_len = ml
+                best_dist = last_dist
+            }
+        }
+
+        h := hash4_at(src, abs_p)
+        $cand := htab[h]
+        prev_chain[pos] = cand
+        htab[h] = pos
+
+        $steps := 0
+        while cand >= 0 && steps < max_chain {
+            dist := pos - cand
+            if dist > 65520 { <- }
+            cand_abs := off + cand
+            if (src[cand_abs + best_len] & 255) == (src[abs_p + best_len] & 255) &&
+               (src[cand_abs] & 255) == (src[abs_p] & 255) {
+                $ml := 0
+                max_ml := mlen - pos
+                while ml < max_ml && (src[cand_abs + ml] & 255) == (src[abs_p + ml] & 255) {
+                    ml = ml + 1
+                }
+                if ml >= 4 && ml > best_len {
+                    best_len = ml
+                    best_dist = dist
+                    if best_len >= 128 { <- }
+                }
+            }
+            cand = prev_chain[cand]
+            steps = steps + 1
+        }
+
+        if best_len >= 4 {
+            ins_len := pos - lit_start
+            $ic_ins := 0
+            $ie_bits := 0
+            $ie_val := 0
+            find_ins_code(ins_len, $&ic_ins, $&ie_bits, $&ie_val)
+
+            $ic_copy := 0
+            $ce_bits := 0
+            $ce_val := 0
+            find_copy_code(best_len, $&ic_copy, $&ce_bits, $&ce_val)
+
+            $dsym := 0
+            $de_bits := 0
+            $de_val := 0
+            encode_distance_n0(best_dist, last_dist, $&dsym, $&de_bits, $&de_val)
+
+            use_imp0 := (dsym == 0) && (ic_ins < 8) && (ic_copy < 16)
+            ic_sym := encode_ic_symbol(ic_ins, ic_copy, use_imp0)
+
+            cmds.push(Cmd{
+                lit_start: off + lit_start,
+                lit_len: ins_len,
+                copy_len: best_len,
+                dist: best_dist,
+                dist_sym: dsym,
+                dist_extra_bits: de_bits,
+                dist_extra_val: de_val,
+                ic_sym: ic_sym,
+                ins_extra_bits: ie_bits,
+                ins_extra_val: ie_val,
+                copy_extra_bits: ce_bits,
+                copy_extra_val: ce_val
+            })
+            if dsym != 0 {
+                last_dist = best_dist
+            }
+
+            $adv := 1
+            while adv < best_len && pos + adv <= limit {
+                if adv < 16 {
+                    p2 := pos + adv
+                    h2 := hash4_at(src, off + p2)
+                    prev_chain[p2] = htab[h2]
+                    htab[h2] = p2
+                }
+                adv = adv + 1
+            }
+            pos = pos + best_len
+            lit_start = pos
+        } else {
+            pos = pos + 1
+        }
+    }
+
+    rem_lits := mlen - lit_start
+    if rem_lits > 0 {
+        $ic_ins := 0
+        $ie_bits := 0
+        $ie_val := 0
+        find_ins_code(rem_lits, $&ic_ins, $&ie_bits, $&ie_val)
+        ic_sym := encode_ic_symbol(ic_ins, 2, ic_ins < 8)
+        cmds.push(Cmd{
+            lit_start: off + lit_start,
+            lit_len: rem_lits,
+            copy_len: 0,
+            dist: 0,
+            dist_sym: 0,
+            dist_extra_bits: 0,
+            dist_extra_val: 0,
+            ic_sym: ic_sym,
+            ins_extra_bits: ie_bits,
+            ins_extra_val: ie_val,
+            copy_extra_bits: 0,
+            copy_extra_val: 0
+        })
+    }
+
+    $freq_l := make_ints(256)
+    $freq_i := make_ints(IC_ALPHABET_SIZE)
+    $freq_d := make_ints(DIST_ALPHABET_NPOSTFIX0_NDIRECT0)
+    $any_explicit_dist := false
+
+    for i in 0:cmds.len {
+        c := cmds[i]
+        freq_i[c.ic_sym] = freq_i[c.ic_sym] + 1
+        for k in 0:c.lit_len {
+            lb := src[c.lit_start + k] & 255
+            freq_l[lb] = freq_l[lb] + 1
+        }
+        if c.copy_len > 0 && c.ic_sym >= 128 {
+            freq_d[c.dist_sym] = freq_d[c.dist_sym] + 1
+            any_explicit_dist = true
+        }
+    }
+    if !any_explicit_dist {
+        freq_d[0] = 1
+    }
+
+    $w := bw_new()
+    if include_wbits {
+        w.write_bits(0, 1) // WBITS = 16
+    }
+    if is_last {
+        w.write_bits(1, 1) // ISLAST = 1
+        w.write_bits(0, 1) // ISLASTEMPTY = 0
+    } else {
+        w.write_bits(0, 1) // ISLAST = 0
+    }
+    if mlen <= 65536 {
+        w.write_bits(0, 2) // MNIBBLES = 4
+        w.write_bits(mlen - 1, 16)
+    } else {
+        w.write_bits(1, 2) // MNIBBLES = 5
+        w.write_bits(mlen - 1, 20)
+    }
+    if !is_last {
+        w.write_bits(0, 1) // ISUNCOMPRESSED = 0
+    }
+
+    w.write_bits(0, 1)
+    w.write_bits(0, 1)
+    w.write_bits(0, 1)
+    w.write_bits(0, 2)
+    w.write_bits(0, 4)
+    w.write_bits(0, 2)
+    w.write_bits(0, 1)
+    w.write_bits(0, 1)
+
+    ep_l := write_prefix_code($&w, &freq_l, 256)
+    ep_i := write_prefix_code($&w, &freq_i, IC_ALPHABET_SIZE)
+    ep_d := write_prefix_code($&w, &freq_d, DIST_ALPHABET_NPOSTFIX0_NDIRECT0)
+
+    for i in 0:cmds.len {
+        c := cmds[i]
+        if ep_i.lens[c.ic_sym] > 0 {
+            w.write_huff_code(ep_i.codes[c.ic_sym], ep_i.lens[c.ic_sym])
+        }
+        if c.ins_extra_bits > 0 {
+            w.write_bits(c.ins_extra_val, c.ins_extra_bits)
+        }
+        if c.copy_extra_bits > 0 {
+            w.write_bits(c.copy_extra_val, c.copy_extra_bits)
+        }
+        for k in 0:c.lit_len {
+            lb := src[c.lit_start + k] & 255
+            if ep_l.lens[lb] > 0 {
+                w.write_huff_code(ep_l.codes[lb], ep_l.lens[lb])
+            }
+        }
+        if c.copy_len > 0 && c.ic_sym >= 128 {
+            if ep_d.lens[c.dist_sym] > 0 {
+                w.write_huff_code(ep_d.codes[c.dist_sym], ep_d.lens[c.dist_sym])
+            }
+            if c.dist_extra_bits > 0 {
+                w.write_bits(c.dist_extra_val, c.dist_extra_bits)
+            }
+        }
+    }
+
+    w.finish_byte()
+    << w.out
+}
+
+pub fn compress_level(src &string, level int) string {
+    if level < 0 || level > 11 {
+        >> errors.new("compress/brotli: compression level must be in 0..11")
+    }
+    if src.len == 0 {
+        $empty_br := make_string(1)
+        empty_br[0] = 6
+        << empty_br
+    }
+
+    if level == LEVEL_STORE || src.len < 8 {
+        $w := bw_new()
+        w.write_bits(0, 1) // WBITS = 16
+        $off := 0
+        while off < src.len {
+            $chunk := src.len - off
+            if chunk > ENC_META_MAX { chunk = ENC_META_MAX }
+            write_uncompressed_metablock($&w, src, off, chunk)
+            off = off + chunk
+        }
+        w.write_bits(1, 1) // ISLAST = 1
+        w.write_bits(1, 1) // ISLASTEMPTY = 1
+        w.finish_byte()
+        << w.out
+    }
+
+    $max_chain := 8
+    if level >= 4 && level <= 6 { max_chain = 24 }
+    else if level > 6 { max_chain = 64 }
+
+    if src.len <= ENC_META_MAX {
+        comp_single := encode_compressed_metablock(src, 0, src.len, max_chain, true, true)
+        store_single := compress_level(src, LEVEL_STORE) >>>
+        if comp_single.len <= store_single.len {
+            << comp_single
+        }
+        << store_single
+    }
+
+    << encode_multiblock_stream(src, max_chain)
+}
+
+fn encode_multiblock_stream(src &string, max_chain int) string {
+    $w := bw_new()
+    w.write_bits(0, 1) // WBITS = 16
+    $off := 0
+    while off < src.len {
+        $chunk := src.len - off
+        if chunk > ENC_META_MAX { chunk = ENC_META_MAX }
+        write_compressed_chunk_into($&w, src, off, chunk, max_chain)
+        off = off + chunk
+    }
+    w.write_bits(1, 1) // ISLAST = 1
+    w.write_bits(1, 1) // ISLASTEMPTY = 1
+    w.finish_byte()
+    << w.out
+}
+
+pub fn write_compressed_chunk_into(w $&BitWriter, src &string, off int, mlen int, max_chain int) {
+    if mlen < 16 || max_chain <= 0 {
+        write_uncompressed_metablock(w, src, off, mlen)
+        <<
+    }
+    probe := encode_compressed_metablock(src, off, mlen, max_chain, false, false)
+    if probe.len >= mlen + 4 {
+        write_uncompressed_metablock(w, src, off, mlen)
+        <<
+    }
+    emit_compressed_metablock_into(w, src, off, mlen, max_chain, false)
+}
+
+fn emit_compressed_metablock_into(w $&BitWriter, src &string, off int, mlen int, max_chain int, is_last bool) {
+    $cmds := []Cmd{}
+    $htab := make_ints(HASH_SIZE)
+    $prev_chain := make_ints(mlen)
+    for i in 0:HASH_SIZE { htab[i] = 0 - 1 }
+    for i in 0:mlen { prev_chain[i] = 0 - 1 }
+
+    $lit_start := 0
+    $pos := 0
+    limit := mlen - 4
+
+    while pos <= limit {
+        abs_p := off + pos
+        $best_len := 0
+        $best_dist := 0
+
+        h := hash4_at(src, abs_p)
+        $cand := htab[h]
+        prev_chain[pos] = cand
+        htab[h] = pos
+
+        $steps := 0
+        while cand >= 0 && steps < max_chain {
+            dist := pos - cand
+            if dist > 65520 { <- }
+            cand_abs := off + cand
+            if (src[cand_abs + best_len] & 255) == (src[abs_p + best_len] & 255) &&
+               (src[cand_abs] & 255) == (src[abs_p] & 255) {
+                $ml := 0
+                max_ml := mlen - pos
+                while ml < max_ml && (src[cand_abs + ml] & 255) == (src[abs_p + ml] & 255) {
+                    ml = ml + 1
+                }
+                if ml >= 4 && ml > best_len {
+                    best_len = ml
+                    best_dist = dist
+                    if best_len >= 128 { <- }
+                }
+            }
+            cand = prev_chain[cand]
+            steps = steps + 1
+        }
+
+        if best_len >= 4 {
+            ins_len := pos - lit_start
+            $ic_ins := 0
+            $ie_bits := 0
+            $ie_val := 0
+            find_ins_code(ins_len, $&ic_ins, $&ie_bits, $&ie_val)
+
+            $ic_copy := 0
+            $ce_bits := 0
+            $ce_val := 0
+            find_copy_code(best_len, $&ic_copy, $&ce_bits, $&ce_val)
+
+            $dsym := 0
+            $de_bits := 0
+            $de_val := 0
+            encode_distance_n0(best_dist, 0 - 1, $&dsym, $&de_bits, $&de_val)
+            ic_sym := encode_ic_symbol(ic_ins, ic_copy, false)
+
+            cmds.push(Cmd{
+                lit_start: off + lit_start,
+                lit_len: ins_len,
+                copy_len: best_len,
+                dist: best_dist,
+                dist_sym: dsym,
+                dist_extra_bits: de_bits,
+                dist_extra_val: de_val,
+                ic_sym: ic_sym,
+                ins_extra_bits: ie_bits,
+                ins_extra_val: ie_val,
+                copy_extra_bits: ce_bits,
+                copy_extra_val: ce_val
+            })
+            pos = pos + best_len
+            lit_start = pos
+        } else {
+            pos = pos + 1
+        }
+    }
+
+    rem_lits := mlen - lit_start
+    if rem_lits > 0 {
+        $ic_ins := 0
+        $ie_bits := 0
+        $ie_val := 0
+        find_ins_code(rem_lits, $&ic_ins, $&ie_bits, $&ie_val)
+        ic_sym := encode_ic_symbol(ic_ins, 2, false)
+        cmds.push(Cmd{
+            lit_start: off + lit_start,
+            lit_len: rem_lits,
+            copy_len: 0,
+            dist: 0,
+            dist_sym: 0,
+            dist_extra_bits: 0,
+            dist_extra_val: 0,
+            ic_sym: ic_sym,
+            ins_extra_bits: ie_bits,
+            ins_extra_val: ie_val,
+            copy_extra_bits: 0,
+            copy_extra_val: 0
+        })
+    }
+
+    $freq_l := make_ints(256)
+    $freq_i := make_ints(IC_ALPHABET_SIZE)
+    $freq_d := make_ints(DIST_ALPHABET_NPOSTFIX0_NDIRECT0)
+    $any_d := false
+    for i in 0:cmds.len {
+        c := cmds[i]
+        freq_i[c.ic_sym] = freq_i[c.ic_sym] + 1
+        for k in 0:c.lit_len {
+            lb := src[c.lit_start + k] & 255
+            freq_l[lb] = freq_l[lb] + 1
+        }
+        if c.copy_len > 0 {
+            freq_d[c.dist_sym] = freq_d[c.dist_sym] + 1
+            any_d = true
+        }
+    }
+    if !any_d { freq_d[16] = 1 }
+
+    if is_last {
+        w.write_bits(1, 1)
+        w.write_bits(0, 1)
+    } else {
+        w.write_bits(0, 1)
+    }
+    if mlen <= 65536 {
+        w.write_bits(0, 2)
+        w.write_bits(mlen - 1, 16)
+    } else {
+        w.write_bits(1, 2)
+        w.write_bits(mlen - 1, 20)
+    }
+    if !is_last {
+        w.write_bits(0, 1)
+    }
+    w.write_bits(0, 1)
+    w.write_bits(0, 1)
+    w.write_bits(0, 1)
+    w.write_bits(0, 2)
+    w.write_bits(0, 4)
+    w.write_bits(0, 2)
+    w.write_bits(0, 1)
+    w.write_bits(0, 1)
+
+    ep_l := write_prefix_code(w, &freq_l, 256)
+    ep_i := write_prefix_code(w, &freq_i, IC_ALPHABET_SIZE)
+    ep_d := write_prefix_code(w, &freq_d, DIST_ALPHABET_NPOSTFIX0_NDIRECT0)
+
+    for i in 0:cmds.len {
+        c := cmds[i]
+        if ep_i.lens[c.ic_sym] > 0 {
+            w.write_huff_code(ep_i.codes[c.ic_sym], ep_i.lens[c.ic_sym])
+        }
+        if c.ins_extra_bits > 0 { w.write_bits(c.ins_extra_val, c.ins_extra_bits) }
+        if c.copy_extra_bits > 0 { w.write_bits(c.copy_extra_val, c.copy_extra_bits) }
+        for k in 0:c.lit_len {
+            lb := src[c.lit_start + k] & 255
+            if ep_l.lens[lb] > 0 {
+                w.write_huff_code(ep_l.codes[lb], ep_l.lens[lb])
+            }
+        }
+        if c.copy_len > 0 {
+            if ep_d.lens[c.dist_sym] > 0 {
+                w.write_huff_code(ep_d.codes[c.dist_sym], ep_d.lens[c.dist_sym])
+            }
+            if c.dist_extra_bits > 0 { w.write_bits(c.dist_extra_val, c.dist_extra_bits) }
+        }
+    }
+}
+
+pub fn compress(src &string) string {
+    if LEVEL_DEFAULT < 0 {
+        >> errors.new("compress/brotli: invalid default level")
+    }
+    << compress_level(src, LEVEL_DEFAULT) >>>
+}
+
+pub fn encode(src string) string {
+    if LEVEL_DEFAULT < 0 {
+        >> errors.new("compress/brotli: invalid default level")
+    }
+    << compress_level(&src, LEVEL_DEFAULT) >>>
+}
