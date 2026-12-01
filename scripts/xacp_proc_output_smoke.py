@@ -6,6 +6,7 @@ owner. Also probes attach TCP when loopback is available, exclusive stdio,
 absent capture, concurrent writers, environment bounds and escape expansion.
 All pipe reads have deadlines.
 """
+import base64
 import os
 from pathlib import Path
 import re
@@ -92,25 +93,24 @@ def exact(fd, size):
 
 
 def decode_string(text):
-    """XUN quoted bytes: preserve UTF-8 literals; decode each escape to bytes."""
+    """Strict XUN v0.2.0-dev scalar bytes: !b64 or quoted UTF-8 (\\\" and \\\\ only)."""
+    if text.startswith('!b64 '):
+        return base64.b64decode(text[5:], validate=True)
     assert text.startswith('"') and text.endswith('"'), text[:100]
     text = text[1:-1]
     out = bytearray()
     i = 0
-    escapes = {'n': 10, 'r': 13, 't': 9, '"': 34, '\\': 92}
     while i < len(text):
-        if text[i] != '\\':
-            out.extend(text[i].encode('utf-8'))
+        ch = text[i]
+        assert ord(ch) >= 32 and ord(ch) != 127, repr(ch)
+        if ch != '\\':
+            out.extend(ch.encode('utf-8'))
             i += 1
             continue
         i += 1
-        assert i < len(text), text
-        if text[i] == 'x':
-            out.append(int(text[i + 1:i + 3], 16))
-            i += 3
-        else:
-            out.append(escapes[text[i]])
-            i += 1
+        assert i < len(text) and text[i] in ('"', '\\'), text
+        out.append(ord(text[i]))
+        i += 1
     return bytes(out)
 
 
@@ -312,9 +312,9 @@ def exercise(app, launcher, directory):
             peer.stop()
 
     # The client requests raw bytes, so even a valid max_bytes may expand past
-    # the frame limit. Automatically shrink, signal truncation, and finish.
-    peer = Peer(app, launcher, directory, b'\xff' * 300000,
-                b'\x00' * 300000, capacity=str(MAX_FRAME))
+    # the frame limit under !b64 (4/3x). Automatically shrink, signal truncation, and finish.
+    peer = Peer(app, launcher, directory, b'\xff' * 850000,
+                b'\x00' * 850000, capacity=str(MAX_FRAME))
     try:
         for stream, expected in zip(('stdout', 'stderr'), peer.expected):
             first = peer.output(stream, maximum=MAX_FRAME)

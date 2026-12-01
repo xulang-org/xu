@@ -248,6 +248,7 @@ Xu 是一門開源且面向未來的系統程式語言。如果你認同 **零 G
 
 - ⭐ **給予 Star 支持**：如果 Xu 與你的工程理念共鳴，請在 [GitHub](https://github.com/xulang-org/xu) 上點一顆 **Star**，這將是推動我們持續前進的最大動力！
 - 💬 **意見回饋與討論**：有功能建議或發現問題？歡迎在 [GitHub Issues](https://github.com/xulang-org/xu/issues) 開啟討論或回報工單。
+- 🤝 **參與貢獻與提交 PR**：歡迎社群開發者參與貢獻！請 Fork 本儲存庫、從 `dev` 分支建立任務分支，並參照 [CONTRIBUTING.md](CONTRIBUTING.md) 提交 [Pull Request](https://github.com/xulang-org/xu/pulls)。
 - 📊 **基準效能洞察**：在 [xulang.org/zh-tw/benchmarks](https://xulang.org/zh-tw/benchmarks/) 探索跨 72 項工作負載的深度 CPU 與記憶體基準數據。
 - 📚 **完整說明文件**：於 [xulang.org](https://xulang.org/zh-tw/) 閱讀指南、語法規範與教學。
 

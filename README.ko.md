@@ -248,6 +248,7 @@ Xu는 오픈소스이자 미래 지향적인 시스템 프로그래밍 언어입
 
 - ⭐ **저장소에 Star 누르기**: Xu의 엔지니어링 철학에 공감하셨다면 [GitHub](https://github.com/xulang-org/xu)에서 **Star**를 눌러주세요 — 개발에 큰 힘이 됩니다!
 - 💬 **피드백 및 토론**: 기능 요청이나 제안이 있으신가요? [GitHub Issues](https://github.com/xulang-org/xu/issues)에서 토론이나 이슈를 열어주세요.
+- 🤝 **기여 및 Pull Requests**: 커뮤니티 기여를 환영합니다! 저장소를 Fork하고 `dev` 브랜치에서 작업 브랜치를 만든 뒤 [CONTRIBUTING.md](CONTRIBUTING.md)를 참고해 [Pull Request](https://github.com/xulang-org/xu/pulls)를 제출해 주세요.
 - 📊 **벤치마크 인사이트**: [xulang.org/ko/benchmarks](https://xulang.org/ko/benchmarks/)에서 72개 워크로드에 걸친 심층 CPU 및 메모리 벤치마크를 살펴보세요.
 - 📚 **종합 문서**: 가이드, 문법 명세 및 튜토리얼은 [xulang.org](https://xulang.org/ko/)에서 확인하실 수 있습니다.
 

@@ -60,6 +60,10 @@ struct BceCheck {
     desc_scope int
     // Base pointer temp of the length load (for alias verification under store_ptr).
     len_ptr_t int
+    // Left shift on scaled IV expression `((iv + inv1 [+ inv2]) << idx_scale_shift) + idx_off`.
+    idx_scale_shift int
+    // Second pre-loop invariant temp for two-level scaled offsets.
+    inv_base2_temp int
 }
 
 fn loop_succs(f &MFn, b int) []int {
@@ -850,6 +854,136 @@ fn bce_clamp_dom_hi_off(f &MFn, lp &LoopInfo, pred_cnt &[]int, uniq_pred &[]int,
     << hi_off
 }
 
+fn ver_match_inv_leaf(f &MFn, lp &LoopInfo, h int, iv int, addr_taken &[]bool, t int, out_tmp $&int, out_loc $&int) bool {
+    *out_tmp = -1
+    *out_loc = -1
+    if t < 0 { << false }
+    bdl := single_def_loc(f, t)
+    if bdl.ii >= 0 && !in_loop(lp, bdl.blk) && block_dom(f, bdl.blk, h) {
+        *out_tmp = t
+        << true
+    }
+    bii := loop_def(f, lp, t)
+    if bii < 0 { << false }
+    bins := &f.instrs[bii]
+    if bins.kind == MI_LOAD_LOCAL && bins.c <= 0 && bins.b >= 0 && bins.b != iv && !addr_taken[bins.b] && loop_stores_local(f, lp, bins.b) == 0 {
+        *out_loc = bins.b
+        << true
+    }
+    << false
+}
+
+fn ver_is_iv_load_before_step(f &MFn, lp &LoopInfo, t int, iv int, step_blk int, step_store_ii int) bool {
+    ii := loop_def(f, lp, t)
+    if ii < 0 { << false }
+    ins := &f.instrs[ii]
+    << ins.kind == MI_LOAD_LOCAL && ins.b == iv && ins.c == 0 && iv_load_before_step(f, lp, ii, step_blk, step_store_ii)
+}
+
+fn ver_match_scaled_iv_expr(
+    f &MFn,
+    lp &LoopInfo,
+    h int,
+    iv int,
+    step_blk int,
+    step_store_ii int,
+    addr_taken &[]bool,
+    idx_t int,
+    out_sh $&int,
+    out_off $&int,
+    out_inv1_t $&int,
+    out_inv1_l $&int,
+    out_inv2_t $&int
+) bool {
+    *out_sh = 0
+    *out_off = 0
+    *out_inv1_t = -1
+    *out_inv1_l = -1
+    *out_inv2_t = -1
+    xdef := loop_def(f, lp, idx_t)
+    if xdef < 0 { << false }
+    $sh_t := idx_t
+    $c_off := 0
+    xins := &f.instrs[xdef]
+    if xins.kind == MI_BIN && (xins.b == BIN_ADD || xins.b == BIN_SUB) {
+        if xins.c >= 0 && xins.d <= -2 {
+            $cv := f.consts[0 - xins.d - 2]
+            if xins.b == BIN_SUB { cv = 0 - cv }
+            if cv < -64 || cv > 64 { << false }
+            c_off = cv
+            sh_t = xins.c
+        } else if xins.b == BIN_ADD && xins.d >= 0 && xins.c <= -2 {
+            $cv := f.consts[0 - xins.c - 2]
+            if cv < -64 || cv > 64 { << false }
+            c_off = cv
+            sh_t = xins.d
+        } else {
+            << false
+        }
+    }
+    sdef := loop_def(f, lp, sh_t)
+    if sdef < 0 { << false }
+    sins := &f.instrs[sdef]
+    if sins.kind != MI_BIN || sins.b != BIN_SHL || sins.c < 0 || sins.d > -2 { << false }
+    sh := f.consts[0 - sins.d - 2]
+    if sh < 1 || sh > 3 { << false }
+    inner := sins.c
+    if ver_is_iv_load_before_step(f, lp, inner, iv, step_blk, step_store_ii) {
+        *out_sh = sh
+        *out_off = c_off
+        << true
+    }
+    idef := loop_def(f, lp, inner)
+    if idef < 0 { << false }
+    iins := &f.instrs[idef]
+    if iins.kind != MI_BIN || iins.b != BIN_ADD || iins.c < 0 || iins.d < 0 { << false }
+    for side in 0:2 {
+        $iv_c := iins.c
+        $o1 := iins.d
+        if side == 1 {
+            iv_c = iins.d
+            o1 = iins.c
+        }
+        $t1 := -1
+        $l1 := -1
+        if !ver_match_inv_leaf(f, lp, h, iv, addr_taken, o1, $&t1, $&l1) { -> }
+        if ver_is_iv_load_before_step(f, lp, iv_c, iv, step_blk, step_store_ii) {
+            *out_sh = sh
+            *out_off = c_off
+            *out_inv1_t = t1
+            *out_inv1_l = l1
+            << true
+        }
+        // Try second invariant level `(iv + o2) + o1` (with o1, o2 dominating pre-loop temps).
+        if t1 >= 0 {
+            d2 := loop_def(f, lp, iv_c)
+            if d2 >= 0 && f.instrs[d2].kind == MI_BIN && f.instrs[d2].b == BIN_ADD &&
+               f.instrs[d2].c >= 0 && f.instrs[d2].d >= 0 {
+                d2ins := &f.instrs[d2]
+                for s2 in 0:2 {
+                    $iv2 := d2ins.c
+                    $o2 := d2ins.d
+                    if s2 == 1 {
+                        iv2 = d2ins.d
+                        o2 = d2ins.c
+                    }
+                    $t2 := -1
+                    $l2 := -1
+                    if ver_is_iv_load_before_step(f, lp, iv2, iv, step_blk, step_store_ii) &&
+                       ver_match_inv_leaf(f, lp, h, iv, addr_taken, o2, $&t2, $&l2) && t2 >= 0 {
+                        *out_sh = sh
+                        *out_off = c_off
+                        *out_inv1_t = t1
+                        *out_inv2_t = t2
+                        << true
+                    }
+                }
+            }
+        }
+    }
+    << false
+}
+
 fn version_loop(f $&MFn, lp &LoopInfo, addr_taken &[]bool, vec bool) bool {
     h := lp.header
     hb := ~f.blocks[h]
@@ -861,10 +995,24 @@ fn version_loop(f $&MFn, lp &LoopInfo, addr_taken &[]bool, vec bool) bool {
     $hdr_inverted := false
     $bottom_tested := false
     $cond_blk := h
-    if hb.tkind == TKIND_BRANCH && in_loop(lp, hb.tb) && !in_loop(lp, hb.tc) {
+    $hb_tb_panic := hb.tkind == TKIND_BRANCH && !in_loop(lp, hb.tb) && in_loop(lp, hb.tc) &&
+                    hb.tb >= 0 && hb.tb < f.blocks.len && f.blocks[hb.tb].head >= 0 &&
+                    f.blocks[hb.tb].tkind == TKIND_JUMP && f.blocks[hb.tb].ta == hb.tc
+    if hb_tb_panic {
+        ph := f.blocks[hb.tb].head
+        hb_tb_panic = is_panic_call(&f.instrs[ph])
+    }
+    $hb_tc_panic := hb.tkind == TKIND_BRANCH && in_loop(lp, hb.tb) && !in_loop(lp, hb.tc) &&
+                    hb.tc >= 0 && hb.tc < f.blocks.len && f.blocks[hb.tc].head >= 0 &&
+                    f.blocks[hb.tc].tkind == TKIND_JUMP && f.blocks[hb.tc].ta == hb.tb
+    if hb_tc_panic {
+        ph := f.blocks[hb.tc].head
+        hb_tc_panic = is_panic_call(&f.instrs[ph])
+    }
+    if hb.tkind == TKIND_BRANCH && in_loop(lp, hb.tb) && !in_loop(lp, hb.tc) && !hb_tc_panic {
         body_b = hb.tb
         exit_b = hb.tc
-    } else if hb.tkind == TKIND_BRANCH && !in_loop(lp, hb.tb) && in_loop(lp, hb.tc) {
+    } else if hb.tkind == TKIND_BRANCH && !in_loop(lp, hb.tb) && in_loop(lp, hb.tc) && !hb_tb_panic {
         body_b = hb.tc
         exit_b = hb.tb
         hdr_inverted = true
@@ -1042,12 +1190,33 @@ fn version_loop(f $&MFn, lp &LoopInfo, addr_taken &[]bool, vec bool) bool {
         } else {
             << false
         }
-        if other > -2 {
-            << false
-        }
-        sc := f.consts[0 - other - 2]
-        if sc <= 0 || (inclusive && sc > 4611686018427387903) || (eq_exit && sc != 1) {
-            << false
+        if other <= -2 {
+            sc := f.consts[0 - other - 2]
+            if sc <= 0 || (inclusive && sc > 4611686018427387903) || (eq_exit && sc != 1) {
+                << false
+            }
+            step_const = other
+        } else {
+            if sq_bound || eq_exit {
+                << false
+            }
+            sdef := loop_def(f, lp, other)
+            if sdef >= 0 {
+                if f.instrs[sdef].kind != MI_LOAD_LOCAL || f.instrs[sdef].c > 0 {
+                    << false
+                }
+                sl := f.instrs[sdef].b
+                if sl == iv || addr_taken[sl] || loop_stores_local(f, lp, sl) != 0 {
+                    << false
+                }
+                step_local = sl
+            } else {
+                sdl := single_def_loc(f, other)
+                if sdl.ii < 0 || in_loop(lp, sdl.blk) || !block_dom(f, sdl.blk, h) {
+                    << false
+                }
+                step_temp = other
+            }
         }
         $has_pre_init := iv < f.nparams
         if !has_pre_init {
@@ -1067,7 +1236,6 @@ fn version_loop(f $&MFn, lp &LoopInfo, addr_taken &[]bool, vec bool) bool {
         if !has_pre_init {
             << false
         }
-        step_const = other
         step_blk = cond_blk
         found_step = true
     }
@@ -1334,7 +1502,7 @@ fn version_loop(f $&MFn, lp &LoopInfo, addr_taken &[]bool, vec bool) bool {
                 }
             }
         }
-        if idx_t == -1 || (!lower_only && len_t < 0) { -> }
+        if idx_t == -1 || (!lower_only && len_t == -1) { -> }
         $is_const_idx := false
         $const_idx := 0
         $idx_off := 0
@@ -1343,6 +1511,8 @@ fn version_loop(f $&MFn, lp &LoopInfo, addr_taken &[]bool, vec bool) bool {
         $inv_base_local := -1
         $inv_base_op := -1
         $inv_base_const := 0
+        $idx_scale_shift := 0
+        $inv_base2_temp := -1
         if idx_t <= -2 {
             if lower_only || sq_bound || nz_req { -> }
             ci_raw := 0 - idx_t - 2
@@ -1355,8 +1525,10 @@ fn version_loop(f $&MFn, lp &LoopInfo, addr_taken &[]bool, vec bool) bool {
             xdef := loop_def(f, lp, idx_t)
             if xdef < 0 { -> }
             xins := ~f.instrs[xdef]
+            $matched_iv := false
             if xins.kind == MI_LOAD_LOCAL && xins.b == iv && xins.c == 0 && iv_load_before_step(f, lp, xdef, step_blk, step_store_ii) {
                 idx_off = 0
+                matched_iv = true
             } else if xins.kind == MI_BIN && (xins.b == BIN_ADD || xins.b == BIN_SUB) {
                 $c_iv := -1
                 $c_val := 0
@@ -1429,55 +1601,69 @@ fn version_loop(f $&MFn, lp &LoopInfo, addr_taken &[]bool, vec bool) bool {
                         }
                     }
                 }
-                if c_iv < 0 || f.instrs[c_iv].kind != MI_LOAD_LOCAL || f.instrs[c_iv].b != iv || f.instrs[c_iv].c != 0 || !iv_load_before_step(f, lp, c_iv, step_blk, step_store_ii) {
-                    ->
+                $unscaled_ok := c_iv >= 0 && f.instrs[c_iv].kind == MI_LOAD_LOCAL && f.instrs[c_iv].b == iv &&
+                                f.instrs[c_iv].c == 0 && iv_load_before_step(f, lp, c_iv, step_blk, step_store_ii) &&
+                                (is_const || other_t >= 0)
+                if unscaled_ok && is_const {
+                    if c_val < -64 || c_val > 64 { unscaled_ok = false }
+                    else { idx_off = c_val }
                 }
-                if !is_const && other_t < 0 {
-                    ->
-                }
-                if is_const {
-                    if c_val < -64 || c_val > 64 { -> }
-                    idx_off = c_val
-                }
-                if other_t >= 0 {
+                if unscaled_ok && other_t >= 0 {
                     // Loop-invariant base for a[inv_base + iv] (or a[inv_base + iv + idx_off]).
                     bdl := single_def_loc(f, other_t)
                     if bdl.ii >= 0 && !in_loop(lp, bdl.blk) && block_dom(f, bdl.blk, h) {
                         inv_base_temp = other_t
                     } else {
                         bii := loop_def(f, lp, other_t)
-                        if bii < 0 { -> }
-                        bins := ~f.instrs[bii]
-                        if bins.kind == MI_LOAD_LOCAL && bins.c <= 0 && bins.b >= 0 && bins.b != iv && !addr_taken[bins.b] && loop_stores_local(f, lp, bins.b) == 0 {
-                            inv_base_local = bins.b
-                        } else if bins.kind == MI_BIN && (bins.b == BIN_MUL || bins.b == BIN_SHL || bins.b == BIN_ADD || bins.b == BIN_SUB) && bins.c >= 0 && bins.d <= -2 {
-                            lloc := inv_or_loop_def_loc(f, lp, b, bins.c)
-                            if lloc.ii >= 0 {
-                                if lloc.in_lp {
-                                    lins := ~f.instrs[lloc.ii]
-                                    if lins.kind == MI_LOAD_LOCAL && lins.c <= 0 && lins.b >= 0 && lins.b != iv && !addr_taken[lins.b] && loop_stores_local(f, lp, lins.b) == 0 {
-                                        inv_base_local = lins.b
+                        if bii < 0 { unscaled_ok = false }
+                        else {
+                            bins := ~f.instrs[bii]
+                            if bins.kind == MI_LOAD_LOCAL && bins.c <= 0 && bins.b >= 0 && bins.b != iv && !addr_taken[bins.b] && loop_stores_local(f, lp, bins.b) == 0 {
+                                inv_base_local = bins.b
+                            } else if bins.kind == MI_BIN && (bins.b == BIN_MUL || bins.b == BIN_SHL || bins.b == BIN_ADD || bins.b == BIN_SUB) && bins.c >= 0 && bins.d <= -2 {
+                                lloc := inv_or_loop_def_loc(f, lp, b, bins.c)
+                                if lloc.ii >= 0 {
+                                    if lloc.in_lp {
+                                        lins := ~f.instrs[lloc.ii]
+                                        if lins.kind == MI_LOAD_LOCAL && lins.c <= 0 && lins.b >= 0 && lins.b != iv && !addr_taken[lins.b] && loop_stores_local(f, lp, lins.b) == 0 {
+                                            inv_base_local = lins.b
+                                            inv_base_op = bins.b
+                                            inv_base_const = bins.d
+                                        } else {
+                                            unscaled_ok = false
+                                        }
+                                    } else {
+                                        inv_base_temp = bins.c
                                         inv_base_op = bins.b
                                         inv_base_const = bins.d
-                                    } else {
-                                        ->
                                     }
                                 } else {
-                                    inv_base_temp = bins.c
-                                    inv_base_op = bins.b
-                                    inv_base_const = bins.d
+                                    unscaled_ok = false
                                 }
                             } else {
-                                ->
+                                unscaled_ok = false
                             }
-                        } else {
-                            ->
                         }
                     }
                 }
-            } else {
-                ->
+                if !unscaled_ok {
+                    idx_off = 0
+                    inv_base_temp = -1
+                    inv_base_local = -1
+                    inv_base_op = -1
+                    inv_base_const = 0
+                } else {
+                    matched_iv = true
+                }
             }
+            if !matched_iv && !sq_bound && !eq_exit && !inclusive && !nz_req {
+                if step_local >= 0 || step_temp >= 0 || (step_const <= -2 && f.consts[0 - step_const - 2] > 0) {
+                    if ver_match_scaled_iv_expr(f, lp, h, iv, step_blk, step_store_ii, addr_taken, idx_t, $&idx_scale_shift, $&idx_off, $&inv_base_temp, $&inv_base_local, $&inv_base2_temp) {
+                        matched_iv = true
+                    }
+                }
+            }
+            if !matched_iv { -> }
             if sq_bound && !lower_only {
                 ->
             }
@@ -1488,13 +1674,20 @@ fn version_loop(f $&MFn, lp &LoopInfo, addr_taken &[]bool, vec bool) bool {
                 idx_off -= 1
             }
             hi_off = idx_off
-            if !lower_only && !sq_bound && idx_off > 0 && inv_base_temp < 0 && inv_base_local < 0 {
+            if !lower_only && !sq_bound && idx_off > 0 && inv_base_temp < 0 && inv_base_local < 0 && idx_scale_shift == 0 && inv_base2_temp < 0 {
                 hi_off = bce_clamp_dom_hi_off(f, lp, &pred_cnt, &uniq_pred, b, iv, hv, hi_local, hi_desc_local, hi_desc_is_ptr, inclusive, bottom_tested, step_blk, step_store_ii, idx_off)
             }
             if lower_only {
-                checks.push(BceCheck{blk: b, ok_blk: ok_b, desc_local: -1, desc_is_ptr: false, desc_temp: -1, idx_off: idx_off, hi_off: hi_off, is_const_idx: false, const_idx: 0, inv_base_temp: inv_base_temp, inv_base_local: inv_base_local, inv_base_op: inv_base_op, inv_base_const: inv_base_const, inv_len_temp: -1, lower_only: true, desc_scope: 0, len_ptr_t: -1})
+                checks.push(BceCheck{blk: b, ok_blk: ok_b, desc_local: -1, desc_is_ptr: false, desc_temp: -1, idx_off: idx_off, hi_off: hi_off, is_const_idx: false, const_idx: 0, inv_base_temp: inv_base_temp, inv_base_local: inv_base_local, inv_base_op: inv_base_op, inv_base_const: inv_base_const, inv_len_temp: -1, lower_only: true, desc_scope: 0, len_ptr_t: -1, idx_scale_shift: idx_scale_shift, inv_base2_temp: inv_base2_temp})
                 ->
             }
+        }
+        if len_t <= -2 {
+            ci_len := 0 - len_t - 2
+            if ci_len >= 0 && ci_len < f.consts.len && f.consts[ci_len] >= 0 {
+                checks.push(BceCheck{blk: b, ok_blk: ok_b, desc_local: -1, desc_is_ptr: false, desc_temp: -1, idx_off: idx_off, hi_off: hi_off, is_const_idx: is_const_idx, const_idx: const_idx, inv_base_temp: inv_base_temp, inv_base_local: inv_base_local, inv_base_op: inv_base_op, inv_base_const: inv_base_const, inv_len_temp: len_t, lower_only: false, desc_scope: 0, len_ptr_t: -1, idx_scale_shift: idx_scale_shift, inv_base2_temp: inv_base2_temp})
+            }
+            ->
         }
         $ndef := block_def(f, b, len_t)
         $inv_len_temp := -1
@@ -1534,7 +1727,7 @@ fn version_loop(f $&MFn, lp &LoopInfo, addr_taken &[]bool, vec bool) bool {
             }
         }
         if ok {
-            checks.push(BceCheck{blk: b, ok_blk: ok_b, desc_local: dl, desc_is_ptr: is_ptr, desc_temp: desc_temp, idx_off: idx_off, hi_off: hi_off, is_const_idx: is_const_idx, const_idx: const_idx, inv_base_temp: inv_base_temp, inv_base_local: inv_base_local, inv_base_op: inv_base_op, inv_base_const: inv_base_const, inv_len_temp: inv_len_temp, lower_only: false, desc_scope: f.instrs[ndef].scope_id, len_ptr_t: f.instrs[ndef].b})
+            checks.push(BceCheck{blk: b, ok_blk: ok_b, desc_local: dl, desc_is_ptr: is_ptr, desc_temp: desc_temp, idx_off: idx_off, hi_off: hi_off, is_const_idx: is_const_idx, const_idx: const_idx, inv_base_temp: inv_base_temp, inv_base_local: inv_base_local, inv_base_op: inv_base_op, inv_base_const: inv_base_const, inv_len_temp: inv_len_temp, lower_only: false, desc_scope: f.instrs[ndef].scope_id, len_ptr_t: f.instrs[ndef].b, idx_scale_shift: idx_scale_shift, inv_base2_temp: inv_base2_temp})
         }
     }
     $has_iv_check := false
@@ -1555,7 +1748,7 @@ fn version_loop(f $&MFn, lp &LoopInfo, addr_taken &[]bool, vec bool) bool {
     }
     $all_zero_off := true
     for ci in 0:checks.len {
-        if checks[ci].lower_only || checks[ci].is_const_idx || checks[ci].idx_off != 0 || checks[ci].hi_off != 0 || checks[ci].inv_base_temp >= 0 || checks[ci].inv_base_local >= 0 {
+        if checks[ci].lower_only || checks[ci].is_const_idx || checks[ci].idx_off != 0 || checks[ci].hi_off != 0 || checks[ci].inv_base_temp >= 0 || checks[ci].inv_base_local >= 0 || checks[ci].idx_scale_shift != 0 || checks[ci].inv_base2_temp >= 0 {
             all_zero_off = false
         }
     }
@@ -1563,10 +1756,10 @@ fn version_loop(f $&MFn, lp &LoopInfo, addr_taken &[]bool, vec bool) bool {
     if !bottom_tested && !inclusive && vec && all_zero_off && step_local < 0 && step_temp < 0 && step_const <= -2 && f.consts[0 - step_const - 2] == 1 {
         idiom = match_idiom(f, lp, &checks, iv, addr_taken)
         if idiom.kind != 0 {
-            if idiom.dst >= 0 && checks[idiom.dst].inv_len_temp >= 0 && idiom.dst_data < 0 {
+            if idiom.dst >= 0 && checks[idiom.dst].inv_len_temp != -1 && idiom.dst_data < 0 {
                 idiom.kind = 0
             }
-            if idiom.src >= 0 && checks[idiom.src].inv_len_temp >= 0 && idiom.src_data < 0 {
+            if idiom.src >= 0 && checks[idiom.src].inv_len_temp != -1 && idiom.src_data < 0 {
                 idiom.kind = 0
             }
         }
@@ -2519,6 +2712,18 @@ fn clone_loop(f $&MFn, lp &LoopInfo, checks &[]BceCheck, iv int, hv int, hi_loca
         nblw := alloc_temp(f)
         add_instr(f, g, new_instr(MI_BIN, nblw, BIN_OR, bad, lowrap, line))
         bad = nblw
+    } else if bottom_tested && (step_local >= 0 || step_temp >= 0) {
+        sv_pos := alloc_temp(f)
+        add_instr(f, g, new_instr(MI_BIN, sv_pos, BIN_GT, sv_val, alloc_const(f, 0), line))
+        srem := alloc_temp(f)
+        add_instr(f, g, new_instr(MI_BIN, srem, BIN_SUB, alloc_const(f, 9223372036854775807), sv_val, line))
+        lo_over := alloc_temp(f)
+        add_instr(f, g, new_instr(MI_BIN, lo_over, BIN_GT, lo, srem, line))
+        lowrap := alloc_temp(f)
+        add_instr(f, g, new_instr(MI_BIN, lowrap, BIN_AND, sv_pos, lo_over, line))
+        nblw := alloc_temp(f)
+        add_instr(f, g, new_instr(MI_BIN, nblw, BIN_OR, bad, lowrap, line))
+        bad = nblw
     }
     if !sq_bound && (step_local >= 0 || step_temp >= 0 || (step_const <= -2 && f.consts[0 - step_const - 2] > 1)) {
         $step_t := step_const
@@ -2548,6 +2753,84 @@ fn clone_loop(f $&MFn, lp &LoopInfo, checks &[]BceCheck, iv int, hv int, hi_loca
         add_instr(f, g, new_instr(MI_BIN, nbw, BIN_OR, bad, wrap_bad, line))
         bad = nbw
     }
+    $has_scaled := false
+    for ci in 0:checks.len {
+        if checks[ci].idx_scale_shift > 0 || checks[ci].inv_base2_temp >= 0 {
+            has_scaled = true
+            <-
+        }
+    }
+    $sc_lo_lt_hi := -1
+    $sc_b_last := -1
+    if has_scaled {
+        if step_local >= 0 || step_temp >= 0 {
+            spos_chk := alloc_temp(f)
+            add_instr(f, g, new_instr(MI_BIN, spos_chk, BIN_LE, sv_val, alloc_const(f, 0), line))
+            nb_s := alloc_temp(f)
+            add_instr(f, g, new_instr(MI_BIN, nb_s, BIN_OR, bad, spos_chk, line))
+            bad = nb_s
+        }
+        $step_t := step_const
+        if step_local >= 0 || step_temp >= 0 { step_t = sv_val }
+        sc_lo_lt_hi = alloc_temp(f)
+        add_instr(f, g, new_instr(MI_BIN, sc_lo_lt_hi, BIN_LT, lo, hval, line))
+        if bottom_tested {
+            not_lt := alloc_temp(f)
+            add_instr(f, g, new_instr(MI_BIN, not_lt, BIN_EQ, sc_lo_lt_hi, alloc_const(f, 0), line))
+            nb_bt := alloc_temp(f)
+            add_instr(f, g, new_instr(MI_BIN, nb_bt, BIN_OR, bad, not_lt, line))
+            bad = nb_bt
+        }
+        hbig_s := alloc_temp(f)
+        add_instr(f, g, new_instr(MI_BIN, hbig_s, BIN_GT, hval, alloc_const(f, 1125899906842624), line))
+        hbig_g := alloc_temp(f)
+        add_instr(f, g, new_instr(MI_BIN, hbig_g, BIN_AND, sc_lo_lt_hi, hbig_s, line))
+        nb_hb := alloc_temp(f)
+        add_instr(f, g, new_instr(MI_BIN, nb_hb, BIN_OR, bad, hbig_g, line))
+        bad = nb_hb
+        c1_s := alloc_const(f, 1)
+        c0_s := alloc_const(f, 0)
+        h_m1 := alloc_temp(f)
+        add_instr(f, g, new_instr(MI_BIN, h_m1, BIN_SUB, hval, c1_s, line))
+        span_raw := alloc_temp(f)
+        add_instr(f, g, new_instr(MI_BIN, span_raw, BIN_SUB, h_m1, lo, line))
+        span_nn := alloc_temp(f)
+        $sel_sp := minstr_new(MI_SELECT)
+        sel_sp.a = span_nn
+        sel_sp.b = sc_lo_lt_hi
+        sel_sp.c = span_raw
+        sel_sp.d = c0_s
+        sel_sp.line = line
+        add_instr(f, g, sel_sp)
+        step_pos := alloc_temp(f)
+        add_instr(f, g, new_instr(MI_BIN, step_pos, BIN_GT, step_t, c0_s, line))
+        step_safe := alloc_temp(f)
+        $sel_ss := minstr_new(MI_SELECT)
+        sel_ss.a = step_safe
+        sel_ss.b = step_pos
+        sel_ss.c = step_t
+        sel_ss.d = c1_s
+        sel_ss.line = line
+        add_instr(f, g, sel_ss)
+        step_m1 := alloc_temp(f)
+        add_instr(f, g, new_instr(MI_BIN, step_m1, BIN_SUB, step_safe, c1_s, line))
+        p2_and := alloc_temp(f)
+        add_instr(f, g, new_instr(MI_BIN, p2_and, BIN_AND, step_safe, step_m1, line))
+        is_pow2 := alloc_temp(f)
+        add_instr(f, g, new_instr(MI_BIN, is_pow2, BIN_EQ, p2_and, c0_s, line))
+        rem_p2 := alloc_temp(f)
+        add_instr(f, g, new_instr(MI_BIN, rem_p2, BIN_AND, span_nn, step_m1, line))
+        b_last_p2 := alloc_temp(f)
+        add_instr(f, g, new_instr(MI_BIN, b_last_p2, BIN_SUB, h_m1, rem_p2, line))
+        sc_b_last = alloc_temp(f)
+        $sel_bl := minstr_new(MI_SELECT)
+        sel_bl.a = sc_b_last
+        sel_bl.b = is_pow2
+        sel_bl.c = b_last_p2
+        sel_bl.d = h_m1
+        sel_bl.line = line
+        add_instr(f, g, sel_bl)
+    }
     $dlocals := []int{}
     $dptr := []bool{}
     $dtemps := []int{}
@@ -2557,11 +2840,11 @@ fn clone_loop(f $&MFn, lp &LoopInfo, checks &[]BceCheck, iv int, hv int, hi_loca
     $check_di := []int{}
     for ci in 0:checks.len {
         ck := ~checks[ci]
-        if ck.lower_only || ck.inv_len_temp >= 0 {
+        if ck.lower_only || ck.inv_len_temp != -1 {
             check_di.push(-1)
             ->
         }
-        is_plain := !ck.is_const_idx && ck.inv_base_temp < 0 && ck.inv_base_local < 0 && ck.inv_len_temp < 0
+        is_plain := !ck.is_const_idx && ck.inv_base_temp < 0 && ck.inv_base_local < 0 && ck.inv_len_temp == -1 && ck.idx_scale_shift == 0 && ck.inv_base2_temp < 0
         $seen := -1
         for di in 0:dlocals.len {
             if dlocals[di] == ck.desc_local && dptr[di] == ck.desc_is_ptr && dtemps[di] == ck.desc_temp {
@@ -2644,7 +2927,7 @@ fn clone_loop(f $&MFn, lp &LoopInfo, checks &[]BceCheck, iv int, hv int, hi_loca
         di := check_di[ci]
         if ck.is_const_idx {
             $lim := ck.inv_len_temp
-            if lim < 0 {
+            if lim == -1 {
                 lim = dlen[di]
             }
             over_c := alloc_temp(f)
@@ -2654,7 +2937,102 @@ fn clone_loop(f $&MFn, lp &LoopInfo, checks &[]BceCheck, iv int, hv int, hi_loca
             bad = nbc
             ->
         }
-        if !ck.lower_only && ck.inv_base_temp < 0 && ck.inv_base_local < 0 && ck.inv_len_temp < 0 {
+        if !ck.lower_only && ck.inv_base_temp < 0 && ck.inv_base_local < 0 && ck.inv_len_temp == -1 && ck.idx_scale_shift == 0 && ck.inv_base2_temp < 0 {
+            ->
+        }
+        if ck.idx_scale_shift > 0 || ck.inv_base2_temp >= 0 {
+            $bval := alloc_const(f, 0)
+            $has_inv := false
+            if ck.inv_base_temp >= 0 || ck.inv_base_local >= 0 {
+                $src1 := ck.inv_base_temp
+                if ck.inv_base_local >= 0 {
+                    src1 = alloc_temp(f)
+                    add_instr(f, g, new_instr(MI_LOAD_LOCAL, src1, ck.inv_base_local, 0, 0, line))
+                }
+                i1neg := alloc_temp(f)
+                add_instr(f, g, new_instr(MI_BIN, i1neg, BIN_LT, src1, alloc_const(f, 0), line))
+                i1big := alloc_temp(f)
+                add_instr(f, g, new_instr(MI_BIN, i1big, BIN_GT, src1, alloc_const(f, 1125899906842624), line))
+                i1bad := alloc_temp(f)
+                add_instr(f, g, new_instr(MI_BIN, i1bad, BIN_OR, i1neg, i1big, line))
+                i1bad_g := alloc_temp(f)
+                add_instr(f, g, new_instr(MI_BIN, i1bad_g, BIN_AND, sc_lo_lt_hi, i1bad, line))
+                nb_i1 := alloc_temp(f)
+                add_instr(f, g, new_instr(MI_BIN, nb_i1, BIN_OR, bad, i1bad_g, line))
+                bad = nb_i1
+                bval = src1
+                has_inv = true
+            }
+            if ck.inv_base2_temp >= 0 {
+                src2 := ck.inv_base2_temp
+                i2neg := alloc_temp(f)
+                add_instr(f, g, new_instr(MI_BIN, i2neg, BIN_LT, src2, alloc_const(f, 0), line))
+                i2big := alloc_temp(f)
+                add_instr(f, g, new_instr(MI_BIN, i2big, BIN_GT, src2, alloc_const(f, 1125899906842624), line))
+                i2bad := alloc_temp(f)
+                add_instr(f, g, new_instr(MI_BIN, i2bad, BIN_OR, i2neg, i2big, line))
+                i2bad_g := alloc_temp(f)
+                add_instr(f, g, new_instr(MI_BIN, i2bad_g, BIN_AND, sc_lo_lt_hi, i2bad, line))
+                nb_i2 := alloc_temp(f)
+                add_instr(f, g, new_instr(MI_BIN, nb_i2, BIN_OR, bad, i2bad_g, line))
+                bad = nb_i2
+                if has_inv {
+                    bsum := alloc_temp(f)
+                    add_instr(f, g, new_instr(MI_BIN, bsum, BIN_ADD, bval, src2, line))
+                    bval = bsum
+                } else {
+                    bval = src2
+                    has_inv = true
+                }
+            }
+            $lo_sum := lo
+            if has_inv {
+                lo_sum = alloc_temp(f)
+                add_instr(f, g, new_instr(MI_BIN, lo_sum, BIN_ADD, lo, bval, line))
+            }
+            $lo_sc := lo_sum
+            if ck.idx_scale_shift > 0 {
+                lo_sc = alloc_temp(f)
+                add_instr(f, g, new_instr(MI_BIN, lo_sc, BIN_SHL, lo_sum, alloc_const(f, ck.idx_scale_shift), line))
+            }
+            $min_idx := lo_sc
+            if ck.idx_off != 0 {
+                min_idx = alloc_temp(f)
+                add_instr(f, g, new_instr(MI_BIN, min_idx, BIN_ADD, lo_sc, alloc_const(f, ck.idx_off), line))
+            }
+            min_neg := alloc_temp(f)
+            add_instr(f, g, new_instr(MI_BIN, min_neg, BIN_LT, min_idx, alloc_const(f, 0), line))
+            min_neg_g := alloc_temp(f)
+            add_instr(f, g, new_instr(MI_BIN, min_neg_g, BIN_AND, sc_lo_lt_hi, min_neg, line))
+            nb_mn := alloc_temp(f)
+            add_instr(f, g, new_instr(MI_BIN, nb_mn, BIN_OR, bad, min_neg_g, line))
+            bad = nb_mn
+            if !ck.lower_only {
+                $lim := ck.inv_len_temp
+                if lim == -1 { lim = dlen[di] }
+                $hi_sum := sc_b_last
+                if has_inv {
+                    hi_sum = alloc_temp(f)
+                    add_instr(f, g, new_instr(MI_BIN, hi_sum, BIN_ADD, sc_b_last, bval, line))
+                }
+                $hi_sc := hi_sum
+                if ck.idx_scale_shift > 0 {
+                    hi_sc = alloc_temp(f)
+                    add_instr(f, g, new_instr(MI_BIN, hi_sc, BIN_SHL, hi_sum, alloc_const(f, ck.idx_scale_shift), line))
+                }
+                $max_idx := hi_sc
+                if ck.hi_off != 0 {
+                    max_idx = alloc_temp(f)
+                    add_instr(f, g, new_instr(MI_BIN, max_idx, BIN_ADD, hi_sc, alloc_const(f, ck.hi_off), line))
+                }
+                over_s := alloc_temp(f)
+                add_instr(f, g, new_instr(MI_BIN, over_s, BIN_GE, max_idx, lim, line))
+                over_g := alloc_temp(f)
+                add_instr(f, g, new_instr(MI_BIN, over_g, BIN_AND, sc_lo_lt_hi, over_s, line))
+                nb_ov := alloc_temp(f)
+                add_instr(f, g, new_instr(MI_BIN, nb_ov, BIN_OR, bad, over_g, line))
+                bad = nb_ov
+            }
             ->
         }
         if ck.inv_base_temp < 0 && ck.inv_base_local < 0 {
@@ -2662,7 +3040,7 @@ fn clone_loop(f $&MFn, lp &LoopInfo, checks &[]BceCheck, iv int, hv int, hi_loca
                 ->
             }
             $lim := ck.inv_len_temp
-            if lim < 0 {
+            if lim == -1 {
                 lim = dlen[di]
             }
             if ck.hi_off > 0 {
@@ -2718,7 +3096,7 @@ fn clone_loop(f $&MFn, lp &LoopInfo, checks &[]BceCheck, iv int, hv int, hi_loca
             ->
         }
         $lim := ck.inv_len_temp
-        if lim < 0 {
+        if lim == -1 {
             lim = dlen[di]
         }
         if ck.hi_off > 0 {
@@ -4882,14 +5260,21 @@ fn version_bracket_loop(f $&MFn, lp &LoopInfo, addr_taken &[]bool) bool {
                 }
             }
         }
-        if idx_t < 0 || (!lower_only && len_t < 0) { -> }
+        if idx_t < 0 || (!lower_only && len_t == -1) { -> }
         if !br_clean_from_h(f, lp, b, -1, lo_iv, hi_iv) { -> }
         mo := br_is_mid_off(f, lp, b, idx_t, lo_iv, hi_iv, addr_taken)
         if !mo.ok { -> }
-        if lower_only {
-            checks.push(BceCheck{blk: b, ok_blk: blk.tc, desc_local: -1, desc_is_ptr: false, desc_temp: -1, idx_off: mo.off, hi_off: mo.off, is_const_idx: false, const_idx: 0, inv_base_temp: -1, inv_base_local: -1, inv_base_op: -1, inv_base_const: 0, inv_len_temp: -1, lower_only: true, desc_scope: 0, len_ptr_t: -1})
-            ->
-        }
+            if lower_only {
+                checks.push(BceCheck{blk: b, ok_blk: blk.tc, desc_local: -1, desc_is_ptr: false, desc_temp: -1, idx_off: mo.off, hi_off: mo.off, is_const_idx: false, const_idx: 0, inv_base_temp: -1, inv_base_local: -1, inv_base_op: -1, inv_base_const: 0, inv_len_temp: -1, lower_only: true, desc_scope: 0, len_ptr_t: -1, idx_scale_shift: 0, inv_base2_temp: -1})
+                ->
+            }
+            if len_t <= -2 {
+                ci_len := 0 - len_t - 2
+                if ci_len >= 0 && ci_len < f.consts.len && f.consts[ci_len] >= 0 {
+                    checks.push(BceCheck{blk: b, ok_blk: blk.tc, desc_local: -1, desc_is_ptr: false, desc_temp: -1, idx_off: mo.off, hi_off: mo.off, is_const_idx: false, const_idx: 0, inv_base_temp: -1, inv_base_local: -1, inv_base_op: -1, inv_base_const: 0, inv_len_temp: len_t, lower_only: false, desc_scope: 0, len_ptr_t: -1, idx_scale_shift: 0, inv_base2_temp: -1})
+                }
+                ->
+            }
         $ndef := block_def(f, b, len_t)
         $inv_len_temp := -1
         if ndef < 0 {
@@ -4923,7 +5308,7 @@ fn version_bracket_loop(f $&MFn, lp &LoopInfo, addr_taken &[]bool) bool {
             }
         }
         if ok {
-            checks.push(BceCheck{blk: b, ok_blk: blk.tc, desc_local: dl, desc_is_ptr: is_ptr, desc_temp: desc_temp, idx_off: mo.off, hi_off: mo.off, is_const_idx: false, const_idx: 0, inv_base_temp: -1, inv_base_local: -1, inv_base_op: -1, inv_base_const: 0, inv_len_temp: inv_len_temp, lower_only: false, desc_scope: f.instrs[ndef].scope_id, len_ptr_t: f.instrs[ndef].b})
+            checks.push(BceCheck{blk: b, ok_blk: blk.tc, desc_local: dl, desc_is_ptr: is_ptr, desc_temp: desc_temp, idx_off: mo.off, hi_off: mo.off, is_const_idx: false, const_idx: 0, inv_base_temp: -1, inv_base_local: -1, inv_base_op: -1, inv_base_const: 0, inv_len_temp: inv_len_temp, lower_only: false, desc_scope: f.instrs[ndef].scope_id, len_ptr_t: f.instrs[ndef].b, idx_scale_shift: 0, inv_base2_temp: -1})
         }
     }
     if checks.len == 0 { << false }
@@ -4991,11 +5376,11 @@ fn version_bracket_loop(f $&MFn, lp &LoopInfo, addr_taken &[]bool) bool {
     $check_di := []int{}
     for ci in 0:checks.len {
         ck := ~checks[ci]
-        if ck.lower_only || ck.inv_len_temp >= 0 {
+        if ck.lower_only || ck.inv_len_temp != -1 {
             check_di.push(-1)
             ->
         }
-        is_plain := ck.inv_len_temp < 0
+        is_plain := ck.inv_len_temp == -1
         $seen := -1
         for di in 0:dlocals.len {
             if dlocals[di] == ck.desc_local && dptr[di] == ck.desc_is_ptr && dtemps[di] == ck.desc_temp {
@@ -5055,7 +5440,7 @@ fn version_bracket_loop(f $&MFn, lp &LoopInfo, addr_taken &[]bool) bool {
     }
     for ci in 0:checks.len {
         ck := ~checks[ci]
-        if ck.lower_only || ck.inv_len_temp < 0 { -> }
+        if ck.lower_only || ck.inv_len_temp == -1 { -> }
         $lim := ck.inv_len_temp
         if ck.idx_off > 0 {
             lim2 := alloc_temp(f)
@@ -5968,6 +6353,7 @@ struct PtrSrCand {
     const_off int
     canon_a int
     canon_b int
+    canon_inv int
     base_off int
     fold_ok bool
     n_uses int
@@ -5983,6 +6369,7 @@ struct PtrSrGroup {
     sep_const_off int
     canon_a int
     canon_b int
+    canon_inv int
     keep bool
     piv_local int
     n_cands int
@@ -5997,12 +6384,12 @@ fn sr_canon_peel_const(f &MFn, def_cnt &[]int, def_ii &[]int, v int) []int {
                 cv := lp_cval(f, ins.d)
                 $off := cv
                 if ins.b == BIN_SUB { off = 0 - cv }
-                if off >= -256 && off <= 256 {
+                if off >= -16384 && off <= 16384 {
                     << [ins.c, off]
                 }
             } else if ins.b == BIN_ADD && ins.d >= 0 && lp_is_const(f, ins.c) {
                 cv := lp_cval(f, ins.c)
-                if cv >= -256 && cv <= 256 {
+                if cv >= -16384 && cv <= 16384 {
                     << [ins.d, cv]
                 }
             }
@@ -6072,7 +6459,7 @@ fn sr_match_iv_plus_const(f &MFn, lp &LoopInfo, def_cnt &[]int, def_blk &[]int, 
         } else {
             << sr_bad_idx()
         }
-        if coff < -256 || coff > 256 || iv_v < 0 || iv_v >= def_cnt.len || def_cnt[iv_v] != 1 || !in_loop(lp, def_blk[iv_v]) {
+        if coff < -4096 || coff > 4096 || iv_v < 0 || iv_v >= def_cnt.len || def_cnt[iv_v] != 1 || !in_loop(lp, def_blk[iv_v]) {
             << sr_bad_idx()
         }
         lv_ii := def_ii[iv_v]
@@ -6110,7 +6497,7 @@ fn sr_parse_idx(f &MFn, lp &LoopInfo, h int, addr_taken &[]bool, def_cnt &[]int,
             inner = ins.d
             coff = lp_cval(f, ins.c)
         }
-        if coff >= -256 && coff <= 256 && inner >= 0 && inner < def_cnt.len && def_cnt[inner] == 1 && in_loop(lp, def_blk[inner]) {
+        if coff >= -4096 && coff <= 4096 && inner >= 0 && inner < def_cnt.len && def_cnt[inner] == 1 && in_loop(lp, def_blk[inner]) {
             iii := def_ii[inner]
             i2 := &f.instrs[iii]
             if i2.kind == MI_BIN && i2.b == BIN_ADD {
@@ -6164,6 +6551,27 @@ fn sr_mul_stride(f &MFn, v int) int {
     if !lp_is_const(f, v) { << -1 }
     cv := lp_cval(f, v)
     if cv >= 1 && cv <= 1024 { << cv }
+    << -1
+}
+
+fn sr_match_scaled_inv(f &MFn, lp &LoopInfo, h int, addr_taken &[]bool, def_cnt &[]int, def_blk &[]int, def_ii &[]int, w int, stride int) int {
+    if w < 0 || w >= def_cnt.len || def_cnt[w] != 1 { << -1 }
+    w_ii := def_ii[w]
+    wins := &f.instrs[w_ii]
+    $u := -1
+    if wins.kind == MI_BIN && wins.b == BIN_SHL && wins.c >= 0 && lp_is_const(f, wins.d) {
+        sh := lp_cval(f, wins.d)
+        if sh >= 0 && sh <= 4 && (1 << sh) == stride { u = wins.c }
+    } else if wins.kind == MI_BIN && wins.b == BIN_MUL {
+        if wins.c >= 0 && sr_mul_stride(f, wins.d) == stride {
+            u = wins.c
+        } else if wins.d >= 0 && sr_mul_stride(f, wins.c) == stride {
+            u = wins.d
+        }
+    }
+    if u < 0 { << -1 }
+    inv := lp_match_inv(f, lp, h, addr_taken, def_cnt, def_blk, def_ii, u, true)
+    if inv.ok && inv.kind == 0 && inv.v1 == u { << u }
     << -1
 }
 
@@ -6717,7 +7125,7 @@ fn sr_loop_run(f $&MFn, lp &LoopInfo, addr_taken $&[]bool) bool {
                         sins := &f.instrs[sc_ii]
                         if sins.kind == MI_BIN && sins.b == BIN_SHL && lp_is_const(f, sins.d) {
                             sv := lp_cval(f, sins.d)
-                            if sv >= 0 && sv <= 3 {
+                            if sv >= 0 && sv <= 4 {
                                 stride = 1 << sv
                                 idx_v = sins.c
                             }
@@ -6795,14 +7203,33 @@ fn sr_loop_run(f $&MFn, lp &LoopInfo, addr_taken $&[]bool) bool {
                     }
                     $ca := -1
                     $cb := -1
+                    $cinv := -1
                     $boff := 0
                     if base_inv.kind == 0 && base_inv.v1 >= 0 {
                         cres := sr_canon_base(f, def_cnt, def_ii, base_inv.v1)
                         ca = cres[0]
                         cb = cres[1]
                         boff = cres[2]
+                        if im.has_inv {
+                            if cb == -1 && im.inv_off.kind == 0 && im.inv_off.v1 >= 0 {
+                                cinv = im.inv_off.v1
+                            }
+                        } else if ca >= 0 && cb >= 0 {
+                            u_cb := sr_match_scaled_inv(f, lp, lp.header, addr_taken, def_cnt, def_blk, def_ii, cb, stride)
+                            if u_cb >= 0 {
+                                cb = -1
+                                cinv = u_cb
+                            } else {
+                                u_ca := sr_match_scaled_inv(f, lp, lp.header, addr_taken, def_cnt, def_blk, def_ii, ca, stride)
+                                if u_ca >= 0 {
+                                    ca = cb
+                                    cb = -1
+                                    cinv = u_ca
+                                }
+                            }
+                        }
                     }
-                    cands.push(PtrSrCand{ptr_t: ptr_t, ptr_ii: ii, iv_slot: im.iv_slot, base: sr_inv_dup(&base_inv), has_inv: im.has_inv, inv_off: sr_inv_dup(&im.inv_off), stride: stride, sep_const_off: sep_off, const_off: im.const_off, canon_a: ca, canon_b: cb, base_off: boff, fold_ok: fold_ok, n_uses: ucnt, use_start: ust})
+                    cands.push(PtrSrCand{ptr_t: ptr_t, ptr_ii: ii, iv_slot: im.iv_slot, base: sr_inv_dup(&base_inv), has_inv: im.has_inv, inv_off: sr_inv_dup(&im.inv_off), stride: stride, sep_const_off: sep_off, const_off: im.const_off, canon_a: ca, canon_b: cb, canon_inv: cinv, base_off: boff, fold_ok: fold_ok, n_uses: ucnt, use_start: ust})
                     matched = true
                 }
             }
@@ -6816,14 +7243,16 @@ fn sr_loop_run(f $&MFn, lp &LoopInfo, addr_taken $&[]bool) bool {
     for ci in 0:cands.len {
         $found_g := -1
         for gi in 0:groups.len {
-            if groups[gi].iv_slot == cands[ci].iv_slot && groups[gi].has_inv == cands[ci].has_inv && groups[gi].stride == cands[ci].stride &&
-               (!cands[ci].has_inv || lp_inv_eq(&groups[gi].inv_off, &cands[ci].inv_off)) {
+            if groups[gi].iv_slot == cands[ci].iv_slot && groups[gi].stride == cands[ci].stride {
                 if groups[gi].canon_a >= 0 && cands[ci].canon_a >= 0 {
-                    if groups[gi].canon_a == cands[ci].canon_a && groups[gi].canon_b == cands[ci].canon_b {
+                    if groups[gi].canon_a == cands[ci].canon_a && groups[gi].canon_b == cands[ci].canon_b && groups[gi].canon_inv == cands[ci].canon_inv &&
+                       (cands[ci].canon_inv >= 0 || (groups[gi].has_inv == cands[ci].has_inv && (!cands[ci].has_inv || lp_inv_eq(&groups[gi].inv_off, &cands[ci].inv_off)))) {
                         found_g = gi
                         <-
                     }
                 } else if groups[gi].canon_a < 0 && cands[ci].canon_a < 0 &&
+                          groups[gi].has_inv == cands[ci].has_inv &&
+                          (!cands[ci].has_inv || lp_inv_eq(&groups[gi].inv_off, &cands[ci].inv_off)) &&
                           groups[gi].sep_const_off == cands[ci].sep_const_off && lp_inv_eq(&groups[gi].base, &cands[ci].base) {
                     found_g = gi
                     <-
@@ -6832,7 +7261,7 @@ fn sr_loop_run(f $&MFn, lp &LoopInfo, addr_taken $&[]bool) bool {
         }
         if found_g < 0 {
             found_g = groups.len
-            groups.push(PtrSrGroup{iv_slot: cands[ci].iv_slot, base: sr_inv_dup(&cands[ci].base), has_inv: cands[ci].has_inv, inv_off: sr_inv_dup(&cands[ci].inv_off), stride: cands[ci].stride, sep_const_off: cands[ci].sep_const_off, canon_a: cands[ci].canon_a, canon_b: cands[ci].canon_b, keep: false, piv_local: -1, n_cands: 0})
+            groups.push(PtrSrGroup{iv_slot: cands[ci].iv_slot, base: sr_inv_dup(&cands[ci].base), has_inv: cands[ci].has_inv, inv_off: sr_inv_dup(&cands[ci].inv_off), stride: cands[ci].stride, sep_const_off: cands[ci].sep_const_off, canon_a: cands[ci].canon_a, canon_b: cands[ci].canon_b, canon_inv: cands[ci].canon_inv, keep: false, piv_local: -1, n_cands: 0})
         }
         cand_gid.push(found_g)
         groups[found_g].n_cands = groups[found_g].n_cands + 1
@@ -6853,6 +7282,8 @@ fn sr_loop_run(f $&MFn, lp &LoopInfo, addr_taken $&[]bool) bool {
         }
         if anchor < 0 { -> }
         groups[gi].base = sr_inv_dup(&cands[anchor].base)
+        groups[gi].has_inv = cands[anchor].has_inv
+        groups[gi].inv_off = sr_inv_dup(&cands[anchor].inv_off)
         groups[gi].sep_const_off = cands[anchor].const_off
         $kept_cnt := 0
         for ci in 0:cands.len {
@@ -6877,7 +7308,7 @@ fn sr_loop_run(f $&MFn, lp &LoopInfo, addr_taken $&[]bool) bool {
                 kept_cnt += 1
             } else {
                 ng := groups.len
-                groups.push(PtrSrGroup{iv_slot: cands[ci].iv_slot, base: sr_inv_dup(&cands[ci].base), has_inv: cands[ci].has_inv, inv_off: sr_inv_dup(&cands[ci].inv_off), stride: cands[ci].stride, sep_const_off: cands[ci].sep_const_off, canon_a: -1, canon_b: -1, keep: false, piv_local: -1, n_cands: 1})
+                groups.push(PtrSrGroup{iv_slot: cands[ci].iv_slot, base: sr_inv_dup(&cands[ci].base), has_inv: cands[ci].has_inv, inv_off: sr_inv_dup(&cands[ci].inv_off), stride: cands[ci].stride, sep_const_off: cands[ci].sep_const_off, canon_a: -1, canon_b: -1, canon_inv: -1, keep: false, piv_local: -1, n_cands: 1})
                 cand_gid[ci] = ng
             }
         }
@@ -6890,7 +7321,7 @@ fn sr_loop_run(f $&MFn, lp &LoopInfo, addr_taken $&[]bool) bool {
         si := groups[gi].iv_slot
         st_inv := &step_ivs[si].step
         $is_unit := st_inv.kind == 0 && lp_is_const(f, st_inv.v1) && lp_cval(f, st_inv.v1) == 1
-        if groups[gi].has_inv || !is_unit || groups[gi].sep_const_off != 0 || sr_pow2_shift(groups[gi].stride) < 0 {
+        if groups[gi].has_inv || groups[gi].canon_inv >= 0 || groups[gi].n_cands > 1 || !is_unit || groups[gi].sep_const_off != 0 || sr_pow2_shift(groups[gi].stride) < 0 {
             if kept_n < 4 {
                 groups[gi].keep = true
                 kept_n += 1
@@ -13116,12 +13547,86 @@ fn fu_has_iv_const_branch(f &MFn, lp &LoopInfo, iv int, skip_blk int) bool {
     << false
 }
 
+fn fu_is_pure_panic_blk(f &MFn, pb int, expect_ok int) bool {
+    if pb < 0 || pb >= f.blocks.len { << false }
+    pblk := &f.blocks[pb]
+    if pblk.tkind != TKIND_JUMP || pblk.ta != expect_ok { << false }
+    $found := -1
+    $ii := pblk.head
+    while ii >= 0 {
+        if f.instrs[ii].kind != MI_NOP {
+            if found >= 0 { << false }
+            found = ii
+        }
+        ii = f.instrs[ii].next
+    }
+    if found < 0 { << false }
+    ins := &f.instrs[found]
+    if !is_panic_call(ins) { << false }
+    $ap := ins.c
+    while ap >= 0 {
+        if f.margs[ap].v > -2 { << false }
+        ap = f.margs[ap].next
+    }
+    << true
+}
+
+fn fu_clone_branch_panic_edge(f $&MFn, src_t int, sib_t int, nb int, copy_bmaps &[]int, base_m int) int {
+    if src_t >= 0 && src_t < nb && copy_bmaps[base_m + src_t] >= 0 {
+        << copy_bmaps[base_m + src_t]
+    }
+    if sib_t >= 0 && sib_t < nb && copy_bmaps[base_m + sib_t] >= 0 && fu_is_pure_panic_blk(f, src_t, sib_t) {
+        new_p := f.blocks.len
+        f.blocks.push(mblock_new())
+        f.blocks[new_p].line = f.blocks[src_t].line
+        $pii := f.blocks[src_t].head
+        while pii >= 0 {
+            if f.instrs[pii].kind != MI_NOP {
+                pins := ~f.instrs[pii]
+                $cl := minstr_new(pins.kind)
+                cl.line = pins.line
+                cl.col = pins.col
+                cl.file = pins.file
+                cl.sval = pins.sval + ""
+                if pins.a >= 0 {
+                    nt_id := alloc_temp(f)
+                    if pins.a < f.temps.len && nt_id < f.temps.len {
+                        f.temps[nt_id] = f.temps[pins.a]
+                        f.temps_nslots[nt_id] = f.temps_nslots[pins.a]
+                    }
+                    cl.a = nt_id
+                }
+                if pins.c >= 0 {
+                    $first := -1
+                    $prev := -1
+                    $ap := pins.c
+                    while ap >= 0 {
+                        ni := f.margs.len
+                        f.margs.push(MArg{v: f.margs[ap].v, next: -1})
+                        if prev < 0 { first = ni } else { f.margs[prev].next = ni }
+                        prev = ni
+                        ap = f.margs[ap].next
+                    }
+                    cl.c = first
+                }
+                add_instr(f, new_p, ~cl)
+                <-
+            }
+            pii = f.instrs[pii].next
+        }
+        f.blocks[new_p].tkind = TKIND_JUMP
+        f.blocks[new_p].ta = copy_bmaps[base_m + sib_t]
+        << new_p
+    }
+    << src_t
+}
+
 // Fully unrolls small unit-step constant-trip loops (1..8 iterations) when start and
 // bound are statically known constants, including multi-block outer loops (e.g. 0:5).
 pub fn opt_full_unroll_small(f $&MFn) bool {
     nb := f.blocks.len
     nt0 := f.temps.len
-    if nb < 2 || nb > 256 || f.instrs.len > 2500 || nt0 == 0 { << false }
+    if nb < 2 || nb > 384 || f.instrs.len > 16000 || nt0 == 0 { << false }
     loops := find_loops(f, false)
     if loops.len == 0 { << false }
     addr_taken := lp_find_addr_taken(f)
@@ -13129,20 +13634,22 @@ pub fn opt_full_unroll_small(f $&MFn) bool {
     for li in 0:loops.len {
         lp := &loops[li]
         h := lp.header
-        if h <= 0 || lp.blocks.len < 1 || lp.blocks.len > 8 || loop_has_escaping_temp(f, lp) { -> }
+        if h <= 0 || lp.blocks.len < 1 || lp.blocks.len > 10 || loop_has_escaping_temp(f, lp) { -> }
         $lp_ins := 0
         $ok_ins := true
+        $has_panic_in_lp := false
         for bi in 0:lp.blocks.len {
             b := lp.blocks[bi]
             $ii := f.blocks[b].head
             while ii >= 0 {
                 k := f.instrs[ii].kind
                 if k != MI_NOP {
-                    if !fold_known_kind(k) || k == MI_CALL || k == MI_CALL_IND ||
+                    if !fold_known_kind(k) || (k == MI_CALL && !is_panic_call(&f.instrs[ii])) || k == MI_CALL_IND ||
                        k == MI_ADDR || k == MI_VOLATILE_LOAD || k == MI_VOLATILE_STORE || k == MI_ASM {
                         ok_ins = false
                         <-
                     }
+                    if k == MI_CALL { has_panic_in_lp = true }
                     lp_ins += 1
                 }
                 ii = f.instrs[ii].next
@@ -13158,8 +13665,14 @@ pub fn opt_full_unroll_small(f $&MFn) bool {
             tk := f.blocks[p].tkind
             if tk == TKIND_JUMP {
                 s := f.blocks[p].ta
-                if s == h { ext_preds.push(p) }
-                else if s >= 0 && in_loop(lp, s) { entry_ok = false  <- }
+                if s >= 0 && in_loop(lp, s) && fu_is_pure_panic_blk(f, p, s) {
+                    // Panic trap block from a branch inside the loop; never enters from outside.
+                } else if s == h {
+                    ext_preds.push(p)
+                } else if s >= 0 && in_loop(lp, s) {
+                    entry_ok = false
+                    <-
+                }
             } else if tk == TKIND_BRANCH {
                 sb := f.blocks[p].tb
                 sc := f.blocks[p].tc
@@ -13174,6 +13687,7 @@ pub fn opt_full_unroll_small(f $&MFn) bool {
         if !entry_ok || ext_preds.len != 1 { -> }
         $exit_blks := []int{}
         $back_blks := []int{}
+        $has_panic_exit := has_panic_in_lp
         for bi in 0:lp.blocks.len {
             b := lp.blocks[bi]
             tk := f.blocks[b].tkind
@@ -13185,8 +13699,20 @@ pub fn opt_full_unroll_small(f $&MFn) bool {
                 sb := f.blocks[b].tb
                 sc := f.blocks[b].tc
                 if sb == h || sc == h { back_blks.push(b) }
-                if sb < 0 || !in_loop(lp, sb) || sc < 0 || !in_loop(lp, sc) {
-                    exit_blks.push(b)
+                sb_in := sb >= 0 && in_loop(lp, sb)
+                sc_in := sc >= 0 && in_loop(lp, sc)
+                if !sb_in || !sc_in {
+                    $is_trap_b := false
+                    if !sb_in && sc_in && fu_is_pure_panic_blk(f, sb, sc) {
+                        is_trap_b = true
+                    } else if !sc_in && sb_in && fu_is_pure_panic_blk(f, sc, sb) {
+                        is_trap_b = true
+                    }
+                    if is_trap_b {
+                        has_panic_exit = true
+                    } else {
+                        exit_blks.push(b)
+                    }
                 }
             } else {
                 exit_blks.push(b)
@@ -13282,7 +13808,22 @@ pub fn opt_full_unroll_small(f $&MFn) bool {
             $max_trip := 8
             $max_blk_prod := 32
             $max_ins_prod := 420
-            if body_blks.len <= 2 && lp_ins <= 18 {
+            if has_panic_exit {
+                $trap_ok := true
+                for bi in 0:body_blks.len {
+                    ob := body_blks[bi]
+                    if f.blocks[ob].tkind == TKIND_BRANCH {
+                        sb := f.blocks[ob].tb
+                        sc := f.blocks[ob].tc
+                        if (!in_loop(lp, sb) && sc == h) || (!in_loop(lp, sc) && sb == h) {
+                            trap_ok = false
+                            <-
+                        }
+                    }
+                }
+                if !trap_ok { -> }
+                max_ins_prod = 360
+            } else if body_blks.len <= 2 && lp_ins <= 18 {
                 max_trip = 24
             } else if body_blks.len <= 4 && lp_ins <= 34 && fu_has_iv_const_branch(f, lp, iv, h) {
                 max_trip = 16
@@ -13354,16 +13895,8 @@ pub fn opt_full_unroll_small(f $&MFn) bool {
                             }
                         } else if src_tk == TKIND_BRANCH {
                             f.blocks[db].ta = map_temp(&tmap, src_ta)
-                            if src_tb >= 0 && src_tb < nb && copy_bmaps[base_m + src_tb] >= 0 {
-                                f.blocks[db].tb = copy_bmaps[base_m + src_tb]
-                            } else {
-                                f.blocks[db].tb = src_tb
-                            }
-                            if src_tc >= 0 && src_tc < nb && copy_bmaps[base_m + src_tc] >= 0 {
-                                f.blocks[db].tc = copy_bmaps[base_m + src_tc]
-                            } else {
-                                f.blocks[db].tc = src_tc
-                            }
+                            f.blocks[db].tb = fu_clone_branch_panic_edge(f, src_tb, src_tc, nb, &copy_bmaps, base_m)
+                            f.blocks[db].tc = fu_clone_branch_panic_edge(f, src_tc, src_tb, nb, &copy_bmaps, base_m)
                         } else if src_tk == TKIND_RETURN {
                             f.blocks[db].ta = map_temp(&tmap, src_ta)
                         }
@@ -13455,7 +13988,9 @@ pub fn opt_full_unroll_small(f $&MFn) bool {
             $max_trip := 8
             $max_blk_prod := 32
             $max_ins_prod := 420
-            if lp.blocks.len <= 2 && lp_ins <= 18 {
+            if has_panic_exit {
+                max_ins_prod = 360
+            } else if lp.blocks.len <= 2 && lp_ins <= 18 {
                 max_trip = 24
             } else if lp.blocks.len <= 4 && lp_ins <= 34 && fu_has_iv_const_branch(f, lp, iv, latch) {
                 max_trip = 16
@@ -13527,16 +14062,8 @@ pub fn opt_full_unroll_small(f $&MFn) bool {
                             }
                         } else if src_tk == TKIND_BRANCH {
                             f.blocks[db].ta = map_temp(&tmap, src_ta)
-                            if src_tb >= 0 && src_tb < nb && copy_bmaps[base_m + src_tb] >= 0 {
-                                f.blocks[db].tb = copy_bmaps[base_m + src_tb]
-                            } else {
-                                f.blocks[db].tb = src_tb
-                            }
-                            if src_tc >= 0 && src_tc < nb && copy_bmaps[base_m + src_tc] >= 0 {
-                                f.blocks[db].tc = copy_bmaps[base_m + src_tc]
-                            } else {
-                                f.blocks[db].tc = src_tc
-                            }
+                            f.blocks[db].tb = fu_clone_branch_panic_edge(f, src_tb, src_tc, nb, &copy_bmaps, base_m)
+                            f.blocks[db].tc = fu_clone_branch_panic_edge(f, src_tc, src_tb, nb, &copy_bmaps, base_m)
                         } else if src_tk == TKIND_RETURN {
                             f.blocks[db].ta = map_temp(&tmap, src_ta)
                         }

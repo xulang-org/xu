@@ -248,6 +248,7 @@ Xu はオープンソースで未来志向のシステムプログラミング�
 
 - ⭐ **リポジトリに Star を付ける**：Xu のエンジニアリング哲学に共感いただけたら、[GitHub](https://github.com/xulang-org/xu) で **Star** をお願いします。開発の大きな原動力になります！
 - 💬 **フィードバックとディスカッション**：機能要望や提案があれば、[GitHub Issues](https://github.com/xulang-org/xu/issues) でお気軽にディスカッションやチケットを作成してください。
+- 🤝 **コントリビュート・Pull Requests**：外部コミュニティからの貢献を歓迎します！リポジトリを Fork し、`dev` ブランチから作業ブランチを作成して、[CONTRIBUTING.md](CONTRIBUTING.md) に従い [Pull Request](https://github.com/xulang-org/xu/pulls) を送信してください。
 - 📊 **ベンチマークの詳細**：72 ワークロードにわたる CPU・メモリ性能の徹底比較は [xulang.org/ja/benchmarks](https://xulang.org/ja/benchmarks/) で確認できます。
 - 📚 **包括的なドキュメント**：ガイド、構文仕様、チュートリアルは [xulang.org](https://xulang.org/ja/) をご覧ください。
 

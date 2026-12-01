@@ -18,57 +18,9 @@ ROOT = Path(__file__).resolve().parents[1]
 FRAME_BYTES = 1048576
 
 BUFFER_CHECK = r'''@main
-#strings
 #xacp
 #ui
 #ui/widgets
-
-fn hex_val(c int) int {
-    if c >= 48 && c <= 57 { << c - 48 }
-    if c >= 65 && c <= 70 { << c - 55 }
-    if c >= 97 && c <= 102 { << c - 87 }
-    << -1
-}
-
-fn decode_control_string(raw &string) string {
-    if raw.len < 2 || (raw[0] & 255) != 34 || (raw[raw.len - 1] & 255) != 34 {
-        << ""
-    }
-    $out := ""
-    $i := 1
-    while i < raw.len - 1 {
-        b := raw[i] & 255
-        if b == 92 {
-            if i + 1 >= raw.len - 1 { << "" }
-            n := raw[i + 1] & 255
-            if n == 34 || n == 92 {
-                out.push_byte(n)
-                i += 2
-            } else if n == 110 {
-                out.push_byte(10)
-                i += 2
-            } else if n == 114 {
-                out.push_byte(13)
-                i += 2
-            } else if n == 116 {
-                out.push_byte(9)
-                i += 2
-            } else if n == 120 && i + 3 < raw.len - 1 {
-                hi := hex_val(raw[i + 2] & 255)
-                lo := hex_val(raw[i + 3] & 255)
-                if hi < 0 || lo < 0 { << "" }
-                out.push_byte((hi << 4) | lo)
-                i += 4
-            } else {
-                << ""
-            }
-        } else {
-            out.push_byte(b)
-            i += 1
-        }
-    }
-    << out
-}
 
 fn screen_bounds(s $&widgets.Screen) int {
     $limits := xacp.default_limits()
@@ -76,18 +28,15 @@ fn screen_bounds(s $&widgets.Screen) int {
     $nonces := xacp.new_nonce_registry(1,false)
     $session := xacp.open_session()
     session.state = xacp.STATE_OPEN
-    session.permissions = xacp.PERM_UI_READ
+    session.permissions = xacp.PERM_UI_READ | xacp.PERM_UI_MUTATE
     request := xacp.parse_frame("id: !i 1\nop: ui.record\nargs:\n  win: !i 1\n  mode: events\n  max_bytes: !i 1024\n  duration_ms: !i 1500\n") >>>
     reply := xacp.dispatch_screen(&*s,$&session,&request,&limits,$&nonces) >>>
     if !reply.outcome.ok || reply.data.len + ("id: !i 1\nok: !b true\ndata:\n").len > limits.max_frame_bytes { << 11 }
-    pos := strings.index_of(&reply.data,"\n  payload: ")
-    if pos < 0 || reply.data.len < pos + 14 { << 12 }
-    meta := "data:\n" + reply.data[0:pos] + "\n"
-    doc := xacp.parse_frame(meta) >>>
+    // Verify the complete ui.record response parses as strict XUN v0.2.0-dev.
+    doc := xacp.parse_frame("id: !i 1\nok: !b true\ndata:\n" + reply.data) >>>
     data := doc.get(doc.root(),"data")
     bytes := doc.as_int(doc.get(data,"bytes"))
-    raw_payload := reply.data[pos + 12 : reply.data.len - 1]
-    decoded := decode_control_string(&raw_payload)
+    decoded := xacp.decode_scalar(&doc, doc.get(data,"payload")) >>>
     if bytes > (limits.max_frame_bytes - 256) / 2 || decoded.len == 0 || bytes != decoded.len ||
        doc.as_int(doc.get(data,"records")) < 2 || !doc.as_bool(doc.get(data,"truncated")) { << 12 }
     // Even an envelope too small for one record must abort and release its id.
@@ -99,6 +48,11 @@ fn screen_bounds(s $&widgets.Screen) int {
     next := xacp.parse_frame("id: !i 3\nop: ui.record\nargs:\n  win: !i 1\n  mode: events\n") >>>
     recovered := xacp.dispatch_screen(&*s,$&session,&next,&limits,$&nonces) >>>
     if !recovered.outcome.ok || session.active_id != 0 || session.next_id != 4 { << 14 }
+    // Verify ui.tree (with integer-valued !f floats) also parses as strict XUN v0.2.0-dev.
+    tree_req := xacp.parse_frame("id: !i 4\nop: ui.tree\nargs: {}\n") >>>
+    tree_rep := xacp.dispatch_screen(&*s,$&session,&tree_req,&limits,$&nonces) >>>
+    if !tree_rep.outcome.ok { << 17 }
+    _ := xacp.parse_frame("id: !i 4\nok: !b true\nredacted: !b true\ndata:\n" + tree_rep.data) >>>
     << 0
 }
 
