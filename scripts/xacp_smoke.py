@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Product XACP discovery/launcher regression; no external service required."""
+import base64
 import os
 import json
 from contextlib import contextmanager
@@ -433,7 +434,7 @@ with tempfile.TemporaryDirectory(prefix="xu-xacp-smoke-") as tmp:
          main_source, "-o", app])
     help_text = run([app, "--xacp-help"])
     assert "hello starts at 1" in help_text and "id not consumed" in help_text
-    assert "ui.tree_data: win generation start count total truncated next_start nodes" in help_text
+    assert "ui.tree_data: win generation revision start count total truncated next_start nodes" in help_text
     assert all(text in help_text for text in ("nonce_replay", "XU_XACP_NONCE_CACHE",
                                              "XU_XACP_NONCE_REPLAY=0")), help_text
     run_frame_fuzz(app, BASE_ENV)
@@ -512,10 +513,18 @@ with tempfile.TemporaryDirectory(prefix="xu-xacp-smoke-") as tmp:
         assert "business-main" not in out
         return out
 
+    def xacp_scalar_repr(value):
+        raw = value.encode("utf-8")
+        if not raw:
+            return '""'
+        if any(b < 32 or b == 127 for b in raw):
+            return "!b64 " + base64.b64encode(raw).decode("ascii")
+        return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
     def granted(response, permissions, nonce="smoke-nonce"):
         assert "ok: !b true" in response and "state: OPEN" in response, response
         assert f"permissions: !i {permissions}\n" in response, response
-        assert f"nonce: {json.dumps(nonce, ensure_ascii=False)}\n" in response, response
+        assert f"nonce: {xacp_scalar_repr(nonce)}\n" in response, response
         label = {0: "none", 1: "info", 31: "development"}.get(permissions, "custom")
         assert f"permission_label: {label}\n" in response, response
 
@@ -700,6 +709,10 @@ with tempfile.TemporaryDirectory(prefix="xu-xacp-smoke-") as tmp:
             c_bad = subprocess.run([str(TOOL), "call", str(port), "unknown.op"],
                                    capture_output=True, text=True, timeout=10, env=call_env)
             assert c_bad.returncode != 0
+            if token:
+                c_tok = subprocess.run([str(TOOL), "call", "--token", token, "--timeout", "5000", str(port), "proc.status"],
+                                       capture_output=True, text=True, timeout=10, env=BASE_ENV)
+                assert c_tok.returncode == 0 and f"pid: !i {server.pid}" in c_tok.stdout, (c_tok.stdout, c_tok.stderr)
             # Fragmented TCP writes must return responses before write-side EOF.
             with socket.create_connection(("127.0.0.1", port), timeout=5) as peer:
                 for request in (hello(token=token or None, nonce="fragmented"), frame(2, "proc.status"),
@@ -730,6 +743,39 @@ with tempfile.TemporaryDirectory(prefix="xu-xacp-smoke-") as tmp:
             assert not output and not errors, (output, errors)
     run([TOOL, "connect", "0"], code=1)
     run([TOOL, "connect", "65536"], code=1)
+    # Verify xu xacp call enforces --timeout on an unresponsive peer and supports --save-png.
+    with socket.socket() as stalled:
+        stalled.bind(("127.0.0.1", 0))
+        stalled.listen(1)
+        stalled_port = stalled.getsockname()[1]
+        t0 = time.monotonic()
+        c_to = subprocess.run([str(TOOL), "call", "--timeout", "250", str(stalled_port), "proc.status"],
+                              capture_output=True, text=True, timeout=10, env=BASE_ENV)
+        elapsed = time.monotonic() - t0
+        assert c_to.returncode != 0 and "timed out" in c_to.stderr and 0.15 <= elapsed < 4.0, (
+            c_to.returncode, elapsed, c_to.stdout, c_to.stderr
+        )
+    import threading
+    png_sample = b"\x89PNG\r\n\x1a\nMOCKPNG"
+    png_out = Path(tmp) / "saved.png"
+    with socket.socket() as mock_srv:
+        mock_srv.bind(("127.0.0.1", 0))
+        mock_srv.listen(1)
+        mock_port = mock_srv.getsockname()[1]
+        def serve_mock():
+            conn, _ = mock_srv.accept()
+            with conn:
+                _ = read_frame(conn.recv)
+                conn.sendall(encode('id: !i 1\nok: !b true\ndata:\n  state: OPEN\n  nonce: "n"\n  permissions: !i 15\n  permission_label: custom\n'))
+                _ = read_frame(conn.recv)
+                b64 = base64.b64encode(png_sample).decode("ascii")
+                conn.sendall(encode(f'id: !i 2\nok: !b true\nredacted: !b true\ndata:\n  redacted: !b true\n  mode: inline_b64\n  mime: image/png\n  bytes: !i {len(png_sample)}\n  data: "{b64}"\n'))
+        th = threading.Thread(target=serve_mock, daemon=True)
+        th.start()
+        c_png = subprocess.run([str(TOOL), "call", "--save-png", str(png_out), str(mock_port), "ui.screenshot", "win: !i 1"],
+                               capture_output=True, text=True, timeout=10, env=BASE_ENV)
+        th.join(timeout=5)
+        assert c_png.returncode == 0 and png_out.read_bytes() == png_sample, (c_png.returncode, c_png.stdout, c_png.stderr)
     disabled = Path(tmp) / ("disabled.exe" if os.name == "nt" else "disabled")
     run([ROOT / "scripts/run_product_compiler.sh", XU, "build", "--xacp-port", "0",
          main_source, "-o", disabled])

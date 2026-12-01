@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Retained Screen + side control integration; all I/O waits have deadlines."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -117,7 +118,7 @@ def stdio_checks(app, tool):
             assert "permissions: !i 15\n" in response
             response = peer.request(frame(2, "ui.tree"), 2)
             for field in ('text: "business-main: attached Screen"', 'text: "Control button"',
-                          "win: !i 1\n", "x: !f 12\n", "y: !f 24\n", "width: !f 320\n"):
+                          "win: !i 1\n", "x: !f 12.0\n", "y: !f 24.0\n", "width: !f 320.0\n"):
                 assert field in response, (field, response)
             assert response.count("    - id: !i ") == 3, response
             for field in ("start: !i 0\n", "count: !i 3\n", "total: !i 3\n",
@@ -127,56 +128,61 @@ def stdio_checks(app, tool):
             args = '\n  win: !i 1\n  node: !i 1\n  act: set_text\n  text: ' + xun_scalar(changed, "  ")
             assert "actions: []" in peer.request(frame(3, "ui.act", args), 3)
             response = peer.request(frame(4, "ui.tree"), 4)
-            assert "text: " + json.dumps(changed, ensure_ascii=False) + "\n" in response, response
-            response = peer.request(frame(5, "ui.act", "\n  win: !i 1\n  node: !i 2\n  act: click"), 5)
+            expected_b64 = "!b64 " + base64.b64encode(changed.encode("utf-8")).decode("ascii")
+            assert "text: " + expected_b64 + "\n" in response, response
+            # Clearing text with set_text "" is permitted by the schema.
+            assert "actions: []" in peer.request(frame(5, "ui.act", '\n  win: !i 1\n  node: !i 1\n  act: set_text\n  text: ""'), 5)
+            cleared = peer.request(frame(6, "ui.tree", "\n  node: !i 1"), 6)
+            assert 'text: ""\n' in cleared, cleared
+            response = peer.request(frame(7, "ui.act", "\n  win: !i 1\n  node: !i 2\n  act: click"), 7)
             assert "actions:\n" in response and "kind: !i 1\n" in response, response
-            assert "actions: []" in peer.request(frame(6, "ui.input", "\n  win: !i 1\n  steps: []"), 6)
+            assert "actions: []" in peer.request(frame(8, "ui.input", "\n  win: !i 1\n  steps: []"), 8)
             # The simulation has no native raster backend. Both a serialized
             # real success and a stable adapter error must produce a full frame.
-            peer.child.stdin.write(frame(7, "ui.screenshot", "\n  win: !i 1"))
+            peer.child.stdin.write(frame(9, "ui.screenshot", "\n  win: !i 1"))
             peer.child.stdin.flush()
             screenshot = read_frame(fd_reader(peer.child.stdout.fileno(), 10))
             if "ok: !b true\n" in screenshot:
-                checked(screenshot, 7)
+                checked(screenshot, 9)
                 assert "pixel_width: !i " in screenshot and "pixel_height: !i " in screenshot
             else:
-                checked(screenshot, 7, "adapter_error")
-            peer.request(frame(8, "ui.tree", "\n  win: !i 2"), 8, "stale_window")
-            first = peer.request(frame(9, "ui.tree", "\n  max_table_rows: !i 1\n  start: !i 0"), 9)
+                checked(screenshot, 9, "adapter_error")
+            peer.request(frame(10, "ui.tree", "\n  win: !i 2"), 10, "stale_window")
+            first = peer.request(frame(11, "ui.tree", "\n  max_table_rows: !i 1\n  start: !i 0"), 11)
             for field in ("start: !i 0\n", "count: !i 1\n", "total: !i 3\n",
                           "truncated: !b true\n", "next_start: !i 1\n", "  - id: !i 1\n"):
                 assert "  " + field in first, first
             assert first.count("    - id: !i ") == 1, first
             next_start = int(next(line.removeprefix("  next_start: !i ")
                                   for line in first.splitlines() if line.startswith("  next_start: !i ")))
-            second = peer.request(frame(10, "ui.tree", f"\n  max_table_rows: !i 1\n  start: !i {next_start}"), 10)
+            second = peer.request(frame(12, "ui.tree", f"\n  max_table_rows: !i 1\n  start: !i {next_start}"), 12)
             for field in ("start: !i 1\n", "count: !i 1\n", "total: !i 3\n",
                           "truncated: !b true\n", "next_start: !i 2\n", "  - id: !i 2\n"):
                 assert "  " + field in second, second
             assert second.count("    - id: !i ") == 1, second
             assert next(line for line in first.splitlines() if line.startswith("  generation:")) == next(
                 line for line in second.splitlines() if line.startswith("  generation:"))
-            empty = peer.request(frame(11, "ui.tree", "\n  start: !i 3\n  max_table_rows: !i 1"), 11)
+            empty = peer.request(frame(13, "ui.tree", "\n  start: !i 3\n  max_table_rows: !i 1"), 13)
             for field in ("start: !i 3\n", "count: !i 0\n", "total: !i 3\n",
                           "truncated: !b false\n", "next_start: !i 3\n", "nodes: []\n"):
                 assert "  " + field in empty, empty
             # Filtered tree (subtree node & focused_only) and monotonic revision.
             rev_before = int(next(line.removeprefix("  revision: !i ")
                                   for line in first.splitlines() if line.startswith("  revision: !i ")))
-            sub_tree = peer.request(frame(12, "ui.tree", "\n  node: !i 2"), 12)
+            sub_tree = peer.request(frame(14, "ui.tree", "\n  node: !i 2"), 14)
             assert "  total: !i 1\n" in sub_tree and "  count: !i 1\n" in sub_tree and "    - id: !i 2\n" in sub_tree, sub_tree
-            peer.request(frame(13, "ui.act", "\n  win: !i 1\n  node: !i 2\n  act: focus"), 13)
-            focused_tree = peer.request(frame(14, "ui.tree", "\n  focused_only: !b true"), 14)
+            peer.request(frame(15, "ui.act", "\n  win: !i 1\n  node: !i 2\n  act: focus"), 15)
+            focused_tree = peer.request(frame(16, "ui.tree", "\n  focused_only: !b true"), 16)
             assert "  total: !i 1\n" in focused_tree and "    - id: !i 2\n" in focused_tree, focused_tree
             rev_after = int(next(line.removeprefix("  revision: !i ")
                                  for line in focused_tree.splitlines() if line.startswith("  revision: !i ")))
             assert rev_after >= rev_before, (rev_before, rev_after)
-            peer.request(frame(15, "ui.tree", "\n  node: !i 999"), 15, "adapter_error")
-            peer.request(frame(16, "ui.tree", "\n  start: !i 4"), 16, "adapter_error")
-            peer.request(frame(17, "ui.act", "\n  win: !i 1\n  node: !i 99\n  act: click"), 17, "adapter_error")
+            peer.request(frame(17, "ui.tree", "\n  node: !i 999"), 17, "adapter_error")
+            peer.request(frame(18, "ui.tree", "\n  start: !i 4"), 18, "adapter_error")
+            peer.request(frame(19, "ui.act", "\n  win: !i 1\n  node: !i 99\n  act: click"), 19, "adapter_error")
             # A valid session limit above the widget node cap is still legal.
-            peer.request(frame(18, "ui.tree", "\n  max_table_rows: !i 10000"), 18)
-            response = peer.request(frame(19, "proc.status"), 19)
+            peer.request(frame(20, "ui.tree", "\n  max_table_rows: !i 10000"), 20)
+            response = peer.request(frame(21, "proc.status"), 21)
             if launcher is None:
                 assert f"pid: !i {peer.child.pid}\n" in response, response
             peer.finish()
@@ -247,7 +253,7 @@ def stdio_checks(app, tool):
             peer.stop()
 
 
-def tcp_checks(app):
+def tcp_checks(app, tool):
     for token in ("", TOKEN):
         with socket.socket() as reserve:
             reserve.bind(("127.0.0.1", 0))
@@ -256,6 +262,17 @@ def tcp_checks(app):
         try:
             wait_listener(server.child, port)
             probe(port, token)
+            if token:
+                # Verify xu xacp call preserves nested multiline XUN indentation and --token.
+                nested_args = "win: !i 1\nsteps:\n  - ev: pointer_move\n    x: !f 20.0\n    y: !f 70.0"
+                c_inp = subprocess.run(
+                    [str(tool), "call", "--token", token, "--timeout", "5000", str(port), "ui.input", nested_args],
+                    capture_output=True, text=True, timeout=10,
+                    env={k: v for k, v in os.environ.items() if not k.startswith("XU_XACP_")},
+                )
+                assert c_inp.returncode == 0 and "ok: !b true" in c_inp.stdout and "actions:" in c_inp.stdout, (
+                    c_inp.returncode, c_inp.stdout, c_inp.stderr
+                )
             for index in range(2):
                 with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
                     for payload, i, error in ((hello(token, nonce=f"screen-peer-{index}"), 1, None),
@@ -290,7 +307,7 @@ def run_screen_smoke(xu, tool):
                                 cwd=ROOT, capture_output=True, text=True, timeout=180)
         assert result.returncode == 0, (result.stdout, result.stderr)
         stdio_checks(app, tool)
-        tcp_checks(app)
+        tcp_checks(app, tool)
     print("XACP Screen marshal smoke: PASS")
 
 

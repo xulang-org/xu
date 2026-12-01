@@ -134,9 +134,11 @@ int main(int argc,char **argv) {
 
 
 def scalar(response, key, indent="  "):
-    value = re.search(rf"^{indent}{re.escape(key)}: (?:![ifb] )?(.+)$", response, re.M)
-    assert value, (key, response[:2000])
-    value = value[1]
+    match = re.search(rf"^{indent}{re.escape(key)}: (![A-Za-z0-9_]+ )?(.+)$", response, re.M)
+    assert match, (key, response[:2000])
+    tag, value = match.group(1) or "", match.group(2)
+    if tag == "!b64 ":
+        return base64.b64decode(value, validate=True).decode("utf-8")
     return json.loads(value) if value.startswith('"') else value
 
 
