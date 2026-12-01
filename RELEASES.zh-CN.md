@@ -6,6 +6,12 @@
 
 ---
 
+## Xu 0.16.6
+
+- **MIR 降级与张量优化测试加固**：
+  - **MIR 降级 `const_of` 重载槽位守卫**：在 `lower_addr`、`wants_clone`、`fresh_temp` 与 `transfer_safe` 中统一使用 `is_const_ref` 守卫，防止 `NK_CALL` / `NK_METHOD_CALL` / `NK_OR_CATCH` 等复用 `nconst` 槽位的节点越界访问 `const_tys`（`src/xu/mir/lower.xu`）。
+  - **张量内核测试保持**：为 `scripts/test_tensor_opt.py` 中的 `fn kernel_*` 内核函数补充 `@noinline`，避免全局 DFE 消除独立内核后导致 MIR 检查缺失。
+
 ## Xu 0.16.5
 
 - **只读 `const` 常量系统完善与表达式级临时对象延迟释放**：
