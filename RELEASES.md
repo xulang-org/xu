@@ -6,6 +6,12 @@
 
 ---
 
+## Xu 0.16.6
+
+- **MIR Lowering & Tensor Test Hardening**:
+  - **Overloaded `const_of` Guard in MIR Lowering**: add `is_const_ref` guard in `lower_addr`, `wants_clone`, `fresh_temp`, and `transfer_safe` so non-constant AST nodes whose `nconst` slot is overloaded (`NK_CALL` / `NK_METHOD_CALL` / `NK_OR_CATCH`) cannot index into `const_tys` out of bounds (`src/xu/mir/lower.xu`).
+  - **Tensor Kernel Parity Probe**: mark all `fn kernel_*` functions in `scripts/test_tensor_opt.py` `@noinline` so MIR inspection retains standalone fused kernel functions under global DFE.
+
 ## Xu 0.16.5
 
 - **Typed Read-Only `const` & Deferred Expression Temp Drops**:
