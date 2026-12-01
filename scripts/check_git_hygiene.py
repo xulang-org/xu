@@ -8,6 +8,15 @@ import subprocess
 import sys
 from pathlib import Path, PurePosixPath
 
+# The report is written in Chinese. A legacy Windows console defaults stdout to
+# cp1252 and raises UnicodeEncodeError on that text, which turns a passing
+# check into a failed job. Force UTF-8 so the message never blocks the gate.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL_ROOTS = {
     "docs", "tests", "tmp", "temp", "notes", "reports", "artifacts", "bin", "build",
