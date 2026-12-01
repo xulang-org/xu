@@ -33,6 +33,8 @@
   - 计数 push 长度 DP 放松为跨内层循环回边的定点算法，修复 Wave 3 回归（`src/xu/mir/lower.xu`）。
   - 环分析中区分别名的模块调用与接收者调用，消除 checker 与风险分析器的误报（`src/xu/checker/checker.xu`、`src/xu/risks/risks.xu`）。
   - 删除破坏自举链路的重复 `string_reserve` 定义（`src/runtime/core/core.xu`）。
+- **UI 加固 — 密钥输入的渲染与复制**：
+  - `secret_input` 现在启用 password 模式，屏幕渲染由明文改为掩码，并禁用复制其内容；XACP 的 `RAW` 权限仍按协议取回明文文本（`src/ui/widgets/screen_controls.xu`、`src/ui/widgets/screen_password.xu`）。
 - **仓库布局 — companion examples 扁平化**：
   - `xulang-org/examples` 仓库扁平化（移除 `examples/` 前缀），并接收从核心仓库迁入的 `baremetal`、`esp32`、`llm_engine`、`phone` 与 `xacp` 示例；核心仓库不再携带 `examples/` 目录。companion 解析同时兼容扁平布局与旧布局（`scripts/companion_repos.py`）。
 

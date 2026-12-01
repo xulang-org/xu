@@ -33,6 +33,8 @@
   - Counted push length DP relaxed to a fixed point across inner loop back-edges, fixing the Wave 3 regression (`src/xu/mir/lower.xu`).
   - Aliased module and receiver calls disambiguated in cycle analysis, removing false positives in the checker and the risk analyzer (`src/xu/checker/checker.xu`, `src/xu/risks/risks.xu`).
   - A duplicate `string_reserve` definition that broke the self-host chain was dropped (`src/runtime/core/core.xu`).
+- **UI Hardening — Secret Input Rendering and Copying**:
+  - `secret_input` now enables password mode, so a secret input renders masked on screen instead of showing its value in plaintext, and copying its content is disabled. The XACP `RAW` permission still reads the plaintext back as the protocol requires (`src/ui/widgets/screen_controls.xu`, `src/ui/widgets/screen_password.xu`).
 - **Repository Layout — Flattened Companion Examples**:
   - The `xulang-org/examples` repository was flattened (the `examples/` prefix removed) and gained the `baremetal`, `esp32`, `llm_engine`, `phone` and `xacp` examples migrated out of the core repository, which no longer ships an `examples/` directory. Companion resolution accepts both the flattened and the legacy layout (`scripts/companion_repos.py`).
 
