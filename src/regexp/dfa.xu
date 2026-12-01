@@ -1,0 +1,1604 @@
+@regexp
+
+const MAX_PRE_STATES = 256
+const MAX_PRE_TRANS = 16384
+const MAX_LAZY_STATES = 512
+
+const DFA_FLAG_MATCH = 1
+const DFA_FLAG_ORIG = 2
+const DFA_FLAG_EOF = 4
+const DFA_FLAG_ORIG_EOF = 8
+const DFA_OFF_SHIFT = 4
+const DFA_DEAD = -1
+const DFA_NON_ASCII = -2
+
+struct DfaTable {
+    ready bool
+    num_states int
+    stride int
+    trans []int
+    is_match []bool
+    eof_match []bool
+    orig_is_match []bool
+    orig_eof_match []bool
+}
+
+struct DfaProg {
+    ready bool
+    lazy_ok bool
+    ascii_only bool
+    num_cls int
+    byte_cls []int
+    fast_byte_cls []int
+    class_rep []int
+    anch DfaTable
+    unanch DfaTable
+    pfx_st_off int
+    pfx_len int
+    pfx_fail_step int
+}
+
+struct OnePassProg {
+    ready bool
+    num_states int
+    trans_next []int
+    trans_mask []int
+    match_ok []bool
+    match_mask []int
+    eof_ok []bool
+    eof_mask []int
+}
+
+struct DfaMatch {
+    status int
+    start int
+    end int
+    fallback_pos int
+}
+
+struct DfaBuildState {
+    matched bool
+    in_progress bool
+    orig_len int
+    pcs []int
+}
+
+struct ByteClasses {
+    num_cls int
+    byte_cls []int
+    class_rep []int
+}
+
+fn empty_dfa_table() DfaTable {
+    << DfaTable{
+        ready: false,
+        num_states: 0,
+        stride: 0,
+        trans: []int{},
+        is_match: []bool{},
+        eof_match: []bool{},
+        orig_is_match: []bool{},
+        orig_eof_match: []bool{}
+    }
+}
+
+fn empty_dfa_prog() DfaProg {
+    << DfaProg{
+        ready: false,
+        lazy_ok: false,
+        ascii_only: false,
+        num_cls: 0,
+        byte_cls: []int{},
+        fast_byte_cls: []int{},
+        class_rep: []int{},
+        anch: empty_dfa_table(),
+        unanch: empty_dfa_table(),
+        pfx_st_off: 0,
+        pfx_len: 0,
+        pfx_fail_step: 0
+    }
+}
+
+fn empty_onepass() OnePassProg {
+    << OnePassProg{
+        ready: false,
+        num_states: 0,
+        trans_next: []int{},
+        trans_mask: []int{},
+        match_ok: []bool{},
+        match_mask: []int{},
+        eof_ok: []bool{},
+        eof_mask: []int{}
+    }
+}
+
+fn is_dfa_eligible(prog &[]Inst, anchored bool) bool {
+    $has_bol := false
+    for i in 0:prog.len {
+        op := prog[i].op
+        if op == OP_BOL {
+            has_bol = true
+        } else if op != OP_LIT && op != OP_ANY && op != OP_ANY_NO_NL && op != OP_CLASS && op != OP_NCLASS && op != OP_EOL && op != OP_SAVE && op != OP_SPLIT && op != OP_JMP && op != OP_MATCH {
+            << false
+        }
+    }
+    if has_bol && !anchored {
+        << false
+    }
+    << true
+}
+
+fn refine_single_byte(cls_id $&[]int, num_cls $&int, b int) {
+    target := cls_id[b]
+    $other := false
+    for x in 0:256 {
+        if x != b && cls_id[x] == target {
+            other = true
+            <-
+        }
+    }
+    if other {
+        cls_id[b] = *num_cls
+        *num_cls += 1
+    }
+}
+
+fn refine_class_set(cls_id $&[]int, num_cls $&int, cs &ClassSet) {
+    n := *num_cls
+    $has_in := []bool{}
+    $has_out := []bool{}
+    $remap := []int{}
+    for i in 0:n {
+        has_in.push(false)
+        has_out.push(false)
+        remap.push(-1)
+    }
+    for x in 0:256 {
+        c := cls_id[x]
+        if cs.has(x) {
+            has_in[c] = true
+        } else {
+            has_out[c] = true
+        }
+    }
+    for x in 0:256 {
+        c := cls_id[x]
+        if has_in[c] && has_out[c] && cs.has(x) {
+            $nc := remap[c]
+            if nc < 0 {
+                nc = *num_cls
+                *num_cls += 1
+                remap[c] = nc
+            }
+            cls_id[x] = nc
+        }
+    }
+}
+
+fn build_byte_classes(prog &[]Inst, classes &[]ClassSet) ByteClasses {
+    $cls_id := make_ints(256)
+    $num_cls := 1
+    for i in 0:prog.len {
+        inst := prog[i]
+        op := inst.op
+        if op == OP_LIT {
+            refine_single_byte($&cls_id, $&num_cls, inst.a & 255)
+        } else if op == OP_ANY_NO_NL {
+            refine_single_byte($&cls_id, $&num_cls, 10)
+        } else if op == OP_CLASS || op == OP_NCLASS {
+            cidx := inst.a
+            refine_class_set($&cls_id, $&num_cls, &classes[cidx])
+        }
+    }
+    $rep := make_ints(num_cls)
+    for c in 0:num_cls {
+        rep[c] = -1
+    }
+    for x in 0:256 {
+        c := cls_id[x]
+        if rep[c] < 0 {
+            rep[c] = x
+        }
+    }
+    << ByteClasses{num_cls: num_cls, byte_cls: cls_id, class_rep: rep}
+}
+
+fn closure_lf_append(prog &[]Inst, seed int, at_bol bool, gen $&[]int, gen_id int, out_pcs $&[]int) bool {
+    $stack := []int{}
+    stack.push(seed)
+    $top := 1
+    while top > 0 {
+        top -= 1
+        pc := stack[top]
+        if gen[pc] == gen_id {
+            ->
+        }
+        gen[pc] = gen_id
+        inst := prog[pc]
+        op := inst.op
+        if op == OP_JMP {
+            if top < stack.len { stack[top] = inst.a } else { stack.push(inst.a) }
+            top += 1
+        } else if op == OP_SPLIT {
+            if top < stack.len { stack[top] = inst.b } else { stack.push(inst.b) }
+            top += 1
+            if top < stack.len { stack[top] = inst.a } else { stack.push(inst.a) }
+            top += 1
+        } else if op == OP_SAVE {
+            if top < stack.len { stack[top] = pc + 1 } else { stack.push(pc + 1) }
+            top += 1
+        } else if op == OP_BOL {
+            if at_bol {
+                if top < stack.len { stack[top] = pc + 1 } else { stack.push(pc + 1) }
+                top += 1
+            }
+        } else if op == OP_MATCH {
+            out_pcs.push(pc)
+            << true
+        } else {
+            out_pcs.push(pc)
+        }
+    }
+    << false
+}
+
+fn state_has_match(prog &[]Inst, pcs &[]int) bool {
+    if pcs.len == 0 {
+        << false
+    }
+    << prog[pcs[pcs.len - 1]].op == OP_MATCH
+}
+
+fn compute_eof_match(prog &[]Inst, pcs &[]int, limit int, gen $&[]int, gen_id $&int) bool {
+    if limit <= 0 {
+        << false
+    }
+    if prog[pcs[limit - 1]].op == OP_MATCH {
+        << true
+    }
+    for i in 0:limit {
+        pc0 := pcs[i]
+        if prog[pc0].op != OP_EOL {
+            ->
+        }
+        *gen_id += 1
+        gid := *gen_id
+        $stack := []int{}
+        stack.push(pc0 + 1)
+        $top := 1
+        while top > 0 {
+            top -= 1
+            pc := stack[top]
+            if gen[pc] == gid {
+                ->
+            }
+            gen[pc] = gid
+            inst := prog[pc]
+            op := inst.op
+            if op == OP_JMP {
+                if top < stack.len { stack[top] = inst.a } else { stack.push(inst.a) }
+                top += 1
+            } else if op == OP_SPLIT {
+                if top < stack.len { stack[top] = inst.b } else { stack.push(inst.b) }
+                top += 1
+                if top < stack.len { stack[top] = inst.a } else { stack.push(inst.a) }
+                top += 1
+            } else if op == OP_SAVE || op == OP_EOL {
+                if top < stack.len { stack[top] = pc + 1 } else { stack.push(pc + 1) }
+                top += 1
+            } else if op == OP_MATCH {
+                << true
+            }
+        }
+    }
+    << false
+}
+
+fn dfa_pcs_equal(a &[]int, b &[]int) bool {
+    if a.len != b.len {
+        << false
+    }
+    for i in 0:a.len {
+        if a[i] != b[i] {
+            << false
+        }
+    }
+    << true
+}
+
+fn find_or_add_state(states $&[]DfaBuildState, matched bool, in_progress bool, orig_len int, pcs &[]int, num_cls int, max_states int, max_trans int) int {
+    for i in 0:states.len {
+        st := &states[i]
+        if st.matched == matched && st.in_progress == in_progress && st.orig_len == orig_len && dfa_pcs_equal(&st.pcs, pcs) {
+            << i
+        }
+    }
+    if states.len >= max_states {
+        << -2
+    }
+    if (states.len + 1) * num_cls > max_trans {
+        << -2
+    }
+    $copy_pcs := []int{}
+    for k in 0:pcs.len {
+        copy_pcs.push(pcs[k])
+    }
+    states.push(DfaBuildState{matched: matched, in_progress: in_progress, orig_len: orig_len, pcs: copy_pcs})
+    << states.len - 1
+}
+
+fn dfa_inst_matches(inst Inst, classes &[]ClassSet, b int) bool {
+    op := inst.op
+    if op == OP_LIT { << b == inst.a }
+    if op == OP_ANY { << true }
+    if op == OP_ANY_NO_NL { << b != 10 }
+    if op == OP_CLASS { << classes[inst.a].has(b) }
+    if op == OP_NCLASS { << !classes[inst.a].has(b) }
+    << false
+}
+
+fn build_dfa_table(prog &[]Inst, classes &[]ClassSet, bc &ByteClasses, unanchored bool, init_bol bool, ascii_only bool) DfaTable {
+    num_cls := bc.num_cls
+    $stride := num_cls
+    if ascii_only {
+        stride = num_cls + 1
+    }
+    if num_cls <= 0 || stride > MAX_PRE_TRANS {
+        << empty_dfa_table()
+    }
+    $gen := make_ints(prog.len)
+    $gen_id := 1
+    $init_pcs := []int{}
+    init_hit := closure_lf_append(prog, 0, init_bol, $&gen, gen_id, $&init_pcs)
+    if init_pcs.len == 0 {
+        $trans0 := make_ints(stride)
+        for c in 0:num_cls { trans0[c] = DFA_DEAD }
+        if ascii_only { trans0[num_cls] = DFA_NON_ASCII }
+        << DfaTable{ready: true, num_states: 1, stride: stride, trans: trans0, is_match: [false], eof_match: [false], orig_is_match: [false], orig_eof_match: [false]}
+    }
+    $states := []DfaBuildState{}
+    init_matched := unanchored && init_hit
+    states.push(DfaBuildState{matched: init_matched, in_progress: false, orig_len: init_pcs.len, pcs: init_pcs})
+    $raw_trans := []int{}
+    $is_match := []bool{}
+    $eof_match := []bool{}
+    $orig_is_match := []bool{}
+    $orig_eof_match := []bool{}
+
+    $si := 0
+    while si < states.len {
+        $pcs_copy := []int{}
+        src_len := states[si].pcs.len
+        for k in 0:src_len {
+            pcs_copy.push(states[si].pcs[k])
+        }
+        src_matched := states[si].matched
+        src_orig_len := states[si].orig_len
+        is_match.push(state_has_match(prog, &pcs_copy))
+        eof_match.push(compute_eof_match(prog, &pcs_copy, pcs_copy.len, $&gen, $&gen_id))
+        orig_is_match.push(src_orig_len > 0 && prog[pcs_copy[src_orig_len - 1]].op == OP_MATCH)
+        orig_eof_match.push(compute_eof_match(prog, &pcs_copy, src_orig_len, $&gen, $&gen_id))
+
+        for c in 0:num_cls {
+            rep := bc.class_rep[c]
+            gen_id += 1
+            $next_pcs := []int{}
+            $hit_match := false
+            $next_orig_len := 0
+            for pi in 0:pcs_copy.len {
+                if pi == src_orig_len {
+                    next_orig_len = next_pcs.len
+                }
+                pc := pcs_copy[pi]
+                inst := prog[pc]
+                if dfa_inst_matches(inst, classes, rep) {
+                    if closure_lf_append(prog, pc + 1, false, $&gen, gen_id, $&next_pcs) {
+                        hit_match = true
+                        if pi < src_orig_len {
+                            next_orig_len = next_pcs.len
+                        }
+                        <-
+                    }
+                }
+            }
+            if !hit_match && src_orig_len >= pcs_copy.len {
+                next_orig_len = next_pcs.len
+            }
+            step_len := next_pcs.len
+            next_in_prog := unanchored && step_len > 0
+            $next_matched := src_matched || hit_match
+            if unanchored && !next_matched {
+                if closure_lf_append(prog, 0, false, $&gen, gen_id, $&next_pcs) {
+                    next_matched = true
+                }
+            }
+            if unanchored && !next_in_prog && !src_matched && !hit_match {
+                next_orig_len = next_pcs.len
+            }
+            if next_pcs.len == 0 {
+                raw_trans.push(-1)
+            } else {
+                nid := find_or_add_state($&states, next_matched, next_in_prog, next_orig_len, &next_pcs, stride, MAX_PRE_STATES, MAX_PRE_TRANS)
+                if nid == -2 {
+                    << empty_dfa_table()
+                }
+                raw_trans.push(nid)
+            }
+        }
+        si += 1
+    }
+    nstates := states.len
+    $trans := make_ints(nstates * stride)
+    for s in 0:nstates {
+        rbase := s * num_cls
+        pbase := s * stride
+        for c in 0:num_cls {
+            nxt := raw_trans[rbase + c]
+            if nxt < 0 {
+                trans[pbase + c] = DFA_DEAD
+            } else {
+                $flags := 0
+                if is_match[nxt] { flags = flags | DFA_FLAG_MATCH }
+                if orig_is_match[nxt] { flags = flags | DFA_FLAG_ORIG }
+                if eof_match[nxt] { flags = flags | DFA_FLAG_EOF }
+                if orig_eof_match[nxt] { flags = flags | DFA_FLAG_ORIG_EOF }
+                trans[pbase + c] = ((nxt * stride) << DFA_OFF_SHIFT) | flags
+            }
+        }
+        if ascii_only {
+            trans[pbase + num_cls] = DFA_NON_ASCII
+        }
+    }
+    << DfaTable{
+        ready: true,
+        num_states: nstates,
+        stride: stride,
+        trans: trans,
+        is_match: is_match,
+        eof_match: eof_match,
+        orig_is_match: orig_is_match,
+        orig_eof_match: orig_eof_match
+    }
+}
+
+struct OnePassWork {
+    pc int
+    mask int
+}
+
+fn onepass_walk_eol(prog &[]Inst, pc0 int, init_mask int, out_mask $&int) bool {
+    $seen := make_ints(prog.len)
+    $stack := []OnePassWork{}
+    stack.push(OnePassWork{pc: pc0, mask: init_mask})
+    $top := 1
+    $found := false
+    while top > 0 {
+        top -= 1
+        item := stack[top]
+        pc := item.pc
+        if seen[pc] == 1 {
+            << false
+        }
+        seen[pc] = 1
+        inst := prog[pc]
+        op := inst.op
+        if op == OP_JMP {
+            wi := OnePassWork{pc: inst.a, mask: item.mask}
+            if top < stack.len { stack[top] = wi } else { stack.push(wi) }
+            top += 1
+        } else if op == OP_SPLIT {
+            wb := OnePassWork{pc: inst.b, mask: item.mask}
+            if top < stack.len { stack[top] = wb } else { stack.push(wb) }
+            top += 1
+            wa := OnePassWork{pc: inst.a, mask: item.mask}
+            if top < stack.len { stack[top] = wa } else { stack.push(wa) }
+            top += 1
+        } else if op == OP_SAVE {
+            slot := inst.a
+            if slot < 0 || slot >= 32 { << false }
+            bit := 1 << slot
+            if (item.mask & bit) != 0 { << false }
+            wi := OnePassWork{pc: pc + 1, mask: item.mask | bit}
+            if top < stack.len { stack[top] = wi } else { stack.push(wi) }
+            top += 1
+        } else if op == OP_EOL {
+            wi := OnePassWork{pc: pc + 1, mask: item.mask}
+            if top < stack.len { stack[top] = wi } else { stack.push(wi) }
+            top += 1
+        } else if op == OP_MATCH {
+            if found { << false }
+            found = true
+            *out_mask = item.mask
+        } else {
+            << false
+        }
+    }
+    << found
+}
+
+fn build_onepass(prog &[]Inst, classes &[]ClassSet, crep &[]int, num_cls int, anchored bool, num_caps int) OnePassProg {
+    if num_caps <= 0 || num_caps > 16 || num_cls <= 0 {
+        << empty_onepass()
+    }
+    if num_cls > MAX_PRE_TRANS {
+        << empty_onepass()
+    }
+    $entry_pcs := []int{}
+    entry_pcs.push(0)
+    $pc_to_state := make_ints(prog.len)
+    for i in 0:prog.len {
+        pc_to_state[i] = -1
+    }
+    pc_to_state[0] = 0
+
+    $trans_next := []int{}
+    $trans_mask := []int{}
+    $match_ok := []bool{}
+    $match_mask := []int{}
+    $eof_ok := []bool{}
+    $eof_mask := []int{}
+
+    $si := 0
+    while si < entry_pcs.len {
+        entry_pc := entry_pcs[si]
+        if (si + 1) * num_cls > MAX_PRE_TRANS || entry_pcs.len > MAX_PRE_STATES {
+            << empty_onepass()
+        }
+        base := si * num_cls
+        for c in 0:num_cls {
+            trans_next.push(-1)
+            trans_mask.push(0)
+        }
+        match_ok.push(false)
+        match_mask.push(0)
+        eof_ok.push(false)
+        eof_mask.push(0)
+
+        $seen := make_ints(prog.len)
+        $stack := []OnePassWork{}
+        stack.push(OnePassWork{pc: entry_pc, mask: 0})
+        $top := 1
+        while top > 0 {
+            top -= 1
+            item := stack[top]
+            pc := item.pc
+            if seen[pc] == 1 {
+                << empty_onepass()
+            }
+            seen[pc] = 1
+            inst := prog[pc]
+            op := inst.op
+            if op == OP_JMP {
+                wi := OnePassWork{pc: inst.a, mask: item.mask}
+                if top < stack.len { stack[top] = wi } else { stack.push(wi) }
+                top += 1
+            } else if op == OP_SPLIT {
+                wb := OnePassWork{pc: inst.b, mask: item.mask}
+                if top < stack.len { stack[top] = wb } else { stack.push(wb) }
+                top += 1
+                wa := OnePassWork{pc: inst.a, mask: item.mask}
+                if top < stack.len { stack[top] = wa } else { stack.push(wa) }
+                top += 1
+            } else if op == OP_SAVE {
+                slot := inst.a
+                if slot < 0 || slot >= 32 { << empty_onepass() }
+                bit := 1 << slot
+                if (item.mask & bit) != 0 { << empty_onepass() }
+                wi := OnePassWork{pc: pc + 1, mask: item.mask | bit}
+                if top < stack.len { stack[top] = wi } else { stack.push(wi) }
+                top += 1
+            } else if op == OP_BOL {
+                if entry_pc == 0 && anchored {
+                    wi := OnePassWork{pc: pc + 1, mask: item.mask}
+                    if top < stack.len { stack[top] = wi } else { stack.push(wi) }
+                    top += 1
+                } else {
+                    << empty_onepass()
+                }
+            } else if op == OP_EOL {
+                $em := 0
+                if !onepass_walk_eol(prog, pc + 1, item.mask, $&em) {
+                    << empty_onepass()
+                }
+                if eof_ok[si] || match_ok[si] {
+                    << empty_onepass()
+                }
+                eof_ok[si] = true
+                eof_mask[si] = em
+            } else if op == OP_MATCH {
+                if match_ok[si] || eof_ok[si] {
+                    << empty_onepass()
+                }
+                match_ok[si] = true
+                match_mask[si] = item.mask
+            } else if op == OP_LIT || op == OP_ANY || op == OP_ANY_NO_NL || op == OP_CLASS || op == OP_NCLASS {
+                next_pc := pc + 1
+                $nxt_st := pc_to_state[next_pc]
+                for c in 0:num_cls {
+                    if dfa_inst_matches(inst, classes, crep[c]) {
+                        if trans_next[base + c] >= 0 {
+                            << empty_onepass()
+                        }
+                        if nxt_st < 0 {
+                            if entry_pcs.len >= MAX_PRE_STATES {
+                                << empty_onepass()
+                            }
+                            nxt_st = entry_pcs.len
+                            entry_pcs.push(next_pc)
+                            pc_to_state[next_pc] = nxt_st
+                        }
+                        trans_next[base + c] = nxt_st
+                        trans_mask[base + c] = item.mask
+                    }
+                }
+            } else {
+                << empty_onepass()
+            }
+        }
+        si += 1
+    }
+    << OnePassProg{
+        ready: true,
+        num_states: entry_pcs.len,
+        trans_next: trans_next,
+        trans_mask: trans_mask,
+        match_ok: match_ok,
+        match_mask: match_mask,
+        eof_ok: eof_ok,
+        eof_mask: eof_mask
+    }
+}
+
+fn apply_save_mask(out_caps $&[]int, n_slots int, mask int, pos int) {
+    if mask == 0 { << }
+    $m := mask
+    $k := 0
+    while m != 0 && k < n_slots {
+        if (m & 255) == 0 {
+            m = m >> 8
+            k += 8
+            ->
+        }
+        if (m & 1) != 0 {
+            out_caps[k] = pos
+        }
+        m = m >> 1
+        k += 1
+    }
+}
+
+fn onepass_capture_at(re &Regexp, text &string, start int, end int, out_caps $&[]int) bool {
+    op := &re.onepass
+    if !op.ready {
+        << false
+    }
+    n_slots := re.num_caps * 2
+    for k in 0:n_slots {
+        out_caps[k] = -1
+    }
+    dfa := &re.dfa
+    stride := dfa.num_cls
+    bcls := &dfa.byte_cls
+    $st := 0
+    $pos := start
+    while pos < end {
+        b := (*text)[pos] & 255
+        if dfa.ascii_only && b >= 128 {
+            << false
+        }
+        idx := st * stride + bcls[b]
+        nxt := op.trans_next[idx]
+        if nxt < 0 {
+            << false
+        }
+        m := op.trans_mask[idx]
+        if m != 0 {
+            apply_save_mask(out_caps, n_slots, m, pos)
+        }
+        st = nxt
+        pos += 1
+    }
+    if op.match_ok[st] {
+        apply_save_mask(out_caps, n_slots, op.match_mask[st], end)
+        << true
+    }
+    if end == text.len && op.eof_ok[st] {
+        apply_save_mask(out_caps, n_slots, op.eof_mask[st], end)
+        << true
+    }
+    << false
+}
+
+fn make_dfa_prog(prog &[]Inst, classes &[]ClassSet, plan &SearchPlan, use_unicode bool) DfaProg {
+    if !is_dfa_eligible(prog, plan.anchored) {
+        << empty_dfa_prog()
+    }
+    bc := build_byte_classes(prog, classes)
+    $bcls_copy := []int{}
+    $fast_bcls := []int{}
+    for i in 0:bc.byte_cls.len {
+        cid := bc.byte_cls[i]
+        bcls_copy.push(cid)
+        if use_unicode && i >= 128 {
+            fast_bcls.push(bc.num_cls)
+        } else {
+            fast_bcls.push(cid)
+        }
+    }
+    $crep_copy := []int{}
+    for i in 0:bc.class_rep.len {
+        crep_copy.push(bc.class_rep[i])
+    }
+    anch := build_dfa_table(prog, classes, &bc, false, plan.anchored, use_unicode)
+    $unanch := empty_dfa_table()
+    if anch.ready && !plan.anchored {
+        unanch = build_dfa_table(prog, classes, &bc, true, false, use_unicode)
+    }
+    dfa_ready := anch.ready && (plan.anchored || unanch.ready)
+    if !dfa_ready {
+        << DfaProg{
+            ready: false,
+            lazy_ok: bc.num_cls > 0,
+            ascii_only: use_unicode,
+            num_cls: bc.num_cls,
+            byte_cls: bcls_copy,
+            fast_byte_cls: fast_bcls,
+            class_rep: crep_copy,
+            anch: empty_dfa_table(),
+            unanch: empty_dfa_table(),
+            pfx_st_off: 0,
+            pfx_len: 0,
+            pfx_fail_step: 0
+        }
+    }
+    $pfx_st_off := 0
+    $pfx_len := 0
+    $pfx_fail_step := 0
+    if !plan.anchored && !plan.complete && !use_unicode && plan.b0 >= 0 && plan.prefix.len >= 2 &&
+       anch.is_match.len > 0 && !anch.is_match[0] && !anch.eof_match[0] {
+        plen := plan.prefix.len
+        $st_off := 0
+        $ok := true
+        for k in 0:plen {
+            e := anch.trans[st_off + fast_bcls[plan.prefix[k] & 255]]
+            if e < 0 || (e & DFA_FLAG_MATCH) != 0 || (e & DFA_FLAG_EOF) != 0 {
+                ok = false
+                <-
+            }
+            nxt := e >> DFA_OFF_SHIFT
+            if nxt == 0 {
+                ok = false
+                <-
+            }
+            st_off = nxt
+        }
+        if ok && st_off > 0 {
+            pfx_st_off = st_off
+            pfx_len = plen
+            $step := plen
+            for k in 1:plen {
+                $same := true
+                for j in 0:(plen - k) {
+                    if (plan.prefix[k + j] & 255) != (plan.prefix[j] & 255) {
+                        same = false
+                        <-
+                    }
+                }
+                if same {
+                    step = k
+                    <-
+                }
+            }
+            pfx_fail_step = step
+        }
+    }
+    << DfaProg{
+        ready: true,
+        lazy_ok: true,
+        ascii_only: use_unicode,
+        num_cls: bc.num_cls,
+        byte_cls: bcls_copy,
+        fast_byte_cls: fast_bcls,
+        class_rep: crep_copy,
+        anch: anch,
+        unanch: unanch,
+        pfx_st_off: pfx_st_off,
+        pfx_len: pfx_len,
+        pfx_fail_step: pfx_fail_step
+    }
+}
+
+fn make_onepass_prog(prog &[]Inst, classes &[]ClassSet, dfa &DfaProg, anchored bool, num_caps int) OnePassProg {
+    if !dfa.lazy_ok {
+        << empty_onepass()
+    }
+    << build_onepass(prog, classes, &dfa.class_rep, dfa.num_cls, anchored, num_caps)
+}
+
+struct LazyDfa {
+    states []DfaBuildState
+    trans []int
+    is_match []bool
+    eof_match []bool
+    orig_is_match []bool
+    orig_eof_match []bool
+    gen []int
+    gen_id int
+    num_cls int
+    unanchored bool
+}
+
+fn make_lazy_dfa(prog &[]Inst, num_cls int, unanchored bool, init_bol bool) LazyDfa {
+    $gen := make_ints(prog.len)
+    $gen_id := 1
+    $init_pcs := []int{}
+    init_hit := closure_lf_append(prog, 0, init_bol, $&gen, gen_id, $&init_pcs)
+    init_is_m := state_has_match(prog, &init_pcs)
+    init_eof_m := compute_eof_match(prog, &init_pcs, init_pcs.len, $&gen, $&gen_id)
+    $states := []DfaBuildState{}
+    init_matched := unanchored && init_hit
+    init_len := init_pcs.len
+    states.push(DfaBuildState{matched: init_matched, in_progress: false, orig_len: init_len, pcs: init_pcs})
+    $trans := []int{}
+    for c in 0:num_cls {
+        if states[0].pcs.len == 0 {
+            trans.push(-1)
+        } else {
+            trans.push(-2)
+        }
+    }
+    $is_m := [init_is_m]
+    $eof_m := [init_eof_m]
+    $orig_is_m := [init_is_m]
+    $orig_eof_m := [init_eof_m]
+    << LazyDfa{
+        states: states,
+        trans: trans,
+        is_match: is_m,
+        eof_match: eof_m,
+        orig_is_match: orig_is_m,
+        orig_eof_match: orig_eof_m,
+        gen: gen,
+        gen_id: gen_id,
+        num_cls: num_cls,
+        unanchored: unanchored
+    }
+}
+
+fn (ld $&LazyDfa) step(prog &[]Inst, classes &[]ClassSet, crep &[]int, si int, c int) int {
+    idx := si * ld.num_cls + c
+    cached := ld.trans[idx]
+    if cached != -2 {
+        << cached
+    }
+    $pcs_copy := []int{}
+    src_len := ld.states[si].pcs.len
+    for k in 0:src_len {
+        pcs_copy.push(ld.states[si].pcs[k])
+    }
+    src_matched := ld.states[si].matched
+    src_orig_len := ld.states[si].orig_len
+    rep := crep[c]
+    ld.gen_id += 1
+    $next_pcs := []int{}
+    $hit_match := false
+    $next_orig_len := 0
+    for pi in 0:pcs_copy.len {
+        if pi == src_orig_len {
+            next_orig_len = next_pcs.len
+        }
+        pc := pcs_copy[pi]
+        inst := prog[pc]
+        if dfa_inst_matches(inst, classes, rep) {
+            if closure_lf_append(prog, pc + 1, false, $&ld.gen, ld.gen_id, $&next_pcs) {
+                hit_match = true
+                if pi < src_orig_len {
+                    next_orig_len = next_pcs.len
+                }
+                <-
+            }
+        }
+    }
+    if !hit_match && src_orig_len >= pcs_copy.len {
+        next_orig_len = next_pcs.len
+    }
+    step_len := next_pcs.len
+    next_in_prog := ld.unanchored && step_len > 0
+    $next_matched := src_matched || hit_match
+    if ld.unanchored && !next_matched {
+        if closure_lf_append(prog, 0, false, $&ld.gen, ld.gen_id, $&next_pcs) {
+            next_matched = true
+        }
+    }
+    if ld.unanchored && !next_in_prog && !src_matched && !hit_match {
+        next_orig_len = next_pcs.len
+    }
+    if next_pcs.len == 0 {
+        ld.trans[idx] = -1
+        << -1
+    }
+    $nid := -1
+    for i in 0:ld.states.len {
+        st := &ld.states[i]
+        if st.matched == next_matched && st.in_progress == next_in_prog && st.orig_len == next_orig_len && dfa_pcs_equal(&st.pcs, &next_pcs) {
+            nid = i
+            <-
+        }
+    }
+    if nid < 0 {
+        if ld.states.len >= MAX_LAZY_STATES {
+            << -3
+        }
+        nid = ld.states.len
+        $copy_pcs := []int{}
+        for k in 0:next_pcs.len {
+            copy_pcs.push(next_pcs[k])
+        }
+        ld.states.push(DfaBuildState{matched: next_matched, in_progress: next_in_prog, orig_len: next_orig_len, pcs: copy_pcs})
+        for ci in 0:ld.num_cls {
+            ld.trans.push(-2)
+        }
+        ld.is_match.push(state_has_match(prog, &next_pcs))
+        ld.eof_match.push(compute_eof_match(prog, &next_pcs, next_pcs.len, $&ld.gen, $&ld.gen_id))
+        ld.orig_is_match.push(next_orig_len > 0 && prog[next_pcs[next_orig_len - 1]].op == OP_MATCH)
+        ld.orig_eof_match.push(compute_eof_match(prog, &next_pcs, next_orig_len, $&ld.gen, $&ld.gen_id))
+    }
+    ld.trans[idx] = nid
+    << nid
+}
+
+fn lazy_dfa_match_string(re &Regexp, text &string) int {
+    dfa := &re.dfa
+    bcls := &dfa.byte_cls
+    crep := &dfa.class_rep
+    prog := &re.prog
+    classes := &re.classes
+    n := text.len
+    if re.plan.anchored {
+        $ld := make_lazy_dfa(prog, dfa.num_cls, false, true)
+        $st := 0
+        if ld.is_match[0] { << 1 }
+        $pos := 0
+        while pos < n {
+            b := (*text)[pos] & 255
+            if dfa.ascii_only && b >= 128 { << -1 }
+            st = ld.step(prog, classes, crep, st, bcls[b])
+            if st == -3 { << -1 }
+            if st < 0 { << 0 }
+            if ld.is_match[st] { << 1 }
+            pos += 1
+        }
+        if ld.eof_match[st] { << 1 }
+        << 0
+    }
+    $ld := make_lazy_dfa(prog, dfa.num_cls, true, false)
+    $st := 0
+    if ld.is_match[0] { << 1 }
+    $pos := 0
+    while pos < n {
+        if st == 0 {
+            np := skip_to_start(text, &re.plan, pos)
+            if np < 0 {
+                if ld.eof_match[0] { << 1 }
+                << 0
+            }
+            pos = np
+        }
+        b := (*text)[pos] & 255
+        if dfa.ascii_only && b >= 128 { << -1 }
+        st = ld.step(prog, classes, crep, st, bcls[b])
+        if st == -3 { << -1 }
+        if st < 0 { << 0 }
+        if ld.is_match[st] { << 1 }
+        pos += 1
+    }
+    if ld.eof_match[st] { << 1 }
+    << 0
+}
+
+fn lazy_dfa_find_anchored_at(re &Regexp, text &string, start int, init_bol bool) DfaMatch {
+    dfa := &re.dfa
+    bcls := &dfa.byte_cls
+    crep := &dfa.class_rep
+    prog := &re.prog
+    classes := &re.classes
+    n := text.len
+    $ld := make_lazy_dfa(prog, dfa.num_cls, false, init_bol)
+    $st := 0
+    $last_end := -1
+    if ld.is_match[0] {
+        last_end = start
+    }
+    $pos := start
+    while pos < n {
+        b := (*text)[pos] & 255
+        if dfa.ascii_only && b >= 128 {
+            << DfaMatch{status: -1, start: start, end: -1, fallback_pos: start}
+        }
+        st = ld.step(prog, classes, crep, st, bcls[b])
+        if st == -3 {
+            << DfaMatch{status: -1, start: start, end: -1, fallback_pos: start}
+        }
+        if st < 0 { <- }
+        pos += 1
+        if ld.is_match[st] {
+            last_end = pos
+        }
+    }
+    if st >= 0 && pos == n && ld.eof_match[st] {
+        last_end = n
+    }
+    if last_end >= 0 {
+        << DfaMatch{status: 1, start: start, end: last_end, fallback_pos: start}
+    }
+    << DfaMatch{status: 0, start: -1, end: -1, fallback_pos: start}
+}
+
+fn lazy_dfa_find_bounds(re &Regexp, text &string, from int) DfaMatch {
+    if re.plan.anchored {
+        if from > 0 {
+            << DfaMatch{status: 0, start: -1, end: -1, fallback_pos: from}
+        }
+        << lazy_dfa_find_anchored_at(re, text, 0, true)
+    }
+    dfa := &re.dfa
+    bcls := &dfa.byte_cls
+    crep := &dfa.class_rep
+    prog := &re.prog
+    classes := &re.classes
+    n := text.len
+    $ld := make_lazy_dfa(prog, dfa.num_cls, true, false)
+    if ld.is_match[0] {
+        << lazy_dfa_find_anchored_at(re, text, from, false)
+    }
+    $st := 0
+    $earliest := -1
+    $found_end := -1
+    $found_by_orig := false
+    $pos := from
+    while pos < n {
+        if st == 0 {
+            np := skip_to_start(text, &re.plan, pos)
+            if np < 0 {
+                if ld.eof_match[0] {
+                    << DfaMatch{status: 1, start: n, end: n, fallback_pos: from}
+                }
+                << DfaMatch{status: 0, start: -1, end: -1, fallback_pos: from}
+            }
+            pos = np
+        }
+        b := (*text)[pos] & 255
+        if dfa.ascii_only && b >= 128 {
+            $fb := from
+            if earliest >= 0 { fb = earliest } else { fb = pos }
+            << DfaMatch{status: -1, start: -1, end: -1, fallback_pos: fb}
+        }
+        nxt := ld.step(prog, classes, crep, st, bcls[b])
+        if nxt == -3 {
+            $fb := from
+            if earliest >= 0 { fb = earliest } else { fb = pos }
+            << DfaMatch{status: -1, start: -1, end: -1, fallback_pos: fb}
+        }
+        if st == 0 && nxt > 0 {
+            earliest = pos
+        }
+        if nxt == 0 {
+            earliest = -1
+        }
+        if nxt < 0 { <- }
+        st = nxt
+        pos += 1
+        if ld.is_match[st] {
+            found_end = pos
+            found_by_orig = ld.orig_is_match[st]
+        }
+    }
+    if st >= 0 && pos == n && ld.eof_match[st] {
+        if earliest < 0 { earliest = n }
+        found_end = n
+        found_by_orig = ld.orig_eof_match[st]
+    }
+    if found_end < 0 {
+        << DfaMatch{status: 0, start: -1, end: -1, fallback_pos: from}
+    }
+    if earliest < 0 {
+        earliest = from
+    }
+    if found_by_orig {
+        << DfaMatch{status: 1, start: earliest, end: found_end, fallback_pos: from}
+    }
+    conf := lazy_dfa_find_anchored_at(re, text, earliest, false)
+    if conf.status == 1 {
+        << conf
+    }
+    if conf.status == 0 {
+        << DfaMatch{status: -1, start: -1, end: -1, fallback_pos: earliest + 1}
+    }
+    << DfaMatch{status: -1, start: -1, end: -1, fallback_pos: earliest}
+}
+
+fn dfa_match_string(re &Regexp, text &string) int {
+    dfa := &re.dfa
+    if !dfa.ready {
+        if dfa.lazy_ok {
+            << lazy_dfa_match_string(re, text)
+        }
+        << -1
+    }
+    bcls := &dfa.fast_byte_cls
+    n := text.len
+    if re.plan.anchored {
+        tbl := &dfa.anch
+        trans := &tbl.trans
+        if tbl.is_match[0] { << 1 }
+        $st_off := 0
+        $last_e := 0
+        $pos := 0
+        while pos < n {
+            b := (*text)[pos] & 255
+            e := trans[st_off + bcls[b]]
+            if e < 0 {
+                if e == DFA_NON_ASCII { << -1 }
+                << 0
+            }
+            if (e & DFA_FLAG_MATCH) != 0 { << 1 }
+            last_e = e
+            st_off = e >> DFA_OFF_SHIFT
+            pos += 1
+        }
+        if st_off == 0 {
+            if tbl.eof_match[0] { << 1 }
+            << 0
+        }
+        if (last_e & DFA_FLAG_EOF) != 0 { << 1 }
+        << 0
+    }
+
+    tbl := &dfa.unanch
+    trans := &tbl.trans
+    plan := &re.plan
+    has_pref := plan.b0 >= 0 || plan.inner_off > 0 || plan.has_teddy2 || plan.has_var_inner || plan.start_single >= 0 || plan.has_start_set
+    if tbl.is_match[0] { << 1 }
+    $st_off := 0
+    $last_e := 0
+    $pos := 0
+    while pos < n {
+        if st_off == 0 && has_pref {
+            np := skip_to_start(text, plan, pos)
+            if np < 0 {
+                if tbl.eof_match[0] { << 1 }
+                << 0
+            }
+            pos = np
+        }
+        b := (*text)[pos] & 255
+        e := trans[st_off + bcls[b]]
+        if e < 0 {
+            if e == DFA_NON_ASCII { << -1 }
+            << 0
+        }
+        if (e & DFA_FLAG_MATCH) != 0 { << 1 }
+        last_e = e
+        st_off = e >> DFA_OFF_SHIFT
+        pos += 1
+    }
+    if st_off == 0 {
+        if tbl.eof_match[0] { << 1 }
+        << 0
+    }
+    if (last_e & DFA_FLAG_EOF) != 0 { << 1 }
+    << 0
+}
+
+fn dfa_find_anchored_at(re &Regexp, text &string, start int) DfaMatch {
+    dfa := &re.dfa
+    tbl := &dfa.anch
+    trans := &tbl.trans
+    bcls := &dfa.fast_byte_cls
+    n := text.len
+    $st_off := 0
+    $last_e := 0
+    $last_end := -1
+    if tbl.is_match[0] {
+        last_end = start
+    }
+    $pos := start
+    while pos < n {
+        b := (*text)[pos] & 255
+        e := trans[st_off + bcls[b]]
+        if e < 0 {
+            if e == DFA_NON_ASCII {
+                << DfaMatch{status: -1, start: start, end: -1, fallback_pos: start}
+            }
+            <-
+        }
+        pos += 1
+        if (e & DFA_FLAG_MATCH) != 0 {
+            last_end = pos
+        }
+        last_e = e
+        st_off = e >> DFA_OFF_SHIFT
+    }
+    if pos == n && ((st_off == 0 && tbl.eof_match[0]) || (st_off > 0 && (last_e & DFA_FLAG_EOF) != 0)) {
+        last_end = n
+    }
+    if last_end >= 0 {
+        << DfaMatch{status: 1, start: start, end: last_end, fallback_pos: start}
+    }
+    << DfaMatch{status: 0, start: -1, end: -1, fallback_pos: start}
+}
+
+fn dfa_find_bounds(re &Regexp, text &string, from int) DfaMatch {
+    dfa := &re.dfa
+    if !dfa.ready {
+        if dfa.lazy_ok {
+            << lazy_dfa_find_bounds(re, text, from)
+        }
+        << DfaMatch{status: -1, start: -1, end: -1, fallback_pos: from}
+    }
+    if re.plan.anchored {
+        if from > 0 {
+            << DfaMatch{status: 0, start: -1, end: -1, fallback_pos: from}
+        }
+        << dfa_find_anchored_at(re, text, 0)
+    }
+    tbl := &dfa.unanch
+    if tbl.is_match[0] {
+        << dfa_find_anchored_at(re, text, from)
+    }
+    trans := &tbl.trans
+    bcls := &dfa.fast_byte_cls
+    plan := &re.plan
+    has_pref := plan.b0 >= 0 || plan.inner_off > 0 || plan.has_teddy2 || plan.has_var_inner || plan.start_single >= 0 || plan.has_start_set
+    n := text.len
+    $st_off := 0
+    $last_e := 0
+    $earliest := -1
+    $found_end := -1
+    $found_by_orig := false
+    $dead := false
+    $pos := from
+    while pos < n {
+        if has_pref {
+            np := skip_to_start(text, plan, pos)
+            if np < 0 {
+                if tbl.eof_match[0] {
+                    << DfaMatch{status: 1, start: n, end: n, fallback_pos: from}
+                }
+                << DfaMatch{status: 0, start: -1, end: -1, fallback_pos: from}
+            }
+            pos = np
+            b0 := (*text)[pos] & 255
+            e0 := trans[bcls[b0]]
+            if e0 < 0 {
+                if e0 == DFA_NON_ASCII {
+                    << DfaMatch{status: -1, start: -1, end: -1, fallback_pos: pos}
+                }
+                dead = true
+                <-
+            }
+            nxt0 := e0 >> DFA_OFF_SHIFT
+            pos += 1
+            if nxt0 == 0 {
+                ->
+            }
+            earliest = pos - 1
+            st_off = nxt0
+            last_e = e0
+            if (e0 & DFA_FLAG_MATCH) != 0 {
+                found_end = pos
+                found_by_orig = (e0 & DFA_FLAG_ORIG) != 0
+            }
+        } else {
+            while pos < n {
+                b0 := (*text)[pos] & 255
+                e0 := trans[bcls[b0]]
+                if e0 < 0 {
+                    if e0 == DFA_NON_ASCII {
+                        << DfaMatch{status: -1, start: -1, end: -1, fallback_pos: pos}
+                    }
+                    dead = true
+                    <-
+                }
+                nxt0 := e0 >> DFA_OFF_SHIFT
+                if nxt0 > 0 {
+                    earliest = pos
+                    st_off = nxt0
+                    last_e = e0
+                    pos += 1
+                    if (e0 & DFA_FLAG_MATCH) != 0 {
+                        found_end = pos
+                        found_by_orig = (e0 & DFA_FLAG_ORIG) != 0
+                    }
+                    <-
+                }
+                pos += 1
+            }
+            if dead || pos >= n { <- }
+        }
+        while pos < n {
+            b := (*text)[pos] & 255
+            e := trans[st_off + bcls[b]]
+            if e < 0 {
+                if e == DFA_NON_ASCII {
+                    << DfaMatch{status: -1, start: -1, end: -1, fallback_pos: earliest}
+                }
+                dead = true
+                <-
+            }
+            nxt_off := e >> DFA_OFF_SHIFT
+            if nxt_off == 0 {
+                earliest = -1
+                st_off = 0
+                pos += 1
+                <-
+            }
+            st_off = nxt_off
+            last_e = e
+            pos += 1
+            if (e & DFA_FLAG_MATCH) != 0 {
+                found_end = pos
+                found_by_orig = (e & DFA_FLAG_ORIG) != 0
+            }
+        }
+        if dead { <- }
+    }
+    if !dead && pos == n {
+        if st_off == 0 {
+            if tbl.eof_match[0] {
+                if earliest < 0 { earliest = n }
+                found_end = n
+                found_by_orig = tbl.orig_eof_match[0]
+            }
+        } else if (last_e & DFA_FLAG_EOF) != 0 {
+            if earliest < 0 { earliest = n }
+            found_end = n
+            found_by_orig = (last_e & DFA_FLAG_ORIG_EOF) != 0
+        }
+    }
+    if found_end < 0 {
+        << DfaMatch{status: 0, start: -1, end: -1, fallback_pos: from}
+    }
+    if earliest < 0 {
+        earliest = from
+    }
+    if found_by_orig {
+        << DfaMatch{status: 1, start: earliest, end: found_end, fallback_pos: from}
+    }
+    conf := dfa_find_anchored_at(re, text, earliest)
+    if conf.status == 1 {
+        << conf
+    }
+    if conf.status == 0 {
+        << DfaMatch{status: -1, start: -1, end: -1, fallback_pos: earliest + 1}
+    }
+    << DfaMatch{status: -1, start: -1, end: -1, fallback_pos: earliest}
+}
+
+fn dfa_collect_indices(re &Regexp, text &string, max_n int, resume_prev_end $&int, out $&[]Index) int {
+    dfa := &re.dfa
+    if !dfa.ready || re.plan.anchored {
+        *resume_prev_end = -1
+        << 0
+    }
+    tbl := &dfa.unanch
+    if tbl.is_match[0] {
+        *resume_prev_end = -1
+        << 0
+    }
+    trans := &tbl.trans
+    bcls := &dfa.fast_byte_cls
+    plan := &re.plan
+    n := text.len
+    $i := 0
+    $found := 0
+    $prev_match_end := -1
+    if dfa.pfx_st_off > 0 && plan.b0 >= 0 {
+        atrans := &dfa.anch.trans
+        pst0 := dfa.pfx_st_off
+        plen := dfa.pfx_len
+        fstep := dfa.pfx_fail_step
+        while i + plen <= n {
+            if max_n >= 0 && found >= max_n {
+                *resume_prev_end = prev_match_end
+                << -1
+            }
+            f := find_literal_plan(text, plan, i)
+            if f < 0 {
+                *resume_prev_end = prev_match_end
+                << -1
+            }
+            $st_off := pst0
+            $pos := f + plen
+            $best_end := -1
+            $last_e := 0
+            while pos < n {
+                b := (*text)[pos] & 255
+                e := atrans[st_off + bcls[b]]
+                if e < 0 {
+                    if e == DFA_NON_ASCII {
+                        *resume_prev_end = prev_match_end
+                        << f
+                    }
+                    <-
+                }
+                if (e & DFA_FLAG_MATCH) != 0 {
+                    best_end = pos + 1
+                }
+                nxt := e >> DFA_OFF_SHIFT
+                if nxt == 0 {
+                    <-
+                }
+                st_off = nxt
+                last_e = e
+                pos += 1
+            }
+            if pos == n && (last_e & DFA_FLAG_EOF) != 0 {
+                best_end = n
+            }
+            if best_end >= 0 {
+                out.push(Index{start: f, end: best_end})
+                found += 1
+                prev_match_end = best_end
+                i = best_end
+            } else {
+                i = f + fstep
+            }
+        }
+        *resume_prev_end = prev_match_end
+        << -1
+    }
+    has_pref := plan.b0 >= 0 || plan.inner_off > 0 || plan.has_teddy2 || plan.has_var_inner || plan.start_single >= 0 || plan.has_start_set
+    eof0 := tbl.eof_match[0]
+    orig_eof0 := tbl.orig_eof_match[0]
+    while i <= n {
+        if max_n >= 0 && found >= max_n {
+            *resume_prev_end = prev_match_end
+            << -1
+        }
+        $st_off := 0
+        $last_e := 0
+        $earliest := -1
+        $found_end := -1
+        $found_by_orig := false
+        $dead := false
+        $pos := i
+        while pos < n {
+            if has_pref {
+                np := skip_to_start(text, plan, pos)
+                if np < 0 {
+                    if eof0 {
+                        earliest = n
+                        found_end = n
+                        found_by_orig = orig_eof0
+                    }
+                    dead = true
+                    <-
+                }
+                pos = np
+                b0 := (*text)[pos] & 255
+                e0 := trans[bcls[b0]]
+                if e0 < 0 {
+                    if e0 == DFA_NON_ASCII {
+                        *resume_prev_end = prev_match_end
+                        << i
+                    }
+                    dead = true
+                    <-
+                }
+                nxt0 := e0 >> DFA_OFF_SHIFT
+                pos += 1
+                if nxt0 == 0 {
+                    ->
+                }
+                earliest = pos - 1
+                st_off = nxt0
+                last_e = e0
+                if (e0 & DFA_FLAG_MATCH) != 0 {
+                    found_end = pos
+                    found_by_orig = (e0 & DFA_FLAG_ORIG) != 0
+                }
+            } else {
+                while pos < n {
+                    b0 := (*text)[pos] & 255
+                    e0 := trans[bcls[b0]]
+                    if e0 < 0 {
+                        if e0 == DFA_NON_ASCII {
+                            *resume_prev_end = prev_match_end
+                            << i
+                        }
+                        dead = true
+                        <-
+                    }
+                    nxt0 := e0 >> DFA_OFF_SHIFT
+                    if nxt0 > 0 {
+                        earliest = pos
+                        st_off = nxt0
+                        last_e = e0
+                        pos += 1
+                        if (e0 & DFA_FLAG_MATCH) != 0 {
+                            found_end = pos
+                            found_by_orig = (e0 & DFA_FLAG_ORIG) != 0
+                        }
+                        <-
+                    }
+                    pos += 1
+                }
+                if dead || pos >= n { <- }
+            }
+            while pos < n {
+                b := (*text)[pos] & 255
+                e := trans[st_off + bcls[b]]
+                if e < 0 {
+                    if e == DFA_NON_ASCII {
+                        *resume_prev_end = prev_match_end
+                        << i
+                    }
+                    dead = true
+                    <-
+                }
+                nxt_off := e >> DFA_OFF_SHIFT
+                if nxt_off == 0 {
+                    earliest = -1
+                    st_off = 0
+                    pos += 1
+                    <-
+                }
+                st_off = nxt_off
+                last_e = e
+                pos += 1
+                if (e & DFA_FLAG_MATCH) != 0 {
+                    found_end = pos
+                    found_by_orig = (e & DFA_FLAG_ORIG) != 0
+                }
+            }
+            if dead { <- }
+        }
+        if !dead && pos == n {
+            if st_off == 0 {
+                if eof0 {
+                    if earliest < 0 { earliest = n }
+                    found_end = n
+                    found_by_orig = orig_eof0
+                }
+            } else if (last_e & DFA_FLAG_EOF) != 0 {
+                if earliest < 0 { earliest = n }
+                found_end = n
+                found_by_orig = (last_e & DFA_FLAG_ORIG_EOF) != 0
+            }
+        }
+        if found_end < 0 {
+            *resume_prev_end = prev_match_end
+            << -1
+        }
+        $ms := earliest
+        if ms < 0 { ms = i }
+        $me := found_end
+        if !found_by_orig {
+            conf := dfa_find_anchored_at(re, text, ms)
+            if conf.status == 1 {
+                ms = conf.start
+                me = conf.end
+            } else {
+                *resume_prev_end = prev_match_end
+                << i
+            }
+        }
+        if ms == me && ms == prev_match_end {
+            if ms >= n { <- }
+            i = ms + utf8_char_width(text, ms)
+            ->
+        }
+        out.push(Index{start: ms, end: me})
+        found += 1
+        if me == ms {
+            if ms >= n { <- }
+            i = ms + utf8_char_width(text, ms)
+        } else {
+            prev_match_end = me
+            i = me
+        }
+    }
+    *resume_prev_end = prev_match_end
+    << -1
+}

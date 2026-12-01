@@ -1,6 +1,7 @@
 @regexp
 
 
+core #runtime/core
 #errors
 #unicode
 #unicode/utf8
@@ -54,9 +55,15 @@ const OP_ANY_NO_NL = 18
 const FLAG_I = 1
 const FLAG_M = 2
 const FLAG_S = 4
+const FLAG_U = 8
 
 const STEPS_DEFAULT = 16000000
 const MAX_REPEAT = 1000
+const MAX_NODES = 16384
+const MAX_INSTS = 32768
+const MAX_CAPS = 1024
+const MAX_CLONE_DEPTH = 64
+const MAX_BT_BITS = 16384
 
 pub struct Regexp {
     pub nodes []Node
@@ -64,11 +71,16 @@ pub struct Regexp {
     pub class_data string
     pub steps_max int
     pub num_caps int
+    pattern string
+    subexp_names []string
     classes []ClassSet
     rclasses []RuneClass
     use_unicode bool
     prog []Inst
     plan SearchPlan
+    dfa DfaProg
+    onepass OnePassProg
+    fixed_caps []int
 }
 
 struct Inst {
@@ -100,7 +112,10 @@ struct Parser {
     use_unicode bool
     err string
     num_caps int
+    cap_names []string
     depth int
+    in_quote bool
+    skip_quant bool
 }
 
 fn is_meta(c int) bool {
@@ -129,7 +144,9 @@ pub fn quote_meta(s &string) string {
 
 pub fn compile(expr string) Regexp {
     if expr.len > 65536 { >> errors.new("regexp: expression exceeds 65536 bytes") }
-    $p := Parser{expr: expr, pos: 0, nodes: []Node{}, classes: []ClassSet{}, rclasses: []RuneClass{}, flags: FLAG_S, use_unicode: false, err: "", num_caps: 0, depth: 0}
+    $init_names := []string{}
+    init_names.push("")
+    $p := Parser{expr: expr, pos: 0, nodes: []Node{}, classes: []ClassSet{}, rclasses: []RuneClass{}, flags: 0, use_unicode: false, err: "", num_caps: 0, cap_names: init_names, depth: 0, in_quote: false, skip_quant: false}
     root := p.parse_alt()
     if p.err.len > 0 {
         >> errors.new(p.err + "")
@@ -151,11 +168,29 @@ pub fn compile(expr string) Regexp {
     for i in 0:p.rclasses.len {
         rclasses.push(clone_rune_class(&p.rclasses[i]))
     }
+    $subexp_names := []string{}
+    for i in 0:p.cap_names.len {
+        subexp_names.push(p.cap_names[i])
+    }
+    final_use_unicode := needs_unicode_mode(&nodes, root, &rclasses)
     $prog := []Inst{}
-    compile_ast(&nodes, root, $&prog, p.use_unicode)
+    compile_ast(&nodes, root, $&prog, final_use_unicode, &rclasses, $&classes)
+    if prog.len > MAX_INSTS {
+        >> errors.new("regexp: compiled program too large")
+    }
     prog.push(Inst{op: OP_MATCH, a: 0, b: 0})
-    plan := make_search_plan(&nodes, root)
-    << Regexp{nodes: nodes, root: root, class_data: "", steps_max: STEPS_DEFAULT, num_caps: p.num_caps, classes: classes, rclasses: rclasses, use_unicode: p.use_unicode, prog: prog, plan: plan}
+    plan := make_search_plan(&nodes, root, &prog, &classes, &rclasses, final_use_unicode, p.num_caps)
+    dfa := make_dfa_prog(&prog, &classes, &plan, final_use_unicode)
+    onepass := make_onepass_prog(&prog, &classes, &dfa, plan.anchored, p.num_caps)
+    fcaps := compute_fixed_caps(&nodes, &rclasses, root, final_use_unicode, p.num_caps)
+    << Regexp{nodes: nodes, root: root, class_data: "", steps_max: STEPS_DEFAULT, num_caps: p.num_caps, pattern: p.expr + "", subexp_names: subexp_names, classes: classes, rclasses: rclasses, use_unicode: final_use_unicode, prog: prog, plan: plan, dfa: dfa, onepass: onepass, fixed_caps: fcaps}
+}
+
+pub fn match_string(pattern string, s &string) bool {
+    re := compile(pattern) >>> (err) {
+        >> err
+    }
+    << re.match_string(s)
 }
 
 fn (p $&Parser) fail(msg string) {
@@ -181,6 +216,10 @@ fn (p $&Parser) next() int {
 }
 
 fn (p $&Parser) add(kind int, a int, b int) int {
+    if p.nodes.len >= MAX_NODES {
+        p.fail("regexp: expression too large")
+        << 0
+    }
     p.nodes.push(Node{kind: kind, a: a, b: b})
     << p.nodes.len - 1
 }
@@ -190,7 +229,7 @@ fn (p $&Parser) parse_alt() int {
     if p.err.len > 0 {
         << left
     }
-    while p.peek() == 124 {
+    while !p.in_quote && p.peek() == 124 {
         _ := p.next()
         right := p.parse_concat()
         if p.err.len > 0 {
@@ -202,14 +241,14 @@ fn (p $&Parser) parse_alt() int {
 }
 
 fn (p $&Parser) parse_concat() int {
-    if p.pos >= p.expr.len || p.peek() == 41 || p.peek() == 124 {
+    if p.pos >= p.expr.len || (!p.in_quote && (p.peek() == 41 || p.peek() == 124)) {
         << p.add(KIND_EMPTY, 0, 0)
     }
     $left := p.parse_quant()
     if p.err.len > 0 {
         << left
     }
-    while p.pos < p.expr.len && p.peek() != 41 && p.peek() != 124 {
+    while p.pos < p.expr.len && (p.in_quote || (p.peek() != 41 && p.peek() != 124)) {
         right := p.parse_quant()
         if p.err.len > 0 {
             << left
@@ -219,15 +258,23 @@ fn (p $&Parser) parse_concat() int {
     << left
 }
 
-fn (p $&Parser) clone_ast(idx int) int {
+fn (p $&Parser) clone_ast(idx int, depth int) int {
+    if p.err.len > 0 { << 0 }
+    if depth >= MAX_CLONE_DEPTH {
+        p.fail("regexp: expression nesting too deep")
+        << 0
+    }
     n := p.nodes[idx]
     if n.kind == KIND_CAT || n.kind == KIND_ALT {
-        ca := p.clone_ast(n.a)
-        cb := p.clone_ast(n.b)
+        ca := p.clone_ast(n.a, depth + 1)
+        if p.err.len > 0 { << 0 }
+        cb := p.clone_ast(n.b, depth + 1)
+        if p.err.len > 0 { << 0 }
         << p.add(n.kind, ca, cb)
     }
     if n.kind == KIND_STAR || n.kind == KIND_PLUS || n.kind == KIND_QUEST {
-        ca := p.clone_ast(n.a)
+        ca := p.clone_ast(n.a, depth + 1)
+        if p.err.len > 0 { << 0 }
         << p.add(n.kind, ca, n.b)
     }
     << p.add(n.kind, n.a, n.b)
@@ -255,26 +302,135 @@ fn (p $&Parser) parse_repeat_num() int {
     << val
 }
 
+fn (p $&Parser) has_next_quant() bool {
+    nc := p.peek()
+    if nc == 42 || nc == 43 || nc == 63 {
+        << true
+    }
+    if nc != 123 {
+        << false
+    }
+    $k := p.pos + 1
+    $digits := 0
+    while k < p.expr.len {
+        d := p.expr[k] & 255
+        if d < 48 || d > 57 { <- }
+        digits += 1
+        k += 1
+    }
+    if digits == 0 || k >= p.expr.len {
+        << false
+    }
+    ch := p.expr[k] & 255
+    if ch == 125 {
+        << true
+    }
+    if ch != 44 {
+        << false
+    }
+    k += 1
+    if k >= p.expr.len {
+        << false
+    }
+    if (p.expr[k] & 255) == 125 {
+        << true
+    }
+    $digits2 := 0
+    while k < p.expr.len {
+        d := p.expr[k] & 255
+        if d < 48 || d > 57 { <- }
+        digits2 += 1
+        k += 1
+    }
+    << digits2 > 0 && k < p.expr.len && (p.expr[k] & 255) == 125
+}
+
+fn (p $&Parser) parse_quoted_rune() int {
+    c := p.peek()
+    if c < 0 {
+        p.fail("regexp: unexpected end")
+        << 0
+    }
+    $node := 0
+    if c >= 128 {
+        dr := utf8.decode_rune(&p.expr, p.pos)
+        if dr.size > 1 && dr.rune_val != utf8.RUNE_ERROR {
+            p.pos = p.pos + dr.size
+            node = p.emit_lit_rune(dr.rune_val)
+        } else {
+            _ := p.next()
+            node = p.emit_lit_rune(c)
+        }
+    } else {
+        _ := p.next()
+        node = p.emit_lit_rune(c)
+    }
+    if p.pos + 1 < p.expr.len && p.peek() == 92 && (p.expr[p.pos + 1] & 255) == 69 {
+        p.pos += 2
+        p.in_quote = false
+    }
+    << node
+}
+
 fn (p $&Parser) parse_quant() int {
-    n := p.parse_atom()
-    if p.err.len > 0 {
+    $n := 0
+    if p.in_quote {
+        n = p.parse_quoted_rune()
+    } else {
+        n = p.parse_atom()
+    }
+    if p.err.len > 0 || p.in_quote {
+        << n
+    }
+    if p.skip_quant {
+        p.skip_quant = false
         << n
     }
     c := p.peek()
     if c == 42 {
         _ := p.next()
-        if p.peek() == 63 { _ := p.next() }
-        << p.add(KIND_STAR, n, 0)
+        $lazy := (p.flags & FLAG_U) != 0
+        if p.peek() == 63 {
+            _ := p.next()
+            lazy = !lazy
+        }
+        if p.has_next_quant() {
+            p.fail("regexp: invalid nested repetition")
+            << 0
+        }
+        $lazy_b := 0
+        if lazy { lazy_b = 1 }
+        << p.add(KIND_STAR, n, lazy_b)
     }
     if c == 43 {
         _ := p.next()
-        if p.peek() == 63 { _ := p.next() }
-        << p.add(KIND_PLUS, n, 0)
+        $lazy := (p.flags & FLAG_U) != 0
+        if p.peek() == 63 {
+            _ := p.next()
+            lazy = !lazy
+        }
+        if p.has_next_quant() {
+            p.fail("regexp: invalid nested repetition")
+            << 0
+        }
+        $lazy_b := 0
+        if lazy { lazy_b = 1 }
+        << p.add(KIND_PLUS, n, lazy_b)
     }
     if c == 63 {
         _ := p.next()
-        if p.peek() == 63 { _ := p.next() }
-        << p.add(KIND_QUEST, n, 0)
+        $lazy := (p.flags & FLAG_U) != 0
+        if p.peek() == 63 {
+            _ := p.next()
+            lazy = !lazy
+        }
+        if p.has_next_quant() {
+            p.fail("regexp: invalid nested repetition")
+            << 0
+        }
+        $lazy_b := 0
+        if lazy { lazy_b = 1 }
+        << p.add(KIND_QUEST, n, lazy_b)
     }
     if c == 123 {
         saved_pos := p.pos
@@ -305,31 +461,47 @@ fn (p $&Parser) parse_quant() int {
             << n
         }
         _ := p.next()
-        if p.peek() == 63 { _ := p.next() }
+        $lazy := (p.flags & FLAG_U) != 0
+        if p.peek() == 63 {
+            _ := p.next()
+            lazy = !lazy
+        }
+        if p.has_next_quant() {
+            p.fail("regexp: invalid nested repetition")
+            << 0
+        }
+        $lazy_b := 0
+        if lazy { lazy_b = 1 }
         if !unbounded && max_v < min_v {
             p.fail("regexp: invalid repeat range")
             << 0
         }
         $acc := p.add(KIND_EMPTY, 0, 0)
+        if p.err.len > 0 { << 0 }
         $has_acc := false
         for rep_i in 0:min_v {
+            if p.err.len > 0 { << 0 }
             $piece := n
             if rep_i > 0 {
-                piece = p.clone_ast(n)
+                piece = p.clone_ast(n, 0)
+                if p.err.len > 0 { << 0 }
             }
             if !has_acc {
                 acc = piece
                 has_acc = true
             } else {
                 acc = p.add(KIND_CAT, acc, piece)
+                if p.err.len > 0 { << 0 }
             }
         }
         if unbounded {
             $tail_atom := n
             if min_v != 0 {
-                tail_atom = p.clone_ast(n)
+                tail_atom = p.clone_ast(n, 0)
+                if p.err.len > 0 { << 0 }
             }
-            star_n := p.add(KIND_STAR, tail_atom, 0)
+            star_n := p.add(KIND_STAR, tail_atom, lazy_b)
+            if p.err.len > 0 { << 0 }
             if !has_acc {
                 << star_n
             }
@@ -337,16 +509,20 @@ fn (p $&Parser) parse_quant() int {
         }
         extra := max_v - min_v
         for ext_i in 0:extra {
+            if p.err.len > 0 { << 0 }
             $piece := n
             if min_v > 0 || ext_i > 0 {
-                piece = p.clone_ast(n)
+                piece = p.clone_ast(n, 0)
+                if p.err.len > 0 { << 0 }
             }
-            opt_n := p.add(KIND_QUEST, piece, 0)
+            opt_n := p.add(KIND_QUEST, piece, lazy_b)
+            if p.err.len > 0 { << 0 }
             if !has_acc {
                 acc = opt_n
                 has_acc = true
             } else {
                 acc = p.add(KIND_CAT, acc, opt_n)
+                if p.err.len > 0 { << 0 }
             }
         }
         << acc
@@ -356,9 +532,9 @@ fn (p $&Parser) parse_quant() int {
 
 fn (p $&Parser) add_rclass(cs RuneClass, neg bool) int {
     p.rclasses.push(cs)
-    p.use_unicode = true
     $kind := KIND_RCLASS
     if neg {
+        p.use_unicode = true
         kind = KIND_RNCLASS
     }
     << p.add(kind, p.rclasses.len - 1, 0)
@@ -367,7 +543,6 @@ fn (p $&Parser) add_rclass(cs RuneClass, neg bool) int {
 fn (p $&Parser) emit_lit_rune(r int) int {
     fold := (p.flags & FLAG_I) != 0
     if fold {
-        p.use_unicode = true
         << p.add(KIND_RLIT, r, 1)
     }
     if r >= 128 {
@@ -382,19 +557,32 @@ fn (p $&Parser) parse_group_question() int {
         // (?P<name>...) named capturing group
         _ := p.next()
         _ := p.next()
-        $name_len := 0
+        $cname := ""
+        $name_ok := true
         while p.pos < p.expr.len && p.peek() != 62 {
-            _ := p.next()
-            name_len += 1
+            nc := p.next()
+            if !is_ascii_word(nc) {
+                name_ok = false
+            }
+            cname.push_byte(nc)
         }
-        if name_len == 0 || p.next() != 62 {
+        if !name_ok || cname.len == 0 || p.next() != 62 {
             p.fail("regexp: invalid named capture")
+            p.depth -= 1
+            << 0
+        }
+        if p.num_caps >= MAX_CAPS {
+            p.fail("regexp: too many capturing groups")
+            p.depth -= 1
             << 0
         }
         idx := p.num_caps
         p.num_caps = p.num_caps + 1
+        p.cap_names.push(cname)
         start_n := p.add(KIND_CAP_START, idx, 0)
+        old_flags := p.flags
         inner := p.parse_alt()
+        p.flags = old_flags
         p.depth -= 1
         if p.next() != 41 {
             p.fail("regexp: missing )")
@@ -425,10 +613,8 @@ fn (p $&Parser) parse_group_question() int {
             saw_flag = true
             if neg_mode { new_flags = new_flags & (FLAG_S ^ (-1)) } else { new_flags = new_flags | FLAG_S }
         } else if fc == 85 {
-            // Ungreedy flag ignored cleanly or unsupported
-            p.fail("regexp: unsupported flag U")
-            p.depth -= 1
-            << 0
+            saw_flag = true
+            if neg_mode { new_flags = new_flags & (FLAG_U ^ (-1)) } else { new_flags = new_flags | FLAG_U }
         } else {
             p.fail("regexp: invalid group flag")
             p.depth -= 1
@@ -443,9 +629,6 @@ fn (p $&Parser) parse_group_question() int {
             << 0
         }
         p.flags = new_flags
-        if (new_flags & FLAG_I) != 0 || (new_flags & FLAG_M) != 0 || (new_flags & FLAG_S) == 0 {
-            p.use_unicode = true
-        }
         p.depth -= 1
         << p.add(KIND_EMPTY, 0, 0)
     }
@@ -456,9 +639,6 @@ fn (p $&Parser) parse_group_question() int {
     }
     old_flags := p.flags
     p.flags = new_flags
-    if (new_flags & FLAG_I) != 0 || (new_flags & FLAG_M) != 0 || (new_flags & FLAG_S) == 0 {
-        p.use_unicode = true
-    }
     inner := p.parse_alt()
     p.flags = old_flags
     p.depth -= 1
@@ -485,10 +665,18 @@ fn (p $&Parser) parse_atom() int {
             _ := p.next()
             << p.parse_group_question()
         }
+        if p.num_caps >= MAX_CAPS {
+            p.fail("regexp: too many capturing groups")
+            p.depth -= 1
+            << 0
+        }
         idx := p.num_caps
         p.num_caps = p.num_caps + 1
+        p.cap_names.push("")
         start_n := p.add(KIND_CAP_START, idx, 0)
+        old_flags := p.flags
         inner := p.parse_alt()
+        p.flags = old_flags
         p.depth -= 1
         if p.next() != 41 {
             p.fail("regexp: missing )")
@@ -502,8 +690,8 @@ fn (p $&Parser) parse_atom() int {
     }
     if c == 46 {
         _ := p.next()
+        p.use_unicode = true
         if (p.flags & FLAG_S) == 0 {
-            p.use_unicode = true
             << p.add(KIND_ANY_NO_NL, 0, 0)
         }
         << p.add(KIND_ANY, 0, 0)
@@ -621,6 +809,21 @@ fn (p $&Parser) parse_unicode_prop_id() int {
     << pid
 }
 
+fn is_ascii_alnum(c int) bool {
+    << (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn (p $&Parser) parse_octal_escape() int {
+    $val := 0
+    for k in 0:2 {
+        c := p.peek()
+        if c < 48 || c > 55 { <- }
+        _ := p.next()
+        val = (val << 3) | (c - 48)
+    }
+    << val
+}
+
 fn (p $&Parser) parse_escape(in_class bool) int {
     e := p.next()
     if e < 0 {
@@ -633,6 +836,22 @@ fn (p $&Parser) parse_escape(in_class bool) int {
     if e == 102 { << p.emit_lit_rune(12) }
     if e == 118 { << p.emit_lit_rune(11) }
     if e == 97 { << p.emit_lit_rune(7) }
+    if e == 48 { << p.emit_lit_rune(p.parse_octal_escape()) }
+    if e == 65 && !in_class { << p.add(KIND_BOL, 0, 0) }
+    if e == 122 && !in_class { << p.add(KIND_EOL, 0, 0) }
+    if e == 81 && !in_class {
+        if p.pos + 1 < p.expr.len && p.peek() == 92 && (p.expr[p.pos + 1] & 255) == 69 {
+            p.pos += 2
+            p.skip_quant = true
+            << p.add(KIND_EMPTY, 0, 0)
+        }
+        if p.pos >= p.expr.len {
+            p.skip_quant = true
+            << p.add(KIND_EMPTY, 0, 0)
+        }
+        p.in_quote = true
+        << p.parse_quoted_rune()
+    }
     if e == 98 && !in_class {
         p.use_unicode = true
         << p.add(KIND_WB, 0, 0)
@@ -661,10 +880,20 @@ fn (p $&Parser) parse_escape(in_class bool) int {
     }
     if e == 100 { << p.push_class_preset(false, true, false, false) }
     if e == 68 { << p.push_class_preset(true, true, false, false) }
-    if e == 119 { << p.push_class_preset(false, false, true, false) }
-    if e == 87 { << p.push_class_preset(true, false, true, false) }
+    if e == 119 || e == 87 {
+        if (p.flags & FLAG_I) != 0 {
+            $rc := empty_rune_class(true)
+            add_ascii_preset_to_rune_class($&rc, false, true, false, false)
+            << p.add_rclass(rc, e == 87)
+        }
+        << p.push_class_preset(e == 87, false, true, false)
+    }
     if e == 115 { << p.push_class_preset(false, false, false, true) }
     if e == 83 { << p.push_class_preset(true, false, false, true) }
+    if is_ascii_alnum(e) {
+        p.fail("regexp: invalid escape sequence")
+        << 0
+    }
     if e >= 128 {
         dr := utf8.decode_rune(&p.expr, p.pos - 1)
         if dr.size > 1 && dr.rune_val != utf8.RUNE_ERROR {
@@ -736,6 +965,7 @@ fn (p $&Parser) add_class(cs ClassSet, neg bool) int {
     p.classes.push(cs)
     $kind := KIND_CLASS
     if neg {
+        p.use_unicode = true
         kind = KIND_NCLASS
     }
     << p.add(kind, p.classes.len - 1, 0)
@@ -759,9 +989,14 @@ fn (p $&Parser) parse_class_escape_endpoint() int {
     if e == 102 { << 12 }
     if e == 118 { << 11 }
     if e == 97 { << 7 }
+    if e == 48 { << p.parse_octal_escape() }
     if e == 120 { << p.parse_hex_escape() }
     if e == 100 || e == 119 || e == 115 || e == 68 || e == 87 || e == 83 || e == 112 || e == 80 {
         p.fail("regexp: preset escape unsupported as range endpoint")
+        << -1
+    }
+    if is_ascii_alnum(e) {
+        p.fail("regexp: invalid escape sequence")
         << -1
     }
     if e >= 128 {
@@ -798,7 +1033,13 @@ fn add_ascii_preset_to_rune_class(rc $&RuneClass, digit bool, word bool, space b
         rc.add_range(58, 64)
         rc.add_range(91, 94)
         rc.set_ascii_bit(96)
-        rc.add_range(123, 0x10FFFF)
+        if rc.fold_case {
+            rc.add_range(123, 0x017E)
+            rc.add_range(0x0180, 0x2129)
+            rc.add_range(0x212B, 0x10FFFF)
+        } else {
+            rc.add_range(123, 0x10FFFF)
+        }
     } else if space {
         rc.add_range(0, 8)
         rc.add_range(14, 31)
@@ -843,6 +1084,10 @@ fn (p $&Parser) parse_class() int {
                 p.fail("regexp: unknown POSIX character class: " + pname)
                 << 0
             }
+            if p.peek() == 45 && p.pos + 1 < p.expr.len && (p.expr[p.pos + 1] & 255) != 93 {
+                p.fail("regexp: invalid character class range")
+                << 0
+            }
             needs_rune = true
             ->
         }
@@ -874,6 +1119,8 @@ fn (p $&Parser) parse_class() int {
                 c = 11
             } else if e == 97 {
                 c = 7
+            } else if e == 48 {
+                c = p.parse_octal_escape()
             } else if e == 120 {
                 c = p.parse_hex_escape()
                 if p.err.len > 0 { << 0 }
@@ -888,32 +1135,63 @@ fn (p $&Parser) parse_class() int {
                     p_neg = !p_neg
                 }
                 rc.add_prop(actual_pid, p_neg)
+                if p.peek() == 45 && p.pos + 1 < p.expr.len && (p.expr[p.pos + 1] & 255) != 93 {
+                    p.fail("regexp: invalid character class range")
+                    << 0
+                }
                 needs_rune = true
                 ->
             } else if e == 100 {
                 cs.add_preset(true, false, false)
                 add_ascii_preset_to_rune_class($&rc, true, false, false, false)
+                if p.peek() == 45 && p.pos + 1 < p.expr.len && (p.expr[p.pos + 1] & 255) != 93 {
+                    p.fail("regexp: invalid character class range")
+                    << 0
+                }
                 ->
             } else if e == 119 {
                 cs.add_preset(false, true, false)
                 add_ascii_preset_to_rune_class($&rc, false, true, false, false)
+                if p.peek() == 45 && p.pos + 1 < p.expr.len && (p.expr[p.pos + 1] & 255) != 93 {
+                    p.fail("regexp: invalid character class range")
+                    << 0
+                }
                 ->
             } else if e == 115 {
                 cs.add_preset(false, false, true)
                 add_ascii_preset_to_rune_class($&rc, false, false, true, false)
+                if p.peek() == 45 && p.pos + 1 < p.expr.len && (p.expr[p.pos + 1] & 255) != 93 {
+                    p.fail("regexp: invalid character class range")
+                    << 0
+                }
                 ->
             } else if e == 68 {
                 add_ascii_preset_to_rune_class($&rc, true, false, false, true)
+                if p.peek() == 45 && p.pos + 1 < p.expr.len && (p.expr[p.pos + 1] & 255) != 93 {
+                    p.fail("regexp: invalid character class range")
+                    << 0
+                }
                 needs_rune = true
                 ->
             } else if e == 87 {
                 add_ascii_preset_to_rune_class($&rc, false, true, false, true)
+                if p.peek() == 45 && p.pos + 1 < p.expr.len && (p.expr[p.pos + 1] & 255) != 93 {
+                    p.fail("regexp: invalid character class range")
+                    << 0
+                }
                 needs_rune = true
                 ->
             } else if e == 83 {
                 add_ascii_preset_to_rune_class($&rc, false, false, true, true)
+                if p.peek() == 45 && p.pos + 1 < p.expr.len && (p.expr[p.pos + 1] & 255) != 93 {
+                    p.fail("regexp: invalid character class range")
+                    << 0
+                }
                 needs_rune = true
                 ->
+            } else if is_ascii_alnum(e) {
+                p.fail("regexp: invalid escape sequence")
+                << 0
             } else if e >= 128 {
                 dr2 := utf8.decode_rune(&p.expr, p.pos - 1)
                 if dr2.size > 1 && dr2.rune_val != utf8.RUNE_ERROR {
@@ -980,7 +1258,460 @@ fn (p $&Parser) parse_class() int {
     << p.add_class(cs, neg)
 }
 
-fn compile_ast(nodes &[]Node, root int, prog $&[]Inst, use_unicode bool) {
+struct Utf8Seq {
+    n int
+    l0 int
+    h0 int
+    l1 int
+    h1 int
+    l2 int
+    h2 int
+    l3 int
+    h3 int
+}
+
+fn seq_lo(s Utf8Seq, d int) int {
+    if d == 0 { << s.l0 }
+    if d == 1 { << s.l1 }
+    if d == 2 { << s.l2 }
+    << s.l3
+}
+
+fn seq_hi(s Utf8Seq, d int) int {
+    if d == 0 { << s.h0 }
+    if d == 1 { << s.h1 }
+    if d == 2 { << s.h2 }
+    << s.h3
+}
+
+fn seq_less(a Utf8Seq, b Utf8Seq) bool {
+    if a.l0 != b.l0 { << a.l0 < b.l0 }
+    if a.h0 != b.h0 { << a.h0 < b.h0 }
+    if a.l1 != b.l1 { << a.l1 < b.l1 }
+    if a.h1 != b.h1 { << a.h1 < b.h1 }
+    if a.l2 != b.l2 { << a.l2 < b.l2 }
+    if a.h2 != b.h2 { << a.h2 < b.h2 }
+    if a.l3 != b.l3 { << a.l3 < b.l3 }
+    if a.h3 != b.h3 { << a.h3 < b.h3 }
+    << a.n < b.n
+}
+
+fn emit_utf8_shifted(n int, k int, sh_lo int, sh_hi int, out $&[]Utf8Seq) {
+    rep := sh_lo << (6 * k)
+    $b0 := 0
+    $b1 := 0
+    $b2 := 0
+    $b3 := 0
+    if n == 2 {
+        b0 = 0xC0 | ((rep >> 6) & 0x1F)
+        b1 = 0x80 | (rep & 0x3F)
+    } else if n == 3 {
+        b0 = 0xE0 | ((rep >> 12) & 0x0F)
+        b1 = 0x80 | ((rep >> 6) & 0x3F)
+        b2 = 0x80 | (rep & 0x3F)
+    } else {
+        b0 = 0xF0 | ((rep >> 18) & 0x07)
+        b1 = 0x80 | ((rep >> 12) & 0x3F)
+        b2 = 0x80 | ((rep >> 6) & 0x3F)
+        b3 = 0x80 | (rep & 0x3F)
+    }
+    $s := Utf8Seq{n: n, l0: b0, h0: b0, l1: b1, h1: b1, l2: b2, h2: b2, l3: b3, h3: b3}
+    if k == n - 1 {
+        $lead := 0xC0
+        if n == 3 {
+            lead = 0xE0
+        } else if n == 4 {
+            lead = 0xF0
+        }
+        s.l0 = lead | sh_lo
+        s.h0 = lead | sh_hi
+    } else {
+        pos := n - 1 - k
+        lv := 0x80 | (sh_lo & 0x3F)
+        hv := 0x80 | (sh_hi & 0x3F)
+        if pos == 1 {
+            s.l1 = lv
+            s.h1 = hv
+        } else if pos == 2 {
+            s.l2 = lv
+            s.h2 = hv
+        } else {
+            s.l3 = lv
+            s.h3 = hv
+        }
+    }
+    $tail_pos := n - k
+    while tail_pos < n {
+        if tail_pos == 1 {
+            s.l1 = 0x80
+            s.h1 = 0xBF
+        } else if tail_pos == 2 {
+            s.l2 = 0x80
+            s.h2 = 0xBF
+        } else {
+            s.l3 = 0x80
+            s.h3 = 0xBF
+        }
+        tail_pos += 1
+    }
+    out.push(s)
+}
+
+fn emit_utf8_uniform(n int, a int, b int, out $&[]Utf8Seq) {
+    $sh_lo := a
+    $sh_hi := b
+    $k := 0
+    while k < n - 1 {
+        if sh_lo > sh_hi { << }
+        if (sh_lo >> 6) == (sh_hi >> 6) {
+            emit_utf8_shifted(n, k, sh_lo, sh_hi, out)
+            <<
+        }
+        if (sh_lo & 0x3F) != 0 {
+            emit_utf8_shifted(n, k, sh_lo, sh_lo | 0x3F, out)
+            sh_lo = (sh_lo | 0x3F) + 1
+            if sh_lo > sh_hi { << }
+            if (sh_lo >> 6) == (sh_hi >> 6) {
+                emit_utf8_shifted(n, k, sh_lo, sh_hi, out)
+                <<
+            }
+        }
+        if (sh_hi & 0x3F) != 0x3F {
+            aligned_hi := sh_hi - (sh_hi & 0x3F)
+            emit_utf8_shifted(n, k, aligned_hi, sh_hi, out)
+            sh_hi = aligned_hi - 1
+            if sh_lo > sh_hi { << }
+        }
+        sh_lo = sh_lo >> 6
+        sh_hi = sh_hi >> 6
+        k += 1
+    }
+    if sh_lo <= sh_hi {
+        emit_utf8_shifted(n, n - 1, sh_lo, sh_hi, out)
+    }
+}
+
+fn append_utf8_seqs_for_range(lo int, hi int, out $&[]Utf8Seq) {
+    $a := lo
+    while a <= hi {
+        $end := hi
+        $n := 4
+        if a <= 0x7FF {
+            n = 2
+            if end > 0x7FF { end = 0x7FF }
+        } else if a <= 0xFFFF {
+            n = 3
+            if end > 0xFFFF { end = 0xFFFF }
+        }
+        emit_utf8_uniform(n, a, end, out)
+        a = end + 1
+    }
+}
+
+fn intern_class_set(classes $&[]ClassSet, cs ClassSet) int {
+    for i in 0:classes.len {
+        ex := classes[i]
+        if ex.w0 == cs.w0 && ex.w1 == cs.w1 && ex.w2 == cs.w2 && ex.w3 == cs.w3 {
+            << i
+        }
+    }
+    classes.push(cs)
+    << classes.len - 1
+}
+
+struct Utf8DagEntry {
+    entry_pc int
+    keys []int
+}
+
+fn encode_class_or_lit(cs ClassSet, classes $&[]ClassSet) int {
+    $cnt := 0
+    $single := -1
+    if cs.w0 != 0 || cs.w1 != 0 || cs.w2 != 0 || cs.w3 != 0 {
+        for b in 0:256 {
+            if cs.has(b) {
+                cnt += 1
+                single = b
+                if cnt > 1 { <- }
+            }
+        }
+    }
+    if cnt == 1 {
+        << -(single + 1)
+    }
+    << intern_class_set(classes, cs)
+}
+
+fn emit_tagged_inst(tag int, prog $&[]Inst) {
+    if tag < 0 {
+        prog.push(Inst{op: OP_LIT, a: -(tag + 1), b: 0})
+    } else {
+        prog.push(Inst{op: OP_CLASS, a: tag, b: 0})
+    }
+}
+
+fn emit_class_or_lit(cs ClassSet, prog $&[]Inst, classes $&[]ClassSet) {
+    emit_tagged_inst(encode_class_or_lit(cs, classes), prog)
+}
+
+fn find_dag_memo(memo &[]Utf8DagEntry, keys &[]int) int {
+    klen := keys.len
+    for i in 0:memo.len {
+        mk := &memo[i].keys
+        if mk.len == klen {
+            $eq := true
+            for j in 0:klen {
+                if mk[j] != keys[j] {
+                    eq = false
+                    <-
+                }
+            }
+            if eq {
+                << memo[i].entry_pc
+            }
+        }
+    }
+    << -1
+}
+
+fn emit_utf8_dag(seqs &[]Utf8Seq, s_idx int, e_idx int, d int, prog $&[]Inst, classes $&[]ClassSet, memo $&[]Utf8DagEntry, exit_jmps $&[]int) int {
+    if prog.len > MAX_INSTS || s_idx >= e_idx { << 0 }
+    if d == seqs[s_idx].n - 1 {
+        $leaf := ClassSet{w0: 0, w1: 0, w2: 0, w3: 0}
+        for i in s_idx:e_idx {
+            leaf.add_range(seq_lo(seqs[i], d), seq_hi(seqs[i], d))
+        }
+        tag := encode_class_or_lit(leaf, classes)
+        $mkey := [tag, -1]
+        hit := find_dag_memo(memo, &mkey)
+        if hit >= 0 { << hit }
+        ep := prog.len
+        emit_tagged_inst(tag, prog)
+        jp := prog.len
+        prog.push(Inst{op: OP_JMP, a: 0, b: 0})
+        exit_jmps.push(jp)
+        memo.push(Utf8DagEntry{entry_pc: ep, keys: mkey})
+        << ep
+    }
+    $g_starts := []int{}
+    $g_ends := []int{}
+    $g_cpcs := []int{}
+    $cur_s := s_idx
+    while cur_s < e_idx {
+        blo := seq_lo(seqs[cur_s], d)
+        bhi := seq_hi(seqs[cur_s], d)
+        $cur_e := cur_s + 1
+        while cur_e < e_idx && seq_lo(seqs[cur_e], d) == blo && seq_hi(seqs[cur_e], d) == bhi {
+            cur_e += 1
+        }
+        cpc := emit_utf8_dag(seqs, cur_s, cur_e, d + 1, prog, classes, memo, exit_jmps)
+        g_starts.push(cur_s)
+        g_ends.push(cur_e)
+        g_cpcs.push(cpc)
+        cur_s = cur_e
+    }
+    $u_pcs := []int{}
+    $u_cs := []ClassSet{}
+    for gi in 0:g_starts.len {
+        cpc := g_cpcs[gi]
+        gs := g_starts[gi]
+        blo := seq_lo(seqs[gs], d)
+        bhi := seq_hi(seqs[gs], d)
+        $found := -1
+        for ui in 0:u_pcs.len {
+            if u_pcs[ui] == cpc {
+                found = ui
+                <-
+            }
+        }
+        if found < 0 {
+            u_pcs.push(cpc)
+            $ncs := ClassSet{w0: 0, w1: 0, w2: 0, w3: 0}
+            ncs.add_range(blo, bhi)
+            u_cs.push(ncs)
+        } else {
+            $mc := u_cs[found]
+            mc.add_range(blo, bhi)
+            u_cs[found] = mc
+        }
+    }
+    $u_tags := []int{}
+    $mkey := []int{}
+    for ui in 0:u_pcs.len {
+        tag := encode_class_or_lit(u_cs[ui], classes)
+        u_tags.push(tag)
+        mkey.push(tag)
+        mkey.push(u_pcs[ui])
+    }
+    hit := find_dag_memo(memo, &mkey)
+    if hit >= 0 { << hit }
+    ep := prog.len
+    nu := u_pcs.len
+    for ui in 0:(nu - 1) {
+        if prog.len > MAX_INSTS { << ep }
+        sp := prog.len
+        prog.push(Inst{op: OP_SPLIT, a: sp + 1, b: 0})
+        emit_tagged_inst(u_tags[ui], prog)
+        prog.push(Inst{op: OP_JMP, a: u_pcs[ui], b: 0})
+        prog[sp].b = prog.len
+    }
+    emit_tagged_inst(u_tags[nu - 1], prog)
+    prog.push(Inst{op: OP_JMP, a: u_pcs[nu - 1], b: 0})
+    memo.push(Utf8DagEntry{entry_pc: ep, keys: mkey})
+    << ep
+}
+
+fn compile_ascii_utf8(ascii_cs ClassSet, non_ascii &[]RuneRange, prog $&[]Inst, classes $&[]ClassSet) {
+    has_ascii := ascii_cs.w0 != 0 || ascii_cs.w1 != 0
+    if non_ascii.len == 0 {
+        emit_class_or_lit(ascii_cs, prog, classes)
+        <<
+    }
+    $seqs := []Utf8Seq{}
+    for i in 0:non_ascii.len {
+        rng := non_ascii[i]
+        append_utf8_seqs_for_range(rng.lo, rng.hi, $&seqs)
+    }
+    for i in 1:seqs.len {
+        key := seqs[i]
+        $j := i - 1
+        while j >= 0 && seq_less(key, seqs[j]) {
+            seqs[j + 1] = seqs[j]
+            j -= 1
+        }
+        seqs[j + 1] = key
+    }
+    $ascii_jmp := -1
+    if has_ascii {
+        sp_asc := prog.len
+        prog.push(Inst{op: OP_SPLIT, a: sp_asc + 1, b: 0})
+        emit_class_or_lit(ascii_cs, prog, classes)
+        ascii_jmp = prog.len
+        prog.push(Inst{op: OP_JMP, a: 0, b: 0})
+        prog[sp_asc].b = prog.len
+    }
+    hdr_jmp := prog.len
+    prog.push(Inst{op: OP_JMP, a: 0, b: 0})
+    $memo := []Utf8DagEntry{}
+    $exit_jmps := []int{}
+    $entries := []int{}
+    $si := 0
+    while si < seqs.len {
+        cur_n := seqs[si].n
+        $ei := si + 1
+        while ei < seqs.len && seqs[ei].n == cur_n {
+            ei += 1
+        }
+        ep := emit_utf8_dag(&seqs, si, ei, 0, prog, classes, $&memo, $&exit_jmps)
+        entries.push(ep)
+        si = ei
+    }
+    if entries.len == 1 {
+        prog[hdr_jmp].a = entries[0]
+    } else {
+        prog[hdr_jmp].a = prog.len
+        ne := entries.len
+        for ei in 0:(ne - 1) {
+            sp := prog.len
+            $b_pc := sp + 1
+            if ei == ne - 2 {
+                b_pc = entries[ne - 1]
+            }
+            prog.push(Inst{op: OP_SPLIT, a: entries[ei], b: b_pc})
+        }
+    }
+    end_pc := prog.len
+    if ascii_jmp >= 0 {
+        prog[ascii_jmp].a = end_pc
+    }
+    for ji in 0:exit_jmps.len {
+        prog[exit_jmps[ji]].a = end_pc
+    }
+}
+
+fn compile_fold_rune(r int, prog $&[]Inst, classes $&[]ClassSet) {
+    $ascii := ClassSet{w0: 0, w1: 0, w2: 0, w3: 0}
+    $non_ascii := []RuneRange{}
+    $cur := r
+    $steps := 0
+    while steps < 8 {
+        if cur < 128 {
+            ascii.set_bit(cur)
+        } else {
+            non_ascii.push(RuneRange{lo: cur, hi: cur})
+        }
+        cur = unicode.simple_fold(cur)
+        if cur == r {
+            <-
+        }
+        steps += 1
+    }
+    // Sort non_ascii if > 1
+    for i in 1:non_ascii.len {
+        key := non_ascii[i]
+        $j := i - 1
+        while j >= 0 && non_ascii[j].lo > key.lo {
+            non_ascii[j + 1] = non_ascii[j]
+            j -= 1
+        }
+        non_ascii[j + 1] = key
+    }
+    compile_ascii_utf8(ascii, &non_ascii, prog, classes)
+}
+
+fn is_valid_lower_rune(r int) bool {
+    if r < 0 || r > 0x10FFFF || r == 0xFFFD { << false }
+    if r >= 0xD800 && r <= 0xDFFF { << false }
+    << true
+}
+
+fn needs_unicode_mode(nodes &[]Node, root int, rclasses &[]RuneClass) bool {
+    $stack := []int{}
+    stack.push(root)
+    $top := 1
+    $vis := make_ints(nodes.len)
+    while top > 0 {
+        top -= 1
+        ni := stack[top]
+        if ni < 0 || ni >= nodes.len || vis[ni] != 0 { -> }
+        vis[ni] = 1
+        node := nodes[ni]
+        kind := node.kind
+        if kind == KIND_ANY || kind == KIND_ANY_NO_NL || kind == KIND_NCLASS || kind == KIND_RNCLASS || kind == KIND_BOL_ML || kind == KIND_EOL_ML || kind == KIND_WB || kind == KIND_NWB {
+            << true
+        } else if kind == KIND_RLIT {
+            if !is_valid_lower_rune(node.a) { << true }
+            if node.b != 0 {
+                $cur := unicode.simple_fold(node.a)
+                $steps := 0
+                while cur != node.a && steps < 8 {
+                    if !is_valid_lower_rune(cur) { << true }
+                    cur = unicode.simple_fold(cur)
+                    steps += 1
+                }
+            }
+        } else if kind == KIND_RCLASS {
+            $tmp_cs := ClassSet{w0: 0, w1: 0, w2: 0, w3: 0}
+            $tmp_rr := []RuneRange{}
+            rc_idx := node.a
+            if !extract_rune_ranges(&rclasses[rc_idx], $&tmp_cs, $&tmp_rr) {
+                << true
+            }
+        } else if kind == KIND_CAT || kind == KIND_ALT {
+            if top < stack.len { stack[top] = node.b } else { stack.push(node.b) }
+            top += 1
+            if top < stack.len { stack[top] = node.a } else { stack.push(node.a) }
+            top += 1
+        } else if kind == KIND_STAR || kind == KIND_PLUS || kind == KIND_QUEST {
+            if top < stack.len { stack[top] = node.a } else { stack.push(node.a) }
+            top += 1
+        }
+    }
+    << false
+}
+
+fn compile_ast(nodes &[]Node, root int, prog $&[]Inst, use_unicode bool, rclasses &[]RuneClass, classes $&[]ClassSet) {
+    if prog.len > MAX_INSTS { << }
     $cats := []int{}
     $cur := root
     while nodes[cur].kind == KIND_CAT {
@@ -990,6 +1721,7 @@ fn compile_ast(nodes &[]Node, root int, prog $&[]Inst, use_unicode bool) {
     cats.push(cur)
     $i := cats.len - 1
     while i >= 0 {
+        if prog.len > MAX_INSTS { << }
         ni := cats[i]
         node := nodes[ni]
         kind := node.kind
@@ -998,8 +1730,10 @@ fn compile_ast(nodes &[]Node, root int, prog $&[]Inst, use_unicode bool) {
         } else if kind == KIND_LIT {
             prog.push(Inst{op: OP_LIT, a: node.a, b: 0})
         } else if kind == KIND_RLIT {
-            if use_unicode || node.b != 0 {
+            if use_unicode {
                 prog.push(Inst{op: OP_RLIT, a: node.a, b: node.b})
+            } else if node.b != 0 {
+                compile_fold_rune(node.a, prog, classes)
             } else {
                 $enc := ""
                 utf8.append_rune_into($&enc, node.a)
@@ -1016,7 +1750,15 @@ fn compile_ast(nodes &[]Node, root int, prog $&[]Inst, use_unicode bool) {
         } else if kind == KIND_NCLASS {
             prog.push(Inst{op: OP_NCLASS, a: node.a, b: 0})
         } else if kind == KIND_RCLASS {
-            prog.push(Inst{op: OP_RCLASS, a: node.a, b: 0})
+            if use_unicode {
+                prog.push(Inst{op: OP_RCLASS, a: node.a, b: 0})
+            } else {
+                $acs := ClassSet{w0: 0, w1: 0, w2: 0, w3: 0}
+                $narr := []RuneRange{}
+                rc_idx := node.a
+                _ := extract_rune_ranges(&rclasses[rc_idx], $&acs, $&narr)
+                compile_ascii_utf8(acs, &narr, prog, classes)
+            }
         } else if kind == KIND_RNCLASS {
             prog.push(Inst{op: OP_RNCLASS, a: node.a, b: 0})
         } else if kind == KIND_BOL {
@@ -1037,22 +1779,39 @@ fn compile_ast(nodes &[]Node, root int, prog $&[]Inst, use_unicode bool) {
             prog.push(Inst{op: OP_SAVE, a: node.a * 2 + 1, b: 0})
         } else if kind == KIND_QUEST {
             split_pc := prog.len
-            prog.push(Inst{op: OP_SPLIT, a: split_pc + 1, b: 0})
-            compile_ast(nodes, node.a, prog, use_unicode)
-            prog[split_pc].b = prog.len
+            if node.b != 0 {
+                prog.push(Inst{op: OP_SPLIT, a: 0, b: split_pc + 1})
+                compile_ast(nodes, node.a, prog, use_unicode, rclasses, classes)
+                prog[split_pc].a = prog.len
+            } else {
+                prog.push(Inst{op: OP_SPLIT, a: split_pc + 1, b: 0})
+                compile_ast(nodes, node.a, prog, use_unicode, rclasses, classes)
+                prog[split_pc].b = prog.len
+            }
         } else if kind == KIND_STAR {
             split_pc := prog.len
-            prog.push(Inst{op: OP_SPLIT, a: split_pc + 1, b: 0})
-            compile_ast(nodes, node.a, prog, use_unicode)
-            prog.push(Inst{op: OP_JMP, a: split_pc, b: 0})
-            prog[split_pc].b = prog.len
+            if node.b != 0 {
+                prog.push(Inst{op: OP_SPLIT, a: 0, b: split_pc + 1})
+                compile_ast(nodes, node.a, prog, use_unicode, rclasses, classes)
+                prog.push(Inst{op: OP_JMP, a: split_pc, b: 0})
+                prog[split_pc].a = prog.len
+            } else {
+                prog.push(Inst{op: OP_SPLIT, a: split_pc + 1, b: 0})
+                compile_ast(nodes, node.a, prog, use_unicode, rclasses, classes)
+                prog.push(Inst{op: OP_JMP, a: split_pc, b: 0})
+                prog[split_pc].b = prog.len
+            }
         } else if kind == KIND_PLUS {
             body_pc := prog.len
-            compile_ast(nodes, node.a, prog, use_unicode)
+            compile_ast(nodes, node.a, prog, use_unicode, rclasses, classes)
             split_pc := prog.len
-            prog.push(Inst{op: OP_SPLIT, a: body_pc, b: split_pc + 1})
+            if node.b != 0 {
+                prog.push(Inst{op: OP_SPLIT, a: split_pc + 1, b: body_pc})
+            } else {
+                prog.push(Inst{op: OP_SPLIT, a: body_pc, b: split_pc + 1})
+            }
         } else if kind == KIND_CAT {
-            compile_ast(nodes, ni, prog, use_unicode)
+            compile_ast(nodes, ni, prog, use_unicode, rclasses, classes)
         } else if kind == KIND_ALT {
             $alts := []int{}
             $ac := ni
@@ -1064,16 +1823,17 @@ fn compile_ast(nodes &[]Node, root int, prog $&[]Inst, use_unicode bool) {
             $jmps := []int{}
             $k := alts.len - 1
             while k > 0 {
+                if prog.len > MAX_INSTS { << }
                 sp := prog.len
                 prog.push(Inst{op: OP_SPLIT, a: sp + 1, b: 0})
-                compile_ast(nodes, alts[k], prog, use_unicode)
+                compile_ast(nodes, alts[k], prog, use_unicode, rclasses, classes)
                 jp := prog.len
                 prog.push(Inst{op: OP_JMP, a: 0, b: 0})
                 jmps.push(jp)
                 prog[sp].b = prog.len
                 k = k - 1
             }
-            compile_ast(nodes, alts[0], prog, use_unicode)
+            compile_ast(nodes, alts[0], prog, use_unicode, rclasses, classes)
             end_pc := prog.len
             for ji in 0:jmps.len {
                 prog[jmps[ji]].a = end_pc
@@ -1103,12 +1863,44 @@ struct PikeVM {
     len_a int
     len_b int
     caps_pool []int
+    caps_alt []int
+    caps_remap []int
     caps_len int
+    caps_limit int
     work []WorkItem
     stride int
     best_start int
     best_end int
     best_caps []int
+    bt_vis []int
+    bt_kind []int
+    bt_a []int
+    bt_b []int
+}
+
+fn make_empty_vm() PikeVM {
+    << PikeVM{
+        gen: []int{},
+        step_id: 1,
+        list_a: []Thread{},
+        list_b: []Thread{},
+        len_a: 0,
+        len_b: 0,
+        caps_pool: []int{},
+        caps_alt: []int{},
+        caps_remap: []int{},
+        caps_len: 0,
+        caps_limit: 64,
+        work: []WorkItem{},
+        stride: 0,
+        best_start: -1,
+        best_end: -1,
+        best_caps: []int{},
+        bt_vis: []int{},
+        bt_kind: []int{},
+        bt_a: []int{},
+        bt_b: []int{}
+    }
 }
 
 fn make_vm(re &Regexp, want_caps bool) PikeVM {
@@ -1126,6 +1918,10 @@ fn make_vm(re &Regexp, want_caps bool) PikeVM {
             best_caps[i] = -1
         }
     }
+    $caps_limit := plen * 2
+    if caps_limit < 64 {
+        caps_limit = 64
+    }
     << PikeVM{
         gen: gen,
         step_id: 1,
@@ -1134,12 +1930,75 @@ fn make_vm(re &Regexp, want_caps bool) PikeVM {
         len_a: 0,
         len_b: 0,
         caps_pool: []int{},
+        caps_alt: []int{},
+        caps_remap: []int{},
         caps_len: 0,
+        caps_limit: caps_limit,
         work: []WorkItem{},
         stride: stride,
         best_start: -1,
         best_end: -1,
-        best_caps: best_caps
+        best_caps: best_caps,
+        bt_vis: []int{},
+        bt_kind: []int{},
+        bt_a: []int{},
+        bt_b: []int{}
+    }
+}
+
+fn (vm $&PikeVM) compact_caps(clist_is_b bool) {
+    stride := vm.stride
+    if stride == 0 || vm.caps_len < vm.caps_limit {
+        <<
+    }
+    old_len := vm.caps_len
+    while vm.caps_remap.len < old_len {
+        vm.caps_remap.push(-1)
+    }
+    for i in 0:old_len {
+        vm.caps_remap[i] = -1
+    }
+    $new_len := 0
+    $cur_len := vm.len_a
+    if clist_is_b { cur_len = vm.len_b }
+    for i in 0:cur_len {
+        $cidx := -1
+        if clist_is_b {
+            cidx = vm.list_b[i].caps_idx
+        } else {
+            cidx = vm.list_a[i].caps_idx
+        }
+        if cidx < 0 || cidx >= old_len {
+            ->
+        }
+        $mapped := vm.caps_remap[cidx]
+        if mapped < 0 {
+            mapped = new_len
+            new_len += 1
+            need := new_len * stride
+            while vm.caps_alt.len < need {
+                vm.caps_alt.push(-1)
+            }
+            sbase := cidx * stride
+            dbase := mapped * stride
+            for k in 0:stride {
+                vm.caps_alt[dbase + k] = vm.caps_pool[sbase + k]
+            }
+            vm.caps_remap[cidx] = mapped
+        }
+        if clist_is_b {
+            vm.list_b[i].caps_idx = mapped
+        } else {
+            vm.list_a[i].caps_idx = mapped
+        }
+    }
+    total := new_len * stride
+    for k in 0:total {
+        vm.caps_pool[k] = vm.caps_alt[k]
+    }
+    vm.caps_len = new_len
+    if new_len * 2 >= vm.caps_limit {
+        vm.caps_limit = new_len * 2 + 64
     }
 }
 
@@ -1272,26 +2131,11 @@ fn is_word_boundary_char(text &string, pos int, before bool) bool {
     if before {
         if pos <= 0 { << false }
         b := (*text)[pos - 1] & 255
-        if b < 128 {
-            << is_ascii_word(b)
-        }
-        // Step back up to 4 bytes to find UTF-8 rune start
-        $s := pos - 1
-        while s > 0 && pos - s < 4 && (((*text)[s] & 192) == 128) {
-            s -= 1
-        }
-        dr := utf8.decode_rune(text, s)
-        if dr.rune_val == utf8.RUNE_ERROR { << false }
-        << unicode.is_letter(dr.rune_val) || unicode.is_number(dr.rune_val) || dr.rune_val == 95
+        << is_ascii_word(b)
     }
     if pos >= text.len { << false }
     b := (*text)[pos] & 255
-    if b < 128 {
-        << is_ascii_word(b)
-    }
-    dr := utf8.decode_rune(text, pos)
-    if dr.rune_val == utf8.RUNE_ERROR { << false }
-    << unicode.is_letter(dr.rune_val) || unicode.is_number(dr.rune_val) || dr.rune_val == 95
+    << is_ascii_word(b)
 }
 
 fn (vm $&PikeVM) search_unicode_from(re &Regexp, text &string, plan &SearchPlan, from int) bool {
@@ -1315,20 +2159,9 @@ fn (vm $&PikeVM) search_unicode_from(re &Regexp, text &string, plan &SearchPlan,
             if matched { <- }
             vm.caps_len = 0
             if plan.anchored && pos > 0 { <- }
-            if plan.b0 >= 0 {
-                $found_pre := false
-                while pos + plan.prefix.len <= text.len {
-                    p := find_byte(text, plan.b0, pos)
-                    if p < 0 { <- }
-                    if prefix_matches_at(text, p, &plan.prefix) {
-                        pos = p
-                        found_pre = true
-                        <-
-                    }
-                    pos = p + 1
-                }
-                if !found_pre { <- }
-            }
+            np := skip_to_start(text, plan, pos)
+            if np < 0 { <- }
+            pos = np
         }
         if pos > text.len { <- }
         if !matched && (!plan.anchored || pos == 0) {
@@ -1340,12 +2173,14 @@ fn (vm $&PikeVM) search_unicode_from(re &Regexp, text &string, plan &SearchPlan,
         $step_w := 1
         has_ch := pos < text.len
         if has_ch {
-            dr := utf8.decode_rune(text, pos)
-            step_w = dr.size
-            if step_w <= 0 { step_w = 1 }
-            if dr.rune_val == utf8.RUNE_ERROR && dr.size == 1 {
-                r = (*text)[pos] & 255
+            b0 := (*text)[pos] & 255
+            if b0 < 128 {
+                r = b0
+                step_w = 1
             } else {
+                dr := utf8.decode_rune(text, pos)
+                step_w = dr.size
+                if step_w <= 0 { step_w = 1 }
                 r = dr.rune_val
             }
         }
@@ -1385,7 +2220,7 @@ fn (vm $&PikeVM) search_unicode_from(re &Regexp, text &string, plan &SearchPlan,
             if has_ch {
                 $ok := false
                 if op == OP_LIT {
-                    ok = step_w == 1 && r == inst.a
+                    ok = r == inst.a
                 } else if op == OP_RLIT {
                     if inst.b != 0 {
                         ok = match_rune_fold(r, inst.a)
@@ -1397,9 +2232,9 @@ fn (vm $&PikeVM) search_unicode_from(re &Regexp, text &string, plan &SearchPlan,
                 } else if op == OP_ANY_NO_NL {
                     ok = r != 10
                 } else if op == OP_CLASS {
-                    ok = step_w == 1 && re.classes[inst.a].has(r)
+                    ok = r < 128 && re.classes[inst.a].has(r)
                 } else if op == OP_NCLASS {
-                    ok = step_w > 1 || !re.classes[inst.a].has(r)
+                    ok = r >= 128 || !re.classes[inst.a].has(r)
                 } else if op == OP_RCLASS {
                     rc_idx := inst.a
                     ok = class_matches(&re.rclasses[rc_idx], r)
@@ -1413,6 +2248,7 @@ fn (vm $&PikeVM) search_unicode_from(re &Regexp, text &string, plan &SearchPlan,
             }
         }
         clist_is_b = !clist_is_b
+        vm.compact_caps(clist_is_b)
         $next_len := vm.len_a
         if clist_is_b { next_len = vm.len_b }
         if next_len == 0 {
@@ -1447,20 +2283,9 @@ fn (vm $&PikeVM) search_from(re &Regexp, text &string, plan &SearchPlan, from in
             if matched { <- }
             vm.caps_len = 0
             if plan.anchored && pos > 0 { <- }
-            if plan.b0 >= 0 {
-                $found_pre := false
-                while pos + plan.prefix.len <= text.len {
-                    p := find_byte(text, plan.b0, pos)
-                    if p < 0 { <- }
-                    if prefix_matches_at(text, p, &plan.prefix) {
-                        pos = p
-                        found_pre = true
-                        <-
-                    }
-                    pos = p + 1
-                }
-                if !found_pre { <- }
-            }
+            np := skip_to_start(text, plan, pos)
+            if np < 0 { <- }
+            pos = np
         }
         if pos > text.len { <- }
         if !matched && (!plan.anchored || pos == 0) {
@@ -1523,6 +2348,7 @@ fn (vm $&PikeVM) search_from(re &Regexp, text &string, plan &SearchPlan, from in
             }
         }
         clist_is_b = !clist_is_b
+        vm.compact_caps(clist_is_b)
         $next_len := vm.len_a
         if clist_is_b { next_len = vm.len_b }
         if next_len == 0 {
@@ -1531,6 +2357,436 @@ fn (vm $&PikeVM) search_from(re &Regexp, text &string, plan &SearchPlan, from in
         pos += 1
     }
     << matched
+}
+
+fn (vm $&PikeVM) capture_unicode_at(re &Regexp, text &string, start int, end int) bool {
+    vm.len_a = 0
+    vm.len_b = 0
+    vm.caps_len = 0
+    vm.best_start = -1
+    vm.best_end = -1
+    for i in 0:vm.stride {
+        vm.best_caps[i] = -1
+    }
+    vm.step_id += 1
+    $clist_is_b := false
+    $matched := false
+    $pos := start
+    prog := &re.prog
+    vm.add_thread(prog, text, start, 0, start, -1, false)
+    while pos <= end {
+        $cur_len := vm.len_a
+        if clist_is_b { cur_len = vm.len_b }
+        if cur_len == 0 { <- }
+        if clist_is_b { vm.len_a = 0 } else { vm.len_b = 0 }
+        vm.step_id += 1
+        $r := 0
+        $step_w := 1
+        has_ch := pos < end
+        if has_ch {
+            b0 := (*text)[pos] & 255
+            if b0 < 128 {
+                r = b0
+                step_w = 1
+            } else {
+                dr := utf8.decode_rune(text, pos)
+                step_w = dr.size
+                if step_w <= 0 { step_w = 1 }
+                r = dr.rune_val
+            }
+        }
+        for i in 0:cur_len {
+            $t := Thread{pc: 0, start: 0, caps_idx: -1}
+            if clist_is_b { t = vm.list_b[i] } else { t = vm.list_a[i] }
+            inst := prog[t.pc]
+            op := inst.op
+            if op == OP_MATCH {
+                matched = true
+                vm.best_start = t.start
+                vm.best_end = pos
+                if vm.stride > 0 && t.caps_idx >= 0 {
+                    base := t.caps_idx * vm.stride
+                    for k in 0:vm.stride {
+                        vm.best_caps[k] = vm.caps_pool[base + k]
+                    }
+                }
+                <-
+            }
+            if has_ch {
+                $ok := false
+                if op == OP_LIT {
+                    ok = r == inst.a
+                } else if op == OP_RLIT {
+                    if inst.b != 0 {
+                        ok = match_rune_fold(r, inst.a)
+                    } else {
+                        ok = r == inst.a
+                    }
+                } else if op == OP_ANY {
+                    ok = true
+                } else if op == OP_ANY_NO_NL {
+                    ok = r != 10
+                } else if op == OP_CLASS {
+                    ok = r < 128 && re.classes[inst.a].has(r)
+                } else if op == OP_NCLASS {
+                    ok = r >= 128 || !re.classes[inst.a].has(r)
+                } else if op == OP_RCLASS {
+                    rc_idx := inst.a
+                    ok = class_matches(&re.rclasses[rc_idx], r)
+                } else if op == OP_RNCLASS {
+                    rc_idx := inst.a
+                    ok = !class_matches(&re.rclasses[rc_idx], r)
+                }
+                if ok {
+                    vm.add_thread(prog, text, pos + step_w, t.pc + 1, t.start, t.caps_idx, !clist_is_b)
+                }
+            }
+        }
+        clist_is_b = !clist_is_b
+        vm.compact_caps(clist_is_b)
+        pos += step_w
+    }
+    << matched
+}
+
+fn (vm $&PikeVM) capture_at(re &Regexp, text &string, start int, end int) bool {
+    if re.use_unicode {
+        << vm.capture_unicode_at(re, text, start, end)
+    }
+    vm.len_a = 0
+    vm.len_b = 0
+    vm.caps_len = 0
+    vm.best_start = -1
+    vm.best_end = -1
+    for i in 0:vm.stride {
+        vm.best_caps[i] = -1
+    }
+    vm.step_id += 1
+    $clist_is_b := false
+    $matched := false
+    $pos := start
+    prog := &re.prog
+    vm.add_thread(prog, text, start, 0, start, -1, false)
+    while pos <= end {
+        $cur_len := vm.len_a
+        if clist_is_b { cur_len = vm.len_b }
+        if cur_len == 0 { <- }
+        if clist_is_b { vm.len_a = 0 } else { vm.len_b = 0 }
+        vm.step_id += 1
+        $ch := 0
+        has_ch := pos < end
+        if has_ch {
+            ch = (*text)[pos] & 255
+        }
+        for i in 0:cur_len {
+            $t := Thread{pc: 0, start: 0, caps_idx: -1}
+            if clist_is_b { t = vm.list_b[i] } else { t = vm.list_a[i] }
+            inst := prog[t.pc]
+            op := inst.op
+            if op == OP_MATCH {
+                matched = true
+                vm.best_start = t.start
+                vm.best_end = pos
+                if vm.stride > 0 && t.caps_idx >= 0 {
+                    base := t.caps_idx * vm.stride
+                    for k in 0:vm.stride {
+                        vm.best_caps[k] = vm.caps_pool[base + k]
+                    }
+                }
+                <-
+            }
+            if has_ch {
+                $ok := false
+                if op == OP_LIT {
+                    ok = ch == inst.a
+                } else if op == OP_ANY {
+                    ok = true
+                } else if op == OP_ANY_NO_NL {
+                    ok = ch != 10
+                } else if op == OP_CLASS {
+                    ok = re.classes[inst.a].has(ch)
+                } else if op == OP_NCLASS {
+                    ok = !re.classes[inst.a].has(ch)
+                }
+                if ok {
+                    vm.add_thread(prog, text, pos + 1, t.pc + 1, t.start, t.caps_idx, !clist_is_b)
+                }
+            }
+        }
+        clist_is_b = !clist_is_b
+        vm.compact_caps(clist_is_b)
+        pos += 1
+    }
+    << matched
+}
+
+fn (vm $&PikeVM) init_for(re &Regexp, want_caps bool) {
+    plen := re.prog.len
+    if plen > 0 {
+        vm.gen = make_ints(plen)
+    } else {
+        vm.gen = []int{}
+    }
+    vm.stride = 0
+    vm.best_caps = []int{}
+    if want_caps && re.num_caps > 0 {
+        vm.stride = re.num_caps * 2
+        vm.best_caps = make_ints(vm.stride)
+        for i in 0:vm.stride {
+            vm.best_caps[i] = -1
+        }
+    }
+    $lim := plen * 2
+    if lim < 64 { lim = 64 }
+    vm.caps_limit = lim
+}
+
+fn (vm $&PikeVM) bitstate_capture_at(re &Regexp, text &string, start int, end int) bool {
+    if re.use_unicode || !re.dfa.lazy_ok || re.num_caps <= 0 {
+        << false
+    }
+    plen := re.prog.len
+    if plen <= 0 || end < start || end - start > MAX_BT_BITS {
+        << false
+    }
+    span := end - start + 1
+    bits := span * plen
+    if bits <= 0 || bits > MAX_BT_BITS {
+        << false
+    }
+    need_stride := re.num_caps * 2
+    if vm.best_caps.len != need_stride {
+        vm.stride = need_stride
+        vm.best_caps = make_ints(need_stride)
+    } else {
+        vm.stride = need_stride
+    }
+    for k in 0:need_stride {
+        vm.best_caps[k] = -1
+    }
+    need_words := (bits + 63) >> 6
+    if vm.bt_vis.len < need_words {
+        vm.bt_vis = make_ints(need_words)
+    } else {
+        for wi in 0:need_words {
+            vm.bt_vis[wi] = 0
+        }
+    }
+    prog := &re.prog
+    classes := &re.classes
+    tlen := text.len
+    $sp := 0
+    $pc := 0
+    $pos := start
+    $active := true
+    while true {
+        if !active {
+            while sp > 0 {
+                sp -= 1
+                if vm.bt_kind[sp] == 1 {
+                    vm.best_caps[vm.bt_a[sp]] = vm.bt_b[sp]
+                } else {
+                    pc = vm.bt_a[sp]
+                    pos = vm.bt_b[sp]
+                    active = true
+                    <-
+                }
+            }
+            if !active {
+                << false
+            }
+        }
+        inst := prog[pc]
+        op := inst.op
+        if op == OP_SPLIT || op == OP_JMP {
+            bidx := (pos - start) * plen + pc
+            widx := bidx >> 6
+            bmask := 1 << (bidx & 63)
+            if (vm.bt_vis[widx] & bmask) != 0 {
+                active = false
+                ->
+            }
+            vm.bt_vis[widx] = vm.bt_vis[widx] | bmask
+        }
+        if op == OP_MATCH {
+            if pos == end {
+                vm.best_start = start
+                vm.best_end = end
+                << true
+            }
+            active = false
+        } else if op == OP_JMP {
+            pc = inst.a
+        } else if op == OP_SPLIT {
+            if sp < vm.bt_kind.len {
+                vm.bt_kind[sp] = 0
+                vm.bt_a[sp] = inst.b
+                vm.bt_b[sp] = pos
+            } else {
+                vm.bt_kind.push(0)
+                vm.bt_a.push(inst.b)
+                vm.bt_b.push(pos)
+            }
+            sp += 1
+            pc = inst.a
+        } else if op == OP_SAVE {
+            slot := inst.a
+            old_v := vm.best_caps[slot]
+            if sp < vm.bt_kind.len {
+                vm.bt_kind[sp] = 1
+                vm.bt_a[sp] = slot
+                vm.bt_b[sp] = old_v
+            } else {
+                vm.bt_kind.push(1)
+                vm.bt_a.push(slot)
+                vm.bt_b.push(old_v)
+            }
+            sp += 1
+            vm.best_caps[slot] = pos
+            pc = pc + 1
+        } else if op == OP_BOL {
+            if pos == 0 {
+                pc = pc + 1
+            } else {
+                active = false
+            }
+        } else if op == OP_EOL {
+            if pos == tlen {
+                pc = pc + 1
+            } else {
+                active = false
+            }
+        } else if op == OP_BOL_ML {
+            if pos == 0 || ((*text)[pos - 1] & 255) == 10 {
+                pc = pc + 1
+            } else {
+                active = false
+            }
+        } else if op == OP_EOL_ML {
+            if pos == tlen || ((*text)[pos] & 255) == 10 {
+                pc = pc + 1
+            } else {
+                active = false
+            }
+        } else if op == OP_WB || op == OP_NWB {
+            prev_w := pos > 0 && is_word_boundary_char(text, pos, true)
+            next_w := pos < tlen && is_word_boundary_char(text, pos, false)
+            is_wb := prev_w != next_w
+            if (op == OP_WB && is_wb) || (op == OP_NWB && !is_wb) {
+                pc = pc + 1
+            } else {
+                active = false
+            }
+        } else if op == OP_LIT {
+            if pos < end && ((*text)[pos] & 255) == inst.a {
+                pc = pc + 1
+                pos += 1
+            } else {
+                active = false
+            }
+        } else if op == OP_ANY {
+            if pos < end {
+                pc = pc + 1
+                pos += 1
+            } else {
+                active = false
+            }
+        } else if op == OP_ANY_NO_NL {
+            if pos < end && ((*text)[pos] & 255) != 10 {
+                pc = pc + 1
+                pos += 1
+            } else {
+                active = false
+            }
+        } else if op == OP_CLASS {
+            cidx := inst.a
+            if pos < end && classes[cidx].has((*text)[pos] & 255) {
+                pc = pc + 1
+                pos += 1
+            } else {
+                active = false
+            }
+        } else if op == OP_NCLASS {
+            cidx := inst.a
+            if pos < end && !classes[cidx].has((*text)[pos] & 255) {
+                pc = pc + 1
+                pos += 1
+            } else {
+                active = false
+            }
+        } else {
+            active = false
+        }
+    }
+    << false
+}
+
+fn (vm $&PikeVM) capture_span(re &Regexp, text &string, start int, end int) bool {
+    if re.onepass.ready {
+        need_stride := re.num_caps * 2
+        if vm.best_caps.len != need_stride {
+            vm.stride = need_stride
+            vm.best_caps = make_ints(need_stride)
+        }
+        if onepass_capture_at(re, text, start, end, $&vm.best_caps) {
+            vm.best_start = start
+            vm.best_end = end
+            << true
+        }
+    }
+    if !re.use_unicode && re.dfa.lazy_ok {
+        if vm.bitstate_capture_at(re, text, start, end) {
+            << true
+        }
+    }
+    if vm.gen.len != re.prog.len {
+        vm.init_for(re, true)
+    }
+    << vm.capture_at(re, text, start, end)
+}
+
+fn (vm $&PikeVM) find_bounds_or_vm(re &Regexp, text &string, from int, want_caps bool) bool {
+    dm := dfa_find_bounds(re, text, from)
+    if dm.status == 0 {
+        << false
+    }
+    if dm.status == 1 {
+        if !want_caps || re.num_caps == 0 {
+            vm.best_start = dm.start
+            vm.best_end = dm.end
+            << true
+        }
+        if vm.capture_span(re, text, dm.start, dm.end) {
+            << true
+        }
+        << vm.search_from(re, text, &re.plan, dm.start)
+    }
+    if vm.gen.len != re.prog.len {
+        vm.init_for(re, want_caps)
+    }
+    << vm.search_from(re, text, &re.plan, dm.fallback_pos)
+}
+
+fn is_pure_empty_node(nodes &[]Node, idx int) bool {
+    $stack := []int{}
+    stack.push(idx)
+    $top := 1
+    while top > 0 {
+        top -= 1
+        n := nodes[stack[top]]
+        if n.kind == KIND_EMPTY || n.kind == KIND_CAP_START || n.kind == KIND_CAP_END {
+            ->
+        }
+        if n.kind == KIND_CAT {
+            if top < stack.len { stack[top] = n.b } else { stack.push(n.b) }
+            top += 1
+            if top < stack.len { stack[top] = n.a } else { stack.push(n.a) }
+            top += 1
+            ->
+        }
+        << false
+    }
+    << true
 }
 
 fn is_bol_anchored(nodes &[]Node, root int) bool {
@@ -1550,9 +2806,13 @@ fn is_bol_anchored(nodes &[]Node, root int) bool {
             top += 1
             ->
         }
+        if n.kind == KIND_PLUS {
+            if top < stack.len { stack[top] = n.a } else { stack.push(n.a) }
+            top += 1
+            ->
+        }
         if n.kind == KIND_CAT {
-            na := nodes[n.a]
-            if na.kind == KIND_EMPTY || na.kind == KIND_CAP_START || na.kind == KIND_CAP_END {
+            if is_pure_empty_node(nodes, n.a) {
                 if top < stack.len { stack[top] = n.b } else { stack.push(n.b) }
                 top += 1
                 ->
@@ -1570,27 +2830,1075 @@ struct SearchPlan {
     anchored bool
     prefix string
     b0 int
+    rare_off int
+    rare_byte int
+    inner_off int
+    inner_byte int
+    has_teddy2 bool
+    teddy_lo0 string
+    teddy_hi0 string
+    teddy_lo1 string
+    teddy_hi1 string
+    is_pure_lit_alts bool
+    lit_alts []string
+    has_var_inner bool
+    var_inner_byte int
+    var_inner_pfx ClassSet
+    var_inner_need_prev bool
+    var_inner_has_next bool
+    var_inner_next ClassSet
+    is_sep_run bool
+    sep_b int
+    sep_same_start_mid bool
+    sep_start_cls ClassSet
+    sep_mid_cls ClassSet
+    sep_suf_cls ClassSet
+    sep_has_caps bool
+    is_single_class_plus bool
+    single_cls ClassSet
     complete bool
+    has_start_set bool
+    start_set ClassSet
+    start_single int
+    start_cnt int
+    sb0 int
+    sb1 int
+    sb2 int
+    start_lo int
+    start_hi int
+    start_is_range bool
+    has_niblut bool
+    niblut_lo string
+    niblut_hi string
+    start_has_m64 bool
+    start_m64 int
 }
 
-fn make_search_plan(nodes &[]Node, root int) SearchPlan {
-    anchored := is_bol_anchored(nodes, root)
-    if anchored {
-        << SearchPlan{anchored: true, prefix: "", b0: -1, complete: false}
-    }
-    lp := prefix_walk_nodes(nodes, root, "")
-    $b0 := -1
-    if lp.prefix.len > 0 {
-        b0 = lp.prefix[0] & 255
-    }
-    << SearchPlan{anchored: false, prefix: lp.prefix, b0: b0, complete: lp.complete}
+fn byte_freq_rank(b int) int {
+    if b == 32 { << 100 }
+    if b == 101 || b == 116 || b == 97 || b == 111 || b == 105 || b == 110 || b == 115 || b == 114 { << 90 }
+    if b == 10 { << 78 }
+    if b == 104 || b == 108 || b == 100 || b == 99 || b == 117 || b == 109 || b == 102 || b == 112 || b == 103 || b == 119 || b == 98 { << 65 }
+    if b >= 48 && b <= 57 { << 55 }
+    if b == 44 || b == 46 || b == 45 || b == 47 || b == 61 { << 50 }
+    if b == 69 || b == 84 || b == 65 || b == 79 || b == 73 || b == 78 || b == 83 || b == 82 || b == 72 || b == 68 || b == 76 || b == 67 { << 44 }
+    if b == 58 || b == 59 || b == 63 || b == 33 || b == 124 || b == 43 { << 30 }
+    if b == 9 { << 28 }
+    if b == 66 || b == 70 || b == 71 || b == 80 || b == 87 || b == 89 { << 22 }
+    if b == 77 || b == 95 { << 20 }
+    if b == 85 { << 18 }
+    if b == 75 || b == 86 || b == 107 || b == 106 || b == 118 || b == 121 { << 14 }
+    if b == 126 || b == 94 || b == 96 || b == 64 || b == 35 || b == 36 || b == 37 || b == 38 || b == 42 || b == 91 || b == 93 || b == 123 || b == 125 || b == 60 || b == 62 || b == 92 { << 14 }
+    if b == 74 || b == 81 || b == 88 || b == 90 || b == 113 || b == 120 || b == 122 { << 5 }
+    if b >= 128 { << 10 }
+    if b < 32 { << 8 }
+    << 35
 }
 
-fn prefix_matches_at(text &string, pos int, pre &string) bool {
-    if pos + pre.len > text.len {
+fn choose_rarest_offset(pre &string) int {
+    $best_off := 0
+    $best_rank := 999
+    for i in 0:pre.len {
+        r := byte_freq_rank(pre[i] & 255)
+        if r < best_rank {
+            best_rank = r
+            best_off = i
+        }
+    }
+    << best_off
+}
+
+fn compute_start_set(prog &[]Inst, classes &[]ClassSet, rclasses &[]RuneClass, ss $&ClassSet) bool {
+    if prog.len == 0 { << false }
+    $gen := make_ints(prog.len)
+    $stack := []int{}
+    stack.push(0)
+    $top := 1
+    while top > 0 {
+        top -= 1
+        pc := stack[top]
+        if gen[pc] == 1 { -> }
+        gen[pc] = 1
+        inst := prog[pc]
+        op := inst.op
+        if op == OP_JMP {
+            if top < stack.len { stack[top] = inst.a } else { stack.push(inst.a) }
+            top += 1
+        } else if op == OP_SPLIT {
+            if top < stack.len { stack[top] = inst.b } else { stack.push(inst.b) }
+            top += 1
+            if top < stack.len { stack[top] = inst.a } else { stack.push(inst.a) }
+            top += 1
+        } else if op == OP_SAVE {
+            if top < stack.len { stack[top] = pc + 1 } else { stack.push(pc + 1) }
+            top += 1
+        } else if op == OP_LIT {
+            ss.set_bit(inst.a)
+        } else if op == OP_CLASS {
+            cidx := inst.a
+            cs := &classes[cidx]
+            ss.w0 = ss.w0 | cs.w0
+            ss.w1 = ss.w1 | cs.w1
+            ss.w2 = ss.w2 | cs.w2
+            ss.w3 = ss.w3 | cs.w3
+        } else if op == OP_RCLASS {
+            rc_idx := inst.a
+            rc := &rclasses[rc_idx]
+            ss.w0 = ss.w0 | rc.ascii_lo
+            ss.w1 = ss.w1 | rc.ascii_hi
+            if rc.props.len > 0 {
+                for b in 0:128 {
+                    if class_matches(rc, b) {
+                        ss.set_bit(b)
+                    }
+                }
+            }
+            if rc.ranges.len > 0 || rc.props.len > 0 || rc.fold_case {
+                ss.w2 = -1
+                ss.w3 = -1
+            }
+        } else {
+            << false
+        }
+    }
+    << true
+}
+
+struct InnerLit {
+    off int
+    b int
+}
+
+struct Teddy2Plan {
+    ok bool
+    lo0 string
+    hi0 string
+    lo1 string
+    hi1 string
+    is_pure_lit_alts bool
+    lit_alts []string
+}
+
+struct VarInnerPlan {
+    ok bool
+    b int
+    pfx ClassSet
+    need_prev bool
+    has_next bool
+    next ClassSet
+}
+
+struct SepRunPlan {
+    ok bool
+    sep_b int
+    same_start_mid bool
+    start_cls ClassSet
+    mid_cls ClassSet
+    suf_cls ClassSet
+    has_caps bool
+}
+
+struct SingleClassPlusPlan {
+    ok bool
+    cls ClassSet
+}
+
+fn rclass_is_ascii_byte(rc &RuneClass) bool {
+    if rc.fold_case || rc.props.len > 0 {
         << false
     }
-    for k in 1:pre.len {
+    if rc.ascii_lo == 0 && rc.ascii_hi == 0 && rc.ranges.len == 0 {
+        << false
+    }
+    for i in 0:rc.ranges.len {
+        if rc.ranges[i].hi >= 128 {
+            << false
+        }
+    }
+    << true
+}
+
+fn node_fixed_byte_len(nodes &[]Node, rclasses &[]RuneClass, idx int, use_unicode bool, depth int) int {
+    if depth > 64 { << -1 }
+    n := nodes[idx]
+    k := n.kind
+    if k == KIND_EMPTY || k == KIND_CAP_START || k == KIND_CAP_END ||
+       k == KIND_BOL || k == KIND_EOL || k == KIND_BOL_ML || k == KIND_EOL_ML ||
+       k == KIND_WB || k == KIND_NWB {
+        << 0
+    }
+    if k == KIND_LIT { << 1 }
+    if k == KIND_RLIT {
+        if n.b == 0 && n.a < 128 { << 1 }
+        << -1
+    }
+    if k == KIND_RCLASS {
+        rc_idx := n.a
+        if rc_idx >= 0 && rc_idx < rclasses.len && rclass_is_ascii_byte(&rclasses[rc_idx]) { << 1 }
+        << -1
+    }
+    if k == KIND_CLASS {
+        << 1
+    }
+    if k == KIND_NCLASS || k == KIND_ANY || k == KIND_ANY_NO_NL {
+        if !use_unicode { << 1 }
+        << -1
+    }
+    if k == KIND_CAT {
+        la := node_fixed_byte_len(nodes, rclasses, n.a, use_unicode, depth + 1)
+        if la < 0 { << -1 }
+        lb := node_fixed_byte_len(nodes, rclasses, n.b, use_unicode, depth + 1)
+        if lb < 0 || la + lb > 64 { << -1 }
+        << la + lb
+    }
+    if k == KIND_ALT {
+        la := node_fixed_byte_len(nodes, rclasses, n.a, use_unicode, depth + 1)
+        if la < 0 { << -1 }
+        lb := node_fixed_byte_len(nodes, rclasses, n.b, use_unicode, depth + 1)
+        if lb == la { << la }
+        << -1
+    }
+    << -1
+}
+
+fn compute_fixed_caps(nodes &[]Node, rclasses &[]RuneClass, root int, use_unicode bool, num_caps int) []int {
+    if num_caps <= 0 { << []int{} }
+    $cap_s := make_ints(num_caps)
+    $cap_e := make_ints(num_caps)
+    $cap_cnt := make_ints(num_caps)
+    for i in 0:num_caps {
+        cap_s[i] = -1
+        cap_e[i] = -1
+    }
+    $stack := []int{}
+    stack.push(root)
+    $top := 1
+    $off := 0
+    while top > 0 {
+        top -= 1
+        cur := stack[top]
+        n := nodes[cur]
+        k := n.kind
+        if k == KIND_EMPTY || k == KIND_BOL || k == KIND_EOL || k == KIND_BOL_ML ||
+           k == KIND_EOL_ML || k == KIND_WB || k == KIND_NWB {
+            ->
+        }
+        if k == KIND_CAP_START {
+            idx := n.a
+            if idx < 0 || idx >= num_caps || cap_cnt[idx] != 0 { << []int{} }
+            cap_s[idx] = off
+            cap_cnt[idx] = 1
+            ->
+        }
+        if k == KIND_CAP_END {
+            idx := n.a
+            if idx < 0 || idx >= num_caps || cap_cnt[idx] != 1 || cap_e[idx] >= 0 { << []int{} }
+            cap_e[idx] = off
+            ->
+        }
+        if k == KIND_CAT {
+            if top < stack.len { stack[top] = n.b } else { stack.push(n.b) }
+            top += 1
+            if top < stack.len { stack[top] = n.a } else { stack.push(n.a) }
+            top += 1
+            ->
+        }
+        fl := node_fixed_byte_len(nodes, rclasses, cur, use_unicode, 0)
+        if fl < 0 { << []int{} }
+        off += fl
+    }
+    $out := []int{}
+    for i in 0:num_caps {
+        if cap_cnt[i] != 1 || cap_s[i] < 0 || cap_e[i] < cap_s[i] { << []int{} }
+        out.push(cap_s[i])
+        out.push(cap_e[i])
+    }
+    << out
+}
+
+fn add_node_bytes(nodes &[]Node, classes &[]ClassSet, rclasses &[]RuneClass, idx int, use_unicode bool, cs $&ClassSet, depth int) bool {
+    if depth > 64 { << false }
+    n := nodes[idx]
+    k := n.kind
+    if k == KIND_EMPTY || k == KIND_CAP_START || k == KIND_CAP_END ||
+       k == KIND_BOL || k == KIND_EOL || k == KIND_BOL_ML || k == KIND_EOL_ML ||
+       k == KIND_WB || k == KIND_NWB {
+        << true
+    }
+    if k == KIND_LIT {
+        cs.set_bit(n.a & 255)
+        << true
+    }
+    if k == KIND_RLIT {
+        if n.b == 0 && n.a < 128 {
+            cs.set_bit(n.a & 255)
+            << true
+        }
+        << false
+    }
+    if k == KIND_CLASS {
+        cidx := n.a
+        src := &classes[cidx]
+        cs.w0 = cs.w0 | src.w0
+        cs.w1 = cs.w1 | src.w1
+        cs.w2 = cs.w2 | src.w2
+        cs.w3 = cs.w3 | src.w3
+        << true
+    }
+    if k == KIND_RCLASS {
+        rc_idx := n.a
+        if rc_idx < 0 || rc_idx >= rclasses.len { << false }
+        rc := &rclasses[rc_idx]
+        cs.w0 = cs.w0 | rc.ascii_lo
+        cs.w1 = cs.w1 | rc.ascii_hi
+        if rc.props.len > 0 {
+            for b in 0:128 {
+                if class_matches(rc, b) {
+                    cs.set_bit(b)
+                }
+            }
+        }
+        if rc.fold_case || rc.ranges.len > 0 || rc.props.len > 0 {
+            cs.w2 = -1
+            cs.w3 = -1
+        }
+        << true
+    }
+    if k == KIND_ANY || k == KIND_ANY_NO_NL || k == KIND_NCLASS {
+        if use_unicode { << false }
+        if k == KIND_ANY {
+            cs.w0 = -1
+            cs.w1 = -1
+            cs.w2 = -1
+            cs.w3 = -1
+            << true
+        }
+        if k == KIND_ANY_NO_NL {
+            cs.w0 = -1 ^ (1 << 10)
+            cs.w1 = -1
+            cs.w2 = -1
+            cs.w3 = -1
+            << true
+        }
+        cidx := n.a
+        src := &classes[cidx]
+        cs.w0 = cs.w0 | (src.w0 ^ (-1))
+        cs.w1 = cs.w1 | (src.w1 ^ (-1))
+        cs.w2 = cs.w2 | (src.w2 ^ (-1))
+        cs.w3 = cs.w3 | (src.w3 ^ (-1))
+        << true
+    }
+    if k == KIND_STAR || k == KIND_PLUS || k == KIND_QUEST {
+        << add_node_bytes(nodes, classes, rclasses, n.a, use_unicode, cs, depth + 1)
+    }
+    if k == KIND_CAT || k == KIND_ALT {
+        if !add_node_bytes(nodes, classes, rclasses, n.a, use_unicode, cs, depth + 1) { << false }
+        << add_node_bytes(nodes, classes, rclasses, n.b, use_unicode, cs, depth + 1)
+    }
+    << false
+}
+
+fn node_as_ascii_class(nodes &[]Node, classes &[]ClassSet, rclasses &[]RuneClass, idx int, use_unicode bool, cs $&ClassSet) bool {
+    n := nodes[idx]
+    k := n.kind
+    if k == KIND_LIT || (k == KIND_RLIT && n.b == 0 && n.a < 128) {
+        cs.w0 = 0
+        cs.w1 = 0
+        cs.w2 = 0
+        cs.w3 = 0
+        cs.set_bit(n.a & 255)
+        << true
+    }
+    if k == KIND_CLASS {
+        cidx := n.a
+        src := &classes[cidx]
+        cs.w0 = src.w0
+        cs.w1 = src.w1
+        cs.w2 = 0
+        cs.w3 = 0
+        << src.w2 == 0 && src.w3 == 0
+    }
+    if k == KIND_RCLASS {
+        rc_idx := n.a
+        if rc_idx < 0 || rc_idx >= rclasses.len { << false }
+        rc := &rclasses[rc_idx]
+        if !rclass_is_ascii_byte(rc) { << false }
+        cs.w0 = rc.ascii_lo
+        cs.w1 = rc.ascii_hi
+        cs.w2 = 0
+        cs.w3 = 0
+        << true
+    }
+    if k == KIND_NCLASS && !use_unicode {
+        cidx := n.a
+        src := &classes[cidx]
+        w0 := src.w0 ^ (-1)
+        w1 := src.w1 ^ (-1)
+        w2 := src.w2 ^ (-1)
+        w3 := src.w3 ^ (-1)
+        if w2 != 0 || w3 != 0 { << false }
+        cs.w0 = w0
+        cs.w1 = w1
+        cs.w2 = 0
+        cs.w3 = 0
+        << true
+    }
+    << false
+}
+
+fn node_is_nonempty(nodes &[]Node, idx int, depth int) bool {
+    if depth > 64 { << false }
+    n := nodes[idx]
+    k := n.kind
+    if k == KIND_LIT || k == KIND_RLIT || k == KIND_CLASS || k == KIND_RCLASS ||
+       k == KIND_NCLASS || k == KIND_RNCLASS || k == KIND_ANY || k == KIND_ANY_NO_NL ||
+       k == KIND_PLUS {
+        << true
+    }
+    if k == KIND_CAT {
+        << node_is_nonempty(nodes, n.a, depth + 1) || node_is_nonempty(nodes, n.b, depth + 1)
+    }
+    if k == KIND_ALT {
+        << node_is_nonempty(nodes, n.a, depth + 1) && node_is_nonempty(nodes, n.b, depth + 1)
+    }
+    << false
+}
+
+fn flatten_cat_spine(nodes &[]Node, root int, out $&[]int) bool {
+    $stack := []int{}
+    stack.push(root)
+    $top := 1
+    while top > 0 {
+        top -= 1
+        cur := stack[top]
+        n := nodes[cur]
+        if n.kind == KIND_EMPTY {
+            ->
+        }
+        if n.kind == KIND_CAT {
+            if top < stack.len { stack[top] = n.b } else { stack.push(n.b) }
+            top += 1
+            if top < stack.len { stack[top] = n.a } else { stack.push(n.a) }
+            top += 1
+            ->
+        }
+        if out.len >= 32 { << false }
+        out.push(cur)
+    }
+    << true
+}
+
+fn detect_single_class_plus(nodes &[]Node, classes &[]ClassSet, rclasses &[]RuneClass, root int, use_unicode bool, num_caps int) SingleClassPlusPlan {
+    $cs := ClassSet{w0: 0, w1: 0, w2: 0, w3: 0}
+    if num_caps != 0 { << SingleClassPlusPlan{ok: false, cls: cs} }
+    $spine := []int{}
+    if !flatten_cat_spine(nodes, root, $&spine) || spine.len != 1 {
+        << SingleClassPlusPlan{ok: false, cls: cs}
+    }
+    n := nodes[spine[0]]
+    if n.kind != KIND_PLUS || n.b != 0 {
+        << SingleClassPlusPlan{ok: false, cls: cs}
+    }
+    if node_as_ascii_class(nodes, classes, rclasses, n.a, use_unicode, $&cs) {
+        << SingleClassPlusPlan{ok: true, cls: cs}
+    }
+    << SingleClassPlusPlan{ok: false, cls: cs}
+}
+
+fn detect_sep_run_plan(nodes &[]Node, classes &[]ClassSet, rclasses &[]RuneClass, root int, use_unicode bool, num_caps int) SepRunPlan {
+    empty_cs := ClassSet{w0: 0, w1: 0, w2: 0, w3: 0}
+    if num_caps != 0 && num_caps != 2 {
+        << SepRunPlan{ok: false, sep_b: 0, same_start_mid: false, start_cls: empty_cs, mid_cls: empty_cs, suf_cls: empty_cs, has_caps: false}
+    }
+    $spine := []int{}
+    if !flatten_cat_spine(nodes, root, $&spine) || spine.len < 3 || spine.len > 10 {
+        << SepRunPlan{ok: false, sep_b: 0, same_start_mid: false, start_cls: empty_cs, mid_cls: empty_cs, suf_cls: empty_cs, has_caps: false}
+    }
+    $idx := 0
+    has_caps := num_caps == 2
+    if has_caps {
+        n0 := nodes[spine[idx]]
+        if n0.kind != KIND_CAP_START || n0.a != 0 {
+            << SepRunPlan{ok: false, sep_b: 0, same_start_mid: false, start_cls: empty_cs, mid_cls: empty_cs, suf_cls: empty_cs, has_caps: false}
+        }
+        idx += 1
+    }
+    if idx >= spine.len {
+        << SepRunPlan{ok: false, sep_b: 0, same_start_mid: false, start_cls: empty_cs, mid_cls: empty_cs, suf_cls: empty_cs, has_caps: false}
+    }
+    $start_cls := empty_cs
+    $mid_cls := empty_cs
+    $same := false
+    np := nodes[spine[idx]]
+    if np.kind == KIND_PLUS && np.b == 0 {
+        if !node_as_ascii_class(nodes, classes, rclasses, np.a, use_unicode, $&mid_cls) {
+            << SepRunPlan{ok: false, sep_b: 0, same_start_mid: false, start_cls: empty_cs, mid_cls: empty_cs, suf_cls: empty_cs, has_caps: false}
+        }
+        start_cls = mid_cls
+        same = true
+        idx += 1
+    } else {
+        if !node_as_ascii_class(nodes, classes, rclasses, spine[idx], use_unicode, $&start_cls) {
+            << SepRunPlan{ok: false, sep_b: 0, same_start_mid: false, start_cls: empty_cs, mid_cls: empty_cs, suf_cls: empty_cs, has_caps: false}
+        }
+        idx += 1
+        if idx >= spine.len {
+            << SepRunPlan{ok: false, sep_b: 0, same_start_mid: false, start_cls: empty_cs, mid_cls: empty_cs, suf_cls: empty_cs, has_caps: false}
+        }
+        nstar := nodes[spine[idx]]
+        if nstar.kind != KIND_STAR || nstar.b != 0 || !node_as_ascii_class(nodes, classes, rclasses, nstar.a, use_unicode, $&mid_cls) {
+            << SepRunPlan{ok: false, sep_b: 0, same_start_mid: false, start_cls: empty_cs, mid_cls: empty_cs, suf_cls: empty_cs, has_caps: false}
+        }
+        if (start_cls.w0 & (mid_cls.w0 ^ (-1))) != 0 || (start_cls.w1 & (mid_cls.w1 ^ (-1))) != 0 {
+            << SepRunPlan{ok: false, sep_b: 0, same_start_mid: false, start_cls: empty_cs, mid_cls: empty_cs, suf_cls: empty_cs, has_caps: false}
+        }
+        idx += 1
+    }
+    if has_caps {
+        if idx >= spine.len || nodes[spine[idx]].kind != KIND_CAP_END || nodes[spine[idx]].a != 0 {
+            << SepRunPlan{ok: false, sep_b: 0, same_start_mid: false, start_cls: empty_cs, mid_cls: empty_cs, suf_cls: empty_cs, has_caps: false}
+        }
+        idx += 1
+    }
+    if idx >= spine.len {
+        << SepRunPlan{ok: false, sep_b: 0, same_start_mid: false, start_cls: empty_cs, mid_cls: empty_cs, suf_cls: empty_cs, has_caps: false}
+    }
+    nsep := nodes[spine[idx]]
+    if !(nsep.kind == KIND_LIT || (nsep.kind == KIND_RLIT && nsep.b == 0 && nsep.a < 128)) {
+        << SepRunPlan{ok: false, sep_b: 0, same_start_mid: false, start_cls: empty_cs, mid_cls: empty_cs, suf_cls: empty_cs, has_caps: false}
+    }
+    sep_b := nsep.a & 255
+    idx += 1
+    if has_caps {
+        if idx >= spine.len || nodes[spine[idx]].kind != KIND_CAP_START || nodes[spine[idx]].a != 1 {
+            << SepRunPlan{ok: false, sep_b: 0, same_start_mid: false, start_cls: empty_cs, mid_cls: empty_cs, suf_cls: empty_cs, has_caps: false}
+        }
+        idx += 1
+    }
+    if idx >= spine.len {
+        << SepRunPlan{ok: false, sep_b: 0, same_start_mid: false, start_cls: empty_cs, mid_cls: empty_cs, suf_cls: empty_cs, has_caps: false}
+    }
+    nsuf := nodes[spine[idx]]
+    $suf_cls := empty_cs
+    if nsuf.kind != KIND_PLUS || nsuf.b != 0 || !node_as_ascii_class(nodes, classes, rclasses, nsuf.a, use_unicode, $&suf_cls) {
+        << SepRunPlan{ok: false, sep_b: 0, same_start_mid: false, start_cls: empty_cs, mid_cls: empty_cs, suf_cls: empty_cs, has_caps: false}
+    }
+    idx += 1
+    if has_caps {
+        if idx >= spine.len || nodes[spine[idx]].kind != KIND_CAP_END || nodes[spine[idx]].a != 1 {
+            << SepRunPlan{ok: false, sep_b: 0, same_start_mid: false, start_cls: empty_cs, mid_cls: empty_cs, suf_cls: empty_cs, has_caps: false}
+        }
+        idx += 1
+    }
+    if idx != spine.len {
+        << SepRunPlan{ok: false, sep_b: 0, same_start_mid: false, start_cls: empty_cs, mid_cls: empty_cs, suf_cls: empty_cs, has_caps: false}
+    }
+    if mid_cls.has(sep_b) || start_cls.has(sep_b) || suf_cls.has(sep_b) {
+        << SepRunPlan{ok: false, sep_b: 0, same_start_mid: false, start_cls: empty_cs, mid_cls: empty_cs, suf_cls: empty_cs, has_caps: false}
+    }
+    << SepRunPlan{ok: true, sep_b: sep_b, same_start_mid: same, start_cls: start_cls, mid_cls: mid_cls, suf_cls: suf_cls, has_caps: has_caps}
+}
+
+fn node_first_ascii_class(nodes &[]Node, classes &[]ClassSet, rclasses &[]RuneClass, idx int, use_unicode bool, cs $&ClassSet) bool {
+    $cur := idx
+    while true {
+        n := nodes[cur]
+        k := n.kind
+        if k == KIND_PLUS {
+            cur = n.a
+        } else if k == KIND_LIT {
+            cs.w0 = 0
+            cs.w1 = 0
+            cs.w2 = 0
+            cs.w3 = 0
+            cs.set_bit(n.a & 255)
+            << true
+        } else if k == KIND_RLIT {
+            if n.a >= 128 { << false }
+            ch := n.a
+            if n.b == 0 {
+                cs.w0 = 0
+                cs.w1 = 0
+                cs.w2 = 0
+                cs.w3 = 0
+                cs.set_bit(ch)
+                << true
+            }
+            // Conservative fold-case for ASCII letters except 's'/'S'/'k'/'K' which fold to non-ASCII runes.
+            if (ch >= 97 && ch <= 122 && ch != 115 && ch != 107) ||
+               (ch >= 65 && ch <= 90 && ch != 83 && ch != 75) {
+                $lo_c := ch
+                if lo_c >= 97 { lo_c -= 32 }
+                cs.w0 = 0
+                cs.w1 = 0
+                cs.w2 = 0
+                cs.w3 = 0
+                cs.set_bit(lo_c)
+                cs.set_bit(lo_c + 32)
+                << true
+            }
+            << false
+        } else {
+            << node_as_ascii_class(nodes, classes, rclasses, cur, use_unicode, cs)
+        }
+    }
+    << false
+}
+
+fn find_var_inner_literal(nodes &[]Node, classes &[]ClassSet, rclasses &[]RuneClass, root int, use_unicode bool) VarInnerPlan {
+    empty_cs := ClassSet{w0: 0, w1: 0, w2: 0, w3: 0}
+    $spine := []int{}
+    if !flatten_cat_spine(nodes, root, $&spine) {
+        << VarInnerPlan{ok: false, b: 0, pfx: empty_cs, need_prev: false, has_next: false, next: empty_cs}
+    }
+    $pfx_cs := empty_cs
+    $seen_var := false
+    $seen_nonempty := false
+    $best_b := -1
+    $best_rank := 999
+    $best_pfx := empty_cs
+    $best_need_prev := false
+    $best_has_next := false
+    $best_next := empty_cs
+    for si in 0:spine.len {
+        cur := spine[si]
+        n := nodes[cur]
+        k := n.kind
+        if k == KIND_EMPTY || k == KIND_CAP_START || k == KIND_CAP_END ||
+           k == KIND_BOL || k == KIND_EOL || k == KIND_BOL_ML || k == KIND_EOL_ML ||
+           k == KIND_WB || k == KIND_NWB {
+            ->
+        }
+        if k == KIND_LIT || (k == KIND_RLIT && n.b == 0 && n.a < 128) {
+            b := n.a & 255
+            if seen_var && !pfx_cs.has(b) {
+                r := byte_freq_rank(b)
+                if r <= 55 && r < best_rank {
+                    best_rank = r
+                    best_b = b
+                    best_pfx = pfx_cs
+                    best_need_prev = seen_nonempty
+                    best_has_next = false
+                    $j := si + 1
+                    while j < spine.len {
+                        nj := nodes[spine[j]]
+                        kj := nj.kind
+                        if kj == KIND_EMPTY || kj == KIND_CAP_START || kj == KIND_CAP_END {
+                            j += 1
+                        } else {
+                            if kj != KIND_BOL && kj != KIND_EOL && kj != KIND_BOL_ML &&
+                               kj != KIND_EOL_ML && kj != KIND_WB && kj != KIND_NWB {
+                                $ncs := empty_cs
+                                if node_first_ascii_class(nodes, classes, rclasses, spine[j], use_unicode, $&ncs) {
+                                    best_has_next = true
+                                    best_next = ncs
+                                }
+                            }
+                            <-
+                        }
+                    }
+                }
+            }
+            pfx_cs.set_bit(b)
+            seen_nonempty = true
+            ->
+        }
+        if !add_node_bytes(nodes, classes, rclasses, cur, use_unicode, $&pfx_cs, 0) {
+            <-
+        }
+        seen_var = true
+        if node_is_nonempty(nodes, cur, 0) {
+            seen_nonempty = true
+        }
+    }
+    if best_b >= 0 {
+        << VarInnerPlan{ok: true, b: best_b, pfx: best_pfx, need_prev: best_need_prev, has_next: best_has_next, next: best_next}
+    }
+    << VarInnerPlan{ok: false, b: 0, pfx: pfx_cs, need_prev: false, has_next: false, next: empty_cs}
+}
+
+fn find_branch_pure_lit(nodes &[]Node, root int, out_s $&string) bool {
+    $stack := []int{}
+    stack.push(root)
+    $top := 1
+    while top > 0 {
+        top -= 1
+        n := nodes[stack[top]]
+        k := n.kind
+        if k == KIND_EMPTY { -> }
+        if k == KIND_CAT {
+            if top < stack.len { stack[top] = n.b } else { stack.push(n.b) }
+            top += 1
+            if top < stack.len { stack[top] = n.a } else { stack.push(n.a) }
+            top += 1
+            ->
+        }
+        if k == KIND_LIT || (k == KIND_RLIT && n.b == 0 && n.a < 128) {
+            out_s.push_byte(n.a & 255)
+            ->
+        }
+        << false
+    }
+    << out_s.len >= 2
+}
+
+fn find_branch_2bytes(nodes &[]Node, root int) int {
+    // Returns (b0 << 8) | b1 or -1 if the branch does not begin with 2 fixed ASCII literals.
+    $stack := []int{}
+    stack.push(root)
+    $top := 1
+    $cnt := 0
+    $b0 := 0
+    $b1 := 0
+    while top > 0 && cnt < 2 {
+        top -= 1
+        n := nodes[stack[top]]
+        k := n.kind
+        if k == KIND_EMPTY || k == KIND_CAP_START || k == KIND_CAP_END {
+            ->
+        }
+        if k == KIND_CAT {
+            if top < stack.len { stack[top] = n.b } else { stack.push(n.b) }
+            top += 1
+            if top < stack.len { stack[top] = n.a } else { stack.push(n.a) }
+            top += 1
+            ->
+        }
+        if k == KIND_LIT || (k == KIND_RLIT && n.b == 0 && n.a < 128) {
+            b := n.a & 255
+            if cnt == 0 { b0 = b } else { b1 = b }
+            cnt += 1
+            ->
+        }
+        << -1
+    }
+    if cnt == 2 { << (b0 << 8) | b1 }
+    << -1
+}
+
+fn find_teddy2_plan(nodes &[]Node, root int, num_caps int) Teddy2Plan {
+    if nodes[root].kind != KIND_ALT {
+        << Teddy2Plan{ok: false, lo0: "", hi0: "", lo1: "", hi1: "", is_pure_lit_alts: false, lit_alts: []string{}}
+    }
+    $branches := []int{}
+    $stack := []int{}
+    stack.push(root)
+    $top := 1
+    while top > 0 {
+        top -= 1
+        cur := stack[top]
+        n := nodes[cur]
+        if n.kind == KIND_ALT {
+            if top < stack.len { stack[top] = n.b } else { stack.push(n.b) }
+            top += 1
+            if top < stack.len { stack[top] = n.a } else { stack.push(n.a) }
+            top += 1
+            ->
+        }
+        if branches.len >= 8 {
+            << Teddy2Plan{ok: false, lo0: "", hi0: "", lo1: "", hi1: "", is_pure_lit_alts: false, lit_alts: []string{}}
+        }
+        branches.push(cur)
+    }
+    if branches.len < 2 {
+        << Teddy2Plan{ok: false, lo0: "", hi0: "", lo1: "", hi1: "", is_pure_lit_alts: false, lit_alts: []string{}}
+    }
+    $lo0 := make_ints(16)
+    $hi0 := make_ints(16)
+    $lo1 := make_ints(16)
+    $hi1 := make_ints(16)
+    $pure_ok := num_caps == 0
+    $lits := []string{}
+    for k in 0:branches.len {
+        pair := find_branch_2bytes(nodes, branches[k])
+        if pair < 0 {
+            << Teddy2Plan{ok: false, lo0: "", hi0: "", lo1: "", hi1: "", is_pure_lit_alts: false, lit_alts: []string{}}
+        }
+        if pure_ok {
+            $ls := ""
+            if find_branch_pure_lit(nodes, branches[k], $&ls) {
+                lits.push(ls)
+            } else {
+                pure_ok = false
+                lits = []string{}
+            }
+        }
+        c0 := (pair >> 8) & 255
+        c1 := pair & 255
+        bit := 1 << k
+        lo0[c0 & 15] = lo0[c0 & 15] | bit
+        hi0[(c0 >> 4) & 15] = hi0[(c0 >> 4) & 15] | bit
+        lo1[c1 & 15] = lo1[c1 & 15] | bit
+        hi1[(c1 >> 4) & 15] = hi1[(c1 >> 4) & 15] | bit
+    }
+    $s0 := ""
+    $s1 := ""
+    $s2 := ""
+    $s3 := ""
+    for i in 0:16 {
+        s0.push_byte(lo0[i])
+        s1.push_byte(hi0[i])
+        s2.push_byte(lo1[i])
+        s3.push_byte(hi1[i])
+    }
+    << Teddy2Plan{ok: true, lo0: s0, hi0: s1, lo1: s2, hi1: s3, is_pure_lit_alts: pure_ok, lit_alts: lits}
+}
+
+fn make_niblut_lo(ss &ClassSet) string {
+    $lo := make_ints(16)
+    for b in 0:128 {
+        if ss.has(b) {
+            lo[b & 15] = lo[b & 15] | (1 << ((b >> 4) & 7))
+        }
+    }
+    $out := ""
+    for i in 0:16 { out.push_byte(lo[i]) }
+    << out
+}
+
+fn make_niblut_hi() string {
+    $out := ""
+    for h in 0:16 {
+        if h < 8 { out.push_byte(1 << h) } else { out.push_byte(0) }
+    }
+    << out
+}
+
+fn find_inner_literal(nodes &[]Node, rclasses &[]RuneClass, root int, use_unicode bool) InnerLit {
+    $stack := []int{}
+    stack.push(root)
+    $top := 1
+    $off := 0
+    $best_off := -1
+    $best_byte := 0
+    $best_rank := 999
+    while top > 0 {
+        top -= 1
+        cur := stack[top]
+        n := nodes[cur]
+        k := n.kind
+        if k == KIND_EMPTY || k == KIND_CAP_START || k == KIND_CAP_END ||
+           k == KIND_BOL || k == KIND_EOL || k == KIND_BOL_ML || k == KIND_EOL_ML ||
+           k == KIND_WB || k == KIND_NWB {
+            ->
+        }
+        if k == KIND_CAT {
+            if top < stack.len { stack[top] = n.b } else { stack.push(n.b) }
+            top += 1
+            if top < stack.len { stack[top] = n.a } else { stack.push(n.a) }
+            top += 1
+            ->
+        }
+        if k == KIND_LIT || (k == KIND_RLIT && n.b == 0 && n.a < 128) {
+            if off > 0 && off <= 64 {
+                b := n.a & 255
+                r := byte_freq_rank(b)
+                if r < best_rank {
+                    best_rank = r
+                    best_off = off
+                    best_byte = b
+                }
+            }
+            off += 1
+            if off > 64 { <- }
+            ->
+        }
+        fl := node_fixed_byte_len(nodes, rclasses, cur, use_unicode, 0)
+        if fl < 0 || off + fl > 64 { <- }
+        off += fl
+    }
+    << InnerLit{off: best_off, b: best_byte}
+}
+
+fn make_search_plan(nodes &[]Node, root int, prog &[]Inst, classes &[]ClassSet, rclasses &[]RuneClass, use_unicode bool, num_caps int) SearchPlan {
+    anchored := is_bol_anchored(nodes, root)
+    $ss := ClassSet{w0: 0, w1: 0, w2: 0, w3: 0}
+    if anchored {
+        << SearchPlan{
+            anchored: true,
+            prefix: "",
+            b0: -1,
+            rare_off: 0,
+            rare_byte: -1,
+            inner_off: -1,
+            inner_byte: 0,
+            has_teddy2: false,
+            teddy_lo0: "",
+            teddy_hi0: "",
+            teddy_lo1: "",
+            teddy_hi1: "",
+            is_pure_lit_alts: false,
+            lit_alts: []string{},
+            has_var_inner: false,
+            var_inner_byte: 0,
+            var_inner_pfx: ss,
+            var_inner_need_prev: false,
+            var_inner_has_next: false,
+            var_inner_next: ss,
+            is_sep_run: false,
+            sep_b: 0,
+            sep_same_start_mid: false,
+            sep_start_cls: ss,
+            sep_mid_cls: ss,
+            sep_suf_cls: ss,
+            sep_has_caps: false,
+            is_single_class_plus: false,
+            single_cls: ss,
+            complete: false,
+            has_start_set: false,
+            start_set: ss,
+            start_single: -1,
+            start_cnt: 0,
+            sb0: -1,
+            sb1: -1,
+            sb2: -1,
+            start_lo: 256,
+            start_hi: -1,
+            start_is_range: false,
+            has_niblut: false,
+            niblut_lo: "",
+            niblut_hi: "",
+            start_has_m64: false,
+            start_m64: 0
+        }
+    }
+    lp := prefix_walk_nodes(nodes, root, "", true)
+    $b0 := -1
+    $rare_off := 0
+    $rare_byte := -1
+    if lp.prefix.len > 0 {
+        b0 = lp.prefix[0] & 255
+        rare_off = choose_rarest_offset(&lp.prefix)
+        rare_byte = lp.prefix[rare_off] & 255
+    }
+    $inner_off := -1
+    $inner_byte := 0
+    if b0 < 0 {
+        il := find_inner_literal(nodes, rclasses, root, use_unicode)
+        inner_off = il.off
+        inner_byte = il.b
+    }
+    $td2 := Teddy2Plan{ok: false, lo0: "", hi0: "", lo1: "", hi1: "", is_pure_lit_alts: false, lit_alts: []string{}}
+    if b0 < 0 && inner_off <= 0 {
+        td2 = find_teddy2_plan(nodes, root, num_caps)
+    }
+    $vi := VarInnerPlan{ok: false, b: 0, pfx: ss, need_prev: false, has_next: false, next: ss}
+    if b0 < 0 && inner_off <= 0 && !td2.ok {
+        vi = find_var_inner_literal(nodes, classes, rclasses, root, use_unicode)
+    }
+    $srp := SepRunPlan{ok: false, sep_b: 0, same_start_mid: false, start_cls: ss, mid_cls: ss, suf_cls: ss, has_caps: false}
+    if b0 < 0 && !td2.ok {
+        srp = detect_sep_run_plan(nodes, classes, rclasses, root, use_unicode, num_caps)
+    }
+    $scp := SingleClassPlusPlan{ok: false, cls: ss}
+    if b0 < 0 && !td2.ok && !srp.ok {
+        scp = detect_single_class_plus(nodes, classes, rclasses, root, use_unicode, num_caps)
+    }
+    $has_ss := false
+    $single := -1
+    $cnt := 0
+    $sb0 := -1
+    $sb1 := -1
+    $sb2 := -1
+    $min_b := 256
+    $max_b := -1
+    $is_range := false
+    $has_nib := false
+    $nib_lo := ""
+    $nib_hi := ""
+    $has_m64 := false
+    $m64 := 0
+    if b0 < 0 && compute_start_set(prog, classes, rclasses, $&ss) {
+        for x in 0:256 {
+            if ss.has(x) {
+                if cnt == 0 {
+                    sb0 = x
+                    min_b = x
+                } else if cnt == 1 {
+                    sb1 = x
+                } else if cnt == 2 {
+                    sb2 = x
+                }
+                max_b = x
+                cnt += 1
+            }
+        }
+        if cnt > 0 && cnt < 256 {
+            has_ss = true
+            if cnt == 1 {
+                single = sb0
+            }
+            if cnt > 1 && cnt == (max_b - min_b + 1) {
+                is_range = true
+            }
+            if cnt > 3 && !is_range && max_b < 128 {
+                has_nib = true
+                nib_lo = make_niblut_lo(&ss)
+                nib_hi = make_niblut_hi()
+            }
+            if cnt >= 2 && !is_range && (max_b - min_b) < 64 {
+                has_m64 = true
+                $x := min_b
+                while x <= max_b {
+                    if ss.has(x) {
+                        m64 = m64 | (1 << (x - min_b))
+                    }
+                    x += 1
+                }
+            }
+        }
+    }
+    << SearchPlan{
+        anchored: false,
+        prefix: lp.prefix,
+        b0: b0,
+        rare_off: rare_off,
+        rare_byte: rare_byte,
+        inner_off: inner_off,
+        inner_byte: inner_byte,
+        has_teddy2: td2.ok,
+        teddy_lo0: td2.lo0,
+        teddy_hi0: td2.hi0,
+        teddy_lo1: td2.lo1,
+        teddy_hi1: td2.hi1,
+        is_pure_lit_alts: td2.is_pure_lit_alts,
+        lit_alts: ~td2.lit_alts,
+        has_var_inner: vi.ok,
+        var_inner_byte: vi.b,
+        var_inner_pfx: vi.pfx,
+        var_inner_need_prev: vi.need_prev,
+        var_inner_has_next: vi.has_next,
+        var_inner_next: vi.next,
+        is_sep_run: srp.ok,
+        sep_b: srp.sep_b,
+        sep_same_start_mid: srp.same_start_mid,
+        sep_start_cls: srp.start_cls,
+        sep_mid_cls: srp.mid_cls,
+        sep_suf_cls: srp.suf_cls,
+        sep_has_caps: srp.has_caps,
+        is_single_class_plus: scp.ok,
+        single_cls: scp.cls,
+        complete: lp.complete,
+        has_start_set: has_ss,
+        start_set: ss,
+        start_single: single,
+        start_cnt: cnt,
+        sb0: sb0,
+        sb1: sb1,
+        sb2: sb2,
+        start_lo: min_b,
+        start_hi: max_b,
+        start_is_range: is_range,
+        has_niblut: has_nib,
+        niblut_lo: nib_lo,
+        niblut_hi: nib_hi,
+        start_has_m64: has_m64,
+        start_m64: m64
+    }
+}
+
+fn prefix_matches_mid(text &string, pos int, pre &string, last_off int) bool {
+    for k in 1:last_off {
         if ((*text)[pos + k] & 255) != (pre[k] & 255) {
             << false
         }
@@ -1598,17 +3906,125 @@ fn prefix_matches_at(text &string, pos int, pre &string) bool {
     << true
 }
 
-fn find_literal(text &string, pat &string, b0 int, from int) int {
-    if pat.len == 0 {
+fn find_literal_plan(text &string, plan &SearchPlan, from int) int {
+    plen := plan.prefix.len
+    if plen == 0 {
         if from <= text.len { << from }
         << -1
     }
-    $pos := from
-    while pos + pat.len <= text.len {
-        p := find_byte(text, b0, pos)
-        if p < 0 || p + pat.len > text.len { << -1 }
-        if prefix_matches_at(text, p, pat) { << p }
-        pos = p + 1
+    n := text.len
+    if from + plen > n { << -1 }
+    if plen == 1 {
+        << find_byte(text, plan.b0, from)
+    }
+    rare_off := plan.rare_off
+    rare_b := plan.rare_byte
+    b0 := plan.b0
+    last_off := plen - 1
+    blast := plan.prefix[last_off] & 255
+    $p := from
+    while p + plen <= n {
+        hit := find_byte(text, rare_b, p + rare_off)
+        if hit < 0 { << -1 }
+        f := hit - rare_off
+        if f + plen > n { << -1 }
+        if ((*text)[f] & 255) == b0 && ((*text)[f + last_off] & 255) == blast {
+            if prefix_matches_mid(text, f, &plan.prefix, last_off) { << f }
+        }
+        p = f + 1
+    }
+    << -1
+}
+
+fn skip_to_start(text &string, plan &SearchPlan, pos int) int {
+    if plan.b0 >= 0 {
+        << find_literal_plan(text, plan, pos)
+    }
+    if plan.inner_off > 0 {
+        if pos + plan.inner_off >= text.len { << -1 }
+        hit := find_byte(text, plan.inner_byte, pos + plan.inner_off)
+        if hit < 0 { << -1 }
+        << hit - plan.inner_off
+    }
+    if plan.has_teddy2 {
+        << core.find_teddy2(text, &plan.teddy_lo0, &plan.teddy_hi0, &plan.teddy_lo1, &plan.teddy_hi1, pos)
+    }
+    if plan.has_var_inner {
+        $sp := pos
+        tlen := text.len
+        pfx := &plan.var_inner_pfx
+        nxt := &plan.var_inner_next
+        need_prev := plan.var_inner_need_prev
+        has_next := plan.var_inner_has_next
+        while true {
+            hit := find_byte(text, plan.var_inner_byte, sp)
+            if hit < 0 { << -1 }
+            if need_prev && (hit == pos || !pfx.has((*text)[hit - 1] & 255)) {
+                sp = hit + 1
+                ->
+            }
+            if has_next && (hit + 1 >= tlen || !nxt.has((*text)[hit + 1] & 255)) {
+                sp = hit + 1
+                ->
+            }
+            $cand := hit
+            while cand > pos && pfx.has((*text)[cand - 1] & 255) {
+                cand -= 1
+            }
+            << cand
+        }
+    }
+    if plan.start_single >= 0 {
+        << find_byte(text, plan.start_single, pos)
+    }
+    if !plan.has_start_set {
+        << pos
+    }
+    if plan.start_is_range {
+        << core.find_range(text, plan.start_lo, plan.start_hi, pos)
+    }
+    if plan.start_cnt == 2 {
+        << core.find_any3(text, plan.sb0, plan.sb1, plan.sb1, pos)
+    }
+    if plan.start_cnt == 3 {
+        << core.find_any3(text, plan.sb0, plan.sb1, plan.sb2, pos)
+    }
+    if plan.has_niblut {
+        << core.find_niblut(text, &plan.niblut_lo, &plan.niblut_hi, pos)
+    }
+    n := text.len
+    $p := pos
+    if plan.start_has_m64 {
+        lo := plan.start_lo
+        hi := plan.start_hi
+        m64 := plan.start_m64
+        while p < n {
+            c := (*text)[p] & 255
+            if c >= lo && c <= hi && ((m64 >> (c - lo)) & 1) != 0 { << p }
+            p += 1
+        }
+        << -1
+    }
+    lo := plan.start_lo
+    hi := plan.start_hi
+    w0 := plan.start_set.w0
+    w1 := plan.start_set.w1
+    w2 := plan.start_set.w2
+    w3 := plan.start_set.w3
+    while p < n {
+        c := (*text)[p] & 255
+        if c >= lo && c <= hi {
+            if c < 64 {
+                if ((w0 >> c) & 1) != 0 { << p }
+            } else if c < 128 {
+                if ((w1 >> (c - 64)) & 1) != 0 { << p }
+            } else if c < 192 {
+                if ((w2 >> (c - 128)) & 1) != 0 { << p }
+            } else {
+                if ((w3 >> (c - 192)) & 1) != 0 { << p }
+            }
+        }
+        p += 1
     }
     << -1
 }
@@ -1627,21 +4043,55 @@ pub fn (re Regexp) num_subexp() int {
     << re.num_caps
 }
 
+pub fn (re Regexp) to_string() string {
+    << re.pattern + ""
+}
+
+pub fn (re Regexp) subexp_names() []string {
+    $out := []string{}
+    for i in 0:re.subexp_names.len {
+        out.push(re.subexp_names[i] + "")
+    }
+    << out
+}
+
+pub fn (re Regexp) subexp_index(name &string) int {
+    if name.len == 0 {
+        << -1
+    }
+    for i in 1:re.subexp_names.len {
+        if re.subexp_names[i] == *name {
+            << i
+        }
+    }
+    << -1
+}
+
 pub fn (re Regexp) find_submatch(s &string) []string {
     if re.plan.complete && !re.plan.anchored && re.num_caps == 0 {
-        p := find_literal(s, &re.plan.prefix, re.plan.b0, 0)
+        p := find_literal_plan(s, &re.plan, 0)
         if p < 0 { << []string{} }
         << [(*s)[p:(p + re.plan.prefix.len)]]
     }
-    $vm := make_vm(&re, true)
-    if !vm.search_from(&re, s, &re.plan, 0) {
+    $vm := make_empty_vm()
+    use_fixed := re.fixed_caps.len == re.num_caps * 2
+    if !vm.find_bounds_or_vm(&re, s, 0, !use_fixed) {
         << []string{}
     }
     $out := []string{}
-    out.push((*s)[vm.best_start:vm.best_end])
+    core.reserve_strings($&out, re.num_caps + 1)
+    ms := vm.best_start
+    out.push((*s)[ms:vm.best_end])
     for g in 0:re.num_caps {
-        gs := vm.best_caps[g * 2]
-        ge := vm.best_caps[g * 2 + 1]
+        $gs := -1
+        $ge := -1
+        if use_fixed {
+            gs = ms + re.fixed_caps[g * 2]
+            ge = ms + re.fixed_caps[g * 2 + 1]
+        } else {
+            gs = vm.best_caps[g * 2]
+            ge = vm.best_caps[g * 2 + 1]
+        }
         if gs >= 0 && ge >= gs && ge <= s.len {
             out.push((*s)[gs:ge])
         } else {
@@ -1658,21 +4108,31 @@ pub struct Submatch {
 }
 
 fn (vm $&PikeVM) fill_into(re &Regexp, text &string, plan &SearchPlan, from int, sm $&Submatch) bool {
-    if !vm.search_from(re, text, plan, from) {
+    use_fixed := re.fixed_caps.len == re.num_caps * 2
+    if !vm.find_bounds_or_vm(re, text, from, !use_fixed) {
         << false
     }
     $out := []string{}
-    out.push((*text)[vm.best_start:vm.best_end])
+    core.reserve_strings($&out, re.num_caps + 1)
+    ms := vm.best_start
+    out.push((*text)[ms:vm.best_end])
     for g in 0:re.num_caps {
-        gs := vm.best_caps[g * 2]
-        ge := vm.best_caps[g * 2 + 1]
+        $gs := -1
+        $ge := -1
+        if use_fixed {
+            gs = ms + re.fixed_caps[g * 2]
+            ge = ms + re.fixed_caps[g * 2 + 1]
+        } else {
+            gs = vm.best_caps[g * 2]
+            ge = vm.best_caps[g * 2 + 1]
+        }
         if gs >= 0 && ge >= gs && ge <= text.len {
             out.push((*text)[gs:ge])
         } else {
             out.push("")
         }
     }
-    sm.start = vm.best_start
+    sm.start = ms
     sm.end = vm.best_end
     sm.parts = out
     << true
@@ -1683,10 +4143,80 @@ pub fn (re Regexp) find_all_submatch(s &string, n int) [][]string {
     if n == 0 {
         << rows
     }
-    $vm := make_vm(&re, true)
+    if re.plan.is_sep_run && re.plan.sep_has_caps && !re.plan.anchored {
+        plan := &re.plan
+        sep_b := plan.sep_b
+        same := plan.sep_same_start_mid
+        start_cls := &plan.sep_start_cls
+        mid_cls := &plan.sep_mid_cls
+        suf_cls := &plan.sep_suf_cls
+        slen := s.len
+        $caps := [0, 0, 0, 0]
+        $i := 0
+        $found := 0
+        while i < slen {
+            if n >= 0 && found >= n { <- }
+            hit := find_byte(s, sep_b, i)
+            if hit < 0 { <- }
+            if hit + 1 >= slen || !suf_cls.has((*s)[hit + 1] & 255) || hit == i || !mid_cls.has((*s)[hit - 1] & 255) {
+                i = hit + 1
+                ->
+            }
+            $ms := hit - 1
+            while ms > i && mid_cls.has((*s)[ms - 1] & 255) {
+                ms -= 1
+            }
+            if !same {
+                while ms < hit && !start_cls.has((*s)[ms] & 255) {
+                    ms += 1
+                }
+                if ms >= hit {
+                    i = hit + 1
+                    ->
+                }
+            }
+            $me := hit + 2
+            while me < slen && suf_cls.has((*s)[me] & 255) {
+                me += 1
+            }
+            caps[0] = ms
+            caps[1] = hit
+            caps[2] = hit + 1
+            caps[3] = me
+            core.push_str_row_caps($&rows, s, ms, me, &caps, 2)
+            found += 1
+            i = me
+        }
+        << rows
+    }
+    $vm := make_empty_vm()
+    use_fixed := re.fixed_caps.len == re.num_caps * 2
     $i := 0
     $found := 0
     $prev_match_end := -1
+    if re.dfa.ready && !re.plan.anchored && !re.dfa.unanch.is_match[0] {
+        $idxs := []Index{}
+        resume := dfa_collect_indices(&re, s, n, $&prev_match_end, $&idxs)
+        core.reserve_str_rows($&rows, idxs.len)
+        for ki in 0:idxs.len {
+            idx := idxs[ki]
+            ms := idx.start
+            me := idx.end
+            if use_fixed {
+                core.push_str_row_fixed($&rows, s, ms, me, &re.fixed_caps, re.num_caps)
+            } else {
+                if re.num_caps > 0 {
+                    _ := vm.capture_span(&re, s, ms, me)
+                }
+                core.push_str_row_caps($&rows, s, ms, me, &vm.best_caps, re.num_caps)
+            }
+            found += 1
+        }
+        if resume < 0 {
+            << rows
+        }
+        i = resume
+    }
     $sm := Submatch{start: 0, end: 0, parts: []string{}}
     while i <= s.len {
         if n >= 0 && found >= n {
@@ -1703,7 +4233,7 @@ pub fn (re Regexp) find_all_submatch(s &string, n int) [][]string {
         }
         $row := []string{}
         for k in 0:sm.parts.len {
-            row.push(sm.parts[k] + "")
+            row.push(sm.parts[k])
         }
         rows.push(row)
         found = found + 1
@@ -1718,7 +4248,7 @@ pub fn (re Regexp) find_all_submatch(s &string, n int) [][]string {
     << rows
 }
 
-fn expand_repl(sm &Submatch, repl &string) string {
+fn expand_repl(re &Regexp, sm &Submatch, repl &string) string {
     $out := ""
     $i := 0
     while i < repl.len {
@@ -1736,15 +4266,52 @@ fn expand_repl(sm &Submatch, repl &string) string {
                 i = i + 2
             } else if nch == 38 {
                 if sm.parts.len > 0 {
-                    out.push_str(sm.parts[0] + "")
+                    out.push_str(sm.parts[0])
                 }
                 i = i + 2
+            } else if nch == 123 {
+                $k := i + 2
+                $all_digits := true
+                $num_val := 0
+                $name := ""
+                while k < repl.len && ((*repl)[k] & 255) != 125 {
+                    ch := (*repl)[k] & 255
+                    if ch >= 48 && ch <= 57 {
+                        num_val = num_val * 10 + (ch - 48)
+                    } else {
+                        all_digits = false
+                    }
+                    name.push_byte(ch)
+                    k += 1
+                }
+                if k < repl.len && ((*repl)[k] & 255) == 125 && name.len > 0 {
+                    $idx := -1
+                    if all_digits {
+                        idx = num_val
+                    } else {
+                        idx = re.subexp_index(&name)
+                    }
+                    if idx >= 0 && idx < sm.parts.len {
+                        out.push_str(sm.parts[idx])
+                    }
+                    i = k + 1
+                } else {
+                    out.push_byte(36)
+                    i = i + 1
+                }
             } else if nch >= 48 && nch <= 57 {
-                idx := nch - 48
-                if idx < sm.parts.len {
-                    out.push_str(sm.parts[idx] + "")
+                $idx := 0
+                $k := i + 1
+                while k < repl.len {
+                    d := (*repl)[k] & 255
+                    if d < 48 || d > 57 { <- }
+                    idx = idx * 10 + (d - 48)
+                    k += 1
                 }
-                i = i + 2
+                if idx < sm.parts.len {
+                    out.push_str(sm.parts[idx])
+                }
+                i = k
             } else {
                 out.push_byte(36)
                 i = i + 1
@@ -1754,14 +4321,216 @@ fn expand_repl(sm &Submatch, repl &string) string {
     << out
 }
 
+struct ReplPart {
+    lit_start int
+    lit_end int
+    group int
+}
+
+fn compile_repl(re &Regexp, repl &string) []ReplPart {
+    $parts := []ReplPart{}
+    $i := 0
+    rlen := repl.len
+    while i < rlen {
+        $lit_start := i
+        while i < rlen && ((*repl)[i] & 255) != 36 {
+            i += 1
+        }
+        if i > lit_start {
+            parts.push(ReplPart{lit_start: lit_start, lit_end: i, group: -1})
+        }
+        if i >= rlen { <- }
+        if i + 1 >= rlen {
+            parts.push(ReplPart{lit_start: 0, lit_end: 0, group: -2})
+            i += 1
+        } else {
+            nch := (*repl)[i + 1] & 255
+            if nch == 36 {
+                parts.push(ReplPart{lit_start: 0, lit_end: 0, group: -2})
+                i += 2
+            } else if nch == 38 {
+                parts.push(ReplPart{lit_start: 0, lit_end: 0, group: 0})
+                i += 2
+            } else if nch == 123 {
+                $k := i + 2
+                $all_digits := true
+                $num_val := 0
+                $name := ""
+                while k < rlen && ((*repl)[k] & 255) != 125 {
+                    ch := (*repl)[k] & 255
+                    if ch >= 48 && ch <= 57 {
+                        num_val = num_val * 10 + (ch - 48)
+                    } else {
+                        all_digits = false
+                    }
+                    name.push_byte(ch)
+                    k += 1
+                }
+                if k < rlen && ((*repl)[k] & 255) == 125 && name.len > 0 {
+                    $idx := -1
+                    if all_digits {
+                        idx = num_val
+                    } else {
+                        idx = re.subexp_index(&name)
+                    }
+                    if idx >= 0 && idx <= re.num_caps {
+                        parts.push(ReplPart{lit_start: 0, lit_end: 0, group: idx})
+                    }
+                    i = k + 1
+                } else {
+                    parts.push(ReplPart{lit_start: 0, lit_end: 0, group: -2})
+                    i += 1
+                }
+            } else if nch >= 48 && nch <= 57 {
+                $idx := 0
+                $k := i + 1
+                while k < rlen {
+                    d := (*repl)[k] & 255
+                    if d < 48 || d > 57 { <- }
+                    idx = idx * 10 + (d - 48)
+                    k += 1
+                }
+                if idx <= re.num_caps {
+                    parts.push(ReplPart{lit_start: 0, lit_end: 0, group: idx})
+                }
+                i = k
+            } else {
+                parts.push(ReplPart{lit_start: 0, lit_end: 0, group: -2})
+                i += 1
+            }
+        }
+    }
+    << parts
+}
+
+fn expand_repl_compiled(text &string, ms int, me int, caps &[]int, fixed_caps &[]int, num_caps int, repl &string, parts &[]ReplPart, out $&string) {
+    use_fixed := fixed_caps.len == num_caps * 2
+    tlen := text.len
+    for pi in 0:parts.len {
+        pt := parts[pi]
+        g := pt.group
+        if g == -1 {
+            core.str_push_slice(out, repl, pt.lit_start, pt.lit_end)
+        } else if g == -2 {
+            out.push_byte(36)
+        } else if g == 0 {
+            if me > ms {
+                core.str_push_slice(out, text, ms, me)
+            }
+        } else if g <= num_caps {
+            $gs := -1
+            $ge := -1
+            if use_fixed {
+                gs = ms + fixed_caps[(g - 1) * 2]
+                ge = ms + fixed_caps[(g - 1) * 2 + 1]
+            } else {
+                gs = caps[(g - 1) * 2]
+                ge = caps[(g - 1) * 2 + 1]
+            }
+            if gs >= 0 && ge > gs && ge <= tlen {
+                core.str_push_slice(out, text, gs, ge)
+            }
+        }
+    }
+}
+
+fn expand_repl_into(re &Regexp, text &string, ms int, me int, caps &[]int, repl &string, out $&string) {
+    $i := 0
+    rlen := repl.len
+    tlen := text.len
+    while i < rlen {
+        c := (*repl)[i] & 255
+        if c != 36 {
+            out.push_byte(c)
+            i = i + 1
+        } else if i + 1 >= rlen {
+            out.push_byte(36)
+            i = i + 1
+        } else {
+            nch := (*repl)[i + 1] & 255
+            if nch == 36 {
+                out.push_byte(36)
+                i = i + 2
+            } else if nch == 38 {
+                if me > ms {
+                    core.str_push_slice(out, text, ms, me)
+                }
+                i = i + 2
+            } else if nch == 123 {
+                $k := i + 2
+                $all_digits := true
+                $num_val := 0
+                $name := ""
+                while k < rlen && ((*repl)[k] & 255) != 125 {
+                    ch := (*repl)[k] & 255
+                    if ch >= 48 && ch <= 57 {
+                        num_val = num_val * 10 + (ch - 48)
+                    } else {
+                        all_digits = false
+                    }
+                    name.push_byte(ch)
+                    k += 1
+                }
+                if k < rlen && ((*repl)[k] & 255) == 125 && name.len > 0 {
+                    $idx := -1
+                    if all_digits {
+                        idx = num_val
+                    } else {
+                        idx = re.subexp_index(&name)
+                    }
+                    if idx == 0 {
+                        if me > ms {
+                            core.str_push_slice(out, text, ms, me)
+                        }
+                    } else if idx > 0 && idx <= re.num_caps {
+                        gs := caps[(idx - 1) * 2]
+                        ge := caps[(idx - 1) * 2 + 1]
+                        if gs >= 0 && ge > gs && ge <= tlen {
+                            core.str_push_slice(out, text, gs, ge)
+                        }
+                    }
+                    i = k + 1
+                } else {
+                    out.push_byte(36)
+                    i = i + 1
+                }
+            } else if nch >= 48 && nch <= 57 {
+                $idx := 0
+                $k := i + 1
+                while k < rlen {
+                    d := (*repl)[k] & 255
+                    if d < 48 || d > 57 { <- }
+                    idx = idx * 10 + (d - 48)
+                    k += 1
+                }
+                if idx == 0 {
+                    if me > ms {
+                        core.str_push_slice(out, text, ms, me)
+                    }
+                } else if idx <= re.num_caps {
+                    gs := caps[(idx - 1) * 2]
+                    ge := caps[(idx - 1) * 2 + 1]
+                    if gs >= 0 && ge > gs && ge <= tlen {
+                        core.str_push_slice(out, text, gs, ge)
+                    }
+                }
+                i = k
+            } else {
+                out.push_byte(36)
+                i = i + 1
+            }
+        }
+    }
+}
+
 pub fn (re Regexp) expand(s &string, repl &string) string {
     $sm := Submatch{start: 0, end: 0, parts: []string{}}
-    $vm := make_vm(&re, true)
+    $vm := make_empty_vm()
     found_match := vm.fill_into(&re, s, &re.plan, 0, $&sm)
     if !found_match {
         << ""
     }
-    << expand_repl(&sm, repl)
+    << expand_repl(&re, &sm, repl)
 }
 
 pub struct LiteralPrefix {
@@ -1775,7 +4544,7 @@ struct PrefixWalk {
     stop bool
 }
 
-fn prefix_walk_nodes(nodes &[]Node, idx int, out0 string) PrefixWalk {
+fn prefix_walk_nodes(nodes &[]Node, idx int, out0 string, allow_leading_assert bool) PrefixWalk {
     $stack := []int{}
     stack.push(idx)
     $top := 1
@@ -1783,6 +4552,7 @@ fn prefix_walk_nodes(nodes &[]Node, idx int, out0 string) PrefixWalk {
     if out0.len > 0 {
         out.push_str(out0)
     }
+    $saw_assert := false
     while top > 0 {
         top -= 1
         n := nodes[stack[top]]
@@ -1795,34 +4565,43 @@ fn prefix_walk_nodes(nodes &[]Node, idx int, out0 string) PrefixWalk {
             top += 1
             if top < stack.len { stack[top] = n.a } else { stack.push(n.a) }
             top += 1
+        } else if (n.kind == KIND_BOL || (allow_leading_assert && (n.kind == KIND_BOL_ML || n.kind == KIND_WB || n.kind == KIND_NWB))) && out.len == 0 {
+            saw_assert = true
         } else if n.kind != KIND_EMPTY && n.kind != KIND_CAP_START && n.kind != KIND_CAP_END {
             << PrefixWalk{prefix: out, complete: false, stop: true}
         }
     }
-    << PrefixWalk{prefix: out, complete: true, stop: false}
+    << PrefixWalk{prefix: out, complete: !saw_assert, stop: false}
 }
 
 pub fn (re Regexp) literal_prefix() LiteralPrefix {
-    w := prefix_walk_nodes(&re.nodes, re.root, "")
+    w := prefix_walk_nodes(&re.nodes, re.root, "", false)
     << LiteralPrefix{prefix: w.prefix, complete: w.complete}
 }
 
 pub fn (re Regexp) match_string(s &string) bool {
-    if re.plan.complete && !re.plan.anchored && re.num_caps == 0 {
-        << find_literal(s, &re.plan.prefix, re.plan.b0, 0) >= 0
+    if re.plan.complete && !re.plan.anchored {
+        << find_literal_plan(s, &re.plan, 0) >= 0
+    }
+    dm := dfa_match_string(&re, s)
+    if dm >= 0 {
+        << dm == 1
     }
     $vm := make_vm(&re, false)
     << vm.search_from(&re, s, &re.plan, 0)
 }
 
 pub fn (re Regexp) find(s &string) string {
-    if re.plan.complete && !re.plan.anchored && re.num_caps == 0 {
-        p := find_literal(s, &re.plan.prefix, re.plan.b0, 0)
+    if re.plan.complete && !re.plan.anchored {
+        p := find_literal_plan(s, &re.plan, 0)
         if p < 0 { << "" }
         << (*s)[p:(p + re.plan.prefix.len)]
     }
+    dm := dfa_find_bounds(&re, s, 0)
+    if dm.status == 0 { << "" }
+    if dm.status == 1 { << (*s)[dm.start:dm.end] }
     $vm := make_vm(&re, false)
-    if !vm.search_from(&re, s, &re.plan, 0) {
+    if !vm.search_from(&re, s, &re.plan, dm.fallback_pos) {
         << ""
     }
     << (*s)[vm.best_start:vm.best_end]
@@ -1833,14 +4612,48 @@ pub struct Index {
     pub end int
 }
 
+fn match_lit_alts_at(text &string, pos int, alts &[]string) int {
+    tlen := text.len
+    for k in 0:alts.len {
+        lit := &alts[k]
+        llen := lit.len
+        if pos + llen <= tlen {
+            $ok := true
+            for j in 0:llen {
+                if ((*text)[pos + j] & 255) != ((*lit)[j] & 255) {
+                    ok = false
+                    <-
+                }
+            }
+            if ok { << llen }
+        }
+    }
+    << -1
+}
+
 pub fn (re Regexp) find_index(s &string) Index {
-    if re.plan.complete && !re.plan.anchored && re.num_caps == 0 {
-        p := find_literal(s, &re.plan.prefix, re.plan.b0, 0)
+    if re.plan.complete && !re.plan.anchored {
+        p := find_literal_plan(s, &re.plan, 0)
         if p < 0 { << Index{start: -1, end: -1} }
         << Index{start: p, end: p + re.plan.prefix.len}
     }
+    if re.plan.is_pure_lit_alts && !re.plan.anchored {
+        plan := &re.plan
+        $p := 0
+        while p < s.len {
+            hit := core.find_teddy2(s, &plan.teddy_lo0, &plan.teddy_hi0, &plan.teddy_lo1, &plan.teddy_hi1, p)
+            if hit < 0 { << Index{start: -1, end: -1} }
+            mlen := match_lit_alts_at(s, hit, &plan.lit_alts)
+            if mlen > 0 { << Index{start: hit, end: hit + mlen} }
+            p = hit + 1
+        }
+        << Index{start: -1, end: -1}
+    }
+    dm := dfa_find_bounds(&re, s, 0)
+    if dm.status == 0 { << Index{start: -1, end: -1} }
+    if dm.status == 1 { << Index{start: dm.start, end: dm.end} }
     $vm := make_vm(&re, false)
-    if !vm.search_from(&re, s, &re.plan, 0) {
+    if !vm.search_from(&re, s, &re.plan, dm.fallback_pos) {
         << Index{start: 0 - 1, end: 0 - 1}
     }
     << Index{start: vm.best_start, end: vm.best_end}
@@ -1851,14 +4664,14 @@ pub fn (re Regexp) find_all_index(s &string, n int) []Index {
     if n == 0 {
         << out
     }
-    lit_fast := re.plan.complete && !re.plan.anchored && re.num_caps == 0
+    lit_fast := re.plan.complete && !re.plan.anchored
     if lit_fast && re.plan.prefix.len > 0 {
         plen := re.plan.prefix.len
         $i := 0
         $found := 0
         while i + plen <= s.len {
             if n >= 0 && found >= n { <- }
-            p := find_literal(s, &re.plan.prefix, re.plan.b0, i)
+            p := find_literal_plan(s, &re.plan, i)
             if p < 0 { <- }
             out.push(Index{start: p, end: p + plen})
             found += 1
@@ -1866,15 +4679,83 @@ pub fn (re Regexp) find_all_index(s &string, n int) []Index {
         }
         << out
     }
-    $vm := make_vm(&re, false)
+    if re.plan.is_pure_lit_alts && !re.plan.anchored {
+        plan := &re.plan
+        $p := 0
+        $found := 0
+        while p < s.len {
+            if n >= 0 && found >= n { <- }
+            hit := core.find_teddy2(s, &plan.teddy_lo0, &plan.teddy_hi0, &plan.teddy_lo1, &plan.teddy_hi1, p)
+            if hit < 0 { <- }
+            mlen := match_lit_alts_at(s, hit, &plan.lit_alts)
+            if mlen > 0 {
+                out.push(Index{start: hit, end: hit + mlen})
+                found += 1
+                p = hit + mlen
+            } else {
+                p = hit + 1
+            }
+        }
+        << out
+    }
+    if re.plan.is_sep_run && !re.plan.anchored {
+        plan := &re.plan
+        sep_b := plan.sep_b
+        same := plan.sep_same_start_mid
+        start_cls := &plan.sep_start_cls
+        mid_cls := &plan.sep_mid_cls
+        suf_cls := &plan.sep_suf_cls
+        slen := s.len
+        $i := 0
+        $found := 0
+        while i < slen {
+            if n >= 0 && found >= n { <- }
+            hit := find_byte(s, sep_b, i)
+            if hit < 0 { <- }
+            if hit + 1 >= slen || !suf_cls.has((*s)[hit + 1] & 255) || hit == i || !mid_cls.has((*s)[hit - 1] & 255) {
+                i = hit + 1
+                ->
+            }
+            $ms := hit - 1
+            while ms > i && mid_cls.has((*s)[ms - 1] & 255) {
+                ms -= 1
+            }
+            if !same {
+                while ms < hit && !start_cls.has((*s)[ms] & 255) {
+                    ms += 1
+                }
+                if ms >= hit {
+                    i = hit + 1
+                    ->
+                }
+            }
+            $me := hit + 2
+            while me < slen && suf_cls.has((*s)[me] & 255) {
+                me += 1
+            }
+            out.push(Index{start: ms, end: me})
+            found += 1
+            i = me
+        }
+        << out
+    }
     $i := 0
     $found := 0
     $prev_match_end := -1
+    if re.dfa.ready && !re.plan.anchored && !re.dfa.unanch.is_match[0] {
+        resume := dfa_collect_indices(&re, s, n, $&prev_match_end, $&out)
+        if resume < 0 {
+            << out
+        }
+        i = resume
+        found = out.len
+    }
+    $vm := make_empty_vm()
     while i <= s.len {
         if n >= 0 && found >= n {
             <-
         }
-        if !vm.search_from(&re, s, &re.plan, i) {
+        if !vm.find_bounds_or_vm(&re, s, i, false) {
             << out
         }
         ms := vm.best_start
@@ -1902,30 +4783,106 @@ pub fn (re Regexp) find_all(s &string, n int) []string {
     if n == 0 {
         << out
     }
-    lit_fast := re.plan.complete && !re.plan.anchored && re.num_caps == 0
+    lit_fast := re.plan.complete && !re.plan.anchored
     if lit_fast && re.plan.prefix.len > 0 {
         plen := re.plan.prefix.len
         $i := 0
         $found := 0
         while i + plen <= s.len {
             if n >= 0 && found >= n { <- }
-            p := find_literal(s, &re.plan.prefix, re.plan.b0, i)
+            p := find_literal_plan(s, &re.plan, i)
             if p < 0 { <- }
-            out.push((*s)[p:(p + plen)])
+            core.push_str_slice($&out, s, p, p + plen)
             found += 1
             i = p + plen
         }
         << out
     }
-    $vm := make_vm(&re, false)
+    if re.plan.is_pure_lit_alts && !re.plan.anchored {
+        plan := &re.plan
+        $p := 0
+        $found := 0
+        while p < s.len {
+            if n >= 0 && found >= n { <- }
+            hit := core.find_teddy2(s, &plan.teddy_lo0, &plan.teddy_hi0, &plan.teddy_lo1, &plan.teddy_hi1, p)
+            if hit < 0 { <- }
+            mlen := match_lit_alts_at(s, hit, &plan.lit_alts)
+            if mlen > 0 {
+                core.push_str_slice($&out, s, hit, hit + mlen)
+                found += 1
+                p = hit + mlen
+            } else {
+                p = hit + 1
+            }
+        }
+        << out
+    }
+    if re.plan.is_sep_run && !re.plan.anchored {
+        plan := &re.plan
+        sep_b := plan.sep_b
+        same := plan.sep_same_start_mid
+        start_cls := &plan.sep_start_cls
+        mid_cls := &plan.sep_mid_cls
+        suf_cls := &plan.sep_suf_cls
+        slen := s.len
+        if slen >= 512 {
+            core.reserve_strings($&out, 64)
+        }
+        $i := 0
+        $found := 0
+        while i < slen {
+            if n >= 0 && found >= n { <- }
+            hit := find_byte(s, sep_b, i)
+            if hit < 0 { <- }
+            if hit + 1 >= slen || !suf_cls.has((*s)[hit + 1] & 255) || hit == i || !mid_cls.has((*s)[hit - 1] & 255) {
+                i = hit + 1
+                ->
+            }
+            $ms := hit - 1
+            while ms > i && mid_cls.has((*s)[ms - 1] & 255) {
+                ms -= 1
+            }
+            if !same {
+                while ms < hit && !start_cls.has((*s)[ms] & 255) {
+                    ms += 1
+                }
+                if ms >= hit {
+                    i = hit + 1
+                    ->
+                }
+            }
+            $me := hit + 2
+            while me < slen && suf_cls.has((*s)[me] & 255) {
+                me += 1
+            }
+            core.push_str_slice($&out, s, ms, me)
+            found += 1
+            i = me
+        }
+        << out
+    }
     $i := 0
     $found := 0
     $prev_match_end := -1
+    if re.dfa.ready && !re.plan.anchored && !re.dfa.unanch.is_match[0] {
+        $idxs := []Index{}
+        resume := dfa_collect_indices(&re, s, n, $&prev_match_end, $&idxs)
+        core.reserve_strings($&out, idxs.len)
+        for ki in 0:idxs.len {
+            core.push_str_slice($&out, s, idxs[ki].start, idxs[ki].end)
+        }
+        if resume < 0 {
+            << out
+        }
+        i = resume
+        found = out.len
+    }
+    $vm := make_empty_vm()
     while i <= s.len {
         if n >= 0 && found >= n {
             <-
         }
-        if !vm.search_from(&re, s, &re.plan, i) {
+        if !vm.find_bounds_or_vm(&re, s, i, false) {
             << out
         }
         ms := vm.best_start
@@ -1935,7 +4892,7 @@ pub fn (re Regexp) find_all(s &string, n int) []string {
             i = ms + utf8_char_width(s, ms)
             ->
         }
-        out.push((*s)[ms:me])
+        core.push_str_slice($&out, s, ms, me)
         found = found + 1
         if me == ms {
             if ms >= s.len { <- }
@@ -1957,11 +4914,11 @@ pub fn (re Regexp) split(s &string, n int) []string {
         out.push(s + "")
         << out
     }
-    if re.nodes[re.root].kind != KIND_EMPTY && s.len == 0 {
+    if re.pattern.len > 0 && s.len == 0 {
         out.push("")
         << out
     }
-    if re.plan.complete && !re.plan.anchored && re.num_caps == 0 && re.plan.prefix.len > 0 {
+    if re.plan.complete && !re.plan.anchored && re.plan.prefix.len > 0 {
         plen := re.plan.prefix.len
         $i := 0
         $parts := 0
@@ -1969,30 +4926,81 @@ pub fn (re Regexp) split(s &string, n int) []string {
         $last_match_start := -1
         while i + plen <= s.len {
             if n > 0 && parts >= n - 1 { <- }
-            p := find_literal(s, &re.plan.prefix, re.plan.b0, i)
+            p := find_literal_plan(s, &re.plan, i)
             if p < 0 { <- }
             last_match_start = p
-            out.push((*s)[last:p])
+            core.push_str_slice($&out, s, last, p)
             parts += 1
             last = p + plen
             i = last
         }
         if last_match_start != s.len || out.len == 0 {
-            out.push((*s)[last:s.len])
+            core.push_str_slice($&out, s, last, s.len)
         }
         << out
     }
-    $vm := make_vm(&re, false)
+    if re.plan.is_single_class_plus && !re.plan.anchored {
+        cls := &re.plan.single_cls
+        slen := s.len
+        if slen >= 512 {
+            core.reserve_strings($&out, 64)
+        }
+        $i := 0
+        $parts := 0
+        $last := 0
+        $last_match_start := -1
+        while i < slen {
+            if n > 0 && parts >= n - 1 { <- }
+            ms := skip_to_start(s, &re.plan, i)
+            if ms < 0 { <- }
+            $me := ms + 1
+            while me < slen && cls.has((*s)[me] & 255) {
+                me += 1
+            }
+            last_match_start = ms
+            core.push_str_slice($&out, s, last, ms)
+            parts += 1
+            last = me
+            i = me
+        }
+        if last_match_start != slen || out.len == 0 {
+            core.push_str_slice($&out, s, last, slen)
+        }
+        << out
+    }
     $i := 0
     $parts := 0
     $last := 0
     $last_match_start := -1
     $prev_match_end := -1
+    if n < 0 && re.dfa.ready && !re.plan.anchored && !re.dfa.unanch.is_match[0] {
+        $idxs := []Index{}
+        resume := dfa_collect_indices(&re, s, -1, $&prev_match_end, $&idxs)
+        core.reserve_strings($&out, idxs.len + 1)
+        for ki in 0:idxs.len {
+            pos := idxs[ki].start
+            end := idxs[ki].end
+            last_match_start = pos
+            if end != 0 {
+                core.push_str_slice($&out, s, last, pos)
+                parts += 1
+            }
+            last = end
+        }
+        if resume < 0 {
+            if last_match_start != s.len || (out.len == 0 && re.pattern.len > 0) {
+                core.push_str_slice($&out, s, last, s.len)
+            }
+            << out
+        }
+        i = resume
+    }
+    $vm := make_empty_vm()
     while i <= s.len {
         if n > 0 && parts >= n - 1 {
             <-
         }
-        if !vm.search_from(&re, s, &re.plan, i) {
+        if !vm.find_bounds_or_vm(&re, s, i, false) {
             <-
         }
         pos := vm.best_start
@@ -2004,7 +5012,7 @@ pub fn (re Regexp) split(s &string, n int) []string {
         }
         last_match_start = pos
         if end != 0 {
-            out.push((*s)[last:pos])
+            core.push_str_slice($&out, s, last, pos)
             parts = parts + 1
         }
         last = end
@@ -2016,22 +5024,31 @@ pub fn (re Regexp) split(s &string, n int) []string {
             i = end
         }
     }
-    if last_match_start != s.len || (out.len == 0 && re.nodes[re.root].kind != KIND_EMPTY) {
-        out.push((*s)[last:s.len])
+    if last_match_start != s.len || (out.len == 0 && re.pattern.len > 0) {
+        core.push_str_slice($&out, s, last, s.len)
     }
     << out
 }
 
 pub fn (re Regexp) find_submatch_index(s &string) []Index {
-    $vm := make_vm(&re, true)
-    if !vm.search_from(&re, s, &re.plan, 0) {
+    $vm := make_empty_vm()
+    use_fixed := re.fixed_caps.len == re.num_caps * 2
+    if !vm.find_bounds_or_vm(&re, s, 0, !use_fixed) {
         << []Index{}
     }
     $out := []Index{}
-    out.push(Index{start: vm.best_start, end: vm.best_end})
+    ms := vm.best_start
+    out.push(Index{start: ms, end: vm.best_end})
     for g in 0:re.num_caps {
-        gs := vm.best_caps[g * 2]
-        ge := vm.best_caps[g * 2 + 1]
+        $gs := -1
+        $ge := -1
+        if use_fixed {
+            gs = ms + re.fixed_caps[g * 2]
+            ge = ms + re.fixed_caps[g * 2 + 1]
+        } else {
+            gs = vm.best_caps[g * 2]
+            ge = vm.best_caps[g * 2 + 1]
+        }
         if gs >= 0 && ge >= gs && ge <= s.len {
             out.push(Index{start: gs, end: ge})
         } else {
@@ -2041,28 +5058,152 @@ pub fn (re Regexp) find_submatch_index(s &string) []Index {
     << out
 }
 
-pub fn (re Regexp) replace_all_literal(s &string, repl &string) string {
-    $out := ""
-    lit_fast := re.plan.complete && !re.plan.anchored && re.num_caps == 0
-    if lit_fast && re.plan.prefix.len > 0 {
-        plen := re.plan.prefix.len
-        $i := 0
-        while i + plen <= s.len {
-            p := find_literal(s, &re.plan.prefix, re.plan.b0, i)
-            if p < 0 { <- }
-            if p > i { out.push_str((*s)[i:p]) }
-            out.push_str(*repl)
-            i = p + plen
-        }
-        if i < s.len { out.push_str((*s)[i:s.len]) }
-        << out
+pub fn (re Regexp) find_all_submatch_index(s &string, n int) [][]Index {
+    $rows := [][]Index{}
+    if n == 0 {
+        << rows
     }
-    $vm := make_vm(&re, false)
+    $vm := make_empty_vm()
+    use_fixed := re.fixed_caps.len == re.num_caps * 2
+    $i := 0
+    $found := 0
+    $prev_match_end := -1
+    if re.dfa.ready && !re.plan.anchored && !re.dfa.unanch.is_match[0] {
+        $idxs := []Index{}
+        resume := dfa_collect_indices(&re, s, n, $&prev_match_end, $&idxs)
+        for ki in 0:idxs.len {
+            idx := idxs[ki]
+            ms := idx.start
+            me := idx.end
+            $row := []Index{}
+            row.push(idx)
+            if re.num_caps > 0 {
+                if use_fixed {
+                    for g in 0:re.num_caps {
+                        gs := ms + re.fixed_caps[g * 2]
+                        ge := ms + re.fixed_caps[g * 2 + 1]
+                        if gs >= 0 && ge >= gs && ge <= s.len {
+                            row.push(Index{start: gs, end: ge})
+                        } else {
+                            row.push(Index{start: 0 - 1, end: 0 - 1})
+                        }
+                    }
+                } else {
+                    _ := vm.capture_span(&re, s, ms, me)
+                    for g in 0:re.num_caps {
+                        gs := vm.best_caps[g * 2]
+                        ge := vm.best_caps[g * 2 + 1]
+                        if gs >= 0 && ge >= gs && ge <= s.len {
+                            row.push(Index{start: gs, end: ge})
+                        } else {
+                            row.push(Index{start: 0 - 1, end: 0 - 1})
+                        }
+                    }
+                }
+            }
+            rows.push(~row)
+            found += 1
+        }
+        if resume < 0 {
+            << rows
+        }
+        i = resume
+    }
+    while i <= s.len {
+        if n >= 0 && found >= n {
+            <-
+        }
+        if !vm.find_bounds_or_vm(&re, s, i, !use_fixed) {
+            <-
+        }
+        ms := vm.best_start
+        me := vm.best_end
+        if ms == me && ms == prev_match_end {
+            if ms >= s.len { <- }
+            i = ms + utf8_char_width(s, ms)
+            ->
+        }
+        $row := []Index{}
+        row.push(Index{start: ms, end: me})
+        for g in 0:re.num_caps {
+            $gs := -1
+            $ge := -1
+            if use_fixed {
+                gs = ms + re.fixed_caps[g * 2]
+                ge = ms + re.fixed_caps[g * 2 + 1]
+            } else {
+                gs = vm.best_caps[g * 2]
+                ge = vm.best_caps[g * 2 + 1]
+            }
+            if gs >= 0 && ge >= gs && ge <= s.len {
+                row.push(Index{start: gs, end: ge})
+            } else {
+                row.push(Index{start: 0 - 1, end: 0 - 1})
+            }
+        }
+        rows.push(row)
+        found = found + 1
+        if me == ms {
+            if ms >= s.len { <- }
+            i = ms + utf8_char_width(s, ms)
+        } else {
+            prev_match_end = me
+            i = me
+        }
+    }
+    << rows
+}
+
+pub fn (re Regexp) replace_all_func(s &string, repl fn(string) string) string {
+    $out := ""
+    core.str_reserve($&out, s.len)
     $i := 0
     $prev_match_end := -1
+    if re.dfa.ready && !re.plan.anchored && !re.dfa.unanch.is_match[0] {
+        $idxs := []Index{}
+        resume := dfa_collect_indices(&re, s, -1, $&prev_match_end, $&idxs)
+        for ki in 0:idxs.len {
+            ms := idxs[ki].start
+            me := idxs[ki].end
+            if ms > i {
+                core.str_push_slice($&out, s, i, ms)
+            }
+            out.push_str(repl((*s)[ms:me]))
+            if me == ms {
+                if ms >= s.len {
+                    i = s.len + 1
+                    <-
+                }
+                w := utf8_char_width(s, ms)
+                if w == 1 {
+                    out.push_byte((*s)[ms] & 255)
+                } else {
+                    core.str_push_slice($&out, s, ms, ms + w)
+                }
+                i = ms + w
+            } else {
+                i = me
+            }
+        }
+        if resume < 0 {
+            if i < s.len {
+                core.str_push_slice($&out, s, i, s.len)
+            }
+            << out
+        }
+        if resume > i && i < s.len {
+            $end_gap := resume
+            if end_gap > s.len { end_gap = s.len }
+            if end_gap > i {
+                core.str_push_slice($&out, s, i, end_gap)
+            }
+        }
+        i = resume
+    }
+    $vm := make_empty_vm()
     while i <= s.len {
-        if !vm.search_from(&re, s, &re.plan, i) {
-            out.push_str((*s)[i:s.len])
+        if !vm.find_bounds_or_vm(&re, s, i, false) {
+            core.str_push_slice($&out, s, i, s.len)
             <-
         }
         ms := vm.best_start
@@ -2075,13 +5216,179 @@ pub fn (re Regexp) replace_all_literal(s &string, repl &string) string {
             if w == 1 {
                 out.push_byte((*s)[ms] & 255)
             } else {
-                out.push_str((*s)[ms:(ms + w)])
+                core.str_push_slice($&out, s, ms, ms + w)
             }
             i = ms + w
             ->
         }
         if ms > i {
-            out.push_str((*s)[i:ms])
+            core.str_push_slice($&out, s, i, ms)
+        }
+        out.push_str(repl((*s)[ms:me]))
+        if me == ms {
+            if ms >= s.len {
+                <-
+            }
+            w := utf8_char_width(s, ms)
+            if w == 1 {
+                out.push_byte((*s)[ms] & 255)
+            } else {
+                core.str_push_slice($&out, s, ms, ms + w)
+            }
+            i = ms + w
+        } else {
+            prev_match_end = me
+            i = me
+        }
+    }
+    << out
+}
+
+pub fn (re Regexp) replace_all_literal(s &string, repl &string) string {
+    $out := ""
+    core.str_reserve($&out, s.len)
+    lit_fast := re.plan.complete && !re.plan.anchored
+    if lit_fast && re.plan.prefix.len > 0 {
+        plen := re.plan.prefix.len
+        $i := 0
+        while i + plen <= s.len {
+            p := find_literal_plan(s, &re.plan, i)
+            if p < 0 { <- }
+            if p > i { core.str_push_slice($&out, s, i, p) }
+            out.push_str(*repl)
+            i = p + plen
+        }
+        if i < s.len { core.str_push_slice($&out, s, i, s.len) }
+        << out
+    }
+    if re.plan.is_pure_lit_alts && !re.plan.anchored {
+        plan := &re.plan
+        $p := 0
+        $out_pos := 0
+        while p < s.len {
+            hit := core.find_teddy2(s, &plan.teddy_lo0, &plan.teddy_hi0, &plan.teddy_lo1, &plan.teddy_hi1, p)
+            if hit < 0 { <- }
+            mlen := match_lit_alts_at(s, hit, &plan.lit_alts)
+            if mlen > 0 {
+                if hit > out_pos { core.str_push_slice($&out, s, out_pos, hit) }
+                out.push_str(*repl)
+                out_pos = hit + mlen
+                p = out_pos
+            } else {
+                p = hit + 1
+            }
+        }
+        if out_pos < s.len { core.str_push_slice($&out, s, out_pos, s.len) }
+        << out
+    }
+    if re.plan.is_sep_run && !re.plan.anchored {
+        plan := &re.plan
+        sep_b := plan.sep_b
+        same := plan.sep_same_start_mid
+        start_cls := &plan.sep_start_cls
+        mid_cls := &plan.sep_mid_cls
+        suf_cls := &plan.sep_suf_cls
+        slen := s.len
+        $i := 0
+        $out_pos := 0
+        while i < slen {
+            hit := find_byte(s, sep_b, i)
+            if hit < 0 { <- }
+            if hit + 1 >= slen || !suf_cls.has((*s)[hit + 1] & 255) || hit == i || !mid_cls.has((*s)[hit - 1] & 255) {
+                i = hit + 1
+                ->
+            }
+            $ms := hit - 1
+            while ms > i && mid_cls.has((*s)[ms - 1] & 255) {
+                ms -= 1
+            }
+            if !same {
+                while ms < hit && !start_cls.has((*s)[ms] & 255) {
+                    ms += 1
+                }
+                if ms >= hit {
+                    i = hit + 1
+                    ->
+                }
+            }
+            $me := hit + 2
+            while me < slen && suf_cls.has((*s)[me] & 255) {
+                me += 1
+            }
+            if ms > out_pos { core.str_push_slice($&out, s, out_pos, ms) }
+            out.push_str(*repl)
+            out_pos = me
+            i = me
+        }
+        if out_pos < slen { core.str_push_slice($&out, s, out_pos, slen) }
+        << out
+    }
+    $i := 0
+    $prev_match_end := -1
+    if re.dfa.ready && !re.plan.anchored && !re.dfa.unanch.is_match[0] {
+        $idxs := []Index{}
+        resume := dfa_collect_indices(&re, s, -1, $&prev_match_end, $&idxs)
+        for ki in 0:idxs.len {
+            ms := idxs[ki].start
+            me := idxs[ki].end
+            if ms > i {
+                core.str_push_slice($&out, s, i, ms)
+            }
+            out.push_str(*repl)
+            if me == ms {
+                if ms >= s.len {
+                    i = s.len + 1
+                    <-
+                }
+                w := utf8_char_width(s, ms)
+                if w == 1 {
+                    out.push_byte((*s)[ms] & 255)
+                } else {
+                    core.str_push_slice($&out, s, ms, ms + w)
+                }
+                i = ms + w
+            } else {
+                i = me
+            }
+        }
+        if resume < 0 {
+            if i < s.len {
+                core.str_push_slice($&out, s, i, s.len)
+            }
+            << out
+        }
+        if resume > i && i < s.len {
+            $end_gap := resume
+            if end_gap > s.len { end_gap = s.len }
+            if end_gap > i {
+                core.str_push_slice($&out, s, i, end_gap)
+            }
+        }
+        i = resume
+    }
+    $vm := make_empty_vm()
+    while i <= s.len {
+        if !vm.find_bounds_or_vm(&re, s, i, false) {
+            core.str_push_slice($&out, s, i, s.len)
+            <-
+        }
+        ms := vm.best_start
+        me := vm.best_end
+        if ms == me && ms == prev_match_end {
+            if ms >= s.len {
+                <-
+            }
+            w := utf8_char_width(s, ms)
+            if w == 1 {
+                out.push_byte((*s)[ms] & 255)
+            } else {
+                core.str_push_slice($&out, s, ms, ms + w)
+            }
+            i = ms + w
+            ->
+        }
+        if ms > i {
+            core.str_push_slice($&out, s, i, ms)
         }
         out.push_str(*repl)
         if me == ms {
@@ -2092,7 +5399,144 @@ pub fn (re Regexp) replace_all_literal(s &string, repl &string) string {
             if w == 1 {
                 out.push_byte((*s)[ms] & 255)
             } else {
-                out.push_str((*s)[ms:(ms + w)])
+                core.str_push_slice($&out, s, ms, ms + w)
+            }
+            i = ms + w
+        } else {
+            prev_match_end = me
+            i = me
+        }
+    }
+    << out
+}
+
+pub fn (re Regexp) replace_all_submatch_func(s &string, repl fn([]string) string) string {
+    $out := ""
+    core.str_reserve($&out, s.len)
+    $vm := make_empty_vm()
+    use_fixed := re.fixed_caps.len == re.num_caps * 2
+    $i := 0
+    $prev_match_end := -1
+    if re.dfa.ready && !re.plan.anchored && !re.dfa.unanch.is_match[0] {
+        $idxs := []Index{}
+        resume := dfa_collect_indices(&re, s, -1, $&prev_match_end, $&idxs)
+        for ki in 0:idxs.len {
+            ms := idxs[ki].start
+            me := idxs[ki].end
+            if ms > i {
+                core.str_push_slice($&out, s, i, ms)
+            }
+            $parts := []string{}
+            core.reserve_strings($&parts, re.num_caps + 1)
+            parts.push((*s)[ms:me])
+            if re.num_caps > 0 {
+                if use_fixed {
+                    for g in 0:re.num_caps {
+                        gs := ms + re.fixed_caps[g * 2]
+                        ge := ms + re.fixed_caps[g * 2 + 1]
+                        if gs >= 0 && ge >= gs && ge <= s.len {
+                            parts.push((*s)[gs:ge])
+                        } else {
+                            parts.push("")
+                        }
+                    }
+                } else {
+                    _ := vm.capture_span(&re, s, ms, me)
+                    for g in 0:re.num_caps {
+                        gs := vm.best_caps[g * 2]
+                        ge := vm.best_caps[g * 2 + 1]
+                        if gs >= 0 && ge >= gs && ge <= s.len {
+                            parts.push((*s)[gs:ge])
+                        } else {
+                            parts.push("")
+                        }
+                    }
+                }
+            }
+            out.push_str(repl(parts))
+            if me == ms {
+                if ms >= s.len {
+                    i = s.len + 1
+                    <-
+                }
+                w := utf8_char_width(s, ms)
+                if w == 1 {
+                    out.push_byte((*s)[ms] & 255)
+                } else {
+                    core.str_push_slice($&out, s, ms, ms + w)
+                }
+                i = ms + w
+            } else {
+                i = me
+            }
+        }
+        if resume < 0 {
+            if i < s.len {
+                core.str_push_slice($&out, s, i, s.len)
+            }
+            << out
+        }
+        if resume > i && i < s.len {
+            $end_gap := resume
+            if end_gap > s.len { end_gap = s.len }
+            if end_gap > i {
+                core.str_push_slice($&out, s, i, end_gap)
+            }
+        }
+        i = resume
+    }
+    while i <= s.len {
+        if !vm.find_bounds_or_vm(&re, s, i, !use_fixed) {
+            core.str_push_slice($&out, s, i, s.len)
+            <-
+        }
+        ms := vm.best_start
+        me := vm.best_end
+        if ms == me && ms == prev_match_end {
+            if ms >= s.len {
+                <-
+            }
+            w := utf8_char_width(s, ms)
+            if w == 1 {
+                out.push_byte((*s)[ms] & 255)
+            } else {
+                core.str_push_slice($&out, s, ms, ms + w)
+            }
+            i = ms + w
+            ->
+        }
+        if ms > i {
+            core.str_push_slice($&out, s, i, ms)
+        }
+        $parts := []string{}
+        core.reserve_strings($&parts, re.num_caps + 1)
+        parts.push((*s)[ms:me])
+        for g in 0:re.num_caps {
+            $gs := -1
+            $ge := -1
+            if use_fixed {
+                gs = ms + re.fixed_caps[g * 2]
+                ge = ms + re.fixed_caps[g * 2 + 1]
+            } else {
+                gs = vm.best_caps[g * 2]
+                ge = vm.best_caps[g * 2 + 1]
+            }
+            if gs >= 0 && ge >= gs && ge <= s.len {
+                parts.push((*s)[gs:ge])
+            } else {
+                parts.push("")
+            }
+        }
+        out.push_str(repl(parts))
+        if me == ms {
+            if ms >= s.len {
+                <-
+            }
+            w := utf8_char_width(s, ms)
+            if w == 1 {
+                out.push_byte((*s)[ms] & 255)
+            } else {
+                core.str_push_slice($&out, s, ms, ms + w)
             }
             i = ms + w
         } else {
@@ -2104,51 +5548,148 @@ pub fn (re Regexp) replace_all_literal(s &string, repl &string) string {
 }
 
 pub fn (re Regexp) replace_all(s &string, repl &string) string {
-    if re.num_caps == 0 && find_byte(repl, 36, 0) < 0 {
+    if find_byte(repl, 36, 0) < 0 {
         << re.replace_all_literal(s, repl)
     }
     $out := ""
-    $vm := make_vm(&re, true)
+    core.str_reserve($&out, s.len)
+    rparts := compile_repl(&re, repl)
+    if re.plan.is_sep_run && !re.plan.anchored {
+        plan := &re.plan
+        sep_b := plan.sep_b
+        same := plan.sep_same_start_mid
+        start_cls := &plan.sep_start_cls
+        mid_cls := &plan.sep_mid_cls
+        suf_cls := &plan.sep_suf_cls
+        slen := s.len
+        $caps := [0, 0, 0, 0]
+        no_fc := []int{}
+        $i := 0
+        $out_pos := 0
+        while i < slen {
+            hit := find_byte(s, sep_b, i)
+            if hit < 0 { <- }
+            if hit + 1 >= slen || !suf_cls.has((*s)[hit + 1] & 255) || hit == i || !mid_cls.has((*s)[hit - 1] & 255) {
+                i = hit + 1
+                ->
+            }
+            $ms := hit - 1
+            while ms > i && mid_cls.has((*s)[ms - 1] & 255) {
+                ms -= 1
+            }
+            if !same {
+                while ms < hit && !start_cls.has((*s)[ms] & 255) {
+                    ms += 1
+                }
+                if ms >= hit {
+                    i = hit + 1
+                    ->
+                }
+            }
+            $me := hit + 2
+            while me < slen && suf_cls.has((*s)[me] & 255) {
+                me += 1
+            }
+            if ms > out_pos { core.str_push_slice($&out, s, out_pos, ms) }
+            if plan.sep_has_caps {
+                caps[0] = ms
+                caps[1] = hit
+                caps[2] = hit + 1
+                caps[3] = me
+            }
+            expand_repl_compiled(s, ms, me, &caps, &no_fc, re.num_caps, repl, &rparts, $&out)
+            out_pos = me
+            i = me
+        }
+        if out_pos < slen { core.str_push_slice($&out, s, out_pos, slen) }
+        << out
+    }
+    use_fixed := re.fixed_caps.len == re.num_caps * 2
+    $vm := make_empty_vm()
     $i := 0
     $prev_match_end := -1
-    $sm := Submatch{start: 0, end: 0, parts: []string{}}
+    if re.dfa.ready && !re.plan.anchored && !re.dfa.unanch.is_match[0] {
+        $idxs := []Index{}
+        resume := dfa_collect_indices(&re, s, -1, $&prev_match_end, $&idxs)
+        for ki in 0:idxs.len {
+            ms := idxs[ki].start
+            me := idxs[ki].end
+            if ms > i {
+                core.str_push_slice($&out, s, i, ms)
+            }
+            if !use_fixed && re.num_caps > 0 {
+                _ := vm.capture_span(&re, s, ms, me)
+            }
+            expand_repl_compiled(s, ms, me, &vm.best_caps, &re.fixed_caps, re.num_caps, repl, &rparts, $&out)
+            if me == ms {
+                if ms >= s.len {
+                    i = s.len + 1
+                    <-
+                }
+                w := utf8_char_width(s, ms)
+                if w == 1 {
+                    out.push_byte((*s)[ms] & 255)
+                } else {
+                    core.str_push_slice($&out, s, ms, ms + w)
+                }
+                i = ms + w
+            } else {
+                i = me
+            }
+        }
+        if resume < 0 {
+            if i < s.len {
+                core.str_push_slice($&out, s, i, s.len)
+            }
+            << out
+        }
+        if resume > i && i < s.len {
+            $end_gap := resume
+            if end_gap > s.len { end_gap = s.len }
+            if end_gap > i {
+                core.str_push_slice($&out, s, i, end_gap)
+            }
+        }
+        i = resume
+    }
     while i <= s.len {
-        found_match := vm.fill_into(&re, s, &re.plan, i, $&sm)
-        if !found_match {
-            out.push_str((*s)[i:s.len])
+        if !vm.find_bounds_or_vm(&re, s, i, !use_fixed) {
+            core.str_push_slice($&out, s, i, s.len)
             <-
         }
-        if sm.start == sm.end && sm.start == prev_match_end {
-            if sm.start >= s.len {
+        ms := vm.best_start
+        me := vm.best_end
+        if ms == me && ms == prev_match_end {
+            if ms >= s.len {
                 <-
             }
-            w := utf8_char_width(s, sm.start)
+            w := utf8_char_width(s, ms)
             if w == 1 {
-                out.push_byte((*s)[sm.start] & 255)
+                out.push_byte((*s)[ms] & 255)
             } else {
-                out.push_str((*s)[sm.start:(sm.start + w)])
+                core.str_push_slice($&out, s, ms, ms + w)
             }
-            i = sm.start + w
+            i = ms + w
             ->
         }
-        if sm.start > i {
-            out.push_str((*s)[i:sm.start])
+        if ms > i {
+            core.str_push_slice($&out, s, i, ms)
         }
-        out.push_str(expand_repl(&sm, repl))
-        if sm.end == sm.start {
-            if sm.start >= s.len {
+        expand_repl_compiled(s, ms, me, &vm.best_caps, &re.fixed_caps, re.num_caps, repl, &rparts, $&out)
+        if me == ms {
+            if ms >= s.len {
                 <-
             }
-            w := utf8_char_width(s, sm.start)
+            w := utf8_char_width(s, ms)
             if w == 1 {
-                out.push_byte((*s)[sm.start] & 255)
+                out.push_byte((*s)[ms] & 255)
             } else {
-                out.push_str((*s)[sm.start:(sm.start + w)])
+                core.str_push_slice($&out, s, ms, ms + w)
             }
-            i = sm.start + w
+            i = ms + w
         } else {
-            prev_match_end = sm.end
-            i = sm.end
+            prev_match_end = me
+            i = me
         }
     }
     << out
