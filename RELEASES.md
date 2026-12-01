@@ -6,6 +6,23 @@
 
 ---
 
+## Xu 0.16.4
+
+- **Standard Library Phase 6 — Post-Quantum Signatures, HPKE, Structured Codecs, Filesystem & Embedded HAL**:
+  - **`crypto/mldsa` / `crypto/hpke`**: NIST FIPS 204 ML-DSA-65 digital signatures and RFC 9180 HPKE (`src/crypto/mldsa/`, `src/crypto/hpke/`).
+  - **`encoding/cbor` / `encoding/yaml`**: RFC 8949 deterministic CBOR and YAML 1.2 Core Schema codecs (`src/encoding/cbor/`, `src/encoding/yaml/`).
+  - **`os/fsnotify`, `io/fs`, `testing`**: filesystem watcher, `walk_dir` / `glob`, and fuzz/bench test runners, verified by the Phase 6 standard vector and completeness suite (`src/os/fsnotify/`, `src/io/fs/`, `src/testing/`).
+  - **`embedded/hal`**: chip-agnostic peripheral constraints and transaction wrappers (`src/embedded/hal/`).
+- **Compiler, MIR & Register Allocation Optimizations (Waves 4–5)**:
+  - **Loop BCE, Canonical `.piv` Coalescing & Scaled Versioning**: constant-folded slice lengths accepted in loop BCE and versioning; canonical scaled-invariant `.piv` coalescing unlocking stencil carry forwarding; bottom-tested scaled-affine loop versioning, stride-16 strength reduction, shift/addressing reassociation, and full unrolling of small loops containing panic traps (`src/xu/mir/opt_loop.xu`, `src/xu/mir/opt_fold.xu`, `src/xu/mir/opt_addr.xu`).
+  - **Interprocedural Specialization, Zero-Alloc & If-Conversion**: demanded-bits tracking across non-escaping scalar locals, rotated/diamond byte-slice narrowing, `__xu_vec_sum64 -> __xu_vec_sum8`, bounded dynamic and local zero-fill reserve lowering to `_xu_runtime_core_alloc`, interprocedural `.sret` / uniform-constant-arg / immutable-ref constant field propagation, dead-branch-aware inlining, private-slice triangle store if-conversion, GVN same-buffer disjointness and constant-bound propagation, and full spill weights for 64-bit / rematerializable constants (`src/xu/mir/opt_local.xu`, `src/xu/mir/opt_gvn.xu`, `src/xu/mir/opt_ifconv.xu`, `src/xu/mir/opt_inl.xu`, `src/xu/mir/opt_licm.xu`, `src/xu/codegen/regalloc.xu`, `src/xu/driver/driver.xu`, `scripts/test_gap3_opt.py`, `scripts/test_p0_opt.py`).
+- **Binary Size Pruning, Pre-Codegen Global DFE & `XUSYMTB2` / `--strip`**:
+  - Whole-unit pre-codegen dead function elimination (`mir.opt_dfe`), single-task/non-FFI/non-XACP specialization, and string-table inline guards (`src/xu/mir/opt_dce.xu`, `src/xu/mir/opt_inl.xu`, `src/xu/driver/driver.xu`).
+  - FNV-1a C-string literal interning across all 8 codegen backends, compact `XUSYMTB2` runtime backtrace symbol tables with a shared underscore-prefix dictionary, and `xu build -s / --strip` (`src/xu/mc/code_buffer.xu`, `src/xu/codegen/`, `src/xu/driver/driver.xu`, `src/runtime/core/core.xu`).
+  - Deduplicated Unicode case lookup tables and branch `unicode.is_space`, compact `BUILTIN_PORTS_TABLE`, base-10 `strconv.atoi` fast path, plaintext HTTP decoupled from `crypto/tls`, and OS-guarded native netpoll fallbacks (`src/unicode/`, `src/net/`, `src/strconv/`, `src/runtime/core/`).
+- **XACP v0.2.0-dev & CI Hardening**:
+  - Strict XUN v0.2.0-dev `!f` float and `!b64` binary/control-string wire encoding with hardened `xu xacp call` (`src/xacp/`, `src/cmd/xacp/`), plus dev-PR CI triggers and fork seed guards (`.github/workflows/`).
+
 ## Xu 0.16.3
 
 - **OS Substrate (Phases 0–3) — Writing Freestanding Kernels in Xu**:

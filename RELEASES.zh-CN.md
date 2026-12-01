@@ -6,6 +6,23 @@
 
 ---
 
+## Xu 0.16.4
+
+- **标准库 Phase 6 — 后量子签名、HPKE、结构化编解码、文件系统与嵌入式 HAL**：
+  - **`crypto/mldsa` / `crypto/hpke`**：NIST FIPS 204 ML-DSA-65 数字签名与 RFC 9180 HPKE（`src/crypto/mldsa/`、`src/crypto/hpke/`）。
+  - **`encoding/cbor` / `encoding/yaml`**：RFC 8949 确定性 CBOR 与 YAML 1.2 Core Schema 编解码器（`src/encoding/cbor/`、`src/encoding/yaml/`）。
+  - **`os/fsnotify`、`io/fs`、`testing`**：文件系统监听、`walk_dir` / `glob` 与 fuzz/bench 测试运行器，并完成 Phase 6 标准向量与完备性套件验证（`src/os/fsnotify/`、`src/io/fs/`、`src/testing/`）。
+  - **`embedded/hal`**：芯片无关外设约束与事务封装（`src/embedded/hal/`）。
+- **编译器、MIR 与寄存器分配优化（Wave 4–5）**：
+  - **循环 BCE、规范 `.piv` 合并与缩放版本化**：循环 BCE 与版本化支持常量折叠切片长度；规范缩放不变量 `.piv` 合并解锁 stencil carry 转发；支持底测（`bottom_tested`）缩放仿射循环版本化、步长 16 强度削弱、移位/寻址重结合，以及含 panic 陷阱块的小循环全展开（`src/xu/mir/opt_loop.xu`、`src/xu/mir/opt_fold.xu`、`src/xu/mir/opt_addr.xu`）。
+  - **过程间特化、零分配降级与 If-Conversion**：跨不逃逸标量局部变量的 demanded-bits 跟踪、旋转/菱形字节切片收窄、`__xu_vec_sum64 -> __xu_vec_sum8`、有界动态及局部零填充 reserve 降级为 `_xu_runtime_core_alloc`、过程间 `.sret`/统一常量实参/不可变引用常量字段传播、死分支感知内联、私有切片三角存储 if-conversion、GVN 同缓冲区分片不重叠与常量界传播，以及 64 位/可重物化常量溢出权重调整（`src/xu/mir/opt_local.xu`、`src/xu/mir/opt_gvn.xu`、`src/xu/mir/opt_ifconv.xu`、`src/xu/mir/opt_inl.xu`、`src/xu/mir/opt_licm.xu`、`src/xu/codegen/regalloc.xu`、`src/xu/driver/driver.xu`、`scripts/test_gap3_opt.py`、`scripts/test_p0_opt.py`）。
+- **二进制体积裁剪、代码生成前全局 DFE 与 `XUSYMTB2` / `--strip`**：
+  - 全编译单元代码生成前死函数消除（`mir.opt_dfe`）、单任务/无 FFI/无 XACP 路径特化与字符串表内联体积守卫（`src/xu/mir/opt_dce.xu`、`src/xu/mir/opt_inl.xu`、`src/xu/driver/driver.xu`）。
+  - 全部 8 个代码生成后端接入 FNV-1a C 字符串字面量去重驻留，运行时回溯符号表升级为紧凑 `XUSYMTB2`（含共享下划线前缀字典），并新增 `xu build -s / --strip`（`src/xu/mc/code_buffer.xu`、`src/xu/codegen/`、`src/xu/driver/driver.xu`、`src/runtime/core/core.xu`）。
+  - 去重 Unicode 大小写映射表并将 `unicode.is_space` 改为直接分支判断、压缩 `BUILTIN_PORTS_TABLE`、`strconv.atoi` 十进制快速路径、明文 HTTP 与 `crypto/tls` 解耦以及按系统守卫折叠原生 netpoll 回退分支（`src/unicode/`、`src/net/`、`src/strconv/`、`src/runtime/core/`）。
+- **XACP v0.2.0-dev 与 CI 加固**：
+  - `#xacp` 强制采用严格 XUN v0.2.0-dev `!f` 浮点 / `!b64` 二进制及控制字符线缆编码并加固 `xu xacp call`（`src/xacp/`、`src/cmd/xacp/`）；补充 `dev` PR CI 触发与 Fork 种子保存守卫（`.github/workflows/`）。
+
 ## Xu 0.16.3
 
 - **OS 底座（阶段 0–3）— 用 Xu 编写裸机内核**：
