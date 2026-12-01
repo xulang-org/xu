@@ -15,7 +15,7 @@
   - **`compress/brotli`**：纯 Xu 实现 RFC 7932 Brotli 编解码器与流式 `StreamEncoder#W` / `StreamDecoder#R`（`src/compress/brotli/`）。
   - **`embedded/chips/esp32c3` / `runtime/pprof`**：RISC-V ESP32-C3 GPIO、IO_MUX、UART0 与 LEDC PWM HAL 驱动（`src/embedded/chips/esp32c3/`），以及确定性调用栈剖析器与 SVG FlameGraph 生成器（`src/runtime/pprof/`、`tests_stdlib_ext/test_phase7_brotli_pprof_esp32c3.xu`）。
 - **常量时间与 CI / 发布门禁加固**：
-  - **`crypto/subtle` `@noinline` 与边界清理**：为 `crypto/subtle` `XU-CT-CONTRACT v1` 契约原语添加 `@noinline`（`src/crypto/subtle/mod.xu`），防止调用点折叠与 DFE 消除契约符号；通过 `inl_skip_entries` 统一驱动过程间优化跳过表（`src/xu/mir/opt_local.xu`、`src/xu/driver/driver.xu`），并在 DFE 下为 Windows PE unwind 探针函数保留独立栈帧（`scripts/test_windows_pe_unwind.py`）。
+  - **`crypto/subtle` `@noinline` / `@used` 与边界清理**：为 `crypto/subtle` `XU-CT-CONTRACT v1` 契约原语添加 `@noinline` 与 `@used`（`src/crypto/subtle/mod.xu`），防止调用点内联折叠、过程间特化与 DFE 改写或消除契约符号；通过 `inl_skip_entries` 统一驱动过程间优化跳过表（`src/xu/mir/opt_local.xu`、`src/xu/driver/driver.xu`），并在 DFE 下为 Windows PE unwind 探针函数保留独立栈帧（`scripts/test_windows_pe_unwind.py`）。
 
 ## Xu 0.16.4
 
