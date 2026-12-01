@@ -6,6 +6,17 @@
 
 ---
 
+## Xu 0.16.5
+
+- **Typed Read-Only `const` & Deferred Expression Temp Drops**:
+  - **Typed Read-Only `const` Declarations**: support optional explicit type annotations, float/scalar/string const expressions, fixed-size `[N]T` arrays, and non-union/non-drop const structs across parser, checker, MIR, `xu-doc`, and 8-byte-aligned codegen pools (`src/xu/parser/`, `src/xu/checker/`, `src/xu/mir/`, `src/xu/codegen/`, `src/cmd/doc/`).
+  - **Deferred Expression & Block Temp Drops**: track temporary owners across borrowed, projected, method-receiver, and foreach expressions without double-free or dangling references (`src/xu/checker/`, `src/xu/mir/`).
+- **Standard Library Phase 7 — Brotli, ESP32-C3 HAL & Call-Stack Profiling**:
+  - **`compress/brotli`**: pure-Xu RFC 7932 Brotli decoder/encoder and streaming `StreamEncoder#W` / `StreamDecoder#R` (`src/compress/brotli/`).
+  - **`embedded/chips/esp32c3` / `runtime/pprof`**: RISC-V ESP32-C3 GPIO, IO_MUX, UART0, and LEDC PWM HAL drivers (`src/embedded/chips/esp32c3/`), plus deterministic call-stack profiler and SVG FlameGraph generator (`src/runtime/pprof/`, `tests_stdlib_ext/test_phase7_brotli_pprof_esp32c3.xu`).
+- **Constant-Time & CI / Release Hardening**:
+  - **`crypto/subtle` `@noinline` / `@used` & Crypto Boundary**: mark `XU-CT-CONTRACT v1` primitives `@noinline` / `@used` (`src/crypto/subtle/mod.xu`) so caller constant folding, interprocedural specialization, and DFE do not eliminate or rewrite contracted symbols; drive `opt_const_arg_prop` / `opt_imm_ref_const_prop` skip lists via `inl_skip_entries` (`src/xu/mir/opt_local.xu`, `src/xu/driver/driver.xu`) and preserve Windows PE `.pdata`/`.xdata` unwind probe frames under DFE (`scripts/test_windows_pe_unwind.py`).
+
 ## Xu 0.16.4
 
 - **Standard Library Phase 6 — Post-Quantum Signatures, HPKE, Structured Codecs, Filesystem & Embedded HAL**:
