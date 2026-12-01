@@ -124,6 +124,15 @@ struct Lw {
     slot_scope []int
     temp_scope []int
     next_scope_id int
+    // Deferred expression temporaries whose address/projection outlives their
+    // subexpression until the enclosing expression scope (or block for &refs).
+    temp_ptrs []int
+    temp_flags []int
+    temp_ostart []int
+    temp_offs []int
+    temp_drop_labels []string
+    temp_zero_flags []int
+    loop_temp_scope []int
 }
 
 fn lw_new(name string, label string, fi int, tgt_os int, tgt_arch int) Lw {
@@ -171,7 +180,14 @@ fn lw_new(name string, label string, fi int, tgt_os int, tgt_arch int) Lw {
         lscope: []int{},
         slot_scope: []int{},
         temp_scope: []int{},
-        next_scope_id: 1
+        next_scope_id: 1,
+        temp_ptrs: []int{},
+        temp_flags: []int{},
+        temp_ostart: []int{},
+        temp_offs: []int{},
+        temp_drop_labels: []string{},
+        temp_zero_flags: []int{},
+        loop_temp_scope: []int{}
     }
 }
 
@@ -226,6 +242,7 @@ fn (w $&Lw) ret(v int) {
             w.call_core("task_drain", &none)
         }
         w.drop_owned_from(0)
+        w.drop_temp_from(0)
         w.f.blocks[w.f.active_bb].tkind = TKIND_RETURN
         w.f.blocks[w.f.active_bb].ta = v
     }
@@ -530,10 +547,16 @@ fn place_align(p &parser.Parser, tp &types.TypedProgram, n int) int {
     }
     if k == ast.NK_INDEX {
         base := p.nodes[n].a
-        bal := place_align(p, tp, base)
+        bty := tp.deref(tp.deref(tp.type_of(base)))
         eal := tp.align_of(tp.type_of(n))
-        if bal < eal {
-            << bal
+        if types.is_array_type(bty) {
+            ai := types.array_index(bty)
+            if ai >= 0 && ai < tp.arrays.len && tp.arrays[ai].fixed_len > 0 {
+                bal := place_align(p, tp, base)
+                if bal < eal {
+                    << bal
+                }
+            }
         }
         << eal
     }
@@ -828,6 +851,17 @@ fn (w $&Lw) lower_addr(p &parser.Parser, tp &types.TypedProgram, n int) int {
     if tp.global_of(n) >= 0 {
         << w.lower_global_addr(tp, tp.global_of(n))
     }
+    if tp.const_of(n) >= 0 {
+        ci := tp.const_of(n)
+        ty := tp.const_tys[ci]
+        v := w.lower_const(tp, ci)
+        if is_wide(tp, ty) {
+            << v
+        }
+        a := w.scratch(tp, ty)
+        w.store_ptr(a, 0, v, width_of(tp, ty))
+        << a
+    }
     k := p.nodes[n].kind
     if k == ast.NK_IDENT {
         id := tp.local_of(n)
@@ -885,6 +919,9 @@ fn (w $&Lw) lower_place_addr(p &parser.Parser, tp &types.TypedProgram, n int) in
                 << w.konst(0)
             }
             ba := w.base_addr(p, tp, base)
+            if w.needs_drop(tp, bty) && w.fresh_temp(p, tp, base) {
+                w.defer_temp(tp, ba, bty)
+            }
             off := fld.offset
             if off == 0 {
                 << ba
@@ -911,6 +948,13 @@ fn (w $&Lw) lower_place_addr(p &parser.Parser, tp &types.TypedProgram, n int) in
     }
     // Index: element address with bounds check.
     d := w.array_desc(p, tp, base, bty)
+    if w.needs_drop(tp, bty) && w.fresh_temp(p, tp, base) {
+        $ba := d
+        if fixed_len_of(tp, bty) > 0 {
+            ba = w.load_ptr(d, 0, 8)
+        }
+        w.defer_temp(tp, ba, bty)
+    }
     idx := w.lower_expr(p, tp, p.nodes[n].b)
     n_len := w.load_ptr(d, 8, 8)
     w.bounds_check(idx, n_len)
@@ -1505,10 +1549,10 @@ fn (w $&Lw) needs_drop(tp &types.TypedProgram, ty int) bool {
 
 // Cleanup offsets and labels for the value at base: either a buffer
 // descriptor freed with str_free, or the address passed to resource glue.
-fn (w $&Lw) drop_offsets(tp &types.TypedProgram, ty int, base int) {
+fn (w $&Lw) drop_offsets_into(tp &types.TypedProgram, ty int, base int, offs $&[]int, labels $&[]string) {
     if resource_drop_type(tp, ty) {
-        w.scope_offs.push(base)
-        w.scope_drop_labels.push(resource_drop_label(ty))
+        offs.push(base)
+        labels.push(resource_drop_label(ty))
         <<
     }
     if types.is_struct_type(ty) {
@@ -1516,13 +1560,61 @@ fn (w $&Lw) drop_offsets(tp &types.TypedProgram, ty int, base int) {
         for i in 0:tp.structs[si].fields.len {
             fty := tp.structs[si].fields[i].ty
             if w.needs_drop(tp, fty) {
-                w.drop_offsets(tp, fty, base + tp.structs[si].fields[i].offset)
+                w.drop_offsets_into(tp, fty, base + tp.structs[si].fields[i].offset, offs, labels)
             }
         }
         <<
     }
-    w.scope_offs.push(base)
-    w.scope_drop_labels.push("")
+    offs.push(base)
+    labels.push("")
+}
+
+fn (w $&Lw) drop_offsets(tp &types.TypedProgram, ty int, base int) {
+    w.drop_offsets_into(tp, ty, base, $&w.scope_offs, $&w.scope_drop_labels)
+}
+
+fn (w &Lw) temp_mark() int {
+    << w.temp_ptrs.len
+}
+
+// Track temporary value storage at `addr` of type `ty` for cleanup at the end
+// of the enclosing expression scope (or block when borrowed by a ref binding).
+fn (w $&Lw) defer_temp(tp &types.TypedProgram, addr int, ty int) {
+    if !w.needs_drop(tp, ty) {
+        <<
+    }
+    pslot := w.new_local(1, 1, "tptr")
+    w.store_local(pslot, 0, addr)
+    fslot := w.new_local(1, 1, "tflg")
+    w.store_local(fslot, 0, w.konst(1))
+    w.temp_ptrs.push(pslot)
+    w.temp_flags.push(fslot)
+    w.temp_ostart.push(w.temp_offs.len)
+    w.temp_zero_flags.push(fslot)
+    w.drop_offsets_into(tp, ty, 0, $&w.temp_offs, $&w.temp_drop_labels)
+}
+
+fn (w $&Lw) defer_temp_val(tp &types.TypedProgram, v int, ty int) {
+    if !w.needs_drop(tp, ty) {
+        <<
+    }
+    if is_wide(tp, ty) {
+        w.defer_temp(tp, v, ty)
+        <<
+    }
+    a := w.scratch_words(1)
+    w.store_ptr(a, 0, v, 8)
+    w.defer_temp(tp, a, ty)
+}
+
+fn (w $&Lw) temp_truncate(mark int) {
+    if w.temp_ptrs.len > mark {
+        w.temp_drop_labels = w.temp_drop_labels[0:w.temp_ostart[mark]]
+        w.temp_offs = w.temp_offs[0:w.temp_ostart[mark]]
+        w.temp_ptrs = w.temp_ptrs[0:mark]
+        w.temp_flags = w.temp_flags[0:mark]
+        w.temp_ostart = w.temp_ostart[0:mark]
+    }
 }
 
 // Free the buffers owned by the value of type ty at address a.
@@ -1615,6 +1707,24 @@ fn (w $&Lw) own_disown(id int) {
     }
 }
 
+// Emit buffer-free / resource-drop calls for descriptor range [start, end).
+fn (w $&Lw) emit_drop_range(base int, start int, end int, offs &[]int, labels &[]string) {
+    for j in start:end {
+        $args := []int{}
+        off := offs[j]
+        if off == 0 {
+            args.push(base)
+        } else {
+            args.push(w.bin(BIN_ADD, base, w.konst(off)))
+        }
+        if labels[j].len == 0 {
+            w.call_core("str_free", &args)
+        } else {
+            w.call(labels[j] + "", &args)
+        }
+    }
+}
+
 // Calls that free the value of the owned local at scope_ids[i].
 fn (w $&Lw) emit_scope_drops(i int) {
     id := w.scope_ids[i]
@@ -1623,20 +1733,37 @@ fn (w $&Lw) emit_scope_drops(i int) {
     if i + 1 < w.scope_ids.len {
         end = w.scope_ostart[i + 1]
     }
-    base := w.local_addr(slot)
-    for j in w.scope_ostart[i]:end {
-        $args := []int{}
-        off := w.scope_offs[j]
-        if off == 0 {
-            args.push(base)
-        } else {
-            args.push(w.bin(BIN_ADD, base, w.konst(off)))
+    w.emit_drop_range(w.local_addr(slot), w.scope_ostart[i], end, &w.scope_offs, &w.scope_drop_labels)
+}
+
+// Drop active deferred temporaries at temp_ptrs[mark:], innermost first.
+fn (w $&Lw) drop_temp_from(mark int) {
+    $i := w.temp_ptrs.len - 1
+    while i >= mark {
+        fslot := w.temp_flags[i]
+        pslot := w.temp_ptrs[i]
+        then_b := w.new_block()
+        next_b := w.new_block()
+        w.branch(w.load_local(fslot, 0), then_b, next_b)
+        w.f.active_bb = then_b
+        w.store_local(fslot, 0, w.konst(0))
+        $end := w.temp_offs.len
+        if i + 1 < w.temp_ptrs.len {
+            end = w.temp_ostart[i + 1]
         }
-        if w.scope_drop_labels[j].len == 0 {
-            w.call_core("str_free", &args)
-        } else {
-            w.call(w.scope_drop_labels[j] + "", &args)
+        w.emit_drop_range(w.load_local(pslot, 0), w.temp_ostart[i], end, &w.temp_offs, &w.temp_drop_labels)
+        w.jump(next_b)
+        w.f.active_bb = next_b
+        i -= 1
+    }
+}
+
+fn (w $&Lw) end_temp_scope(mark int) {
+    if w.temp_ptrs.len > mark {
+        if w.open() {
+            w.drop_temp_from(mark)
         }
+        w.temp_truncate(mark)
     }
 }
 
@@ -1749,13 +1876,19 @@ fn (w $&Lw) own_str(p &parser.Parser, tp &types.TypedProgram, e int, v int) int 
     << w.own_val(p, tp, e, v, 3)
 }
 
-fn (w $&Lw) lower_str_lit(s string) int {
-    d := w.scratch_words(3)
+fn (w $&Lw) lower_str_bytes(s &string, align int) int {
     data := w.new_temp()
     $ins := minstr_new(MI_STR_CONST)
     ins.a = data
-    ins.sval = s + ""
+    ins.sval = *s + ""
+    ins.d = align
     w.emit(ins)
+    << data
+}
+
+fn (w $&Lw) lower_str_lit(s string) int {
+    d := w.scratch_words(3)
+    data := w.lower_str_bytes(&s, 0)
     w.store_ptr(d, 0, data, 8)
     w.store_ptr(d, 8, w.konst(s.len), 8)
     w.store_ptr(d, 16, w.konst(0), 8)
@@ -1809,14 +1942,57 @@ fn (w $&Lw) lower_ident(p &parser.Parser, tp &types.TypedProgram, n int) int {
     << w.konst(0)
 }
 
-// Package constant ci: a string descriptor address or a scalar value.
+// Package constant ci: scalar value, string descriptor, or composite data address.
 fn (w $&Lw) lower_const(tp &types.TypedProgram, ci int) int {
     if ci < tp.const_tys.len {
-        if tp.const_tys[ci] == 3 {
+        ty := tp.const_tys[ci]
+        if ty == 3 {
             si := tp.const_strs[ci]
             if si >= 0 && si < tp.strings.len {
                 << w.lower_str_lit(tp.strings[si])
             }
+        }
+        if types.is_array_type(ty) || types.is_struct_type(ty) {
+            $blob := ""
+            if ci < tp.const_blobs.len {
+                blob = tp.const_blobs[ci] + ""
+            }
+            $fix_st := 0
+            $fix_cnt := 0
+            if ci < tp.const_fix_start.len {
+                fix_st = tp.const_fix_start[ci]
+                fix_cnt = tp.const_fix_count[ci]
+            }
+            if fix_cnt == 0 {
+                if blob.len == 0 {
+                    << w.scratch(tp, ty)
+                }
+                << w.lower_str_bytes(&blob, 8)
+            }
+            out := w.scratch(tp, ty)
+            if blob.len > 0 {
+                src := w.lower_str_bytes(&blob, 8)
+                w.copy_mem_aligned(out, src, blob.len, 8)
+            }
+            for fi in fix_st:(fix_st + fix_cnt) {
+                if fi >= 0 && fi < tp.const_fix_off.len {
+                    off := tp.const_fix_off[fi]
+                    sid := tp.const_fix_sid[fi]
+                    $s := ""
+                    if sid >= 0 && sid < tp.strings.len {
+                        s = tp.strings[sid] + ""
+                    }
+                    sptr := w.lower_str_bytes(&s, 0)
+                    $faddr := out
+                    if off != 0 {
+                        faddr = w.bin(BIN_ADD, out, w.konst(off))
+                    }
+                    w.store_ptr(faddr, 0, sptr, 8)
+                    w.store_ptr(faddr, 8, w.konst(s.len), 8)
+                    w.store_ptr(faddr, 16, w.konst(0), 8)
+                }
+            }
+            << out
         }
         << w.konst(tp.const_ivals[ci])
     }
@@ -2451,7 +2627,12 @@ fn (w $&Lw) lower_arg(p &parser.Parser, tp &types.TypedProgram, arg int, pty int
         if w.expr_is_ref(p, tp, arg) {
             << w.lower_expr(p, tp, arg)
         }
-        << w.lower_addr(p, tp, arg)
+        addr := w.lower_addr(p, tp, arg)
+        dty := tp.deref(pty)
+        if w.needs_drop(tp, dty) && w.fresh_temp(p, tp, arg) {
+            w.defer_temp(tp, addr, dty)
+        }
+        << addr
     }
     // Builtins lowered to runtime ABI functions (str(&int) -> itoa) accept
     // a reference where the function takes the scalar.
@@ -2567,7 +2748,13 @@ fn (w $&Lw) lower_user_method_call(p &parser.Parser, tp &types.TypedProgram, n i
     $args := []int{}
     // `pkg.f(...)` parses as a method call on the package name.
     if tp.fns[fi].recv >= 0 {
-        args.push(w.base_addr(p, tp, p.nodes[n].a))
+        recv := p.nodes[n].a
+        raddr := w.base_addr(p, tp, recv)
+        rty := tp.deref(tp.deref(tp.type_of(recv)))
+        if w.needs_drop(tp, rty) && w.fresh_temp(p, tp, recv) {
+            w.defer_temp(tp, raddr, rty)
+        }
+        args.push(raddr)
     }
     $skip := 0
     // The checker rewrites log.Logger print calls to their *_at form; the
@@ -2982,6 +3169,7 @@ fn (w $&Lw) lower_method_call(p &parser.Parser, tp &types.TypedProgram, n int) i
 
 fn (w $&Lw) lower_block(p &parser.Parser, tp &types.TypedProgram, head int) {
     mark := w.scope_ids.len
+    tmark := w.temp_mark()
     moved := w.lmoved[0:w.lmoved.len]
     w.block_depth += 1
     $s := head
@@ -2999,6 +3187,7 @@ fn (w $&Lw) lower_block(p &parser.Parser, tp &types.TypedProgram, head int) {
         }
         s = p.nodes[s].next
     }
+    w.end_temp_scope(tmark)
     if w.scope_ids.len > mark {
         if w.open() {
             w.drop_owned_from(mark)
@@ -3279,6 +3468,7 @@ fn (w $&Lw) lower_stmt(p &parser.Parser, tp &types.TypedProgram, s int) {
             w.emit_slice_reuse_reset(tp, slot, w.local_type(tp, id))
             <<
         }
+        tm := w.temp_mark()
         e := p.nodes[s].a
         if id >= 0 {
             ek := p.nodes[e].kind
@@ -3292,6 +3482,7 @@ fn (w $&Lw) lower_stmt(p &parser.Parser, tp &types.TypedProgram, s int) {
                         w.lower_fixed_array_elems_into(p, tp, e, lty, out)
                     }
                     w.own_declare(tp, id)
+                    w.end_temp_scope(tm)
                     <<
                 }
             }
@@ -3301,6 +3492,7 @@ fn (w $&Lw) lower_stmt(p &parser.Parser, tp &types.TypedProgram, s int) {
             v = w.own_val(p, tp, e, v, w.local_type(tp, id))
         }
         if id < 0 {
+            w.end_temp_scope(tm)
             w.fail(p, s, "unresolved binding '" + p.nodes[s].sval + "'")
             <<
         }
@@ -3317,6 +3509,9 @@ fn (w $&Lw) lower_stmt(p &parser.Parser, tp &types.TypedProgram, s int) {
         _ := w.declare_local(tp, id, sid)
         w.store_to_local(tp, id, v)
         w.own_declare(tp, id)
+        if !types.is_ref_type(w.local_type(tp, id)) {
+            w.end_temp_scope(tm)
+        }
         <<
     }
     if k == ast.NK_ASSIGN {
@@ -3324,6 +3519,7 @@ fn (w $&Lw) lower_stmt(p &parser.Parser, tp &types.TypedProgram, s int) {
         <<
     }
     if k == ast.NK_EXPR_STMT {
+        tm := w.temp_mark()
         e := p.nodes[s].a
         $ety := tp.type_of(e)
         if e != w.unboxed && (w.iface_wants_box(tp, e) || w.err_wants_box(tp, e)) {
@@ -3342,6 +3538,7 @@ fn (w $&Lw) lower_stmt(p &parser.Parser, tp &types.TypedProgram, s int) {
         } else {
             w.drop_fresh_str(p, tp, e, v)
         }
+        w.end_temp_scope(tm)
         <<
     }
     if k == ast.NK_RETURN {
@@ -3387,9 +3584,11 @@ fn (w $&Lw) lower_stmt(p &parser.Parser, tp &types.TypedProgram, s int) {
         }
         w.jump(cond_b)
         w.f.active_bb = cond_b
+        tm := w.temp_mark()
         w.in_cond += 1
         c := w.lower_expr(p, tp, p.nodes[s].a)
         w.in_cond -= 1
+        w.end_temp_scope(tm)
         w.branch(c, body_b, done_b)
         w.loop_enter(done_b, step_b)
         w.f.active_bb = body_b
@@ -3407,10 +3606,12 @@ fn (w $&Lw) lower_stmt(p &parser.Parser, tp &types.TypedProgram, s int) {
     if k == ast.NK_FOR {
         id := tp.local_of(s)
         slot := w.ensure_local(tp, id)
+        tm := w.temp_mark()
         lo := w.lower_expr(p, tp, p.nodes[s].a)
         w.store_local(slot, 0, lo)
         hi_slot := w.new_local(1, 1, "hi")
         w.store_local(hi_slot, 0, w.lower_expr(p, tp, p.nodes[s].b))
+        w.end_temp_scope(tm)
         w.hoist_loop_empty_slices(p, tp, p.nodes[s].c)
         cond_b := w.new_block()
         body_b := w.new_block()
@@ -3445,6 +3646,7 @@ fn (w $&Lw) lower_stmt(p &parser.Parser, tp &types.TypedProgram, s int) {
             <<
         }
         w.drop_owned_from(w.loop_scope[w.loop_depth - 1])
+        w.drop_temp_from(w.loop_temp_scope[w.loop_depth - 1])
         if k == ast.NK_BREAK {
             w.jump(w.brk[w.loop_depth - 1])
         } else {
@@ -3475,9 +3677,11 @@ fn (w $&Lw) lower_if(p &parser.Parser, tp &types.TypedProgram, s int) {
             w.jump(done_b)
             <-
         }
+        tm := w.temp_mark()
         w.in_cond += 1
         c := w.lower_expr(p, tp, cond)
         w.in_cond -= 1
+        w.end_temp_scope(tm)
         then_b := w.new_block()
         next_b := w.new_block()
         w.branch(c, then_b, next_b)
@@ -3508,7 +3712,15 @@ fn (w $&Lw) lower_for_each(p &parser.Parser, tp &types.TypedProgram, s int) {
     }
     ety := tp.elem_of(aty)
     esize := tp.size_of(ety)
+    fe_mark := w.temp_mark()
     d := w.array_desc(p, tp, iter, aty)
+    if w.needs_drop(tp, aty) && w.fresh_temp(p, tp, iter) {
+        $ba := d
+        if fixed_len_of(tp, aty) > 0 {
+            ba = w.load_ptr(d, 0, 8)
+        }
+        w.defer_temp(tp, ba, aty)
+    }
     dslot := w.new_local(1, 1, "it")
     w.store_local(dslot, 0, d)
     islot := w.new_local(1, 1, "i")
@@ -3540,6 +3752,7 @@ fn (w $&Lw) lower_for_each(p &parser.Parser, tp &types.TypedProgram, s int) {
     w.store_local(islot, 0, w.bin(BIN_ADD, w.load_local(islot, 0), w.konst(1)))
     w.jump(cond_b)
     w.f.active_bb = done_b
+    w.end_temp_scope(fe_mark)
 }
 
 // Type of an assignment target. The checker does not record node types on
@@ -3580,6 +3793,18 @@ fn (w $&Lw) place_type(p &parser.Parser, tp &types.TypedProgram, n int) int {
 }
 
 fn (w $&Lw) lower_assign(p &parser.Parser, tp &types.TypedProgram, s int) {
+    tm := w.temp_mark()
+    target := p.nodes[s].a
+    aop := p.nodes[s].ival
+    tty := w.place_type(p, tp, target)
+    w.lower_assign_inner(p, tp, s)
+    keep_ref := aop == ast.AS_ASSIGN && types.is_ref_type(tty) && w.expr_is_ref(p, tp, target) && w.expr_is_ref(p, tp, p.nodes[s].b)
+    if !keep_ref {
+        w.end_temp_scope(tm)
+    }
+}
+
+fn (w $&Lw) lower_assign_inner(p &parser.Parser, tp &types.TypedProgram, s int) {
     target := p.nodes[s].a
     aop := p.nodes[s].ival
     tk := p.nodes[target].kind
@@ -3993,10 +4218,12 @@ fn lower_fn_pass(p &parser.Parser, tp $&types.TypedProgram, fi int, tgt_os int, 
         $none := []int{}
         w.call_core("debug_free_enable", &none)
     }
+    entry_tail := w.f.blocks[0].tail
     if !w.lower_tensor_raw_entry(tp) {
         w.lower_block(p, tp, p.nodes[tfn.decl].c)
         w.ret(w.konst(0))
     }
+    w.patch_temp_zero_flags(entry_tail)
     while w.lbyref.len < w.f.locals.len {
         w.lbyref.push(false)
     }
@@ -4197,15 +4424,51 @@ fn (w $&Lw) call_noargs(label string) int {
     << w.call(label, &none)
 }
 
+// Zero-initialize all deferred temporary drop flags once in the entry block
+// (after argument unpacking) so skipped expression branches never drop garbage.
+fn (w $&Lw) patch_temp_zero_flags(entry_tail int) {
+    if w.temp_zero_flags.len == 0 {
+        <<
+    }
+    w.cur_line = w.f.src_line
+    w.f.active_bb = 0
+    old_head := w.f.blocks[0].head
+    old_tail := w.f.blocks[0].tail
+    if entry_tail < 0 {
+        w.f.blocks[0].head = -1
+        w.f.blocks[0].tail = -1
+        for zi in 0:w.temp_zero_flags.len {
+            w.store_local(w.temp_zero_flags[zi], 0, w.konst(0))
+        }
+        if old_head >= 0 {
+            w.f.instrs[w.f.blocks[0].tail].next = old_head
+            w.f.blocks[0].tail = old_tail
+        }
+        <<
+    }
+    after_head := w.f.instrs[entry_tail].next
+    w.f.instrs[entry_tail].next = -1
+    w.f.blocks[0].tail = entry_tail
+    for zi in 0:w.temp_zero_flags.len {
+        w.store_local(w.temp_zero_flags[zi], 0, w.konst(0))
+    }
+    if after_head >= 0 {
+        w.f.instrs[w.f.blocks[0].tail].next = after_head
+        w.f.blocks[0].tail = old_tail
+    }
+}
+
 fn (w $&Lw) loop_enter(brk_b int, cont_b int) {
     if w.loop_depth < w.brk.len {
         w.brk[w.loop_depth] = brk_b
         w.cont[w.loop_depth] = cont_b
         w.loop_scope[w.loop_depth] = w.scope_ids.len
+        w.loop_temp_scope[w.loop_depth] = w.temp_ptrs.len
     } else {
         w.brk.push(brk_b)
         w.cont.push(cont_b)
         w.loop_scope.push(w.scope_ids.len)
+        w.loop_temp_scope.push(w.temp_ptrs.len)
     }
     w.loop_depth += 1
 }
