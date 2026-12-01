@@ -248,6 +248,7 @@ Xu é uma linguagem de programação de sistemas open source voltada para o futu
 
 - ⭐ **Dê uma Estrela ao repositório**: Se o Xu dialoga com a sua filosofia de engenharia, dê uma **Star** no [GitHub](https://github.com/xulang-org/xu) — isso impulsiona o nosso desenvolvimento!
 - 💬 **Feedback e discussões**: Tem solicitações de recursos ou sugestões? Abra uma discussão ou issue no [GitHub Issues](https://github.com/xulang-org/xu/issues).
+- 🤝 **Contribuir e Pull Requests**: Contribuições externas são bem-vindas! Faça um fork do repositório, crie uma branch a partir de `dev` e envie um [Pull Request](https://github.com/xulang-org/xu/pulls) seguindo [CONTRIBUTING.md](CONTRIBUTING.md).
 - 📊 **Insights de benchmarks**: Explore benchmarks profundos de CPU e memória em 72 cargas de trabalho em [xulang.org/pt-br/benchmarks](https://xulang.org/pt-br/benchmarks/).
 - 📚 **Documentação completa**: Leia guias, especificações de sintaxe e tutoriais em [xulang.org](https://xulang.org/pt-br/).
 
