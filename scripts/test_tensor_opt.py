@@ -74,6 +74,7 @@ fn check_reserve() int {
     << 0
 }
 
+@noinline
 fn kernel_swiglu(dst $&[]f32, gate &[]f32, up &[]f32, n int) {
     for i in 0:n {
         g := gate[i]
@@ -82,6 +83,7 @@ fn kernel_swiglu(dst $&[]f32, gate &[]f32, up &[]f32, n int) {
     }
 }
 
+@noinline
 fn kernel_swiglu_inplace(hb $&[]f32, hb2 &[]f32, n int) {
     for i in 0:n {
         g := hb[i]
@@ -90,6 +92,7 @@ fn kernel_swiglu_inplace(hb $&[]f32, hb2 &[]f32, n int) {
     }
 }
 
+@noinline
 fn kernel_argmax(x &[]f32, n int) int {
     $best_i := 0
     $best_v := x[0]
@@ -102,6 +105,7 @@ fn kernel_argmax(x &[]f32, n int) int {
     << (best_i << 32) | (bits(best_v) & 0xffffffff)
 }
 
+@noinline
 fn kernel_rmsnorm_batch(n int, m_cnt int, x &[]f32, weight &[]f32, out $&[]f32, eps f64) {
     for t in 0:m_cnt {
         base := t * n
@@ -117,6 +121,7 @@ fn kernel_rmsnorm_batch(n int, m_cnt int, x &[]f32, weight &[]f32, out $&[]f32, 
     }
 }
 
+@noinline
 fn kernel_gemv_q4_p4(out $&[]f32, qs_p &[]u8, ws_p &[]f32, p4_blk_off int,
                      xq &[]i8, xs &[]f32, rows int, cols int) {
     rg_cnt := rows / 4
@@ -144,6 +149,7 @@ fn kernel_gemv_q4_p4(out $&[]f32, qs_p &[]u8, ws_p &[]f32, p4_blk_off int,
     }
 }
 
+@noinline
 fn kernel_gemv_q4_unpacked(out $&[]f32, qs &[]u8, ws &[]f32, blk_off int,
                            xq &[]i8, xs &[]f32, rows int, cols int) {
     nb := cols / 32
@@ -167,6 +173,7 @@ fn kernel_gemv_q4_unpacked(out $&[]f32, qs &[]u8, ws &[]f32, blk_off int,
     }
 }
 
+@noinline
 fn kernel_gemv_q8_p4(out $&[]f32, qs_p &[]i8, ws_p &[]f32, p4_blk_off int,
                      xq &[]i8, xs &[]f32, rows int, cols int) {
     rg_cnt := rows / 4
@@ -191,6 +198,7 @@ fn kernel_gemv_q8_p4(out $&[]f32, qs_p &[]i8, ws_p &[]f32, p4_blk_off int,
     }
 }
 
+@noinline
 fn kernel_gemv_q8_unpacked(out $&[]f32, qs &[]i8, ws &[]f32, blk_off int,
                            xq &[]i8, xs &[]f32, rows int, cols int) {
     nb := cols / 32
@@ -211,6 +219,7 @@ fn kernel_gemv_q8_unpacked(out $&[]f32, qs &[]i8, ws &[]f32, blk_off int,
     }
 }
 
+@noinline
 fn kernel_gemm_q4_p4(out $&[]f32, qs_p &[]u8, ws_p &[]f32, p4_blk_off int,
                      xq &[]i8, xs &[]f32, m_cnt int, rows int, cols int) {
     rg_cnt := rows / 4
@@ -243,6 +252,7 @@ fn kernel_gemm_q4_p4(out $&[]f32, qs_p &[]u8, ws_p &[]f32, p4_blk_off int,
     }
 }
 
+@noinline
 fn kernel_gemm_q4_unpacked(out $&[]f32, qs &[]u8, ws &[]f32, blk_off int,
                            xq &[]i8, xs &[]f32, m_cnt int, rows int, cols int) {
     nb := cols / 32
@@ -271,6 +281,7 @@ fn kernel_gemm_q4_unpacked(out $&[]f32, qs &[]u8, ws &[]f32, blk_off int,
     }
 }
 
+@noinline
 fn kernel_gemm_q4_p4_f16(out $&[]f32, qs_p &[]u8, ws_p &[]u16, p4_blk_off int,
                          xq &[]i8, xs &[]f32, m_cnt int, rows int, cols int) {
     rg_cnt := rows / 4
@@ -303,6 +314,7 @@ fn kernel_gemm_q4_p4_f16(out $&[]f32, qs_p &[]u8, ws_p &[]u16, p4_blk_off int,
     }
 }
 
+@noinline
 fn kernel_gemv_q4_p4_f16(out $&[]f32, qs_p &[]u8, ws_p &[]u16, p4_blk_off int,
                          xq &[]i8, xs &[]f32, rows int, cols int) {
     rg_cnt := rows / 4
@@ -330,6 +342,7 @@ fn kernel_gemv_q4_p4_f16(out $&[]f32, qs_p &[]u8, ws_p &[]u16, p4_blk_off int,
     }
 }
 
+@noinline
 fn kernel_gemv_q8_p4_f16(out $&[]f32, qs_p &[]i8, ws_p &[]u16, p4_blk_off int,
                          xq &[]i8, xs &[]f32, rows int, cols int) {
     rg_cnt := rows / 4
@@ -354,6 +367,7 @@ fn kernel_gemv_q8_p4_f16(out $&[]f32, qs_p &[]i8, ws_p &[]u16, p4_blk_off int,
     }
 }
 
+@noinline
 fn kernel_rope(vec $&[]f32, h_off int, half int, cos_tbl &[]f32, sin_tbl &[]f32, rope_off int) {
     h_off1 := h_off + half
     for j in 0:half {
@@ -366,18 +380,21 @@ fn kernel_rope(vec $&[]f32, h_off int, half int, cos_tbl &[]f32, sin_tbl &[]f32,
     }
 }
 
+@noinline
 fn kernel_vscale(dst $&[]f32, off_d int, x &[]f32, off_x int, s f32, n int) {
     for d in 0:n {
         dst[off_d + d] = x[off_x + d] * s
     }
 }
 
+@noinline
 fn kernel_vscale_inplace(x $&[]f32, off int, s f32, n int) {
     for d in 0:n {
         x[off + d] = x[off + d] * s
     }
 }
 
+@noinline
 fn kernel_copy16_32(dst_u8 $&[]u8, off_u int, dst_i8 $&[]i8, off_i int, src &string, p int) {
     for j in 0:16 {
         dst_u8[off_u + j] = u8(src[p + j])
@@ -936,6 +953,7 @@ fn check_p4_f16() int {
     << 0
 }
 
+@noinline
 fn kernel_pack_q4_p4k4_signed(chunk &string, qs_p $&[]u8, ws_p $&[]u16,
                                 gb_start int, cg_cnt int, nb int, row_bytes int) {
     for cg in 0:cg_cnt {
@@ -961,6 +979,7 @@ fn kernel_pack_q4_p4k4_signed(chunk &string, qs_p $&[]u8, ws_p $&[]u16,
     }
 }
 
+@noinline
 fn kernel_pack_q8_p4k4(chunk &string, qs_p $&[]i8, ws_p $&[]u16,
                         gb_start int, cg_cnt int, nb int, row_bytes int) {
     for cg in 0:cg_cnt {
@@ -986,6 +1005,7 @@ fn kernel_pack_q8_p4k4(chunk &string, qs_p $&[]i8, ws_p $&[]u16,
     }
 }
 
+@noinline
 fn kernel_gemv_q4_p4k4_signed(out $&[]f32, qs_p &[]u8, ws_p &[]u16, p4_blk_off int,
                                 xq &[]i8, xs &[]f32, rows int, cols int) {
     rg_cnt := rows / 4
@@ -1013,6 +1033,7 @@ fn kernel_gemv_q4_p4k4_signed(out $&[]f32, qs_p &[]u8, ws_p &[]u16, p4_blk_off i
     }
 }
 
+@noinline
 fn kernel_gemv_q8_p4k4(out $&[]f32, qs_p &[]i8, ws_p &[]u16, p4_blk_off int,
                          xq &[]i8, xs &[]f32, rows int, cols int) {
     rg_cnt := rows / 4
@@ -1037,6 +1058,7 @@ fn kernel_gemv_q8_p4k4(out $&[]f32, qs_p &[]i8, ws_p &[]u16, p4_blk_off int,
     }
 }
 
+@noinline
 fn kernel_gemm_q4_p4k4_signed(out $&[]f32, qs_p &[]u8, ws_p &[]u16, p4_blk_off int,
                                 xq &[]i8, xs &[]f32, m_cnt int, rows int, cols int) {
     rg_cnt := rows / 4
@@ -1069,6 +1091,7 @@ fn kernel_gemm_q4_p4k4_signed(out $&[]f32, qs_p &[]u8, ws_p &[]u16, p4_blk_off i
     }
 }
 
+@noinline
 fn kernel_gemm_q8_p4k4(out $&[]f32, qs_p &[]i8, ws_p &[]u16, p4_blk_off int,
                          xq &[]i8, xs &[]f32, m_cnt int, rows int, cols int) {
     rg_cnt := rows / 4
@@ -1098,6 +1121,7 @@ fn kernel_gemm_q8_p4k4(out $&[]f32, qs_p &[]i8, ws_p &[]u16, p4_blk_off int,
     }
 }
 
+@noinline
 fn kernel_attn_scores_paged(q &[]f32, keys &[]f32, bt &[]int, scores $&[]f32,
                             q_off int, bt_off int, block_stride int, kv_base int, kv_dim int,
                             head_dim int, seq_len int) {
@@ -1112,6 +1136,7 @@ fn kernel_attn_scores_paged(q &[]f32, keys &[]f32, bt &[]int, scores $&[]f32,
     }
 }
 
+@noinline
 fn kernel_softmax_scaled(scores $&[]f32, seq_len int, scale f32) {
     $max_v := scores[0] * scale
     scores[0] = max_v
@@ -1132,6 +1157,7 @@ fn kernel_softmax_scaled(scores $&[]f32, seq_len int, scale f32) {
     }
 }
 
+@noinline
 fn kernel_attn_vsum_paged(out $&[]f32, scores &[]f32, v_blocks &[]f32, bt &[]int,
                           out_off int, bt_off int, block_stride int, kv_base_off int, kv_dim int,
                           head_dim int, seq_len int) {
@@ -1146,24 +1172,28 @@ fn kernel_attn_vsum_paged(out $&[]f32, scores &[]f32, v_blocks &[]f32, bt &[]int
     }
 }
 
+@noinline
 fn kernel_vmul(out $&[]f32, a &[]f32, b &[]f32, n int) {
     for i in 0:n {
         out[i] = a[i] * b[i]
     }
 }
 
+@noinline
 fn kernel_vmul_inplace(a $&[]f32, b &[]f32, n int) {
     for i in 0:n {
         a[i] = a[i] * b[i]
     }
 }
 
+@noinline
 fn kernel_vsub(out $&[]f32, a &[]f32, b &[]f32, n int) {
     for i in 0:n {
         out[i] = a[i] - b[i]
     }
 }
 
+@noinline
 fn kernel_vsub_inplace(a $&[]f32, b &[]f32, n int) {
     for i in 0:n {
         a[i] = a[i] - b[i]
