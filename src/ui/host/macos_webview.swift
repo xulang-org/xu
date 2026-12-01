@@ -2,6 +2,31 @@ import AppKit
 import WebKit
 import Foundation
 
+private func xuJsonString(_ s: String) -> String {
+  if let data = try? JSONSerialization.data(withJSONObject: [s]),
+     var arr = String(data: data, encoding: .utf8),
+     arr.count >= 2 {
+    arr.removeFirst()
+    arr.removeLast()
+    return arr
+      .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+      .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+  }
+  return "\"\""
+}
+
+private func xuConfinedFileURL(baseDir: String, relativePath: String) -> URL? {
+  let trimmed = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+  if trimmed.isEmpty || trimmed.contains("..") || trimmed.contains("\\") || trimmed.contains("\0") {
+    return nil
+  }
+  let baseURL = URL(fileURLWithPath: baseDir).standardizedFileURL.resolvingSymlinksInPath()
+  let candidate = baseURL.appendingPathComponent(trimmed).standardizedFileURL.resolvingSymlinksInPath()
+  let basePrefix = baseURL.path.hasSuffix("/") ? baseURL.path : (baseURL.path + "/")
+  guard candidate.path.hasPrefix(basePrefix) else { return nil }
+  return candidate
+}
+
 // #ui/webview content plugin. Linked only when ui.register_content_plugin(webview) runs.
 // Registers into XuContentRegistry at load time.
 
@@ -180,6 +205,11 @@ final class XuInvokeScriptHandler: NSObject, WKScriptMessageHandlerWithReply {
       replyHandler(nil, "no host")
       return
     }
+    let secOrig = message.frameInfo.securityOrigin
+    guard secOrig.`protocol`.lowercased() == "xu", secOrig.host.lowercased() == "app" else {
+      replyHandler(nil, "forbidden origin")
+      return
+    }
     var name = ""
     var payload = ""
     if let d = message.body as? [String: Any] {
@@ -225,6 +255,23 @@ final class XuSchemeHandler: NSObject, WKURLSchemeHandler {
     // Fold WK quirks: /app.css from xu://app/ may become xu://app.css (host=app.css).
     let route = Self.normalizeRoute(host: host, path: path)
 
+    if route.hasPrefix("/__xu/") {
+      let origin = urlSchemeTask.request.value(forHTTPHeaderField: "Origin")?.lowercased() ?? ""
+      if !origin.isEmpty && origin != "xu://app" {
+        finish(urlSchemeTask, id: id, data: Data("forbidden origin\n".utf8), mime: "text/plain", status: 403)
+        return
+      }
+      if let docURL = urlSchemeTask.request.mainDocumentURL,
+         docURL.scheme?.lowercased() != "xu" || docURL.host?.lowercased() != "app" {
+        finish(urlSchemeTask, id: id, data: Data("forbidden origin\n".utf8), mime: "text/plain", status: 403)
+        return
+      }
+      if host != "app" && !(host == "ipc" && urlSchemeTask.request.mainDocumentURL?.host?.lowercased() == "app") {
+        finish(urlSchemeTask, id: id, data: Data("forbidden origin\n".utf8), mime: "text/plain", status: 403)
+        return
+      }
+    }
+
     if route.hasPrefix("/__xu/cancel2/") {
       requests?.cancel(String(route.dropFirst(14)))
       finish(urlSchemeTask,id: id,data: Data("cancelled".utf8),mime: "text/plain");return
@@ -264,12 +311,8 @@ final class XuSchemeHandler: NSObject, WKURLSchemeHandler {
           finish(urlSchemeTask, id: id, data: data, mime: Self.mimeFor(route: "/" + rel))
           return
         }
-        let file = (shell.tmp as NSString).appendingPathComponent(rel)
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: file)) {
-          finish(urlSchemeTask, id: id, data: data, mime: Self.mimeFor(route: "/" + rel))
-          return
-        }
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: rel)) {
+        if let fileURL = xuConfinedFileURL(baseDir: shell.tmp, relativePath: rel),
+           let data = try? Data(contentsOf: fileURL) {
           finish(urlSchemeTask, id: id, data: data, mime: Self.mimeFor(route: "/" + rel))
           return
         }
@@ -342,7 +385,7 @@ final class XuSchemeHandler: NSObject, WKURLSchemeHandler {
   static func loadWwwFile(shell: AppDelegate, route: String) -> Data? {
     var rel = route
     if rel.isEmpty || rel == "/" { rel = "/index.html" }
-    if rel.contains("..") { return nil }
+    if rel.contains("..") || rel.contains("\\") || rel.contains("\0") { return nil }
     // Staged index overlay when source lacked __XU__ / bridge ref.
     if rel == "/index.html" {
       let overlay = (shell.tmp as NSString).appendingPathComponent("xu_ui_www_index.html")
@@ -353,8 +396,8 @@ final class XuSchemeHandler: NSObject, WKURLSchemeHandler {
     if let packed = xuPackWwwData(rel) { return packed }
     let root = shell.readTrimmed("xu_ui_www_root.txt")
     if root.isEmpty || root == ":mem:" { return nil }
-    let path = (root as NSString).appendingPathComponent(String(rel.drop(while: { $0 == "/" })))
-    return try? Data(contentsOf: URL(fileURLWithPath: path))
+    guard let fileURL = xuConfinedFileURL(baseDir: root, relativePath: rel) else { return nil }
+    return try? Data(contentsOf: fileURL)
   }
 
   private func requestBodyData(_ req: URLRequest) -> Data? {
@@ -371,7 +414,6 @@ final class XuSchemeHandler: NSObject, WKURLSchemeHandler {
     let headers = [
       "Content-Type": mime,
       "Content-Length": "\(data.count)",
-      "Access-Control-Allow-Origin": "*",
     ]
     let resp = HTTPURLResponse(
       url: task.request.url ?? URL(string: "xu://app/")!,
@@ -475,7 +517,11 @@ final class XuWebViewPlugin: NSObject, XuContentPlugin, WKNavigationDelegate, WK
   }
 
   func isAppXuURL(_ s: String) -> Bool {
-    s.hasPrefix("xu://") || s.hasPrefix("http://app.xu") || s.hasPrefix("https://app.xu")
+    guard let u = URL(string: s), let scheme = u.scheme?.lowercased() else { return false }
+    let host = (u.host ?? "").lowercased()
+    if scheme == "xu" { return host == "app" || host.isEmpty }
+    if scheme == "http" || scheme == "https" { return host == "app.xu" }
+    return false
   }
 
   /// Map legacy http://app.xu/… → xu://app/…
@@ -823,16 +869,26 @@ final class XuWebViewPlugin: NSObject, XuContentPlugin, WKNavigationDelegate, WK
     suggestedFilename: String,
     completionHandler: @escaping (URL?) -> Void
   ) {
-    let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-      ?? URL(fileURLWithPath: NSTemporaryDirectory())
-    var dest = downloads.appendingPathComponent(suggestedFilename)
+    let downloads = (FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+      ?? URL(fileURLWithPath: NSTemporaryDirectory())).standardizedFileURL.resolvingSymlinksInPath()
+    let downloadsPrefix = downloads.path.hasSuffix("/") ? downloads.path : (downloads.path + "/")
+    var leaf = (suggestedFilename as NSString).lastPathComponent
+    leaf = leaf.replacingOccurrences(of: "\0", with: "").replacingOccurrences(of: "\\", with: "")
+    if leaf.isEmpty || leaf == "." || leaf == ".." || leaf.contains("/") {
+      leaf = "download"
+    }
+    var dest = downloads.appendingPathComponent(leaf).standardizedFileURL
+    let base = (leaf as NSString).deletingPathExtension
+    let ext = (leaf as NSString).pathExtension
     var n = 1
-    let base = (suggestedFilename as NSString).deletingPathExtension
-    let ext = (suggestedFilename as NSString).pathExtension
     while FileManager.default.fileExists(atPath: dest.path) {
       let name = ext.isEmpty ? "\(base)-\(n)" : "\(base)-\(n).\(ext)"
-      dest = downloads.appendingPathComponent(name)
+      dest = downloads.appendingPathComponent(name).standardizedFileURL
       n += 1
+    }
+    guard dest.resolvingSymlinksInPath().path.hasPrefix(downloadsPrefix) else {
+      completionHandler(nil)
+      return
     }
     lastDownloadPath = dest.path
     completionHandler(dest)
@@ -841,11 +897,9 @@ final class XuWebViewPlugin: NSObject, XuContentPlugin, WKNavigationDelegate, WK
   func downloadDidFinish(_ download: WKDownload) {
     let path = lastDownloadPath
     shell.appendShellFile("download\t\(path)")
-    let safe = path
-      .replacingOccurrences(of: "\\", with: "\\\\")
-      .replacingOccurrences(of: "'", with: "\\'")
+    let msgLit = xuJsonString("download: \(path)")
     web.evaluateJavaScript(
-      "var el=document.getElementById('out');if(el)el.textContent='download: \(safe)';",
+      "var el=document.getElementById('out');if(el)el.textContent=\(msgLit);",
       completionHandler: nil)
   }
 
@@ -1041,14 +1095,14 @@ final class XuWebViewPlugin: NSObject, XuContentPlugin, WKNavigationDelegate, WK
 
   func getCookies() {
     let out = (shell.tmp as NSString).appendingPathComponent("xu_ui_cookies.txt")
-    WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
+    WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
       let body = cookies.map { c in
         "\(c.name)=\(c.value);domain=\(c.domain);path=\(c.path)"
       }.joined(separator: "\n")
       try? body.write(toFile: out, atomically: true, encoding: .utf8)
       let n = cookies.count
-      DispatchQueue.main.async {
-        self.web.evaluateJavaScript(
+      DispatchQueue.main.async { [weak self] in
+        self?.web.evaluateJavaScript(
           "var el=document.getElementById('out');if(el)el.textContent='cookies: \(n)';",
           completionHandler: nil)
       }
@@ -1071,10 +1125,11 @@ final class XuWebViewPlugin: NSObject, XuContentPlugin, WKNavigationDelegate, WK
       .path: "/",
     ]
     guard let cookie = HTTPCookie(properties: props) else { return }
+    let msgLit = xuJsonString("cookie set: \(name)")
     WKWebsiteDataStore.default().httpCookieStore.setCookie(cookie) { [weak self] in
       self?.shell.appendShellFile("cookie_set\t\(name)")
       self?.web.evaluateJavaScript(
-        "var el=document.getElementById('out');if(el)el.textContent='cookie set: \(name)';",
+        "var el=document.getElementById('out');if(el)el.textContent=\(msgLit);",
         completionHandler: nil)
     }
   }
@@ -1096,10 +1151,8 @@ final class XuWebViewPlugin: NSObject, XuContentPlugin, WKNavigationDelegate, WK
         try? v.write(toFile: out, atomically: true, encoding: .utf8)
       }
     } else {
-      let esc = text
-        .replacingOccurrences(of: "\\", with: "\\\\")
-        .replacingOccurrences(of: "'", with: "\\'")
-      web.evaluateJavaScript("window.find('\(esc)',false,false,true,false,false,false)") { result, _ in
+      let queryLit = xuJsonString(text)
+      web.evaluateJavaScript("window.find(\(queryLit),false,false,true,false,false,false)") { result, _ in
         let ok = (result as? Bool) == true
         try? (ok ? "1" : "0").write(toFile: out, atomically: true, encoding: .utf8)
       }
@@ -1120,15 +1173,12 @@ final class XuWebViewPlugin: NSObject, XuContentPlugin, WKNavigationDelegate, WK
     let path = (shell.tmp as NSString).appendingPathComponent("xu_ui_inject.css")
     let css = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
     if css.isEmpty { return }
-    let esc = css
-      .replacingOccurrences(of: "\\", with: "\\\\")
-      .replacingOccurrences(of: "`", with: "\\`")
-      .replacingOccurrences(of: "$", with: "\\$")
+    let cssLit = xuJsonString(css)
     let js = """
     (function(){
       var s=document.getElementById('__xu_inject_css');
       if(!s){s=document.createElement('style');s.id='__xu_inject_css';document.documentElement.appendChild(s);}
-      s.textContent=`\(esc)`;
+      s.textContent=\(cssLit);
     })();
     """
     web.evaluateJavaScript(js, completionHandler: nil)
@@ -1147,12 +1197,9 @@ final class XuWebViewPlugin: NSObject, XuContentPlugin, WKNavigationDelegate, WK
     let out = (shell.tmp as NSString).appendingPathComponent("xu_ui_drop.txt")
     try? joined.write(toFile: out, atomically: true, encoding: .utf8)
     shell.appendShellFile("file_drop\t\(joined)")
-    let safe = paths.joined(separator: ", ")
-      .replacingOccurrences(of: "\\", with: "\\\\")
-      .replacingOccurrences(of: "'", with: "\\'")
-      .replacingOccurrences(of: "\n", with: " ")
+    let msgLit = xuJsonString("drop: " + paths.joined(separator: ", ").replacingOccurrences(of: "\n", with: " "))
     web.evaluateJavaScript(
-      "var el=document.getElementById('out');if(el)el.textContent='drop: \(safe)';",
+      "var el=document.getElementById('out');if(el)el.textContent=\(msgLit);",
       completionHandler: nil)
   }
 

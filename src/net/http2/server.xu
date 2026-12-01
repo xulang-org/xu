@@ -1,0 +1,646 @@
+@net/http2
+
+#crypto/tls
+#errors
+#net
+#strconv
+
+// HTTP/2 server connection loop (RFC 9113).
+// Supports prior-knowledge h2c (serve_tcp_conn) and TLS ALPN h2 (serve_tls_conn),
+// concurrent stream demultiplexing, HEADERS+CONTINUATION assembly, stateful HPACK,
+// flow-controlled DATA send/receive, and response trailers.
+
+pub struct ServerRequest {
+    pub stream_id int
+    pub method string
+    pub scheme string
+    pub authority string
+    pub path string
+    pub headers []Header
+    pub body string
+}
+
+pub struct ServerResponse {
+    pub status int
+    pub headers []Header
+    pub body string
+    pub trailers []Header
+}
+
+pub fn (r ServerRequest) header(name string) string {
+    want := ascii_lower_str(&name)
+    for i in 0:r.headers.len {
+        if r.headers[i].name == want {
+            << r.headers[i].value + ""
+        }
+    }
+    << ""
+}
+
+struct ServerStreamState {
+    sid int
+    headers_raw string
+    pending_headers bool
+    pending_end bool
+    headers_done bool
+    half_closed_remote bool
+    method string
+    scheme string
+    authority string
+    path string
+    req_headers []Header
+    body string
+}
+
+fn new_server_stream(sid int) ServerStreamState {
+    << ServerStreamState{
+        sid: sid,
+        headers_raw: "",
+        pending_headers: false,
+        pending_end: false,
+        headers_done: false,
+        half_closed_remote: false,
+        method: "",
+        scheme: "",
+        authority: "",
+        path: "",
+        req_headers: []Header{},
+        body: ""
+    }
+}
+
+struct H2Server {
+    is_tls bool
+    nc net.Conn
+    tc tls.Conn
+    rbuf string
+    rpos int
+    dyn_dec HpackTable
+    dyn_enc HpackTable
+    enc_size_update bool
+    conn_send_win int
+    conn_recv_unacked int
+    peer_max_frame int
+    peer_init_win int
+    last_client_sid int
+    pending_header_sid int
+    sids []int
+    streams []ServerStreamState
+    send_wins []int
+    recv_unacked []int
+    goaway_recv bool
+}
+
+fn new_h2_server(is_tls bool, nc net.Conn, tc tls.Conn) H2Server {
+    << H2Server{
+        is_tls: is_tls,
+        nc: nc,
+        tc: tc,
+        rbuf: "",
+        rpos: 0,
+        dyn_dec: hpack_table_new(DEFAULT_HPACK_TABLE_SIZE),
+        dyn_enc: hpack_table_new(DEFAULT_HPACK_TABLE_SIZE),
+        enc_size_update: false,
+        conn_send_win: DEFAULT_WINDOW_SIZE,
+        conn_recv_unacked: 0,
+        peer_max_frame: DEFAULT_MAX_FRAME_SIZE,
+        peer_init_win: DEFAULT_WINDOW_SIZE,
+        last_client_sid: 0,
+        pending_header_sid: 0,
+        sids: []int{},
+        streams: []ServerStreamState{},
+        send_wins: []int{},
+        recv_unacked: []int{},
+        goaway_recv: false
+    }
+}
+
+fn (s $&H2Server) close_conn() {
+    s.rbuf = ""
+    s.rpos = 0
+    if s.is_tls {
+        c := $&s.tc
+        c.close() >>> (err) {
+            _ := err
+            <<
+        }
+        <<
+    }
+    c := $&s.nc
+    c.close() >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn (s $&H2Server) wr(data &string) int {
+    if s.is_tls {
+        tc := $&s.tc
+        << tls_wr(tc, data) >>>
+    }
+    $off := 0
+    c := &s.nc
+    while off < data.len {
+        $count := 0
+        if off == 0 {
+            count = c.write(data) >>>
+        } else {
+            part := data[off:data.len]
+            count = c.write(&part) >>>
+        }
+        if count <= 0 || count > data.len - off { >> errors.new("http2: invalid write progress") }
+        off += count
+    }
+    << 0
+}
+
+fn (s $&H2Server) read_chunk(want int) string {
+    if s.is_tls {
+        tc := $&s.tc
+        << tc.read(want) >>>
+    }
+    c := &s.nc
+    << c.read(want) >>>
+}
+
+fn (s $&H2Server) fill_buf(need int) int {
+    avail := s.rbuf.len - s.rpos
+    if avail >= need { << 0 }
+    if s.rpos > 0 {
+        if avail <= 0 {
+            s.rbuf = ""
+            s.rpos = 0
+        } else {
+            s.rbuf = s.rbuf[s.rpos:s.rbuf.len]
+            s.rpos = 0
+        }
+    }
+    while s.rbuf.len - s.rpos < need {
+        missing := need - (s.rbuf.len - s.rpos)
+        $want := 16384
+        if missing > want { want = missing }
+        chunk := s.read_chunk(want) >>>
+        if chunk.len == 0 { >> errors.new("http2: unexpected EOF") }
+        if chunk.len > want { >> errors.new("http2: invalid read progress") }
+        rb := $&s.rbuf
+        rb.push_str(chunk)
+    }
+    << 0
+}
+
+fn (s $&H2Server) rd_frame() Frame {
+    s.fill_buf(9) >>>
+    $f := frame_header_at(&s.rbuf, s.rpos) >>>
+    size := u24_at(&s.rbuf, s.rpos)
+    s.rpos += 9
+    if size > 0 {
+        s.fill_buf(size) >>>
+        f.payload = s.rbuf[s.rpos:(s.rpos + size)]
+        s.rpos += size
+    }
+    if s.rpos >= s.rbuf.len {
+        s.rbuf = ""
+        s.rpos = 0
+    }
+    << f
+}
+
+fn clone_srv_stream(st &ServerStreamState) ServerStreamState {
+    << ServerStreamState{
+        sid: st.sid,
+        headers_raw: st.headers_raw + "",
+        pending_headers: st.pending_headers,
+        pending_end: st.pending_end,
+        headers_done: st.headers_done,
+        half_closed_remote: st.half_closed_remote,
+        method: st.method + "",
+        scheme: st.scheme + "",
+        authority: st.authority + "",
+        path: st.path + "",
+        req_headers: clone_h2_headers(&st.req_headers),
+        body: st.body + ""
+    }
+}
+
+fn remove_srv_stream_from(arr &[]ServerStreamState, idx int) []ServerStreamState {
+    $out := []ServerStreamState{}
+    for i in 0:arr.len {
+        if i != idx { out.push(clone_srv_stream(&arr[i])) }
+    }
+    << out
+}
+
+fn (s $&H2Server) drop_stream(sid int) {
+    idx := find_sid_idx(&s.sids, sid)
+    if idx < 0 { << }
+    s.sids = remove_int_from(&s.sids, idx)
+    s.streams = remove_srv_stream_from(&s.streams, idx)
+    s.send_wins = remove_int_from(&s.send_wins, idx)
+    s.recv_unacked = remove_int_from(&s.recv_unacked, idx)
+}
+
+fn (s $&H2Server) finish_stream_headers(idx int) bool {
+    raw := s.streams[idx].headers_raw + ""
+    is_trl := s.streams[idx].headers_done
+    $decoded := []Header{}
+    _ := decode_block_into($&s.dyn_dec, &raw, $&decoded, true, is_trl) >>>
+    st := $&s.streams[idx]
+    st.headers_raw = ""
+    st.pending_headers = false
+    if !st.headers_done {
+        $reg := []Header{}
+        for i in 0:decoded.len {
+            h := &decoded[i]
+            if h.name == ":method" {
+                st.method = h.value + ""
+            } else if h.name == ":scheme" {
+                st.scheme = h.value + ""
+            } else if h.name == ":authority" {
+                st.authority = h.value + ""
+            } else if h.name == ":path" {
+                st.path = h.value + ""
+            } else {
+                reg.push(Header{name: h.name + "", value: h.value + ""})
+            }
+        }
+        st.req_headers = reg
+        st.headers_done = true
+    } else {
+        if !st.pending_end {
+            >> errors.new("http2: trailers without END_STREAM")
+        }
+    }
+    if st.pending_end {
+        st.half_closed_remote = true
+        << true
+    }
+    << false
+}
+
+fn (s $&H2Server) build_request(idx int) ServerRequest {
+    st := &s.streams[idx]
+    << ServerRequest{
+        stream_id: st.sid,
+        method: st.method + "",
+        scheme: st.scheme + "",
+        authority: st.authority + "",
+        path: st.path + "",
+        headers: clone_h2_headers(&st.req_headers),
+        body: st.body + ""
+    }
+}
+
+struct H2FnBox {
+    f fn(ServerRequest) ServerResponse
+}
+
+fn h2_fn_invoke(req ServerRequest, box &H2FnBox) ServerResponse {
+    h := box.f
+    << h(req)
+}
+
+fn send_response_state#S(s $&H2Server, sid int, resp &ServerResponse, state &S, handle fn(ServerRequest, &S) ServerResponse) string {
+    $status := resp.status
+    if status == 0 { status = 200 }
+    esu_hdr := s.enc_size_update
+    hdr_blk := encode_response_headers_dyn($&s.dyn_enc, esu_hdr, status, &resp.headers) >>> (err) { << err.msg() }
+    s.enc_size_update = false
+
+    has_body := resp.body.len > 0
+    has_trailers := resp.trailers.len > 0
+    end_on_hdrs := !has_body && !has_trailers
+    hdr_wire := encode_headers_frames(sid, &hdr_blk, s.peer_max_frame, end_on_hdrs)
+    _ := s.wr(&hdr_wire) >>> (err) { << err.msg() }
+
+    if has_body {
+        $off := 0
+        while off < resp.body.len {
+            $idx := find_sid_idx(&s.sids, sid)
+            if idx < 0 { << "" }
+            $avail := s.conn_send_win
+            if s.send_wins[idx] < avail { avail = s.send_wins[idx] }
+            while avail <= 0 {
+                $cont := true
+                em := process_next_frame_state(s, state, handle, $&cont)
+                if em.len > 0 { << em }
+                idx = find_sid_idx(&s.sids, sid)
+                if idx < 0 { << "" }
+                avail = s.conn_send_win
+                if s.send_wins[idx] < avail { avail = s.send_wins[idx] }
+            }
+            $chunk_len := resp.body.len - off
+            if chunk_len > s.peer_max_frame { chunk_len = s.peer_max_frame }
+            if chunk_len > avail { chunk_len = avail }
+            is_last := off + chunk_len == resp.body.len
+            $dflags := 0
+            if is_last && !has_trailers { dflags = FLAG_END_STREAM }
+            s.conn_send_win -= chunk_len
+            s.send_wins[idx] -= chunk_len
+            df := encode_frame(FRAME_DATA, dflags, sid, resp.body[off:(off + chunk_len)])
+            _ := s.wr(&df) >>> (err) { << err.msg() }
+            off += chunk_len
+        }
+    }
+
+    if has_trailers {
+        esu_trl := s.enc_size_update
+        trl_blk := encode_trailers_dyn($&s.dyn_enc, esu_trl, &resp.trailers) >>> (err) { << err.msg() }
+        s.enc_size_update = false
+        trl_wire := encode_headers_frames(sid, &trl_blk, s.peer_max_frame, true)
+        _ := s.wr(&trl_wire) >>> (err) { << err.msg() }
+    }
+
+    s.drop_stream(sid)
+    << ""
+}
+
+fn dispatch_stream_state#S(s $&H2Server, idx int, state &S, handle fn(ServerRequest, &S) ServerResponse) string {
+    req := s.build_request(idx)
+    sid := req.stream_id
+    resp := handle(req, state)
+    << send_response_state(s, sid, &resp, state, handle)
+}
+
+fn (s $&H2Server) rd_frame_or_eof(eof_clean $&bool) Frame {
+    << s.rd_frame() >>> (err) {
+        if err.msg() == "http2: unexpected EOF" && s.pending_header_sid == 0 && s.sids.len == 0 {
+            *eof_clean = true
+            << Frame{typ: -1, flags: 0, stream_id: 0, payload: ""}
+        }
+        >> err
+    }
+}
+
+fn (s $&H2Server) apply_peer_settings(f &Frame) int {
+    validate_settings(f) >>>
+    $off := 0
+    while off < f.payload.len {
+        id := ((f.payload[off] & 255) << 8) | (f.payload[off + 1] & 255)
+        value := u32_at(&f.payload, off + 2)
+        if id == SETTINGS_HEADER_TABLE_SIZE {
+            $cap_sz := value
+            if cap_sz > DEFAULT_HPACK_TABLE_SIZE { cap_sz = DEFAULT_HPACK_TABLE_SIZE }
+            de := $&s.dyn_enc
+            de.set_max_size(cap_sz)
+            s.enc_size_update = true
+        } else if id == SETTINGS_INITIAL_WINDOW_SIZE {
+            delta := value - s.peer_init_win
+            apply_peer_window_delta($&s.send_wins, delta) >>>
+            s.peer_init_win = value
+        } else if id == SETTINGS_MAX_FRAME_SIZE {
+            s.peer_max_frame = value
+        }
+        off += 6
+    }
+    << 0
+}
+
+fn process_next_frame_state#S(s $&H2Server, state &S, handle fn(ServerRequest, &S) ServerResponse, cont_out $&bool) string {
+    *cont_out = true
+    $eof_clean := false
+    f := s.rd_frame_or_eof($&eof_clean) >>> (err) { << err.msg() }
+    if eof_clean {
+        *cont_out = false
+        << ""
+    }
+
+    if s.pending_header_sid != 0 {
+        if f.typ != FRAME_CONTINUATION || f.stream_id != s.pending_header_sid {
+            << "http2: expected CONTINUATION"
+        }
+        idx := find_sid_idx(&s.sids, f.stream_id)
+        if idx < 0 { << "http2: unknown stream in CONTINUATION" }
+        st := $&s.streams[idx]
+        if f.payload.len > MAX_HEADER_BYTES - st.headers_raw.len {
+            << "http2: header size limit exceeded"
+        }
+        hr := $&st.headers_raw
+        hr.push_str(f.payload)
+        if (f.flags & FLAG_END_HEADERS) != 0 {
+            s.pending_header_sid = 0
+            done := s.finish_stream_headers(idx) >>> (err) { << err.msg() }
+            if done {
+                em := dispatch_stream_state(s, idx, state, handle)
+                if em.len > 0 { << em }
+            }
+        }
+        << ""
+    }
+
+    if f.typ == FRAME_CONTINUATION { << "http2: unexpected CONTINUATION" }
+    if f.typ == FRAME_SETTINGS {
+        _ := s.apply_peer_settings(&f) >>> (err) { << err.msg() }
+        if (f.flags & FLAG_ACK) == 0 {
+            ack := encode_frame(FRAME_SETTINGS, FLAG_ACK, 0, "")
+            _ := s.wr(&ack) >>> (err) { << err.msg() }
+        }
+        << ""
+    }
+    if f.typ == FRAME_PING {
+        if f.stream_id != 0 || f.payload.len != 8 { << "http2: invalid PING" }
+        if (f.flags & FLAG_ACK) == 0 {
+            pong := encode_frame(FRAME_PING, FLAG_ACK, 0, f.payload + "")
+            _ := s.wr(&pong) >>> (err) { << err.msg() }
+        }
+        << ""
+    }
+    if f.typ == FRAME_PRIORITY {
+        if f.stream_id == 0 || f.payload.len != 5 { << "http2: invalid PRIORITY" }
+        << ""
+    }
+    if f.typ == FRAME_WINDOW_UPDATE {
+        if f.payload.len != 4 { << "http2: invalid WINDOW_UPDATE" }
+        inc := u32_at(&f.payload, 0) & 2147483647
+        if inc == 0 { << "http2: invalid WINDOW_UPDATE" }
+        if f.stream_id == 0 {
+            if s.conn_send_win > 2147483647 - inc { << "http2: flow control window overflow" }
+            s.conn_send_win += inc
+        } else {
+            idx := find_sid_idx(&s.sids, f.stream_id)
+            if idx >= 0 {
+                if s.send_wins[idx] > 2147483647 - inc { << "http2: flow control window overflow" }
+                s.send_wins[idx] += inc
+            }
+        }
+        << ""
+    }
+    if f.typ == FRAME_RST_STREAM {
+        if f.stream_id == 0 || f.payload.len != 4 { << "http2: invalid RST_STREAM" }
+        s.drop_stream(f.stream_id)
+        << ""
+    }
+    if f.typ == FRAME_GOAWAY {
+        if f.stream_id != 0 || f.payload.len < 8 { << "http2: invalid GOAWAY" }
+        s.goaway_recv = true
+        if s.sids.len == 0 { *cont_out = false }
+        << ""
+    }
+    if f.typ == FRAME_HEADERS {
+        if f.stream_id == 0 || (f.stream_id & 1) == 0 {
+            << "http2: invalid client stream id"
+        }
+        $idx := find_sid_idx(&s.sids, f.stream_id)
+        if idx >= 0 {
+            st := $&s.streams[idx]
+            if !st.headers_done || st.half_closed_remote {
+                << "http2: unexpected HEADERS on stream"
+            }
+            frag := field_fragment(&f) >>> (err) { << err.msg() }
+            if frag.len > MAX_HEADER_BYTES { << "http2: header size limit exceeded" }
+            st.pending_end = (f.flags & FLAG_END_STREAM) != 0
+            st.headers_raw = frag
+            if (f.flags & FLAG_END_HEADERS) != 0 {
+                done := s.finish_stream_headers(idx) >>> (err) { << err.msg() }
+                if done {
+                    em := dispatch_stream_state(s, idx, state, handle)
+                    if em.len > 0 { << em }
+                }
+            } else {
+                st.pending_headers = true
+                s.pending_header_sid = f.stream_id
+            }
+            << ""
+        }
+        if f.stream_id <= s.last_client_sid {
+            << "http2: non-increasing stream id"
+        }
+        s.last_client_sid = f.stream_id
+        frag := field_fragment(&f) >>> (err) { << err.msg() }
+        if frag.len > MAX_HEADER_BYTES { << "http2: header size limit exceeded" }
+        $st := new_server_stream(f.stream_id)
+        st.pending_end = (f.flags & FLAG_END_STREAM) != 0
+        st.headers_raw = frag
+        s.sids.push(f.stream_id)
+        s.streams.push(st)
+        s.send_wins.push(s.peer_init_win)
+        s.recv_unacked.push(0)
+        idx = s.sids.len - 1
+        if (f.flags & FLAG_END_HEADERS) != 0 {
+            done := s.finish_stream_headers(idx) >>> (err) { << err.msg() }
+            if done {
+                em := dispatch_stream_state(s, idx, state, handle)
+                if em.len > 0 { << em }
+            }
+        } else {
+            st_ref := $&s.streams[idx]
+            st_ref.pending_headers = true
+            s.pending_header_sid = f.stream_id
+        }
+        << ""
+    }
+    if f.typ == FRAME_DATA {
+        if f.stream_id == 0 { << "http2: zero stream id" }
+        idx := find_sid_idx(&s.sids, f.stream_id)
+        if idx < 0 { << "http2: DATA on unknown stream" }
+        st := $&s.streams[idx]
+        if !st.headers_done || st.half_closed_remote {
+            << "http2: DATA on invalid stream state"
+        }
+        data := field_fragment(&f) >>> (err) { << err.msg() }
+        if data.len > MAX_BODY_BYTES - st.body.len {
+            << "http2: body size limit exceeded"
+        }
+        b := $&st.body
+        b.push_str(data)
+        is_end := (f.flags & FLAG_END_STREAM) != 0
+        if is_end {
+            st.half_closed_remote = true
+        }
+        $wu := ""
+        if f.payload.len > 0 {
+            s.conn_recv_unacked += f.payload.len
+            if s.conn_recv_unacked >= WINDOW_UPDATE_BATCH_THRESHOLD {
+                wu.push_str(encode_frame(FRAME_WINDOW_UPDATE, 0, 0, be32(s.conn_recv_unacked)))
+                s.conn_recv_unacked = 0
+            }
+        }
+        if is_end {
+            if wu.len > 0 { _ := s.wr(&wu) >>> (err) { << err.msg() } }
+            em := dispatch_stream_state(s, idx, state, handle)
+            if em.len > 0 { << em }
+            << ""
+        }
+        if f.payload.len > 0 {
+            s.recv_unacked[idx] += f.payload.len
+            if s.recv_unacked[idx] >= WINDOW_UPDATE_BATCH_THRESHOLD {
+                wu.push_str(encode_frame(FRAME_WINDOW_UPDATE, 0, f.stream_id, be32(s.recv_unacked[idx])))
+                s.recv_unacked[idx] = 0
+            }
+        }
+        if wu.len > 0 { _ := s.wr(&wu) >>> (err) { << err.msg() } }
+        << ""
+    }
+    << ""
+}
+
+fn run_state#S(s $&H2Server, state &S, handle fn(ServerRequest, &S) ServerResponse) string {
+    _ := s.fill_buf(PREFACE.len) >>> (err) {
+        s.close_conn()
+        << err.msg()
+    }
+    got_pref := s.rbuf[s.rpos:(s.rpos + PREFACE.len)]
+    if got_pref != PREFACE {
+        s.close_conn()
+        << "http2: invalid client preface"
+    }
+    s.rpos += PREFACE.len
+
+    srv_settings := encode_frame(FRAME_SETTINGS, 0, 0, initial_settings_payload())
+    _ := s.wr(&srv_settings) >>> (err) {
+        s.close_conn()
+        << err.msg()
+    }
+    f := s.rd_frame() >>> (err) {
+        s.close_conn()
+        << err.msg()
+    }
+    _ := initial_settings(&f) >>> (err) {
+        s.close_conn()
+        << err.msg()
+    }
+    _ := s.apply_peer_settings(&f) >>> (err) {
+        s.close_conn()
+        << err.msg()
+    }
+    ack := encode_frame(FRAME_SETTINGS, FLAG_ACK, 0, "")
+    _ := s.wr(&ack) >>> (err) {
+        s.close_conn()
+        << err.msg()
+    }
+
+    while true {
+        $cont := true
+        em := process_next_frame_state(s, state, handle, $&cont)
+        if em.len > 0 {
+            s.close_conn()
+            << em
+        }
+        if !cont { <- }
+    }
+    s.close_conn()
+    << ""
+}
+
+pub fn serve_tcp_conn_with_state#S(nc net.Conn, state &S, handle fn(ServerRequest, &S) ServerResponse) string {
+    $s := new_h2_server(false, nc, tls.closed_conn())
+    << run_state($&s, state, handle)
+}
+
+pub fn serve_tls_conn_with_state#S(tc tls.Conn, state &S, handle fn(ServerRequest, &S) ServerResponse) string {
+    $s := new_h2_server(true, net.closed_conn(), tc)
+    << run_state($&s, state, handle)
+}
+
+pub fn serve_tcp_conn(nc net.Conn, handle fn(ServerRequest) ServerResponse) int {
+    box := H2FnBox{f: handle}
+    err_msg := serve_tcp_conn_with_state(nc, &box, h2_fn_invoke)
+    if err_msg.len > 0 { >> errors.new(err_msg) }
+    << 0
+}
+
+pub fn serve_tls_conn(tc tls.Conn, handle fn(ServerRequest) ServerResponse) int {
+    box := H2FnBox{f: handle}
+    err_msg := serve_tls_conn_with_state(tc, &box, h2_fn_invoke)
+    if err_msg.len > 0 { >> errors.new(err_msg) }
+    << 0
+}

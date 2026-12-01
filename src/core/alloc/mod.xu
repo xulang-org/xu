@@ -10,6 +10,8 @@ $freestanding
 const HEAP_MAGIC = 0x5855484541503031u64 // "XUHEAP01"
 const HEAP_HDR_SIZE = 48
 const HEAP_MIN_PAYLOAD = 16
+const POOL_FREE_MAGIC = 0x5855504F4F4C4652u64 // "XUPOOLFR"
+const BUDDY_FREE_MAGIC = 0x5855425544445946u64 // "XUBUDDYF"
 
 pub const BUDDY_MAX_ORDER = 10
 
@@ -212,6 +214,9 @@ pub fn fixed_pool_init(p *raw FixedPoolAllocator, mem_base *raw u8, mem_bytes us
     while cur <= raw_end && (raw_end - cur) >= stride {
         unsafe {
             *(cur as *raw usize) = usize(0)
+            if stride >= usize(16) {
+                *((cur + usize(8)) as *raw u64) = POOL_FREE_MAGIC ^ u64(cur)
+            }
             if prev != usize(0) {
                 *(prev as *raw usize) = cur
             }
@@ -247,6 +252,9 @@ pub fn (p $&FixedPoolAllocator) alloc_slot() *raw u8 {
     unsafe {
         nxt := *(slot as *raw usize)
         p.free_head = nxt
+        if p.slot_size >= usize(16) {
+            *((slot + usize(8)) as *raw u64) = u64(0)
+        }
     }
     if p.free_count > usize(0) {
         p.free_count -= usize(1)
@@ -273,17 +281,23 @@ pub fn (p $&FixedPoolAllocator) free_slot(ptr *raw u8) bool {
         << false
     }
     unsafe {
-        // Detect double free by scanning the intrusive freelist.
-        $cur := p.free_head
-        $steps := usize(0)
-        while cur != usize(0) && steps < p.capacity {
-            if cur == addr {
-                << false
+        // O(1) fast-path using salted free tag when stride >= 16; fallback scan on tag match or 8B slots.
+        need_scan := slot_sz < usize(16) || *((addr + usize(8)) as *raw u64) == (POOL_FREE_MAGIC ^ u64(addr))
+        if need_scan {
+            $cur := p.free_head
+            $steps := usize(0)
+            while cur != usize(0) && steps < p.capacity {
+                if cur == addr {
+                    << false
+                }
+                cur = *(cur as *raw usize)
+                steps += usize(1)
             }
-            cur = *(cur as *raw usize)
-            steps += usize(1)
         }
         *(addr as *raw usize) = p.free_head
+        if slot_sz >= usize(16) {
+            *((addr + usize(8)) as *raw u64) = POOL_FREE_MAGIC ^ u64(addr)
+        }
     }
     p.free_head = addr
     p.free_count += usize(1)
@@ -556,6 +570,143 @@ pub fn (a $&LinkedListAllocator) alloc(layout Layout) *raw u8 {
     << a.alloc_raw(usize(layout.size), usize(layout.align))
 }
 
+pub fn (a $&LinkedListAllocator) realloc(ptr *raw u8, new_size usize, align usize) *raw u8 {
+    if ptr == 0 as *raw u8 {
+        << a.alloc_raw(new_size, align)
+    }
+    if new_size == usize(0) {
+        _ := a.dealloc_raw(ptr)
+        << 0 as *raw u8
+    }
+    if align != usize(0) && !is_power_of_two(align) {
+        << 0 as *raw u8
+    }
+    addr := ptr as usize
+    if addr < a.base + usize(HEAP_HDR_SIZE) || addr >= a.end {
+        << 0 as *raw u8
+    }
+    $eff_align := align
+    if eff_align < usize(16) {
+        eff_align = usize(16)
+    }
+    $req := align_up(new_size, usize(16))
+    if req == usize(0) {
+        << 0 as *raw u8
+    }
+    if req < usize(HEAP_MIN_PAYLOAD) {
+        req = usize(HEAP_MIN_PAYLOAD)
+    }
+    cur := addr - usize(HEAP_HDR_SIZE)
+    $old_sz := usize(0)
+    unsafe {
+        blk := cur as *raw HeapNode
+        if (*blk).magic != HEAP_MAGIC || (*blk).is_free != u64(0) {
+            << 0 as *raw u8
+        }
+        old_sz = usize((*blk).size)
+        align_ok := (addr & (eff_align - usize(1))) == usize(0)
+        if align_ok {
+            if old_sz >= req {
+                rem := old_sz - req
+                if rem >= usize(HEAP_HDR_SIZE + HEAP_MIN_PAYLOAD) {
+                    tail := cur + usize(HEAP_HDR_SIZE) + req
+                    tail_sz := rem - usize(HEAP_HDR_SIZE)
+                    old_next := (*blk).next
+                    tail_blk := tail as *raw HeapNode
+                    *tail_blk = HeapNode{
+                        magic: HEAP_MAGIC,
+                        size: u64(tail_sz),
+                        is_free: u64(1),
+                        prev: u64(cur),
+                        next: old_next,
+                        pad: u64(0)
+                    }
+                    if old_next != u64(0) {
+                        nxt_blk := usize(old_next) as *raw HeapNode
+                        (*nxt_blk).prev = u64(tail)
+                    }
+                    (*blk).size = u64(req)
+                    (*blk).next = u64(tail)
+                    a.block_count += usize(1)
+                    a.bytes_used -= rem
+                    a.bytes_free += tail_sz
+                    if old_next != u64(0) {
+                        nxt := usize(old_next) as *raw HeapNode
+                        if (*nxt).magic == HEAP_MAGIC && (*nxt).is_free == u64(1) {
+                            (*tail_blk).size += u64(HEAP_HDR_SIZE) + (*nxt).size
+                            after := (*nxt).next
+                            (*tail_blk).next = after
+                            if after != u64(0) {
+                                after_blk := usize(after) as *raw HeapNode
+                                (*after_blk).prev = u64(tail)
+                            }
+                            (*nxt).magic = u64(0)
+                            a.block_count -= usize(1)
+                            a.bytes_free += usize(HEAP_HDR_SIZE)
+                        }
+                    }
+                }
+                << ptr
+            }
+            nxt_addr := usize((*blk).next)
+            if nxt_addr != usize(0) {
+                nxt := nxt_addr as *raw HeapNode
+                if (*nxt).magic == HEAP_MAGIC && (*nxt).is_free == u64(1) {
+                    combined := old_sz + usize(HEAP_HDR_SIZE) + usize((*nxt).size)
+                    if combined >= req {
+                        after := (*nxt).next
+                        (*blk).next = after
+                        if after != u64(0) {
+                            after_blk := usize(after) as *raw HeapNode
+                            (*after_blk).prev = u64(cur)
+                        }
+                        (*nxt).magic = u64(0)
+                        a.block_count -= usize(1)
+                        a.bytes_used += usize(HEAP_HDR_SIZE) + usize((*nxt).size)
+                        a.bytes_free -= usize((*nxt).size)
+                        (*blk).size = u64(combined)
+                        rem2 := combined - req
+                        if rem2 >= usize(HEAP_HDR_SIZE + HEAP_MIN_PAYLOAD) {
+                            tail2 := cur + usize(HEAP_HDR_SIZE) + req
+                            tail2_sz := rem2 - usize(HEAP_HDR_SIZE)
+                            tail2_blk := tail2 as *raw HeapNode
+                            *tail2_blk = HeapNode{
+                                magic: HEAP_MAGIC,
+                                size: u64(tail2_sz),
+                                is_free: u64(1),
+                                prev: u64(cur),
+                                next: after,
+                                pad: u64(0)
+                            }
+                            if after != u64(0) {
+                                after_blk2 := usize(after) as *raw HeapNode
+                                (*after_blk2).prev = u64(tail2)
+                            }
+                            (*blk).size = u64(req)
+                            (*blk).next = u64(tail2)
+                            a.block_count += usize(1)
+                            a.bytes_used -= rem2
+                            a.bytes_free += tail2_sz
+                        }
+                        << ptr
+                    }
+                }
+            }
+        }
+    }
+    new_ptr := a.alloc_raw(new_size, align)
+    if new_ptr == 0 as *raw u8 {
+        << 0 as *raw u8
+    }
+    $copy_bytes := old_sz
+    if new_size < copy_bytes {
+        copy_bytes = new_size
+    }
+    _ := mem.memcpy(new_ptr, ptr, int(copy_bytes))
+    _ := a.dealloc_raw(ptr)
+    << new_ptr
+}
+
 pub fn (a $&LinkedListAllocator) dealloc(ptr *raw u8, layout Layout) {
     ok := a.dealloc_raw(ptr)
     if !ok && layout.size < 0 {
@@ -589,6 +740,8 @@ pub fn (a &LinkedListAllocator) frees() usize {
 pub struct BuddyBlock {
     pub next u64
     pub prev u64
+    pub magic u64
+    pub order u64
 }
 
 @repr("C")
@@ -614,6 +767,8 @@ fn buddy_list_push(b *raw BuddyAllocator, order int, addr u64) {
         node := addr as *raw BuddyBlock
         (*node).next = head
         (*node).prev = u64(0)
+        (*node).magic = BUDDY_FREE_MAGIC
+        (*node).order = u64(order)
         if head != u64(0) {
             hnode := head as *raw BuddyBlock
             (*hnode).prev = addr
@@ -637,36 +792,69 @@ fn buddy_list_pop(b *raw BuddyAllocator, order int) u64 {
         }
         (*hnode).next = u64(0)
         (*hnode).prev = u64(0)
+        (*hnode).magic = u64(0)
+        (*hnode).order = u64(0)
         << head
     }
 }
 
-fn buddy_list_remove(b *raw BuddyAllocator, order int, target u64) bool {
-    unsafe {
-        $cur := (*b).free_lists[order]
-        while cur != u64(0) {
-            node := cur as *raw BuddyBlock
-            if cur == target {
-                prv := (*node).prev
-                nxt := (*node).next
-                if prv != u64(0) {
-                    pnode := prv as *raw BuddyBlock
-                    (*pnode).next = nxt
-                } else {
-                    buddy_head_set(b, order, nxt)
-                }
-                if nxt != u64(0) {
-                    nnode := nxt as *raw BuddyBlock
-                    (*nnode).prev = prv
-                }
-                (*node).next = u64(0)
-                (*node).prev = u64(0)
-                << true
-            }
-            cur = (*node).next
-        }
+fn buddy_is_linked_free(b *raw BuddyAllocator, ord int, cand u64) bool {
+    if ord < 0 || ord > BUDDY_MAX_ORDER || cand == u64(0) {
+        << false
     }
-    << false
+    unsafe {
+        base := (*b).base
+        total_bytes := u64((*b).total_pages) << u64(12)
+        block_bytes := u64(4096) << u64(ord)
+        if base == u64(0) || cand < base || (cand - base) >= total_bytes || (total_bytes - (cand - base)) < block_bytes {
+            << false
+        }
+        if ((cand - base) & (block_bytes - u64(1))) != u64(0) {
+            << false
+        }
+        node := cand as *raw BuddyBlock
+        if (*node).magic != BUDDY_FREE_MAGIC || (*node).order != u64(ord) {
+            << false
+        }
+        prv := (*node).prev
+        if prv == u64(0) {
+            << (*b).free_lists[ord] == cand
+        }
+        if prv == cand || prv < base || (prv - base) >= total_bytes || (total_bytes - (prv - base)) < block_bytes {
+            << false
+        }
+        if ((prv - base) & (block_bytes - u64(1))) != u64(0) {
+            << false
+        }
+        pnode := prv as *raw BuddyBlock
+        << (*pnode).magic == BUDDY_FREE_MAGIC && (*pnode).order == u64(ord) && (*pnode).next == cand
+    }
+}
+
+fn buddy_list_remove(b *raw BuddyAllocator, order int, target u64) bool {
+    if !buddy_is_linked_free(b, order, target) {
+        << false
+    }
+    unsafe {
+        node := target as *raw BuddyBlock
+        prv := (*node).prev
+        nxt := (*node).next
+        if prv != u64(0) {
+            pnode := prv as *raw BuddyBlock
+            (*pnode).next = nxt
+        } else {
+            buddy_head_set(b, order, nxt)
+        }
+        if nxt != u64(0) {
+            nnode := nxt as *raw BuddyBlock
+            (*nnode).prev = prv
+        }
+        (*node).next = u64(0)
+        (*node).prev = u64(0)
+        (*node).magic = u64(0)
+        (*node).order = u64(0)
+    }
+    << true
 }
 
 pub fn buddy_init(b *raw BuddyAllocator, base u64, num_pages usize) bool {
@@ -797,19 +985,22 @@ pub fn (b $&BuddyAllocator) free_order(addr u64, order int) bool {
 
     unsafe {
         bp := (&*b) as *raw BuddyAllocator
-        // Reject double-free or overlapping free against any existing free block.
-        $chk_ord := 0
+        // O(max_order) double-free & ancestor/same-base overlap rejection.
+        $chk_ord := order
         while chk_ord <= b.max_order {
             chk_bytes := u64(4096) << u64(chk_ord)
-            $cur := (*bp).free_lists[chk_ord]
-            while cur != u64(0) {
-                cur_off := cur - b.base
-                if cur_off < off + block_bytes && off < cur_off + chk_bytes {
-                    << false
-                }
-                cur = (*(cur as *raw BuddyBlock)).next
+            anc := b.base + (off & (u64(0) - chk_bytes))
+            if buddy_is_linked_free(bp, chk_ord, anc) {
+                << false
             }
             chk_ord += 1
+        }
+        $sub_ord := 0
+        while sub_ord < order {
+            if buddy_is_linked_free(bp, sub_ord, addr) {
+                << false
+            }
+            sub_ord += 1
         }
         $cur_addr := addr
         $cur_order := order

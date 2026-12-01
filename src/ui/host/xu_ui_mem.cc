@@ -144,18 +144,39 @@ static void inv_signal(void) {
 }
 static void inv_wait(DWORD ms) {
   DWORD wait_ms = (ms == 0) ? 20 : (ms > 20 ? 20 : ms);
-  LeaveCriticalSection(&g_inv_cs);
-  WaitForSingleObject(g_inv_event, wait_ms);
-  EnterCriticalSection(&g_inv_cs);
+  SleepConditionVariableCS(&g_inv_cv, &g_inv_cs, wait_ms);
 }
 #else
 static pthread_mutex_t g_inv_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_inv_cv = PTHREAD_COND_INITIALIZER;
-static void inv_lock(void) { pthread_mutex_lock(&g_inv_mu); }
+static pthread_cond_t g_inv_cv;
+static pthread_once_t g_inv_once = PTHREAD_ONCE_INIT;
+static void inv_init_once(void) {
+  pthread_condattr_t attr;
+  pthread_condattr_init(&attr);
+#if !defined(__APPLE__)
+  pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+#endif
+  pthread_cond_init(&g_inv_cv, &attr);
+  pthread_condattr_destroy(&attr);
+}
+static void inv_init(void) { pthread_once(&g_inv_once, inv_init_once); }
+static void inv_lock(void) { inv_init(); pthread_mutex_lock(&g_inv_mu); }
 static void inv_unlock(void) { pthread_mutex_unlock(&g_inv_mu); }
-static void inv_signal(void) { pthread_cond_broadcast(&g_inv_cv); }
+static void inv_signal(void) { inv_init(); pthread_cond_broadcast(&g_inv_cv); }
 static void inv_wait_deadline(const struct timespec *dl) {
+  inv_init();
+#if defined(__APPLE__)
+  struct timespec now, rel;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  long long nsec = ((long long)dl->tv_sec - (long long)now.tv_sec) * 1000000000LL +
+                   ((long long)dl->tv_nsec - (long long)now.tv_nsec);
+  if (nsec <= 0) return;
+  rel.tv_sec = (time_t)(nsec / 1000000000LL);
+  rel.tv_nsec = (long)(nsec % 1000000000LL);
+  pthread_cond_timedwait_relative_np(&g_inv_cv, &g_inv_mu, &rel);
+#else
   pthread_cond_timedwait(&g_inv_cv, &g_inv_mu, dl);
+#endif
 }
 #endif
 
@@ -265,8 +286,8 @@ char *xu_ui_invoke_sync(const char *req_xun) {
 #ifdef _WIN32
   ULONGLONG t0 = GetTickCount64();
 #else
-  struct timeval t0, t1;
-  gettimeofday(&t0, NULL);
+  struct timespec t0, t1;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
 #endif
   if (!cstr_len_u32(req, &n)) {
     return dup_cstr_literal("ok: false\nerror: !s request too large\n");
@@ -283,11 +304,9 @@ char *xu_ui_invoke_sync(const char *req_xun) {
     inv_wait(50);
 #else
     {
-      struct timeval tv;
       struct timespec dl;
-      gettimeofday(&tv, NULL);
-      dl.tv_sec = tv.tv_sec;
-      dl.tv_nsec = (long)tv.tv_usec * 1000L + 50000000L;
+      clock_gettime(CLOCK_MONOTONIC, &dl);
+      dl.tv_nsec += 50000000L;
       if (dl.tv_nsec >= 1000000000L) {
         dl.tv_sec += 1;
         dl.tv_nsec -= 1000000000L;
@@ -319,17 +338,15 @@ char *xu_ui_invoke_sync(const char *req_xun) {
       inv_wait(50);
     }
 #else
-    struct timeval tv0;
     struct timespec deadline;
-    gettimeofday(&tv0, NULL);
-    deadline.tv_sec = tv0.tv_sec + 5;
-    deadline.tv_nsec = (long)tv0.tv_usec * 1000L;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += 5;
     for (;;) {
-      struct timeval now;
+      struct timespec now;
       if (g_inv_state == INV_RESP) break;
-      gettimeofday(&now, NULL);
+      clock_gettime(CLOCK_MONOTONIC, &now);
       if (now.tv_sec > deadline.tv_sec ||
-          (now.tv_sec == deadline.tv_sec && (long)now.tv_usec * 1000L >= deadline.tv_nsec))
+          (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec))
         break;
       inv_wait_deadline(&deadline);
     }
@@ -338,9 +355,9 @@ char *xu_ui_invoke_sync(const char *req_xun) {
 #ifdef _WIN32
   ms = (long long)(GetTickCount64() - t0);
 #else
-  gettimeofday(&t1, NULL);
+  clock_gettime(CLOCK_MONOTONIC, &t1);
   ms = ((long long)t1.tv_sec - (long long)t0.tv_sec) * 1000LL +
-       ((long long)t1.tv_usec - (long long)t0.tv_usec) / 1000LL;
+       ((long long)t1.tv_nsec - (long long)t0.tv_nsec) / 1000000LL;
 #endif
   if (getenv("XU_UI_TIMING") && getenv("XU_UI_TIMING")[0] == '1') {
     fprintf(stderr, "xu_ui_timing wait_done state=%d elapsed=%lldms\n", g_inv_state, ms);
@@ -365,9 +382,9 @@ char *xu_ui_invoke_sync(const char *req_xun) {
 #ifdef _WIN32
   ms = (long long)(GetTickCount64() - t0);
 #else
-  gettimeofday(&t1, NULL);
+  clock_gettime(CLOCK_MONOTONIC, &t1);
   ms = ((long long)t1.tv_sec - (long long)t0.tv_sec) * 1000LL +
-       ((long long)t1.tv_usec - (long long)t0.tv_usec) / 1000LL;
+       ((long long)t1.tv_nsec - (long long)t0.tv_nsec) / 1000000LL;
 #endif
   if (getenv("XU_UI_TIMING") && getenv("XU_UI_TIMING")[0] == '1') {
     fprintf(stderr, "xu_ui_timing c_sync=%lldms\n", ms);
@@ -1474,9 +1491,7 @@ static int wait_for_predicate(Predicate ready, int timeout_ms) {
 #ifdef _WIN32
         auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(remaining).count() + 1;
         if (milliseconds > 20) milliseconds = 20;
-        LeaveCriticalSection(&g_wait_cs);
-        WaitForSingleObject(g_wait_event, (DWORD)milliseconds);
-        EnterCriticalSection(&g_wait_cs);
+        SleepConditionVariableCS(&g_wait_cv, &g_wait_cs, (DWORD)milliseconds);
 #else
         auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count();
         struct timespec until;
@@ -2017,6 +2032,36 @@ static std::string text_selection_record(const char *key) {
   valid=layout && text_boundary(layout,(unsigned)values[3]) && text_boundary(layout,(unsigned)values[4]);
   struct Rect{double x,y,w,h;};std::vector<Rect> rects;
   unsigned pos=(unsigned)values[3];
+  if (valid && pos<values[4] && g_text_select) {
+    unsigned sel_start=(unsigned)values[3], sel_end=(unsigned)values[4];
+    if (!layout->mask_stops.empty()) {
+      auto at0=std::upper_bound(layout->mask_stops.begin(),layout->mask_stops.end(),sel_start);
+      auto at1=std::upper_bound(layout->mask_stops.begin(),layout->mask_stops.end(),sel_end);
+      sel_start=(unsigned)(at0-layout->mask_stops.begin()-1u)*3u;
+      sel_end=(unsigned)(at1-layout->mask_stops.begin()-1u)*3u;
+    }
+    if (sel_start<sel_end) {
+      std::vector<double> buf(256u*4u);
+      int nrects=g_text_select(layout->native,sel_start,sel_end,buf.data(),256u);
+      if (nrects>256 && nrects<=(int)XU_UI_TEXT_MAX_LENGTH) {
+        buf.resize((size_t)nrects*4u);
+        nrects=g_text_select(layout->native,sel_start,sel_end,buf.data(),(unsigned)nrects);
+      }
+      if (nrects>(int)XU_UI_TEXT_MAX_LENGTH) { valid=false; }
+      else if (nrects>=0) {
+        for (int i=0;i<nrects;++i) {
+          double rx=buf[(size_t)i*4u],ry=buf[(size_t)i*4u+1u],rw=buf[(size_t)i*4u+2u],rh=buf[(size_t)i*4u+3u];
+          if (isfinite(rx) && isfinite(ry) && isfinite(rw) && isfinite(rh) &&
+              fabs(rx)<=1048576.0 && fabs(ry)<=1048576.0 && rw>0.0 && rh>0.0) {
+            rects.push_back({rx,ry,rw,rh});
+          }
+        }
+        pos=(unsigned)values[4];
+      }
+    } else {
+      pos=(unsigned)values[4];
+    }
+  }
   while(valid && pos<values[4]) {
     double a[7],b[7];valid=text_query_layout(layout,1,pos,0,0,0,a) && text_query_layout(layout,1,pos,1,0,0,b);
     if(!valid)break;

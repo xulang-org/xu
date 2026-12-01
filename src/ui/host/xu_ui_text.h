@@ -20,8 +20,10 @@ typedef void (*XuUiTextDestroy)(void *);
 // query modes: 0 point hit, 1 caret at UTF-8 byte index + trailing edge.
 // result: cluster byte index/length, trailing, inside, caret x/y/height.
 typedef int (*XuUiTextQuery)(void *, unsigned, unsigned, unsigned, double, double, double *);
+typedef int (*XuUiTextSelect)(void *, unsigned, unsigned, double *, unsigned);
 int xu_ui_text_set_backend(XuUiTextCreate, XuUiTextDestroy);
 int xu_ui_text_set_query_backend(XuUiTextQuery);
+int xu_ui_text_set_select_backend(XuUiTextSelect);
 // Called by the pack entry before Xu initializers, including startup layouts.
 void xu_draw_text_init(void);
 uint64_t xu_ui_text_reserve(void);

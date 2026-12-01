@@ -36,9 +36,18 @@ def main() -> int:
     if args.paths:
         paths = args.paths
     else:
-        names = subprocess.check_output(["git", "-C", str(ROOT), "ls-files", "-z", "--cached", "--others",
-                                         "--exclude-standard", "--", *DOMAINS]).decode().split("\0")
-        paths = [ROOT / name for name in names if name]
+        try:
+            names = subprocess.check_output(
+                ["git", "-C", str(ROOT), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *DOMAINS],
+                stderr=subprocess.DEVNULL,
+            ).decode().split("\0")
+            paths = [ROOT / name for name in names if name]
+        except Exception:
+            paths = []
+            for dom in DOMAINS:
+                dpath = ROOT / dom
+                if dpath.is_dir():
+                    paths.extend(sorted(p for p in dpath.rglob("*") if p.is_file() and (p.suffix == ".xu" or p.name == "xu.xun")))
     failures = []
     count = 0
     for path in paths:

@@ -67,6 +67,13 @@ const G_TZ_CACHE_CNT = 112
 const G_CTX_KV = 113
 const G_CTX_KV_CNT = 114
 const G_CTX_KV_CAP = 115
+const G_X509_CACHE = 116
+const G_X509_CACHE_LEN = 117
+const G_SLAB_TAIL = 118
+const G_ENVP_OWNED = 125
+// Second Windows function cache. Its slots land on words 160 and 161, clear
+// of the WF slots (119..126), the WASI scratch (128..159) and the locks.
+const G_WIN_FN2 = 160
 // Cache-line-separated spinlocks (words 256..296 = bytes 2048..2375),
 // clear of WASI scratch (128..159), --emit-obj FFI GOT (words 320..322 = bytes 2560..2583),
 // and FFI closure slots (words 384+ = bytes 3072+).
@@ -290,9 +297,26 @@ fn unmap_pages(p int, size int) {
     }
 }
 
+fn write_raw_stderr(ptr int, n int) {
+    $done := 0
+    while done < n {
+        $r := 0
+        if host_win() {
+            r = win_write(2, ptr + done, n - done)
+        } else {
+            r = rt_syscall(sys_nr_write(), 2, ptr + done, n - done, 0, 0, 0)
+        }
+        if r <= 0 {
+            <<
+        }
+        done += r
+    }
+}
+
 fn fatal_no_memory() {
     msg := "fatal error: out of memory\n"
-    write_fd(2, str_ptr(&msg), msg.len)
+    // Bypass write_fd / xacp_output_append so OOM under G_IO_LOCK cannot self-deadlock.
+    write_raw_stderr(str_ptr(&msg), msg.len)
     exit_process(2)
 }
 
@@ -352,12 +376,28 @@ fn mcache_alloc_small(mc int, c int, zero bool, n int) int {
     << mcache_refill(mc, c, zero, n)
 }
 
-// Carve any remaining [cur, end) bump slab on mc into global G_FREE lists.
+// Reclaim any remaining [cur, end) bump slab on mc without dirtying untouched pages.
 // Caller must hold G_HEAP_LOCK.
 fn mcache_carve_tail_locked(mc int, g int) {
     $cur := rt_load(mc + MT_M_MCACHE_CUR, 8)
     end := rt_load(mc + MT_M_MCACHE_END, 8)
     if cur == 0 || end <= cur {
+        rt_store(mc + MT_M_MCACHE_CUR, 8, 0)
+        rt_store(mc + MT_M_MCACHE_END, 8, 0)
+        <<
+    }
+    if end == rt_load(g + G_HEAP_CUR * 8, 8) {
+        rt_store(g + G_HEAP_CUR * 8, 8, cur)
+        rt_store(mc + MT_M_MCACHE_CUR, 8, 0)
+        rt_store(mc + MT_M_MCACHE_END, 8, 0)
+        <<
+    }
+    if end - cur >= 4096 {
+        // Store only a 16-byte link at cur so untouched pages stay un-faulted.
+        tslot := g + G_SLAB_TAIL * 8
+        rt_store(cur, 8, rt_load(tslot, 8))
+        rt_store(cur + 8, 8, end)
+        rt_store(tslot, 8, cur)
         rt_store(mc + MT_M_MCACHE_CUR, 8, 0)
         rt_store(mc + MT_M_MCACHE_END, 8, 0)
         <<
@@ -440,10 +480,19 @@ fn mcache_refill(mc int, c int, zero bool, n int) int {
         << p
     }
     mcache_carve_tail_locked(mc, g)
-    slab := heap_carve(MCACHE_SLAB)
+    tslot := g + G_SLAB_TAIL * 8
+    $slab := rt_load(tslot, 8)
+    $slab_end := 0
+    if slab != 0 {
+        rt_store(tslot, 8, rt_load(slab, 8))
+        slab_end = rt_load(slab + 8, 8)
+    } else {
+        slab = heap_carve(MCACHE_SLAB)
+        slab_end = slab + MCACHE_SLAB
+    }
     spin_unlock(G_HEAP_LOCK)
     rt_store(mc + MT_M_MCACHE_CUR, 8, slab + need)
-    rt_store(mc + MT_M_MCACHE_END, 8, slab + MCACHE_SLAB)
+    rt_store(mc + MT_M_MCACHE_END, 8, slab_end)
     p := slab + 16
     rt_store(p - 16, 8, c)
     rt_store(p - 8, 8, TAG_LIVE)
@@ -1665,10 +1714,14 @@ pub fn backtrace(fd int) {
         head := "backtrace (offsets from __xu_start):"
         print_desc(fd, rt_addr(&head), true)
         $depth := 0
-        while fp != 0 && depth < 32 {
+        while fp != 0 && (fp & 7) == 0 && depth < 32 {
             lr := rt_load(fp + 8, 8)
             print_int(fd, lr - base, true)
-            fp = rt_load(fp, 8)
+            next_fp := rt_load(fp, 8)
+            if next_fp == 0 || (next_fp & 7) != 0 || next_fp == fp {
+                <-
+            }
+            fp = next_fp
             depth += 1
         }
         <<
@@ -1763,37 +1816,56 @@ pub fn tz_cache_get(key &string) []int {
 
 pub fn tz_cache_put(key &string, vals &[]int) {
     if vals.len <= 0 { << }
+    kptr := str_ptr(key)
+    klen := key.len
+    vn := vals.len
+    // Allocate before acquiring G_IO_LOCK to prevent OOM lock inversion.
+    $new_tab := 0
+    if gword(G_TZ_CACHE) == 0 {
+        new_tab = alloc(TZ_CACHE_MAX * 32)
+    }
+    kbuf := alloc_unzeroed(klen + 1)
+    if klen > 0 { mem_copy(kbuf, kptr, klen) }
+    rt_store(kbuf + klen, 1, 0)
+    vbuf := alloc_unzeroed(vn * 8)
+    for j in 0:vn {
+        rt_store(vbuf + j * 8, 8, vals[j])
+    }
     mt := rt_mt_active()
     if mt { spin_lock(G_IO_LOCK) }
     $tab := gword(G_TZ_CACHE)
     if tab == 0 {
-        tab = alloc(TZ_CACHE_MAX * 32)
-        set_gword(G_TZ_CACHE, tab)
+        if new_tab != 0 {
+            tab = new_tab
+            new_tab = 0
+            set_gword(G_TZ_CACHE, tab)
+        } else {
+            if mt { spin_unlock(G_IO_LOCK) }
+            free(kbuf)
+            free(vbuf)
+            <<
+        }
     }
     cnt := gword(G_TZ_CACHE_CNT)
-    kptr := str_ptr(key)
-    klen := key.len
     for i in 0:cnt {
         ent := tab + i * 32
         if rt_load(ent + 8, 8) == klen {
             cp := rt_load(ent, 8)
             if cp != 0 && mem_eq(cp, kptr, klen) {
                 if mt { spin_unlock(G_IO_LOCK) }
+                if new_tab != 0 { free(new_tab) }
+                free(kbuf)
+                free(vbuf)
                 <<
             }
         }
     }
     if cnt >= TZ_CACHE_MAX {
         if mt { spin_unlock(G_IO_LOCK) }
+        if new_tab != 0 { free(new_tab) }
+        free(kbuf)
+        free(vbuf)
         <<
-    }
-    kbuf := alloc_unzeroed(klen + 1)
-    if klen > 0 { mem_copy(kbuf, kptr, klen) }
-    rt_store(kbuf + klen, 1, 0)
-    vn := vals.len
-    vbuf := alloc_unzeroed(vn * 8)
-    for j in 0:vn {
-        rt_store(vbuf + j * 8, 8, vals[j])
     }
     ent := tab + cnt * 32
     rt_store(ent, 8, kbuf)
@@ -1802,6 +1874,7 @@ pub fn tz_cache_put(key &string, vals &[]int) {
     rt_store(ent + 24, 8, vn)
     set_gword(G_TZ_CACHE_CNT, cnt + 1)
     if mt { spin_unlock(G_IO_LOCK) }
+    if new_tab != 0 { free(new_tab) }
 }
 
 pub fn ctx_lock() {
@@ -1816,68 +1889,36 @@ pub fn ctx_unlock() {
     }
 }
 
-pub fn ctx_kv_push(parent_id int, key &string, val &string) int {
-    kbuf := alloc_unzeroed(key.len + 1)
-    if key.len > 0 { mem_copy(kbuf, str_ptr(key), key.len) }
-    rt_store(kbuf + key.len, 1, 0)
-    vbuf := alloc_unzeroed(val.len + 1)
-    if val.len > 0 { mem_copy(vbuf, str_ptr(val), val.len) }
-    rt_store(vbuf + val.len, 1, 0)
-
+pub fn x509_cache_get(out $&string) bool {
     mt := rt_mt_active()
-    if mt { spin_lock(G_CTX_LOCK) }
-    $tab := gword(G_CTX_KV)
-    $cap := gword(G_CTX_KV_CAP)
-    $cnt := gword(G_CTX_KV_CNT)
-    if cnt >= cap {
-        $ncap := 64
-        if cap > 0 { ncap = cap * 2 }
-        ntab := alloc(ncap * 40)
-        if tab != 0 && cnt > 0 {
-            mem_copy(ntab, tab, cnt * 40)
-            if !mt { free(tab) }
-        }
-        tab = ntab
-        set_gword(G_CTX_KV, tab)
-        set_gword(G_CTX_KV_CAP, ncap)
+    if mt { spin_lock(G_IO_LOCK) }
+    p := gword(G_X509_CACHE)
+    n := gword(G_X509_CACHE_LEN)
+    if p == 0 || n <= 0 {
+        if mt { spin_unlock(G_IO_LOCK) }
+        << false
     }
-    node := tab + cnt * 40
-    rt_store(node, 8, parent_id)
-    rt_store(node + 8, 8, kbuf)
-    rt_store(node + 16, 8, key.len)
-    rt_store(node + 24, 8, vbuf)
-    rt_store(node + 32, 8, val.len)
-    new_id := cnt + 1
-    set_gword(G_CTX_KV_CNT, new_id)
-    if mt { spin_unlock(G_CTX_LOCK) }
-    << new_id
+    if mt { spin_unlock(G_IO_LOCK) }
+    $s := ""
+    bytes_new(rt_addr($&s), p, n)
+    *out = s
+    << true
 }
 
-pub fn ctx_kv_find(head_id int, key &string, out_val $&string) bool {
-    if head_id <= 0 { << false }
+pub fn x509_cache_put(data &string) {
+    n := data.len
+    if n <= 0 { << }
+    // Allocate and copy before acquiring G_IO_LOCK to prevent OOM lock inversion.
+    buf := alloc_unzeroed(n)
+    mem_copy(buf, str_ptr(data), n)
     mt := rt_mt_active()
-    if mt { spin_lock(G_CTX_LOCK) }
-    tab := gword(G_CTX_KV)
-    cnt := gword(G_CTX_KV_CNT)
-    kptr := str_ptr(key)
-    klen := key.len
-    $cur := head_id
-    while cur > 0 && cur <= cnt && tab != 0 {
-        node := tab + (cur - 1) * 40
-        if rt_load(node + 16, 8) == klen {
-            kp := rt_load(node + 8, 8)
-            if klen == 0 || (kp != 0 && mem_eq(kp, kptr, klen)) {
-                vp := rt_load(node + 24, 8)
-                vlen := rt_load(node + 32, 8)
-                $res := ""
-                bytes_new(rt_addr($&res), vp, vlen)
-                if mt { spin_unlock(G_CTX_LOCK) }
-                *out_val = res
-                << true
-            }
-        }
-        cur = rt_load(node, 8)
+    if mt { spin_lock(G_IO_LOCK) }
+    if gword(G_X509_CACHE) != 0 {
+        if mt { spin_unlock(G_IO_LOCK) }
+        free(buf)
+        <<
     }
-    if mt { spin_unlock(G_CTX_LOCK) }
-    << false
+    set_gword(G_X509_CACHE, buf)
+    set_gword(G_X509_CACHE_LEN, n)
+    if mt { spin_unlock(G_IO_LOCK) }
 }

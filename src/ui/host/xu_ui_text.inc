@@ -32,6 +32,7 @@ static uint64_t g_text_id = 0;
 static XuUiTextCreate g_text_create = NULL;
 static XuUiTextDestroy g_text_destroy = NULL;
 static XuUiTextQuery g_text_query = NULL;
+static XuUiTextSelect g_text_select = NULL;
 static std::atomic<unsigned> g_text_cost{0};
 int xu_ui_text_set_backend(XuUiTextCreate create, XuUiTextDestroy destroy) {
   if (!create || !destroy) return 0;
@@ -44,6 +45,12 @@ int xu_ui_text_set_query_backend(XuUiTextQuery query) {
   if (!query) return 0;
   lock_w(); bool valid = !g_text_query || g_text_query == query;
   if (valid) g_text_query = query;
+  unlock_w(); return valid ? 1 : 0;
+}
+int xu_ui_text_set_select_backend(XuUiTextSelect select) {
+  if (!select) return 0;
+  lock_w(); bool valid = !g_text_select || g_text_select == select;
+  if (valid) g_text_select = select;
   unlock_w(); return valid ? 1 : 0;
 }
 static XuTextSlot *text_slot(uint64_t id) {

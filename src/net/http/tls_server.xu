@@ -1,0 +1,620 @@
+@net/http
+
+#crypto/tls
+#errors
+#net
+#net/http2
+#net/poller
+#os
+#strconv
+#strings
+
+const TLS_IDLE_POLL_STEP_NS = 50000000
+
+fn copy_tls_server_config_h2(cfg &tls.Config, allow_h2 bool) tls.Config {
+    $c := tls.new_config(cfg.server_name + "")
+    c.insecure_skip_verify = cfg.insecure_skip_verify
+    c.root_cas = cfg.root_cas.clone()
+    c.cert_pem = cfg.cert_pem + ""
+    c.key_pem = cfg.key_pem + ""
+    if allow_h2 {
+        c.set_next_protos(["h2", "http/1.1"])
+    } else {
+        c.set_next_protos(["http/1.1"])
+    }
+    << c
+}
+
+fn tls_wait_idle_readable(fd int, read_timeout_ns int, stop_ch chan int) bool {
+    dl := http_deadline(read_timeout_ns) >>> (err) {
+        _ := err
+        << false
+    }
+    while true {
+        if server_is_stopped(stop_ch) {
+            << false
+        }
+        $step := TLS_IDLE_POLL_STEP_NS
+        if dl > 0 {
+            rem := dl - now_ns()
+            if rem <= 0 { << false }
+            if rem < step { step = rem }
+        }
+        ready := os.socket_wait_read(fd, step) >>> (err) {
+            _ := err
+            << false
+        }
+        if ready != 0 {
+            << true
+        }
+    }
+    << false
+}
+
+fn tls_set_deadline_quiet(tls_ch chan tls.Conn, wr_dl int) bool {
+    $ok := true
+    $t_wr := <-tls_ch
+    t_wr.set_deadline(wr_dl) >>> (err) {
+        _ := err
+        ok = false
+        tls_ch <- t_wr
+        << false
+    }
+    tls_ch <- t_wr
+    << ok
+}
+
+fn tls_write_end_stream_quiet(tls_ch chan tls.Conn) bool {
+    term := "0\r\n\r\n"
+    $ok := true
+    $t_end := <-tls_ch
+    _ := t_end.write(&term) >>> (err) {
+        _ := err
+        ok = false
+        tls_ch <- t_end
+        << false
+    }
+    tls_ch <- t_end
+    << ok
+}
+
+fn tls_events_wait_ok(events $&poller.EventSet, wait_ns int) bool {
+    _ := events.wait(wait_ns) >>> (err) {
+        _ := err
+        << false
+    }
+    << true
+}
+
+fn tls_read_msg_quiet(b $&MsgBuf) string {
+    << read_http_message_buf_method(b, false, "") >>> (err) {
+        _ := err
+        << ""
+    }
+}
+
+fn tls_parse_headers_quiet(msg &string, header_end int, max_body int, ok_out $&bool) HttpHeaderSummary {
+    *ok_out = true
+    << parse_http_headers_strict(msg, header_end, max_body, false) >>> (err) {
+        _ := err
+        *ok_out = false
+        << HttpHeaderSummary{first_end: 0, status_code: 0, cl: 0, has_cl: false, has_te: false, chunked: false, conn_flags: 1, is_http10: false}
+    }
+}
+
+fn tls_http_deadline_quiet(ns int, ok_out $&bool) int {
+    << http_deadline(ns) >>> (err) {
+        _ := err
+        *ok_out = false
+        << 0
+    }
+}
+
+fn tls_parse_req_quiet(msg &string, max_req_bytes int, ok_out $&bool) Request {
+    *ok_out = true
+    << parse_dispatch_request(msg, false, max_req_bytes) >>> (err) {
+        _ := err
+        *ok_out = false
+        << new_request()
+    }
+}
+
+struct H2ChanMsg {
+    done bool
+    sreq http2.ServerRequest
+    reply_ch chan http2.ServerResponse
+}
+
+struct H2Bridge {
+    req_ch chan H2ChanMsg
+}
+
+fn h2_bridge_handle(sreq http2.ServerRequest, br &H2Bridge) http2.ServerResponse {
+    rch := chan http2.ServerResponse{cap: 1}
+    br.req_ch <- H2ChanMsg{done: false, sreq: sreq, reply_ch: rch}
+    << <-rch
+}
+
+fn h2_serve_tls_quiet(tc tls.Conn, br &H2Bridge) int {
+    _ := http2.serve_tls_conn_with_state(tc, br, h2_bridge_handle)
+    << 0
+}
+
+fn h2_format_request_headers(hdrs &[]http2.Header) string {
+    $out := ""
+    for i in 0:hdrs.len {
+        out.push_str(canonical_header_key(&hdrs[i].name))
+        out.push_str(": ")
+        out.push_str(hdrs[i].value)
+        out.push_str("\r\n")
+    }
+    << out
+}
+
+fn h2_is_hop_by_hop_lower(low &string) bool {
+    << *low == "connection" || *low == "keep-alive" || *low == "transfer-encoding" || *low == "upgrade" || *low == "proxy-connection" || *low == "content-length" || *low == "content-type"
+}
+
+fn h2_append_extra_headers(extra &string, out $&[]http2.Header) {
+    if extra.len == 0 { << }
+    $start := 0
+    while start < extra.len {
+        $end := find_crlf_from(extra, start)
+        if end < 0 { end = extra.len }
+        $colon := -1
+        for i in start:end {
+            if ((*extra)[i] & 255) == 58 {
+                colon = i
+                <-
+            }
+        }
+        if colon > start {
+            kpart := (*extra)[start:colon]
+            ktrim := strings.trim_space(&kpart)
+            klow := strings.to_lower(&ktrim)
+            if klow.len > 0 && !h2_is_hop_by_hop_lower(&klow) {
+                vpart := (*extra)[(colon + 1):end]
+                vtrim := strings.trim_space(&vpart)
+                out.push(http2.Header{name: klow, value: vtrim})
+            }
+        }
+        if end >= extra.len { <- }
+        start = end + 2
+    }
+}
+
+fn h2_dispatch_one#T(sreq &http2.ServerRequest, state chan ServerState, disp &StateDispatch#T) http2.ServerResponse {
+    server_handler_enter(state)
+    $req := new_request()
+    req.method = sreq.method + ""
+    if sreq.path.len > 0 {
+        req.path = sreq.path + ""
+    } else {
+        req.path = "/"
+    }
+    $hdrs := h2_format_request_headers(&sreq.headers)
+    if sreq.authority.len > 0 && header_lookup(&hdrs, "host").len == 0 {
+        hdrs = "Host: " + sreq.authority + "\r\n" + hdrs
+    }
+    req.headers = hdrs
+    req.body = sreq.body + ""
+    $keep_alive_state := true
+    $hijacked_state := false
+    $wrote_state := false
+    $stream_state := 0
+    buf_ch := new_h2_buf_chan()
+    ctx := Context{
+        fd: -1,
+        req: req,
+        keep_alive: $&keep_alive_state,
+        hijacked: $&hijacked_state,
+        wrote_response: $&wrote_state,
+        is_tls: true,
+        tls_chan: chan tls.Conn{cap: 1},
+        stream_state: $&stream_state,
+        param_keys: []string{},
+        param_vals: []string{},
+        is_buf: true,
+        buf_ch: buf_ch
+    }
+    invoke_state_dispatch(ctx, disp)
+    br := <-buf_ch
+    server_handler_leave(state)
+    $st := br.status
+    if st <= 0 { st = 200 }
+    $out_hdrs := []http2.Header{}
+    if br.content_type.len > 0 && st != 204 && st != 304 && !(st >= 100 && st < 200) {
+        out_hdrs.push(http2.Header{name: "content-type", value: br.content_type + ""})
+    }
+    h2_append_extra_headers(&br.extra, $&out_hdrs)
+    << http2.ServerResponse{status: st, headers: out_hdrs, body: br.body + "", trailers: []http2.Header{}}
+}
+
+fn h2_bridge_worker#T(req_ch chan H2ChanMsg, state chan ServerState, done_ch chan int, disp StateDispatch#T) {
+    while true {
+        msg := <-req_ch
+        if msg.done { <- }
+        resp := h2_dispatch_one(&msg.sreq, state, &disp)
+        msg.reply_ch <- resp
+    }
+    done_ch <- 1
+}
+
+fn tls_conn_worker#T(fd int, cfg tls.Config, options ServerOptions, stop_ch chan int, state chan ServerState, handler_sem chan int, conn_done chan int, allow_h2 bool, disp StateDispatch#T) {
+    $nc := net.file_conn(fd) >>> (err) {
+        _ := err
+        close_http_fd(fd)
+        conn_done <- 1
+        <<
+    }
+    remote_addr := nc.remote_addr()
+    hs_dl := http_deadline(options.read_timeout_ns) >>> (err) {
+        _ := err
+        close_net_quiet($&nc)
+        conn_done <- 1
+        <<
+    }
+    nc.set_deadline(hs_dl) >>> (err) {
+        _ := err
+        close_net_quiet($&nc)
+        conn_done <- 1
+        <<
+    }
+    $tc := tls.server(nc, &cfg) >>> (err) {
+        _ := err
+        conn_done <- 1
+        <<
+    }
+    tc.set_deadline(0) >>> (err) {
+        _ := err
+        close_tls_quiet($&tc)
+        conn_done <- 1
+        <<
+    }
+    use_h2 := allow_h2 && tc.connection_state().negotiated_protocol == "h2"
+    tls_ch := chan tls.Conn{cap: 1}
+    tls_ch <- tc
+    if use_h2 {
+        req_ch := chan H2ChanMsg{cap: 16}
+        done_ch := chan int{cap: 1}
+        disp_h2 := clone_state_dispatch(&disp)
+        xu h2_bridge_worker(req_ch, state, done_ch, disp_h2)
+        br := H2Bridge{req_ch: req_ch}
+        h2_tc := <-tls_ch
+        _ := h2_serve_tls_quiet(h2_tc, &br)
+        req_ch <- H2ChanMsg{
+            done: true,
+            sreq: http2.ServerRequest{
+                stream_id: 0,
+                method: "",
+                scheme: "",
+                authority: "",
+                path: "",
+                headers: []http2.Header{},
+                body: ""
+            },
+            reply_ch: chan http2.ServerResponse{cap: 1}
+        }
+        _ := <-done_ch
+        conn_done <- 1
+        <<
+    }
+        max_req_bytes := server_max_request_bytes(&options)
+        $b := MsgBuf{
+            data: "",
+            fd: -1,
+            tls_h: 2,
+            tls_chan: tls_ch,
+            deadline_ns: 0,
+            body_deadline_ns: 0,
+            max_bytes: max_req_bytes,
+            progress: download_progress(no_download_progress)
+        }
+        $hijacked := false
+        while true {
+            if server_is_stopped(stop_ch) { <- }
+            if b.data.len == 0 {
+                if !tls_wait_idle_readable(fd, options.read_timeout_ns, stop_ch) {
+                    <-
+                }
+            }
+            $rd_dl_ok := true
+            rd_dl := tls_http_deadline_quiet(options.read_timeout_ns, $&rd_dl_ok)
+            if !rd_dl_ok { <- }
+            b.deadline_ns = rd_dl
+            b.body_deadline_ns = rd_dl
+            msg := tls_read_msg_quiet($&b)
+            if msg.len == 0 {
+                <-
+            }
+            header_end := find_crlf_crlf(&msg)
+            if header_end < 0 || header_end + 4 > options.max_header_bytes {
+                <-
+            }
+            $sum_ok := true
+            summary := tls_parse_headers_quiet(&msg, header_end, options.max_body_bytes, $&sum_ok)
+            if !sum_ok { <- }
+            $keep_alive_state := (summary.conn_flags & 1) == 0 && (!summary.is_http10 || (summary.conn_flags & 2) != 0)
+            $req_ok := true
+            $req := tls_parse_req_quiet(&msg, max_req_bytes, $&req_ok)
+            if !req_ok { <- }
+            req.remote_addr = remote_addr + ""
+
+            _ := <-handler_sem
+            server_handler_enter(state)
+
+            $wr_dl_ok := true
+            wr_dl := tls_http_deadline_quiet(options.write_timeout_ns, $&wr_dl_ok)
+            if wr_dl_ok {
+                wr_dl_ok = tls_set_deadline_quiet(tls_ch, wr_dl)
+            }
+            if !wr_dl_ok {
+                server_handler_leave(state)
+                handler_sem <- 1
+                <-
+            }
+            $hijacked_state := false
+            $wrote_state := false
+            $stream_state := 0
+            ctx := Context{
+                fd: -1,
+                req: req,
+                keep_alive: $&keep_alive_state,
+                hijacked: $&hijacked_state,
+                wrote_response: $&wrote_state,
+                is_tls: true,
+                tls_chan: tls_ch,
+                stream_state: $&stream_state,
+                param_keys: []string{},
+                param_vals: []string{},
+                is_buf: false,
+                buf_ch: chan H2BufResp{cap: 1}
+            }
+            invoke_state_dispatch(ctx, &disp)
+            if stream_state == 1 && !hijacked_state {
+                if !tls_write_end_stream_quiet(tls_ch) {
+                    keep_alive_state = false
+                }
+            }
+            server_handler_leave(state)
+            handler_sem <- 1
+
+            if hijacked_state {
+                hijacked = true
+                <-
+            }
+            if !keep_alive_state || !wrote_state || server_is_stopped(stop_ch) {
+                <-
+            }
+        }
+        if !hijacked {
+            select {
+                t := <-tls_ch {
+                    $tc_close := t
+                    close_tls_quiet($&tc_close)
+                }
+                else {}
+            }
+        }
+        conn_done <- 1
+}
+
+fn serve_tls_impl#T(s &Server, cfg &tls.Config, options ServerOptions, err_out $&string, allow_h2 bool, disp &StateDispatch#T) int {
+    *err_out = ""
+    if s.lfd < 0 {
+        *err_out = "net/http: not listening"
+        << 1
+    }
+    _ := validate_server_options(&options) >>> (err) {
+        *err_out = err.msg()
+        << 1
+    }
+    cfg_copy := copy_tls_server_config_h2(cfg, allow_h2)
+    handler_sem := chan int{cap: options.max_active_handlers}
+    for i in 0:options.max_active_handlers {
+        handler_sem <- 1
+    }
+    $conn_cap := options.max_connections
+    if conn_cap > 4096 { conn_cap = 4096 }
+    conn_done := chan int{cap: conn_cap}
+    if poller.event_set_supported() {
+        $es_ok := true
+        $events := poller.new_event_set() >>> (err) {
+            _ := err
+            es_ok = false
+            << serve_tls_legacy(s, &cfg_copy, options, handler_sem, conn_done, allow_h2, disp)
+        }
+        if es_ok {
+            $watch_ok := true
+            events.watch(s.lfd, 0, poller.EVENT_READ) >>> (err) {
+                _ := err
+                watch_ok = false
+                << 0
+            }
+            if !watch_ok {
+                events.close() >>> (err) {
+                    _ := err
+                    << 0
+                }
+                << serve_tls_legacy(s, &cfg_copy, options, handler_sem, conn_done, allow_h2, disp)
+            }
+            << serve_tls_event_set(s, &cfg_copy, options, handler_sem, conn_done, $&events, allow_h2, disp)
+        }
+    }
+    << serve_tls_legacy(s, &cfg_copy, options, handler_sem, conn_done, allow_h2, disp)
+}
+
+fn serve_tls_event_set#T(s &Server, cfg &tls.Config, options ServerOptions, handler_sem chan int, conn_done chan int, events $&poller.EventSet, allow_h2 bool, disp &StateDispatch#T) int {
+    $active_conns := 0
+    loop_done := chan int{cap: 1}
+    wake := events.wake_token()
+    xu watch_server_stop_wake(s.stop_ch, wake, loop_done)
+    $running := true
+    while running {
+        while sys_wait_cancel(conn_done, 0) {
+            _ := <-conn_done
+            active_conns -= 1
+        }
+        if server_is_stopped(s.stop_ch) {
+            running = false
+            ->
+        }
+        if !tls_events_wait_ok(events, 100000000) || server_is_stopped(s.stop_ch) {
+            running = false
+            ->
+        }
+        for admission in 0:MAX_ACCEPT_BATCH {
+            while sys_wait_cancel(conn_done, 0) {
+                _ := <-conn_done
+                active_conns -= 1
+            }
+            if active_conns >= options.max_connections { <- }
+            ready := os.socket_poll(s.lfd, 1) >>> (err) {
+                _ := err
+                running = false
+                << 0
+            }
+            if ready == 0 { <- }
+            fd := net.accept(s.lfd) >>> (err) {
+                _ := os.socket_poll(s.lfd, 1) >>> (e2) {
+                    _ := e2
+                    running = false
+                    << 0
+                }
+                <-
+            }
+            active_conns += 1
+            cfg_copy := copy_tls_server_config_h2(cfg, allow_h2)
+            disp_copy := clone_state_dispatch(disp)
+            xu tls_conn_worker(fd, cfg_copy, options, s.stop_ch, s.state, handler_sem, conn_done, allow_h2, disp_copy)
+        }
+    }
+    select {
+        _ := <-loop_done {}
+        else { close(loop_done) }
+    }
+    events.close() >>> (err) {
+        _ := err
+        << 0
+    }
+    while active_conns > 0 {
+        _ := <-conn_done
+        active_conns -= 1
+    }
+    << 0
+}
+
+fn serve_tls_legacy#T(s &Server, cfg &tls.Config, options ServerOptions, handler_sem chan int, conn_done chan int, allow_h2 bool, disp &StateDispatch#T) int {
+    $active_conns := 0
+    $running := true
+    while running {
+        while sys_wait_cancel(conn_done, 0) {
+            _ := <-conn_done
+            active_conns -= 1
+        }
+        if server_is_stopped(s.stop_ch) {
+            running = false
+            ->
+        }
+        ready := os.socket_poll(s.lfd, 1) >>> (err) {
+            _ := err
+            running = false
+            << 0
+        }
+        if ready == 0 {
+            sleep_ns(1000000)
+            ->
+        }
+        for admission in 0:MAX_ACCEPT_BATCH {
+            while sys_wait_cancel(conn_done, 0) {
+                _ := <-conn_done
+                active_conns -= 1
+            }
+            if active_conns >= options.max_connections { <- }
+            r2 := os.socket_poll(s.lfd, 1) >>> (err) {
+                _ := err
+                running = false
+                << 0
+            }
+            if r2 == 0 { <- }
+            fd := net.accept(s.lfd) >>> (err) {
+                _ := os.socket_poll(s.lfd, 1) >>> (e2) {
+                    _ := e2
+                    running = false
+                    << 0
+                }
+                <-
+            }
+            active_conns += 1
+            cfg_copy := copy_tls_server_config_h2(cfg, allow_h2)
+            disp_copy := clone_state_dispatch(disp)
+            xu tls_conn_worker(fd, cfg_copy, options, s.stop_ch, s.state, handler_sem, conn_done, allow_h2, disp_copy)
+        }
+    }
+    while active_conns > 0 {
+        _ := <-conn_done
+        active_conns -= 1
+    }
+    << 0
+}
+
+pub fn (s &Server) serve_tls_with_options(cfg &tls.Config, handle fn(Context), options ServerOptions) int {
+    disp := StateDispatch#FnHandler{st_val: FnHandler{f: handle}, clone_fn: fn_state_clone, st_handle: fn_state_handle}
+    $err_msg := ""
+    rc := serve_tls_impl(s, cfg, options, $&err_msg, false, &disp)
+    if err_msg.len > 0 { >> errors.new(err_msg) }
+    << rc
+}
+
+pub fn (s &Server) serve_tls_h2_with_options(cfg &tls.Config, handle fn(Context), options ServerOptions) int {
+    disp := StateDispatch#FnHandler{st_val: FnHandler{f: handle}, clone_fn: fn_state_clone, st_handle: fn_state_handle}
+    $err_msg := ""
+    rc := serve_tls_impl(s, cfg, options, $&err_msg, true, &disp)
+    if err_msg.len > 0 { >> errors.new(err_msg) }
+    << rc
+}
+
+pub fn (s &Server) serve_tls(cfg &tls.Config, handle fn(Context)) int {
+    options := server_options()
+    << s.serve_tls_with_options(cfg, handle, options) >>>
+}
+
+pub fn (s &Server) serve_tls_h2(cfg &tls.Config, handle fn(Context)) int {
+    options := server_options()
+    << s.serve_tls_h2_with_options(cfg, handle, options) >>>
+}
+
+pub fn serve_tls_with_state_result#T(s &Server, cfg &tls.Config, init T, clone_fn fn(&T) T, handle fn(&T, Context), options ServerOptions) string {
+    disp := StateDispatch#T{st_val: init, clone_fn: clone_fn, st_handle: handle}
+    $err_msg := ""
+    _ := serve_tls_impl(s, cfg, options, $&err_msg, false, &disp)
+    << err_msg
+}
+
+pub fn serve_tls_h2_with_state_result#T(s &Server, cfg &tls.Config, init T, clone_fn fn(&T) T, handle fn(&T, Context), options ServerOptions) string {
+    disp := StateDispatch#T{st_val: init, clone_fn: clone_fn, st_handle: handle}
+    $err_msg := ""
+    _ := serve_tls_impl(s, cfg, options, $&err_msg, true, &disp)
+    << err_msg
+}
+
+pub fn listen_and_serve_tls_config(addr string, cfg &tls.Config, handle fn(Context)) int {
+    $s := new_server()
+    s.listen(addr) >>>
+    << s.serve_tls(cfg, handle) >>>
+}
+
+pub fn listen_and_serve_tls_h2_config(addr string, cfg &tls.Config, handle fn(Context)) int {
+    $s := new_server()
+    s.listen(addr) >>>
+    << s.serve_tls_h2(cfg, handle) >>>
+}
+
+pub fn listen_and_serve_tls(addr string, cert_file string, key_file string, handle fn(Context)) int {
+    cert_pem := os.read(cert_file + "") >>>
+    key_pem := os.read(key_file + "") >>>
+    $cfg := tls.new_config("")
+    cfg.cert_pem = cert_pem
+    cfg.key_pem = key_pem
+    << listen_and_serve_tls_config(addr, &cfg, handle) >>>
+}

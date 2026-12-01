@@ -1,0 +1,760 @@
+@net/http
+
+#crypto/tls
+#errors
+#net
+#net/http2
+
+const DEFAULT_MAX_IDLE_CONNS = 64
+const DEFAULT_MAX_IDLE_CONNS_PER_HOST = 8
+const DEFAULT_IDLE_CONN_TIMEOUT_NS = 90000000000
+
+struct TakenTls {
+    found bool
+    tc tls.Conn
+    fd int
+}
+
+struct TakenH2 {
+    found bool
+    h2 http2.TlsClient
+}
+
+struct HostActiveEntry {
+    key string
+    count int
+    waiter_ids []int
+    waiter_chs []chan int
+}
+
+struct ConnPoolState {
+    tcp_keys []string
+    tcp_chans []chan net.Conn
+    tcp_times []int
+    tls_keys []string
+    tls_chans []chan tls.Conn
+    tls_fds []int
+    tls_times []int
+    h2_keys []string
+    h2_chans []chan http2.TlsClient
+    h2_times []int
+    active_hosts []HostActiveEntry
+    max_idle_conns int
+    max_idle_conns_per_host int
+    max_conns_per_host int
+    idle_conn_timeout_ns int
+    refcount int
+    next_waiter_id int
+}
+
+fn new_conn_pool() chan ConnPoolState {
+    ch := chan ConnPoolState{cap: 1}
+    ch <- ConnPoolState{
+        tcp_keys: []string{},
+        tcp_chans: []chan net.Conn{},
+        tcp_times: []int{},
+        tls_keys: []string{},
+        tls_chans: []chan tls.Conn{},
+        tls_fds: []int{},
+        tls_times: []int{},
+        h2_keys: []string{},
+        h2_chans: []chan http2.TlsClient{},
+        h2_times: []int{},
+        active_hosts: []HostActiveEntry{},
+        max_idle_conns: DEFAULT_MAX_IDLE_CONNS,
+        max_idle_conns_per_host: DEFAULT_MAX_IDLE_CONNS_PER_HOST,
+        max_conns_per_host: 0,
+        idle_conn_timeout_ns: DEFAULT_IDLE_CONN_TIMEOUT_NS,
+        refcount: 1,
+        next_waiter_id: 1
+    }
+    << ch
+}
+
+fn build_pool_key(https bool, addr string, sni string, insecure bool, proxy_url string, tls_tag string) string {
+    $out := "http|"
+    if https {
+        out = "https|"
+    }
+    out.push_str(addr)
+    out.push_byte(124)
+    out.push_str(sni)
+    out.push_byte(124)
+    if insecure {
+        out.push_byte(49)
+    } else {
+        out.push_byte(48)
+    }
+    out.push_byte(124)
+    out.push_str(proxy_url)
+    out.push_byte(124)
+    out.push_str(tls_tag)
+    << out
+}
+
+fn close_tcp_chans_quiet(list &[]chan net.Conn) {
+    for i in 0:list.len {
+        ch := list[i]
+        select {
+            nc := <-ch {
+                $n := nc
+                close_net_quiet($&n)
+            }
+            else {}
+        }
+    }
+}
+
+fn close_tls_chans_quiet(list &[]chan tls.Conn) {
+    for i in 0:list.len {
+        ch := list[i]
+        select {
+            tc := <-ch {
+                $t := tc
+                close_tls_quiet($&t)
+            }
+            else {}
+        }
+    }
+}
+
+fn close_h2_chans_quiet(list &[]chan http2.TlsClient) {
+    for i in 0:list.len {
+        ch := list[i]
+        select {
+            hc := <-ch {
+                $h := hc
+                h.close()
+            }
+            else {}
+        }
+    }
+}
+
+fn pool_evict_expired_locked(st $&ConnPoolState, now int, close_tcp $&[]chan net.Conn, close_tls $&[]chan tls.Conn, close_h2 $&[]chan http2.TlsClient) {
+    if st.idle_conn_timeout_ns <= 0 {
+        <<
+    }
+    $kt_k := []string{}
+    $kt_c := []chan net.Conn{}
+    $kt_t := []int{}
+    for i in 0:st.tcp_keys.len {
+        if now - st.tcp_times[i] >= st.idle_conn_timeout_ns {
+            close_tcp.push(st.tcp_chans[i])
+        } else {
+            kt_k.push(st.tcp_keys[i] + "")
+            kt_c.push(st.tcp_chans[i])
+            kt_t.push(st.tcp_times[i])
+        }
+    }
+    st.tcp_keys = kt_k
+    st.tcp_chans = kt_c
+    st.tcp_times = kt_t
+
+    $kl_k := []string{}
+    $kl_c := []chan tls.Conn{}
+    $kl_f := []int{}
+    $kl_t := []int{}
+    for i in 0:st.tls_keys.len {
+        if now - st.tls_times[i] >= st.idle_conn_timeout_ns {
+            close_tls.push(st.tls_chans[i])
+        } else {
+            kl_k.push(st.tls_keys[i] + "")
+            kl_c.push(st.tls_chans[i])
+            kl_f.push(st.tls_fds[i])
+            kl_t.push(st.tls_times[i])
+        }
+    }
+    st.tls_keys = kl_k
+    st.tls_chans = kl_c
+    st.tls_fds = kl_f
+    st.tls_times = kl_t
+
+    $kh_k := []string{}
+    $kh_c := []chan http2.TlsClient{}
+    $kh_t := []int{}
+    for i in 0:st.h2_keys.len {
+        if now - st.h2_times[i] >= st.idle_conn_timeout_ns {
+            close_h2.push(st.h2_chans[i])
+        } else {
+            kh_k.push(st.h2_keys[i] + "")
+            kh_c.push(st.h2_chans[i])
+            kh_t.push(st.h2_times[i])
+        }
+    }
+    st.h2_keys = kh_k
+    st.h2_chans = kh_c
+    st.h2_times = kh_t
+}
+
+fn pool_remove_tcp_at(st $&ConnPoolState, idx int) {
+    $kt_k := []string{}
+    $kt_c := []chan net.Conn{}
+    $kt_t := []int{}
+    for k in 0:st.tcp_keys.len {
+        if k != idx {
+            kt_k.push(st.tcp_keys[k] + "")
+            kt_c.push(st.tcp_chans[k])
+            kt_t.push(st.tcp_times[k])
+        }
+    }
+    st.tcp_keys = kt_k
+    st.tcp_chans = kt_c
+    st.tcp_times = kt_t
+}
+
+fn pool_remove_tls_at(st $&ConnPoolState, idx int) {
+    $kl_k := []string{}
+    $kl_c := []chan tls.Conn{}
+    $kl_f := []int{}
+    $kl_t := []int{}
+    for k in 0:st.tls_keys.len {
+        if k != idx {
+            kl_k.push(st.tls_keys[k] + "")
+            kl_c.push(st.tls_chans[k])
+            kl_f.push(st.tls_fds[k])
+            kl_t.push(st.tls_times[k])
+        }
+    }
+    st.tls_keys = kl_k
+    st.tls_chans = kl_c
+    st.tls_fds = kl_f
+    st.tls_times = kl_t
+}
+
+fn pool_remove_h2_at(st $&ConnPoolState, idx int) {
+    $kh_k := []string{}
+    $kh_c := []chan http2.TlsClient{}
+    $kh_t := []int{}
+    for k in 0:st.h2_keys.len {
+        if k != idx {
+            kh_k.push(st.h2_keys[k] + "")
+            kh_c.push(st.h2_chans[k])
+            kh_t.push(st.h2_times[k])
+        }
+    }
+    st.h2_keys = kh_k
+    st.h2_chans = kh_c
+    st.h2_times = kh_t
+}
+
+fn pool_take_tcp(pool chan ConnPoolState, key string) net.Conn {
+    $st := <-pool
+    $close_tcp := []chan net.Conn{}
+    $close_tls := []chan tls.Conn{}
+    $close_h2 := []chan http2.TlsClient{}
+    pool_evict_expired_locked($&st, now_ns(), $&close_tcp, $&close_tls, $&close_h2)
+    $found_idx := -1
+    $i := st.tcp_keys.len - 1
+    while i >= 0 {
+        if st.tcp_keys[i] == key {
+            found_idx = i
+            <-
+        }
+        i = i - 1
+    }
+    $has_ch := false
+    $ch := chan net.Conn{cap: 1}
+    if found_idx >= 0 {
+        ch = st.tcp_chans[found_idx]
+        has_ch = true
+        pool_remove_tcp_at($&st, found_idx)
+    }
+    pool <- st
+    close_tcp_chans_quiet(&close_tcp)
+    close_tls_chans_quiet(&close_tls)
+    close_h2_chans_quiet(&close_h2)
+    if has_ch {
+        << <-ch
+    }
+    << net.closed_conn()
+}
+
+fn pool_take_tls(pool chan ConnPoolState, key string, found_out $&bool, fd_out $&int) tls.Conn {
+    $st := <-pool
+    $close_tcp := []chan net.Conn{}
+    $close_tls := []chan tls.Conn{}
+    $close_h2 := []chan http2.TlsClient{}
+    pool_evict_expired_locked($&st, now_ns(), $&close_tcp, $&close_tls, $&close_h2)
+    $found_idx := -1
+    $i := st.tls_keys.len - 1
+    while i >= 0 {
+        if st.tls_keys[i] == key {
+            found_idx = i
+            <-
+        }
+        i = i - 1
+    }
+    $has_ch := false
+    $ch := chan tls.Conn{cap: 1}
+    $fd := -1
+    if found_idx >= 0 {
+        ch = st.tls_chans[found_idx]
+        fd = st.tls_fds[found_idx]
+        has_ch = true
+        pool_remove_tls_at($&st, found_idx)
+    }
+    pool <- st
+    close_tcp_chans_quiet(&close_tcp)
+    close_tls_chans_quiet(&close_tls)
+    close_h2_chans_quiet(&close_h2)
+    if has_ch {
+        *found_out = true
+        *fd_out = fd
+        << <-ch
+    }
+    *found_out = false
+    *fd_out = -1
+    << tls.closed_conn()
+}
+
+fn pool_take_h2(pool chan ConnPoolState, key string, found_out $&bool) http2.TlsClient {
+    $st := <-pool
+    $close_tcp := []chan net.Conn{}
+    $close_tls := []chan tls.Conn{}
+    $close_h2 := []chan http2.TlsClient{}
+    pool_evict_expired_locked($&st, now_ns(), $&close_tcp, $&close_tls, $&close_h2)
+    $found_idx := -1
+    $i := st.h2_keys.len - 1
+    while i >= 0 {
+        if st.h2_keys[i] == key {
+            found_idx = i
+            <-
+        }
+        i = i - 1
+    }
+    $has_ch := false
+    $ch := chan http2.TlsClient{cap: 1}
+    if found_idx >= 0 {
+        ch = st.h2_chans[found_idx]
+        has_ch = true
+        pool_remove_h2_at($&st, found_idx)
+    }
+    pool <- st
+    close_tcp_chans_quiet(&close_tcp)
+    close_tls_chans_quiet(&close_tls)
+    close_h2_chans_quiet(&close_h2)
+    if has_ch {
+        *found_out = true
+        << <-ch
+    }
+    *found_out = false
+    << http2.from_closed_placeholder()
+}
+
+fn pool_drop_oldest_for_key(st $&ConnPoolState, key string, close_tcp $&[]chan net.Conn, close_tls $&[]chan tls.Conn, close_h2 $&[]chan http2.TlsClient) {
+    $best_kind := 0
+    $best_idx := -1
+    $best_ts := 0
+    for i in 0:st.tcp_keys.len {
+        if st.tcp_keys[i] == key {
+            if best_idx < 0 || st.tcp_times[i] < best_ts {
+                best_kind = 1
+                best_idx = i
+                best_ts = st.tcp_times[i]
+            }
+        }
+    }
+    for i in 0:st.tls_keys.len {
+        if st.tls_keys[i] == key {
+            if best_idx < 0 || st.tls_times[i] < best_ts {
+                best_kind = 2
+                best_idx = i
+                best_ts = st.tls_times[i]
+            }
+        }
+    }
+    for i in 0:st.h2_keys.len {
+        if st.h2_keys[i] == key {
+            if best_idx < 0 || st.h2_times[i] < best_ts {
+                best_kind = 3
+                best_idx = i
+                best_ts = st.h2_times[i]
+            }
+        }
+    }
+    if best_idx < 0 { << }
+    if best_kind == 1 {
+        close_tcp.push(st.tcp_chans[best_idx])
+        pool_remove_tcp_at(st, best_idx)
+    } else if best_kind == 2 {
+        close_tls.push(st.tls_chans[best_idx])
+        pool_remove_tls_at(st, best_idx)
+    } else {
+        close_h2.push(st.h2_chans[best_idx])
+        pool_remove_h2_at(st, best_idx)
+    }
+}
+
+fn pool_drop_oldest_any(st $&ConnPoolState, close_tcp $&[]chan net.Conn, close_tls $&[]chan tls.Conn, close_h2 $&[]chan http2.TlsClient) {
+    $best_kind := 0
+    $best_idx := -1
+    $best_ts := 0
+    for i in 0:st.tcp_keys.len {
+        if best_idx < 0 || st.tcp_times[i] < best_ts {
+            best_kind = 1
+            best_idx = i
+            best_ts = st.tcp_times[i]
+        }
+    }
+    for i in 0:st.tls_keys.len {
+        if best_idx < 0 || st.tls_times[i] < best_ts {
+            best_kind = 2
+            best_idx = i
+            best_ts = st.tls_times[i]
+        }
+    }
+    for i in 0:st.h2_keys.len {
+        if best_idx < 0 || st.h2_times[i] < best_ts {
+            best_kind = 3
+            best_idx = i
+            best_ts = st.h2_times[i]
+        }
+    }
+    if best_idx < 0 { << }
+    if best_kind == 1 {
+        close_tcp.push(st.tcp_chans[best_idx])
+        pool_remove_tcp_at(st, best_idx)
+    } else if best_kind == 2 {
+        close_tls.push(st.tls_chans[best_idx])
+        pool_remove_tls_at(st, best_idx)
+    } else {
+        close_h2.push(st.h2_chans[best_idx])
+        pool_remove_h2_at(st, best_idx)
+    }
+}
+
+fn pool_count_for_key(st &ConnPoolState, key &string) int {
+    $n := 0
+    for i in 0:st.tcp_keys.len {
+        if st.tcp_keys[i] == *key { n += 1 }
+    }
+    for i in 0:st.tls_keys.len {
+        if st.tls_keys[i] == *key { n += 1 }
+    }
+    for i in 0:st.h2_keys.len {
+        if st.h2_keys[i] == *key { n += 1 }
+    }
+    << n
+}
+
+fn pool_put_tcp(pool chan ConnPoolState, key string, nc_in net.Conn) {
+    $nc := nc_in
+    if nc.is_closed() { << }
+    now := now_ns()
+    $st := <-pool
+    $close_tcp := []chan net.Conn{}
+    $close_tls := []chan tls.Conn{}
+    $close_h2 := []chan http2.TlsClient{}
+    pool_evict_expired_locked($&st, now, $&close_tcp, $&close_tls, $&close_h2)
+    if st.max_idle_conns <= 0 || st.max_idle_conns_per_host <= 0 {
+        pool <- st
+        close_net_quiet($&nc)
+        close_tcp_chans_quiet(&close_tcp)
+        close_tls_chans_quiet(&close_tls)
+        close_h2_chans_quiet(&close_h2)
+        <<
+    }
+    while pool_count_for_key(&st, &key) >= st.max_idle_conns_per_host {
+        pool_drop_oldest_for_key($&st, key + "", $&close_tcp, $&close_tls, $&close_h2)
+    }
+    while st.tcp_keys.len + st.tls_keys.len + st.h2_keys.len >= st.max_idle_conns {
+        pool_drop_oldest_any($&st, $&close_tcp, $&close_tls, $&close_h2)
+    }
+    ch := chan net.Conn{cap: 1}
+    ch <- nc
+    st.tcp_keys.push(key + "")
+    st.tcp_chans.push(ch)
+    st.tcp_times.push(now)
+    pool <- st
+    close_tcp_chans_quiet(&close_tcp)
+    close_tls_chans_quiet(&close_tls)
+    close_h2_chans_quiet(&close_h2)
+}
+
+fn pool_put_tls(pool chan ConnPoolState, key string, tc_in tls.Conn, fd int) {
+    $tc := tc_in
+    now := now_ns()
+    $st := <-pool
+    $close_tcp := []chan net.Conn{}
+    $close_tls := []chan tls.Conn{}
+    $close_h2 := []chan http2.TlsClient{}
+    pool_evict_expired_locked($&st, now, $&close_tcp, $&close_tls, $&close_h2)
+    if st.max_idle_conns <= 0 || st.max_idle_conns_per_host <= 0 {
+        pool <- st
+        close_tls_quiet($&tc)
+        close_tcp_chans_quiet(&close_tcp)
+        close_tls_chans_quiet(&close_tls)
+        close_h2_chans_quiet(&close_h2)
+        <<
+    }
+    while pool_count_for_key(&st, &key) >= st.max_idle_conns_per_host {
+        pool_drop_oldest_for_key($&st, key + "", $&close_tcp, $&close_tls, $&close_h2)
+    }
+    while st.tcp_keys.len + st.tls_keys.len + st.h2_keys.len >= st.max_idle_conns {
+        pool_drop_oldest_any($&st, $&close_tcp, $&close_tls, $&close_h2)
+    }
+    ch := chan tls.Conn{cap: 1}
+    ch <- tc
+    st.tls_keys.push(key + "")
+    st.tls_chans.push(ch)
+    st.tls_fds.push(fd)
+    st.tls_times.push(now)
+    pool <- st
+    close_tcp_chans_quiet(&close_tcp)
+    close_tls_chans_quiet(&close_tls)
+    close_h2_chans_quiet(&close_h2)
+}
+
+fn pool_put_h2(pool chan ConnPoolState, key string, hc_in http2.TlsClient) {
+    $hc := hc_in
+    now := now_ns()
+    $st := <-pool
+    $close_tcp := []chan net.Conn{}
+    $close_tls := []chan tls.Conn{}
+    $close_h2 := []chan http2.TlsClient{}
+    pool_evict_expired_locked($&st, now, $&close_tcp, $&close_tls, $&close_h2)
+    if st.max_idle_conns <= 0 || st.max_idle_conns_per_host <= 0 {
+        pool <- st
+        hc.close()
+        close_tcp_chans_quiet(&close_tcp)
+        close_tls_chans_quiet(&close_tls)
+        close_h2_chans_quiet(&close_h2)
+        <<
+    }
+    while pool_count_for_key(&st, &key) >= st.max_idle_conns_per_host {
+        pool_drop_oldest_for_key($&st, key + "", $&close_tcp, $&close_tls, $&close_h2)
+    }
+    while st.tcp_keys.len + st.tls_keys.len + st.h2_keys.len >= st.max_idle_conns {
+        pool_drop_oldest_any($&st, $&close_tcp, $&close_tls, $&close_h2)
+    }
+    ch := chan http2.TlsClient{cap: 1}
+    ch <- hc
+    st.h2_keys.push(key + "")
+    st.h2_chans.push(ch)
+    st.h2_times.push(now)
+    pool <- st
+    close_tcp_chans_quiet(&close_tcp)
+    close_tls_chans_quiet(&close_tls)
+    close_h2_chans_quiet(&close_h2)
+}
+
+fn pool_find_active_idx(st &ConnPoolState, key string) int {
+    for i in 0:st.active_hosts.len {
+        if st.active_hosts[i].key == key {
+            << i
+        }
+    }
+    << -1
+}
+
+fn pool_remove_active_at(st $&ConnPoolState, idx int) {
+    $kept := []HostActiveEntry{}
+    for i in 0:st.active_hosts.len {
+        if i != idx {
+            $ids := []int{}
+            for j in 0:st.active_hosts[i].waiter_ids.len {
+                ids.push(st.active_hosts[i].waiter_ids[j])
+            }
+            $chs := []chan int{}
+            for j in 0:st.active_hosts[i].waiter_chs.len {
+                chs.push(st.active_hosts[i].waiter_chs[j])
+            }
+            kept.push(HostActiveEntry{
+                key: st.active_hosts[i].key + "",
+                count: st.active_hosts[i].count,
+                waiter_ids: ids,
+                waiter_chs: chs
+            })
+        }
+    }
+    st.active_hosts = kept
+}
+
+fn pool_acquire_host_slot(pool chan ConnPoolState, key string, deadline_ns int) int {
+    while true {
+        $st := <-pool
+        if st.max_conns_per_host <= 0 {
+            pool <- st
+            << 0
+        }
+        $idx := pool_find_active_idx(&st, key)
+        if idx < 0 {
+            idx = st.active_hosts.len
+            st.active_hosts.push(HostActiveEntry{key: key + "", count: 0, waiter_ids: []int{}, waiter_chs: []chan int{}})
+        }
+        if st.active_hosts[idx].count < st.max_conns_per_host {
+            st.active_hosts[idx].count += 1
+            pool <- st
+            << 1
+        }
+        wid := st.next_waiter_id
+        st.next_waiter_id += 1
+        w := chan int{cap: 1}
+        st.active_hosts[idx].waiter_ids.push(wid)
+        st.active_hosts[idx].waiter_chs.push(w)
+        pool <- st
+        if deadline_ns > 0 {
+            rem := deadline_ns - now_ns()
+            if rem <= 0 {
+                pool_cancel_waiter(pool, key, wid)
+                >> errors.new("net/http: request timeout")
+            }
+            got := sys_wait_cancel(w, rem)
+            if !got {
+                pool_cancel_waiter(pool, key, wid)
+                >> errors.new("net/http: request timeout")
+            }
+            _ := <-w
+        } else {
+            _ := <-w
+        }
+    }
+    << 0
+}
+
+fn pool_cancel_waiter(pool chan ConnPoolState, key string, wid int) {
+    $st := <-pool
+    idx := pool_find_active_idx(&st, key)
+    $wake_next := false
+    $next_w := chan int{cap: 1}
+    if idx >= 0 {
+        $found := false
+        $kept_ids := []int{}
+        $kept_chs := []chan int{}
+        for i in 0:st.active_hosts[idx].waiter_ids.len {
+            if st.active_hosts[idx].waiter_ids[i] == wid {
+                found = true
+            } else {
+                kept_ids.push(st.active_hosts[idx].waiter_ids[i])
+                kept_chs.push(st.active_hosts[idx].waiter_chs[i])
+            }
+        }
+        st.active_hosts[idx].waiter_ids = kept_ids
+        st.active_hosts[idx].waiter_chs = kept_chs
+        if !found && st.active_hosts[idx].waiter_chs.len > 0 {
+            next_w = st.active_hosts[idx].waiter_chs[0]
+            $tail_ids := []int{}
+            $tail_chs := []chan int{}
+            for i in 1:st.active_hosts[idx].waiter_ids.len {
+                tail_ids.push(st.active_hosts[idx].waiter_ids[i])
+                tail_chs.push(st.active_hosts[idx].waiter_chs[i])
+            }
+            st.active_hosts[idx].waiter_ids = tail_ids
+            st.active_hosts[idx].waiter_chs = tail_chs
+            wake_next = true
+        }
+        if st.active_hosts[idx].count <= 0 && st.active_hosts[idx].waiter_ids.len == 0 {
+            pool_remove_active_at($&st, idx)
+        }
+    }
+    pool <- st
+    if wake_next {
+        select {
+            next_w <- 1 {}
+            else {}
+        }
+    }
+}
+
+fn pool_release_host_slot(pool chan ConnPoolState, key string, acquired int) {
+    if acquired == 0 { << }
+    $st := <-pool
+    idx := pool_find_active_idx(&st, key)
+    $has_wake := false
+    $w := chan int{cap: 1}
+    if idx >= 0 {
+        if st.active_hosts[idx].count > 0 {
+            st.active_hosts[idx].count -= 1
+        }
+        if st.active_hosts[idx].waiter_chs.len > 0 {
+            w = st.active_hosts[idx].waiter_chs[0]
+            $tail_ids := []int{}
+            $tail_chs := []chan int{}
+            for i in 1:st.active_hosts[idx].waiter_ids.len {
+                tail_ids.push(st.active_hosts[idx].waiter_ids[i])
+                tail_chs.push(st.active_hosts[idx].waiter_chs[i])
+            }
+            st.active_hosts[idx].waiter_ids = tail_ids
+            st.active_hosts[idx].waiter_chs = tail_chs
+            has_wake = true
+        }
+        if st.active_hosts[idx].count <= 0 && st.active_hosts[idx].waiter_ids.len == 0 {
+            pool_remove_active_at($&st, idx)
+        }
+    }
+    pool <- st
+    if has_wake {
+        select {
+            w <- 1 {}
+            else {}
+        }
+    }
+}
+
+fn pool_has_idle(pool chan ConnPoolState) bool {
+    $st := <-pool
+    $close_tcp := []chan net.Conn{}
+    $close_tls := []chan tls.Conn{}
+    $close_h2 := []chan http2.TlsClient{}
+    pool_evict_expired_locked($&st, now_ns(), $&close_tcp, $&close_tls, $&close_h2)
+    res := (st.tcp_keys.len + st.tls_keys.len + st.h2_keys.len) > 0
+    pool <- st
+    close_tcp_chans_quiet(&close_tcp)
+    close_tls_chans_quiet(&close_tls)
+    close_h2_chans_quiet(&close_h2)
+    << res
+}
+
+fn pool_close_all(pool chan ConnPoolState) {
+    $st := <-pool
+    $close_tcp := []chan net.Conn{}
+    $close_tls := []chan tls.Conn{}
+    $close_h2 := []chan http2.TlsClient{}
+    for i in 0:st.tcp_chans.len {
+        close_tcp.push(st.tcp_chans[i])
+    }
+    for i in 0:st.tls_chans.len {
+        close_tls.push(st.tls_chans[i])
+    }
+    for i in 0:st.h2_chans.len {
+        close_h2.push(st.h2_chans[i])
+    }
+    st.tcp_keys = []string{}
+    st.tcp_chans = []chan net.Conn{}
+    st.tcp_times = []int{}
+    st.tls_keys = []string{}
+    st.tls_chans = []chan tls.Conn{}
+    st.tls_fds = []int{}
+    st.tls_times = []int{}
+    st.h2_keys = []string{}
+    st.h2_chans = []chan http2.TlsClient{}
+    st.h2_times = []int{}
+    pool <- st
+    close_tcp_chans_quiet(&close_tcp)
+    close_tls_chans_quiet(&close_tls)
+    close_h2_chans_quiet(&close_h2)
+}
+
+fn pool_retain(pool chan ConnPoolState) {
+    $st := <-pool
+    st.refcount += 1
+    pool <- st
+}
+
+fn pool_release_ref(pool chan ConnPoolState) bool {
+    $st := <-pool
+    st.refcount -= 1
+    should_close := st.refcount <= 0
+    pool <- st
+    << should_close
+}
+
+fn pool_set_limits(pool chan ConnPoolState, max_idle int, max_idle_per_host int, max_conns_per_host int, idle_timeout_ns int) {
+    $st := <-pool
+    st.max_idle_conns = max_idle
+    st.max_idle_conns_per_host = max_idle_per_host
+    st.max_conns_per_host = max_conns_per_host
+    st.idle_conn_timeout_ns = idle_timeout_ns
+    pool <- st
+}

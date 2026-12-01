@@ -451,15 +451,27 @@ fi
 # 6. Official examples (examples/)
 EXAMPLES_CHECKOUT="${XU_EXAMPLES_ROOT:-$SOURCE_DIR/../examples}"
 if [[ -z "${XU_EXAMPLES_ROOT:-}" && ! -d "$EXAMPLES_CHECKOUT" ]]; then EXAMPLES_CHECKOUT="$SOURCE_DIR/../xu-examples"; fi
-EXAMPLES_SOURCE="$EXAMPLES_CHECKOUT/examples"
 if [[ -d "$SOURCE_DIR/examples" ]]; then
     log_info "Copying official examples..."
     mkdir -p "$INSTALL_DIR/examples"
     cp -Rf "$SOURCE_DIR/examples/." "$INSTALL_DIR/examples/"
-elif [[ -d "$EXAMPLES_SOURCE" ]]; then
+elif [[ -d "$EXAMPLES_CHECKOUT/examples" ]]; then
     log_info "Copying official examples..."
     mkdir -p "$INSTALL_DIR/examples"
-    cp -Rf "$EXAMPLES_SOURCE/." "$INSTALL_DIR/examples/"
+    cp -Rf "$EXAMPLES_CHECKOUT/examples/." "$INSTALL_DIR/examples/"
+elif [[ -d "$EXAMPLES_CHECKOUT" ]]; then
+    log_info "Copying official examples..."
+    mkdir -p "$INSTALL_DIR/examples"
+    for entry in "$EXAMPLES_CHECKOUT"/*; do
+        [ -e "$entry" ] || continue
+        name="$(basename "$entry")"
+        case "$name" in
+            .git|.github|.gitignore|.gitattributes|.DS_Store|.xu-deps.lck|AGENTS.md|CLAUDE.md|REPOSITORIES.md|*.local.md|CONTRIBUTING.md|LICENSE|Makefile|VERSION|build|dist|docs|notes|reports|scripts|tmp|__pycache__)
+                continue
+                ;;
+        esac
+        cp -Rf "$entry" "$INSTALL_DIR/examples/"
+    done
 fi
 if [[ -d "$INSTALL_DIR/examples" ]]; then
     while IFS= read -r -d '' manifest; do

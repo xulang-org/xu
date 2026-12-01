@@ -12,6 +12,7 @@
 
 #include <gtk/gtk.h>
 #include <webkit/webkit.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -93,6 +94,14 @@ static gboolean on_load_failed(WebKitWebView *web, WebKitLoadEvent ev, const gch
   return FALSE;
 }
 
+static bool uri_has_control_or_unc(const char *s) {
+  if (!s || !s[0]) return true;
+  for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+    if (*p < 0x20 || *p == 0x7f) return true;
+  }
+  return (s[0] == '\\' && s[1] == '\\') || (s[0] == '/' && s[1] == '/');
+}
+
 static gboolean on_decide_policy(WebKitWebView *web, WebKitPolicyDecision *decision,
                                  WebKitPolicyDecisionType type, gpointer data) {
   XuWebViewPlugin *p = (XuWebViewPlugin *)data;
@@ -105,10 +114,20 @@ static gboolean on_decide_policy(WebKitWebView *web, WebKitPolicyDecision *decis
   }
   WebKitURIRequest *req = webkit_navigation_action_get_request(action);
   const char *uri = webkit_uri_request_get_uri(req);
-  if (!uri) return FALSE;
-  if (strncmp(uri, "http://", 7) != 0 && strncmp(uri, "https://", 8) != 0) return FALSE;
-  if (strstr(uri, "127.0.0.1") || strstr(uri, "localhost") || strstr(uri, "[::1]"))
-    return FALSE;
+  if (!uri || uri_has_control_or_unc(uri)) return FALSE;
+  GUri *parsed = g_uri_parse(uri, G_URI_FLAGS_NONE, NULL);
+  if (!parsed) return FALSE;
+  const char *scheme = g_uri_get_scheme(parsed);
+  const char *host = g_uri_get_host(parsed);
+  bool is_http = scheme && (g_ascii_strcasecmp(scheme, "http") == 0 || g_ascii_strcasecmp(scheme, "https") == 0);
+  bool is_mailto = scheme && g_ascii_strcasecmp(scheme, "mailto") == 0;
+  bool is_local = host && (g_ascii_strcasecmp(host, "127.0.0.1") == 0 ||
+                           g_ascii_strcasecmp(host, "localhost") == 0 ||
+                           g_ascii_strcasecmp(host, "::1") == 0 ||
+                           g_ascii_strcasecmp(host, "[::1]") == 0);
+  bool has_host = host && host[0] != 0;
+  g_uri_unref(parsed);
+  if ((!is_http && !is_mailto) || (is_http && (!has_host || is_local))) return FALSE;
   GError *err = NULL;
   g_app_info_launch_default_for_uri(uri, NULL, &err);
   if (err) g_error_free(err);
@@ -193,9 +212,9 @@ static std::string read_tmp_all(XuWebViewPlugin *p, const char *name) {
     if(!xu_ui_mem_try_read_len(path.c_str(),&length)||length>1048576)return {};
     std::vector<char> bytes(length+1);xu_ui_mem_try_read_copy(path.c_str(),bytes.data(),length+1);return std::string(bytes.data(),length);
   }
-  char buf[256 * 1024];
-  host_read_raw(p, name, buf, sizeof(buf));
-  return std::string(buf);
+  std::vector<char> buf(256u * 1024u, 0);
+  host_read_raw(p, name, buf.data(), (unsigned)buf.size());
+  return std::string(buf.data());
 }
 
 #include "xu_webview_bridge.inc"
@@ -241,11 +260,6 @@ static void xu_scheme_finish(WebKitURISchemeRequest *request, int status, const 
   auto *response=webkit_uri_scheme_response_new(stream,(gint64)body.size());
   webkit_uri_scheme_response_set_content_type(response,mime?mime:"text/plain");
   webkit_uri_scheme_response_set_status(response,status,NULL);
-  auto *headers=soup_message_headers_new(SOUP_MESSAGE_HEADERS_RESPONSE);
-  soup_message_headers_append(headers,"Access-Control-Allow-Origin","*");
-  soup_message_headers_append(headers,"Access-Control-Allow-Methods","GET, POST, OPTIONS");
-  soup_message_headers_append(headers,"Access-Control-Allow-Headers","Content-Type");
-  webkit_uri_scheme_response_set_http_headers(response,headers);
   webkit_uri_scheme_request_finish_with_response(request,response);
   g_object_unref(response);g_object_unref(stream);
 }
@@ -287,10 +301,32 @@ static bool pack_bytes(const char *rel, std::string &out) {
   return true;
 }
 
+static bool confined_join_linux(const char *base_dir, const std::string &rel_in, std::string &out_path) {
+  if (!base_dir || !base_dir[0]) return false;
+  std::string rel = rel_in;
+  while (!rel.empty() && rel[0] == '/') rel.erase(0, 1);
+  if (rel.empty() || rel.find("..") != std::string::npos || rel.find('\\') != std::string::npos ||
+      rel.find('\0') != std::string::npos) {
+    return false;
+  }
+  char base_real[PATH_MAX];
+  if (!realpath(base_dir, base_real)) return false;
+  std::string joined = std::string(base_real) + "/" + rel;
+  char cand_real[PATH_MAX];
+  if (!realpath(joined.c_str(), cand_real)) return false;
+  std::string prefix = std::string(base_real);
+  if (prefix.back() != '/') prefix += '/';
+  std::string cand(cand_real);
+  if (cand.rfind(prefix, 0) != 0) return false;
+  out_path = cand;
+  return true;
+}
+
 static bool load_www_file(XuWebViewPlugin *p, const std::string &route, std::string &out) {
   std::string rel = route;
   if (rel.empty() || rel == "/") rel = "/index.html";
-  if (rel.find("..") != std::string::npos) return false;
+  if (rel.find("..") != std::string::npos || rel.find('\\') != std::string::npos ||
+      rel.find('\0') != std::string::npos) return false;
   if (rel == "/index.html") {
     std::string overlay = read_tmp_all(p, "xu_ui_www_index.html");
     if (!overlay.empty()) {
@@ -302,10 +338,9 @@ static bool load_www_file(XuWebViewPlugin *p, const std::string &route, std::str
   char root[1024];
   host_read_trim(p, "xu_ui_www_root.txt", root, sizeof(root));
   if (!root[0] || strcmp(root, ":mem:") == 0) return false;
-  while (!rel.empty() && rel[0] == '/') rel = rel.substr(1);
-  char path[2048];
-  snprintf(path, sizeof(path), "%s/%s", root, rel.c_str());
-  out = read_file_bytes(path);
+  std::string safe_path;
+  if (!confined_join_linux(root, rel, safe_path)) return false;
+  out = read_file_bytes(safe_path.c_str());
   return !out.empty();
 }
 
@@ -318,6 +353,24 @@ static void xu_invoke_enqueue(XuWebViewPlugin *p,WebKitURISchemeRequest *request
  uint64_t ticket=xu_ui_web_invoke_start(p->host.window_id,p->host.canvas_generation,key.c_str(),body.data(),(unsigned)body.size(),xu_web_timeout(body));
  if(!ticket){xu_scheme_finish(request,429,"application/octet-stream",xu_web_response(binary,4,"request capacity or invalid target",34));return;}
  p->invokes.push_back(new XuInvokeJob{(WebKitURISchemeRequest *)g_object_ref(request),ticket,binary});
+}
+
+static bool is_app_xu_url(const char *url) {
+  if (!url || !url[0]) return false;
+  GUri *parsed = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
+  if (!parsed) return false;
+  const char *scheme = g_uri_get_scheme(parsed);
+  const char *host = g_uri_get_host(parsed);
+  bool ok = false;
+  if (scheme) {
+    if (g_ascii_strcasecmp(scheme, "xu") == 0) {
+      ok = !host || !host[0] || g_ascii_strcasecmp(host, "app") == 0;
+    } else if (g_ascii_strcasecmp(scheme, "http") == 0 || g_ascii_strcasecmp(scheme, "https") == 0) {
+      ok = host && g_ascii_strcasecmp(host, "app.xu") == 0;
+    }
+  }
+  g_uri_unref(parsed);
+  return ok;
 }
 
 static void xu_scheme_cb(WebKitURISchemeRequest *request, gpointer data) {
@@ -337,6 +390,7 @@ static void xu_scheme_cb(WebKitURISchemeRequest *request, gpointer data) {
     size_t slash = u.find('/', host_start);
     std::string host =
         (slash == std::string::npos) ? u.substr(host_start) : u.substr(host_start, slash - host_start);
+    std::string orig_host = host;
     if (slash != std::string::npos) path = u.substr(slash);
     if (path.empty()) path = "/";
     if (host == "ipc") {
@@ -348,9 +402,21 @@ static void xu_scheme_cb(WebKitURISchemeRequest *request, gpointer data) {
     }
 
     const char *request_method=webkit_uri_scheme_request_get_http_method(request);
+    if (path.rfind("/__xu/", 0) == 0) {
+      bool host_ok = (orig_host == "app" || orig_host == "ipc");
+      SoupMessageHeaders *req_hdrs = webkit_uri_scheme_request_get_http_headers(request);
+      const char *origin = req_hdrs ? soup_message_headers_get_one(req_hdrs, "Origin") : NULL;
+      if (origin && origin[0] && g_ascii_strcasecmp(origin, "xu://app") != 0) host_ok = false;
+      const char *doc_uri = webkit_web_view_get_uri(web);
+      if (doc_uri && doc_uri[0] && !is_app_xu_url(doc_uri)) host_ok = false;
+      if (!host_ok) {
+        xu_scheme_finish(request, 403, "text/plain", "forbidden origin\n");
+        return;
+      }
+    }
     if(request_method&&!strcmp(request_method,"OPTIONS")){xu_scheme_finish(request,204,"text/plain","");return;}
     if(path.rfind("/__xu/cancel2/",0)==0){xu_ui_web_invoke_cancel(p->host.window_id,p->host.canvas_generation,path.substr(14).c_str());xu_invoke_poll(p);xu_scheme_finish(request,200,"text/plain","cancelled");return;}
-    if (path.find("/__xu/invoke") != std::string::npos) {
+    if (path == "/__xu/invoke" || path.rfind("/__xu/invoke2/", 0) == 0) {
       std::string body;
       GInputStream *in = webkit_uri_scheme_request_get_http_body(request);
       if (in) {
@@ -365,11 +431,11 @@ static void xu_scheme_cb(WebKitURISchemeRequest *request, gpointer data) {
       xu_invoke_enqueue(p,request,body,path.rfind("/__xu/invoke2/",0)==0?path.substr(14):std::string());
       return;
     }
-    if (path.find("/__xu/poll") != std::string::npos) {
+    if (path == "/__xu/poll") {
       xu_scheme_finish(request, 200, "text/xun; charset=utf-8", xu_ipc_poll(p));
       return;
     }
-    if (path.find("/__xu/bridge.js") != std::string::npos) {
+    if (path == "/__xu/bridge.js") {
       xu_scheme_finish(request, 200, "application/javascript; charset=utf-8", load_bridge_js(p));
       return;
     }
@@ -381,12 +447,19 @@ static void xu_scheme_cb(WebKitURISchemeRequest *request, gpointer data) {
       const char **cands = (path == "/favicon.ico") ? fav : single;
       for (const char **it = cands; *it; ++it) {
         std::string rel(*it);
+        if (rel.find("..") != std::string::npos || rel.find('\\') != std::string::npos ||
+            rel.find('\0') != std::string::npos) continue;
         std::string data;
         if (pack_bytes(rel.c_str(), data)) {
           xu_scheme_finish(request, 200, mime_for_path("/" + rel), data);
           return;
         }
-        data = read_tmp_all(p, rel.c_str());
+        std::string safe_brand;
+        if (confined_join_linux(p->host.tmp, rel, safe_brand)) {
+          data = read_file_bytes(safe_brand.c_str());
+        } else {
+          data = read_tmp_all(p, rel.c_str());
+        }
         if (!data.empty()) {
           xu_scheme_finish(request, 200, mime_for_path("/" + rel), data);
           return;
@@ -409,11 +482,6 @@ static void xu_scheme_cb(WebKitURISchemeRequest *request, gpointer data) {
     }
   }
   xu_scheme_finish(request, 404, "text/plain", "not found\n");
-}
-
-static bool is_app_xu_url(const char *url) {
-  return url && url[0] && (strncmp(url, "xu://", 5) == 0 || strncmp(url, "http://app.xu", 13) == 0 ||
-                           strncmp(url, "https://app.xu", 14) == 0);
 }
 
 static std::string normalize_app_xu_url(const char *url) {
@@ -725,16 +793,8 @@ static int wv_handle_cmd(XuWebViewPlugin *p, const char *s) {
       host_write(p, "xu_ui_find_result.txt", "0");
       return 1;
     }
-    char esc[2048];
-    size_t j = 0;
-    for (size_t i = 0; text[i] && j + 2 < sizeof(esc); i++) {
-      if (text[i] == '\\' || text[i] == '\'') esc[j++] = '\\';
-      esc[j++] = text[i];
-    }
-    esc[j] = 0;
-    char js[4096];
-    snprintf(js, sizeof(js), "window.find('%s',false,false,true,false,false,false)", esc);
-    webkit_web_view_evaluate_javascript(p->web, js, -1, NULL, NULL, NULL, on_find_done, NULL);
+    std::string js = "window.find(" + xu_web_json(text) + ",false,false,true,false,false,false)";
+    webkit_web_view_evaluate_javascript(p->web, js.c_str(), -1, NULL, NULL, NULL, on_find_done, NULL);
     return 1;
   }
   if (strcmp(s, "find_clear") == 0) {
@@ -742,18 +802,13 @@ static int wv_handle_cmd(XuWebViewPlugin *p, const char *s) {
     return 1;
   }
   if (strcmp(s, "inject_css") == 0) {
-    char css[65536];
-    host_read_raw(p, "xu_ui_inject.css", css, sizeof(css));
+    std::vector<char> css(65536, 0);
+    host_read_raw(p, "xu_ui_inject.css", css.data(), (unsigned)css.size());
     if (!css[0]) return 1;
-    std::string esc;
-    for (const char *c = css; *c; c++) {
-      if (*c == '\\' || *c == '`' || *c == '$') esc += '\\';
-      esc += *c;
-    }
     std::string js =
       "(function(){var s=document.getElementById('__xu_inject_css');if(!s){s=document.createElement('style');"
-      "s.id='__xu_inject_css';document.documentElement.appendChild(s);}s.textContent=`" +
-      esc + "`;})();";
+      "s.id='__xu_inject_css';document.documentElement.appendChild(s);}s.textContent=" +
+      xu_web_json(css.data()) + ";})();";
     eval_js_raw(p, js.c_str());
     return 1;
   }

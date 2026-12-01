@@ -1,6 +1,7 @@
 @net/http
 
 core #runtime/core
+#crypto/tls
 #errors
 #net
 #net/poller
@@ -359,16 +360,17 @@ fn pending_request_complete(peers $&[]PendingRequest, index int, options &Server
         if size > options.max_body_bytes - peers[index].body_bytes { >> errors.new("net/http: request body too large") }
         start := line_end + 2
         if size == 0 {
-            if peers[index].data.len - start > options.max_header_bytes { >> errors.new("net/http: trailers too large") }
             if start + 2 <= peers[index].data.len && is_crlf_at(&peers[index].data, start) {
                 peers[index].message_len = start + 2
                 << true
             }
             trailer_end := find_crlf_crlf_from(&peers[index].data, start)
             if trailer_end >= 0 {
+                if trailer_end + 4 - start > options.max_header_bytes { >> errors.new("net/http: trailers too large") }
                 peers[index].message_len = trailer_end + 4
                 << true
             }
+            if peers[index].data.len - start > options.max_header_bytes { >> errors.new("net/http: trailers too large") }
             << false
         }
         if size + 2 > peers[index].data.len - start { << false }
@@ -450,15 +452,54 @@ fn pending_complete(peers $&[]PendingRequest, index int, options &ServerOptions)
     << 0
 }
 
-fn dispatch_pending(fd int, data string, handle fn(Context), done chan int, timeout_ns int, max_req_bytes int, file_root string) bool {
+struct StateDispatch#T {
+    st_val T
+    clone_fn fn(&T) T
+    st_handle fn(&T, Context)
+}
+
+fn clone_state_dispatch#T(d &StateDispatch#T) StateDispatch#T {
+    cf := d.clone_fn
+    << StateDispatch#T{
+        st_val: cf(&d.st_val),
+        clone_fn: d.clone_fn,
+        st_handle: d.st_handle
+    }
+}
+
+fn invoke_state_dispatch#T(ctx Context, d &StateDispatch#T) {
+    h := d.st_handle
+    h(&d.st_val, ctx)
+}
+
+struct FnHandler {
+    f fn(Context)
+}
+
+fn fn_state_clone(w &FnHandler) FnHandler {
+    << FnHandler{f: w.f}
+}
+
+fn fn_state_handle(w &FnHandler, c Context) {
+    h := w.f
+    h(c)
+}
+
+fn dispatch_pending#T(fd int, data string, done chan int, timeout_ns int, max_req_bytes int, file_root string, state chan ServerState, track_state bool, disp StateDispatch#T) bool {
     os.set_sock_timeout(fd, timeout_ns) >>> (err) { << false }
-    xu dispatch_request(fd, data, handle, done, max_req_bytes, file_root)
+    if track_state {
+        server_handler_enter(state)
+    }
+    xu dispatch_request(fd, data, done, max_req_bytes, file_root, state, track_state, disp)
     << true
 }
 
-fn dispatch_pending_event_set(slot int, fd int, data string, keep_alive bool, simple_request bool, handle fn(Context), done chan int, finished chan int, timeout_ns int, max_req_bytes int, file_root string, wake poller.EventWake, wake_on_close bool) bool {
+fn dispatch_pending_event_set#T(slot int, fd int, data string, keep_alive bool, simple_request bool, done chan int, finished chan int, timeout_ns int, max_req_bytes int, file_root string, wake poller.EventWake, wake_on_close bool, state chan ServerState, track_state bool, disp StateDispatch#T) bool {
     os.set_sock_timeout(fd, timeout_ns) >>> (err) { << false }
-    xu dispatch_request_event_set(slot, fd, data, keep_alive, simple_request, handle, done, finished, max_req_bytes, file_root, wake, wake_on_close)
+    if track_state {
+        server_handler_enter(state)
+    }
+    xu dispatch_request_event_set(slot, fd, data, keep_alive, simple_request, done, finished, max_req_bytes, file_root, wake, wake_on_close, state, track_state, disp)
     << true
 }
 
@@ -510,34 +551,85 @@ fn finish_invoke_result(keep_alive bool, hijacked bool, wrote bool) InvokeResult
     << InvokeResult{keep_alive: ka, hijacked: false}
 }
 
-fn invoke_request(fd int, data string, keep_alive bool, simple_request bool, handle fn(Context), max_req_bytes int, file_root string) InvokeResult {
-    // Build the owning request on its worker; only the input string and
-    // scalar handles cross the coroutine boundary.
+fn write_end_stream_fd_quiet(fd int) bool {
+    term := "0\r\n\r\n"
+    _ := write_response_data(fd, &term) >>> (err) {
+        _ := err
+        << false
+    }
+    << true
+}
+
+fn invoke_file_root_request(fd int, data string, keep_alive bool, simple_request bool, max_req_bytes int, file_root string) InvokeResult {
     $keep_alive_state := keep_alive
     $hijacked_state := false
     $wrote_state := false
-    if file_root.len > 0 {
-        req := parse_dispatch_request(&data, simple_request, max_req_bytes) >>> (err) {
-            << InvokeResult{keep_alive: false, hijacked: false}
-        }
-        ctx := Context{fd: fd, req: req, keep_alive: $&keep_alive_state, hijacked: $&hijacked_state, wrote_response: $&wrote_state}
-        fs := file_server(file_root)
-        fs.serve_context(ctx)
-        << finish_invoke_result(keep_alive_state, hijacked_state, wrote_state)
-    } else {
-        req := parse_dispatch_request(&data, simple_request, max_req_bytes) >>> (err) {
-            << InvokeResult{keep_alive: false, hijacked: false}
-        }
-        ctx := Context{fd: fd, req: req, keep_alive: $&keep_alive_state, hijacked: $&hijacked_state, wrote_response: $&wrote_state}
-        handle(ctx)
-        << finish_invoke_result(keep_alive_state, hijacked_state, wrote_state)
+    $stream_state := 0
+    req := parse_dispatch_request(&data, simple_request, max_req_bytes) >>> (err) {
+        << InvokeResult{keep_alive: false, hijacked: false}
     }
+    ctx := Context{
+        fd: fd,
+        req: req,
+        keep_alive: $&keep_alive_state,
+        hijacked: $&hijacked_state,
+        wrote_response: $&wrote_state,
+        is_tls: false,
+        tls_chan: chan tls.Conn{cap: 1},
+        stream_state: $&stream_state,
+        param_keys: []string{},
+        param_vals: []string{},
+        is_buf: false,
+        buf_ch: chan H2BufResp{cap: 1}
+    }
+    fs := file_server(file_root)
+    fs.serve_context(ctx)
+    << finish_invoke_result(keep_alive_state, hijacked_state, wrote_state)
 }
 
-fn dispatch_request(fd int, data string, handle fn(Context), done chan int, max_req_bytes int, file_root string) {
-    res := invoke_request(fd, data, false, false, handle, max_req_bytes, file_root)
+fn (disp &StateDispatch#T) invoke_http(fd int, data string, keep_alive bool, simple_request bool, max_req_bytes int, file_root string) InvokeResult {
+    // Build the owning request on its worker; only the input string and
+    // scalar handles cross the coroutine boundary.
+    if file_root.len > 0 {
+        << invoke_file_root_request(fd, data, keep_alive, simple_request, max_req_bytes, file_root)
+    }
+    $keep_alive_state := keep_alive
+    $hijacked_state := false
+    $wrote_state := false
+    $stream_state := 0
+    req := parse_dispatch_request(&data, simple_request, max_req_bytes) >>> (err) {
+        << InvokeResult{keep_alive: false, hijacked: false}
+    }
+    ctx := Context{
+        fd: fd,
+        req: req,
+        keep_alive: $&keep_alive_state,
+        hijacked: $&hijacked_state,
+        wrote_response: $&wrote_state,
+        is_tls: false,
+        tls_chan: chan tls.Conn{cap: 1},
+        stream_state: $&stream_state,
+        param_keys: []string{},
+        param_vals: []string{},
+        is_buf: false,
+        buf_ch: chan H2BufResp{cap: 1}
+    }
+    invoke_state_dispatch(ctx, disp)
+    if stream_state == 1 && !hijacked_state {
+        if !write_end_stream_fd_quiet(fd) {
+            keep_alive_state = false
+        }
+    }
+    << finish_invoke_result(keep_alive_state, hijacked_state, wrote_state)
+}
+
+fn dispatch_request#T(fd int, data string, done chan int, max_req_bytes int, file_root string, state chan ServerState, track_state bool, disp StateDispatch#T) {
+    res := disp.invoke_http(fd, data, false, false, max_req_bytes, file_root)
     if !res.hijacked {
         close_http_fd(fd)
+    }
+    if track_state {
+        server_handler_leave(state)
     }
     done <- 1
 }
@@ -546,8 +638,11 @@ fn event_wake_ignore(wake poller.EventWake) {
     wake.notify() >>> (err) { << }
 }
 
-fn dispatch_request_event_set(slot int, fd int, data string, keep_alive bool, simple_request bool, handle fn(Context), done chan int, finished chan int, max_req_bytes int, file_root string, wake poller.EventWake, wake_on_close bool) {
-    res := invoke_request(fd, data, keep_alive, simple_request, handle, max_req_bytes, file_root)
+fn dispatch_request_event_set#T(slot int, fd int, data string, keep_alive bool, simple_request bool, done chan int, finished chan int, max_req_bytes int, file_root string, wake poller.EventWake, wake_on_close bool, state chan ServerState, track_state bool, disp StateDispatch#T) {
+    res := disp.invoke_http(fd, data, keep_alive, simple_request, max_req_bytes, file_root)
+    if track_state {
+        server_handler_leave(state)
+    }
     if res.keep_alive {
         done <- (slot + 1)
     } else {
@@ -573,7 +668,14 @@ pub fn serve_listener(lfd int, handle fn(Context)) int {
 
 // Serves concurrently with validated positive limits. Invalid options throw.
 pub fn (s &Server) serve_with_options(handle fn(Context), options ServerOptions) int {
-    << serve_listener_with_options(s.lfd, handle, options) >>>
+    << serve_listener_with_control(s.lfd, handle, options, "", s.stop_ch, s.state, true) >>>
+}
+
+pub fn serve_with_state_result#T(s &Server, init T, clone_fn fn(&T) T, handle fn(&T, Context), options ServerOptions) string {
+    disp := StateDispatch#T{st_val: init, clone_fn: clone_fn, st_handle: handle}
+    $err_msg := ""
+    _ := serve_listener_state_ctrl(s.lfd, options, "", s.stop_ch, s.state, true, $&err_msg, &disp)
+    << err_msg
 }
 
 pub fn serve_listener_with_options(lfd int, handle fn(Context), options ServerOptions) int {
@@ -599,16 +701,19 @@ fn validate_server_options(options &ServerOptions) int {
     << 0
 }
 
-fn serve_worker_task(lfd int, handle fn(Context), options ServerOptions, file_root string, worker_done chan string) {
-    _ := serve_listener_root_event_set(lfd, handle, options, file_root) >>> (err) {
-        worker_done <- err.msg()
-        <<
-    }
-    worker_done <- ""
+fn serve_worker_task#T(lfd int, options ServerOptions, file_root string, worker_done chan string, stop_ch chan int, state chan ServerState, track_state bool, disp StateDispatch#T) {
+    $err_msg := ""
+    _ := serve_listener_root_event_set_ctrl(lfd, options, file_root, stop_ch, state, track_state, $&err_msg, &disp)
+    worker_done <- err_msg
 }
 
-fn serve_listener_root_event_set_multi(lfd int, handle fn(Context), options ServerOptions, file_root string) int {
-    _ := validate_server_options(&options) >>>
+fn serve_listener_root_event_set_multi#T(lfd int, options ServerOptions, file_root string, stop_ch chan int, state chan ServerState, track_state bool, err_out $&string, disp &StateDispatch#T) int {
+    *err_out = ""
+    _ := validate_server_options(&options) >>> (err) {
+        *err_out = err.msg()
+        << 1
+    }
+    nb_rc := core.host_sock_set_nonblock(lfd, true)
     $w_count := options.workers
     if w_count > 64 { w_count = 64 }
     if w_count > options.max_connections { w_count = options.max_connections }
@@ -623,7 +728,8 @@ fn serve_listener_root_event_set_multi(lfd int, handle fn(Context), options Serv
         if i < rem_conn { per_worker += 1 }
         w_opts.max_connections = per_worker
         root_copy := file_root + ""
-        xu serve_worker_task(lfd, handle, w_opts, root_copy, worker_done)
+        disp_copy := clone_state_dispatch(disp)
+        xu serve_worker_task(lfd, w_opts, root_copy, worker_done, stop_ch, state, track_state, disp_copy)
     }
     $first_err := ""
     for i in 0:w_count {
@@ -632,26 +738,59 @@ fn serve_listener_root_event_set_multi(lfd int, handle fn(Context), options Serv
             first_err = msg
         }
     }
+    if nb_rc == 0 {
+        _ := core.host_sock_set_nonblock(lfd, false)
+    }
     if first_err.len > 0 {
-        >> errors.new(first_err)
+        *err_out = first_err
+        << 1
     }
     << 0
 }
 
-fn serve_listener_root(lfd int, handle fn(Context), options ServerOptions, file_root string) int {
+fn serve_listener_with_control(lfd int, handle fn(Context), options ServerOptions, file_root string, stop_ch chan int, state chan ServerState, track_state bool) int {
+    disp := StateDispatch#FnHandler{st_val: FnHandler{f: handle}, clone_fn: fn_state_clone, st_handle: fn_state_handle}
+    $err_msg := ""
+    rc := serve_listener_state_ctrl(lfd, options, file_root, stop_ch, state, track_state, $&err_msg, &disp)
+    if err_msg.len > 0 { >> errors.new(err_msg) }
+    << rc
+}
+
+fn serve_listener_state_ctrl#T(lfd int, options ServerOptions, file_root string, stop_ch chan int, state chan ServerState, track_state bool, err_out $&string, disp &StateDispatch#T) int {
     if poller.event_set_supported() {
         if options.workers > 1 {
-            << serve_listener_root_event_set_multi(lfd, handle, options, file_root) >>>
+            << serve_listener_root_event_set_multi(lfd, options, file_root, stop_ch, state, track_state, err_out, disp)
         }
-        << serve_listener_root_event_set(lfd, handle, options, file_root) >>>
+        << serve_listener_root_event_set_ctrl(lfd, options, file_root, stop_ch, state, track_state, err_out, disp)
     }
-    << serve_listener_root_legacy(lfd, handle, options, file_root) >>>
+    << serve_listener_root_legacy_ctrl(lfd, options, file_root, stop_ch, state, track_state, err_out, disp)
+}
+
+fn serve_listener_root(lfd int, handle fn(Context), options ServerOptions, file_root string) int {
+    stop_ch := chan int{cap: 1}
+    state := new_server_state()
+    << serve_listener_with_control(lfd, handle, options, file_root, stop_ch, state, false) >>>
 }
 
 fn serve_listener_root_legacy(lfd int, handle fn(Context), options ServerOptions, file_root string) int {
-    _ := validate_server_options(&options) >>>
+    stop_ch := chan int{cap: 1}
+    state := new_server_state()
+    disp := StateDispatch#FnHandler{st_val: FnHandler{f: handle}, clone_fn: fn_state_clone, st_handle: fn_state_handle}
+    $err_msg := ""
+    rc := serve_listener_root_legacy_ctrl(lfd, options, file_root, stop_ch, state, false, $&err_msg, &disp)
+    if err_msg.len > 0 { >> errors.new(err_msg) }
+    << rc
+}
+
+fn serve_listener_root_legacy_ctrl#T(lfd int, options ServerOptions, file_root string, stop_ch chan int, state chan ServerState, track_state bool, err_out $&string, disp &StateDispatch#T) int {
+    *err_out = ""
+    _ := validate_server_options(&options) >>> (err) {
+        *err_out = err.msg()
+        << 1
+    }
     if options.max_connections > MAX_LEGACY_CONNECTIONS {
-        >> errors.new("net/http: connection limit above 4096 requires event-set support")
+        *err_out = "net/http: connection limit above 4096 requires event-set support"
+        << 1
     }
     $peers := []PendingRequest{}
     for i in 0:options.max_connections { peers.push(pending_request(-1, 0, -1)) }
@@ -661,6 +800,10 @@ fn serve_listener_root_legacy(lfd int, handle fn(Context), options ServerOptions
     $buffered := 0
     $running := true
     while running {
+        if server_is_stopped(stop_ch) {
+            running = false
+            ->
+        }
         while sys_wait_cancel(done, 0) {
             _ := <-done
             active -= 1
@@ -704,12 +847,13 @@ fn serve_listener_root_legacy(lfd int, handle fn(Context), options ServerOptions
                     part := pending_read(fd)
                     discard = !append_pending_request($&peers, i, &part, $&buffered, max_req_bytes, options.max_buffer_bytes)
                     if !discard {
-                        state := pending_complete($&peers, i, &options)
-                        if state < 0 { discard = true }
-                        if state > 0 {
+                        req_state := pending_complete($&peers, i, &options)
+                        if req_state < 0 { discard = true }
+                        if req_state > 0 {
                             input := peers[i].data + ""
                             root_copy := file_root + ""
-                            if dispatch_pending(fd, input, handle, done, options.write_timeout_ns, max_req_bytes, root_copy) {
+                            disp_copy := clone_state_dispatch(disp)
+                            if dispatch_pending(fd, input, done, options.write_timeout_ns, max_req_bytes, root_copy, state, track_state, disp_copy) {
                                 buffered -= core.string_buffer_size(&peers[i].data)
                                 peers[i] = pending_request(-1, 0, -1)
                             } else {
@@ -774,7 +918,67 @@ fn take_pending_input(peers $&[]PendingRequest, slot int, buffered $&int, limit 
     << input
 }
 
-fn dispatch_queued_event_set(slot int, peers $&[]PendingRequest, buffered $&int, pending_wakes $&int, active_handlers $&int, active int, has_ready bool, handle fn(Context), done chan int, finished chan int, options &ServerOptions, file_root string, wake poller.EventWake) bool {
+fn sync_invoke_request#T(fd int, data string, keep_alive bool, simple_request bool, max_req_bytes int, file_root string, disp StateDispatch#T) InvokeResult {
+    if file_root.len > 0 {
+        << invoke_file_root_request(fd, data, keep_alive, simple_request, max_req_bytes, file_root)
+    }
+    $keep_alive_state := keep_alive
+    $hijacked_state := false
+    $wrote_state := false
+    $stream_state := 0
+    req := parse_dispatch_request(&data, simple_request, max_req_bytes) >>> (err) {
+        << InvokeResult{keep_alive: false, hijacked: false}
+    }
+    ctx := Context{
+        fd: fd,
+        req: req,
+        keep_alive: $&keep_alive_state,
+        hijacked: $&hijacked_state,
+        wrote_response: $&wrote_state,
+        is_tls: false,
+        tls_chan: chan tls.Conn{cap: 1},
+        stream_state: $&stream_state,
+        param_keys: []string{},
+        param_vals: []string{},
+        is_buf: false,
+        buf_ch: chan H2BufResp{cap: 1}
+    }
+    invoke_state_dispatch(ctx, &disp)
+    if stream_state == 1 && !hijacked_state {
+        if !write_end_stream_fd_quiet(fd) {
+            keep_alive_state = false
+        }
+    }
+    << finish_invoke_result(keep_alive_state, hijacked_state, wrote_state)
+}
+
+fn handle_queued_event_set_sync#T(slot int, peers $&[]PendingRequest, generation $&[]int, buffered $&int, active $&int, ready_slots $&ReadySlots, free_slots $&FreeSlots, timers $&PendingTimers, events $&poller.EventSet, options &ServerOptions, file_root string, state chan ServerState, track_state bool, disp &StateDispatch#T) {
+    fd := peers[slot].fd
+    input := take_pending_input(peers, slot, buffered, options.max_buffer_bytes)
+    keep_alive := peers[slot].keep_alive
+    simple_request := peers[slot].length == 0 && !peers[slot].chunked
+    root_copy := file_root + ""
+    max_req_bytes := server_max_request_bytes(options)
+    $res := InvokeResult{keep_alive: false, hijacked: false}
+    if http_set_write_timeout(fd, options.write_timeout_ns) {
+        if track_state { server_handler_enter(state) }
+        disp_copy := clone_state_dispatch(disp)
+        res = sync_invoke_request(fd, input, keep_alive, simple_request, max_req_bytes, root_copy, disp_copy)
+        if track_state { server_handler_leave(state) }
+    }
+    if res.keep_alive && rearm_event_set_peer(slot, peers, generation, buffered, timers, ready_slots, events, options) { << }
+    _ := event_set_remove(events, fd)
+    timers.remove(peers, slot)
+    *buffered = *buffered - core.string_buffer_size(&peers[slot].data)
+    peers[slot] = pending_request(-1, 0, -1)
+    free_slots.release(slot)
+    *active = *active - 1
+    if !res.hijacked {
+        close_http_fd(fd)
+    }
+}
+
+fn dispatch_queued_event_set#T(slot int, peers $&[]PendingRequest, buffered $&int, pending_wakes $&int, active_handlers $&int, active int, has_ready bool, done chan int, finished chan int, options &ServerOptions, file_root string, wake poller.EventWake, state chan ServerState, track_state bool, disp &StateDispatch#T) bool {
     if slot < 0 || slot >= peers.len || peers[slot].fd < 0 || !peers[slot].processing || !peers[slot].queued { << true }
     fd := peers[slot].fd
     message_len := peers[slot].message_len
@@ -785,7 +989,8 @@ fn dispatch_queued_event_set(slot int, peers $&[]PendingRequest, buffered $&int,
     root_copy := file_root + ""
     max_req_bytes := server_max_request_bytes(options)
     wake_on_close := active + 8 >= options.max_connections || *active_handlers + 4 >= options.max_active_handlers || has_ready
-    if !dispatch_pending_event_set(slot, fd, input, keep_alive, simple_request, handle, done, finished, options.write_timeout_ns, max_req_bytes, root_copy, wake, wake_on_close) {
+    disp_copy := clone_state_dispatch(disp)
+    if !dispatch_pending_event_set(slot, fd, input, keep_alive, simple_request, done, finished, options.write_timeout_ns, max_req_bytes, root_copy, wake, wake_on_close, state, track_state, disp_copy) {
         peers[slot].processing = false
         << false
     }
@@ -794,15 +999,15 @@ fn dispatch_queued_event_set(slot int, peers $&[]PendingRequest, buffered $&int,
     << true
 }
 
-fn drain_ready_event_set(peers $&[]PendingRequest, generation $&[]int, buffered $&int, pending_wakes $&int, active_handlers $&int, active $&int, ready_slots $&ReadySlots, free_slots $&FreeSlots, timers $&PendingTimers, events $&poller.EventSet, handle fn(Context), done chan int, finished chan int, options &ServerOptions, file_root string, wake poller.EventWake) {
+fn drain_ready_event_set#T(peers $&[]PendingRequest, generation $&[]int, buffered $&int, pending_wakes $&int, active_handlers $&int, active $&int, ready_slots $&ReadySlots, free_slots $&FreeSlots, timers $&PendingTimers, events $&poller.EventSet, done chan int, finished chan int, options &ServerOptions, file_root string, wake poller.EventWake, state chan ServerState, track_state bool, disp &StateDispatch#T) {
     while ready_slots.len > 0 && (options.sync_handlers || *active_handlers < options.max_active_handlers) {
         slot := ready_slots.take()
         if slot < 0 || slot >= peers.len { -> }
         if peers[slot].fd < 0 || !peers[slot].processing || !peers[slot].queued { -> }
         fd := peers[slot].fd
         if options.sync_handlers {
-            handle_queued_event_set_sync(slot, peers, generation, buffered, active, ready_slots, free_slots, timers, events, handle, options, file_root)
-        } else if !dispatch_queued_event_set(slot, peers, buffered, pending_wakes, active_handlers, *active, ready_slots.len > 0, handle, done, finished, options, file_root, wake) {
+            handle_queued_event_set_sync(slot, peers, generation, buffered, active, ready_slots, free_slots, timers, events, options, file_root, state, track_state, disp)
+        } else if !dispatch_queued_event_set(slot, peers, buffered, pending_wakes, active_handlers, *active, ready_slots.len > 0, done, finished, options, file_root, wake, state, track_state, disp) {
             timers.remove(peers, slot)
             *buffered = *buffered - core.string_buffer_size(&peers[slot].data)
             peers[slot] = pending_request(-1, 0, -1)
@@ -838,29 +1043,6 @@ fn rearm_event_set_peer(slot int, peers $&[]PendingRequest, generation $&[]int, 
     events.watch(fd, token, poller.EVENT_READ) >>> (err) { << false }
     timers.add(peers, slot)
     << true
-}
-
-fn handle_queued_event_set_sync(slot int, peers $&[]PendingRequest, generation $&[]int, buffered $&int, active $&int, ready_slots $&ReadySlots, free_slots $&FreeSlots, timers $&PendingTimers, events $&poller.EventSet, handle fn(Context), options &ServerOptions, file_root string) {
-    fd := peers[slot].fd
-    input := take_pending_input(peers, slot, buffered, options.max_buffer_bytes)
-    keep_alive := peers[slot].keep_alive
-    simple_request := peers[slot].length == 0 && !peers[slot].chunked
-    root_copy := file_root + ""
-    max_req_bytes := server_max_request_bytes(options)
-    $res := InvokeResult{keep_alive: false, hijacked: false}
-    if http_set_write_timeout(fd, options.write_timeout_ns) {
-        res = invoke_request(fd, input, keep_alive, simple_request, handle, max_req_bytes, root_copy)
-    }
-    if res.keep_alive && rearm_event_set_peer(slot, peers, generation, buffered, timers, ready_slots, events, options) { << }
-    _ := event_set_remove(events, fd)
-    timers.remove(peers, slot)
-    *buffered = *buffered - core.string_buffer_size(&peers[slot].data)
-    peers[slot] = pending_request(-1, 0, -1)
-    free_slots.release(slot)
-    *active = *active - 1
-    if !res.hijacked {
-        close_http_fd(fd)
-    }
 }
 
 fn pending_timer_less(peers &[]PendingRequest, left int, right int) bool {
@@ -1051,19 +1233,61 @@ fn accept_ready_event_set(lfd int, peers $&[]PendingRequest, generation $&[]int,
     << true
 }
 
+fn watch_server_stop_wake(stop_ch chan int, wake poller.EventWake, loop_done chan int) {
+    select {
+        _ := <-stop_ch {
+            event_wake_ignore(wake)
+        }
+        _ := <-loop_done {
+        }
+    }
+}
+
 // Linux and Darwin keep one persistent kernel readiness set for the listener
 // and pending sockets. Worker completion wakes that same blocking wait, so
 // readiness does not require a fixed-interval scan.
 fn serve_listener_root_event_set(lfd int, handle fn(Context), options ServerOptions, file_root string) int {
-    _ := validate_server_options(&options) >>>
+    stop_ch := chan int{cap: 1}
+    state := new_server_state()
+    disp := StateDispatch#FnHandler{st_val: FnHandler{f: handle}, clone_fn: fn_state_clone, st_handle: fn_state_handle}
+    $err_msg := ""
+    rc := serve_listener_root_event_set_ctrl(lfd, options, file_root, stop_ch, state, false, $&err_msg, &disp)
+    if err_msg.len > 0 { >> errors.new(err_msg) }
+    << rc
+}
+
+fn serve_listener_root_event_set_ctrl#T(lfd int, options ServerOptions, file_root string, stop_ch chan int, state chan ServerState, track_state bool, err_out $&string, disp &StateDispatch#T) int {
+    *err_out = ""
+    _ := validate_server_options(&options) >>> (err) {
+        *err_out = err.msg()
+        << 1
+    }
     $events := poller.new_event_set() >>> (err) {
         // Unsupported word sizes and descriptor limits keep the portable
         // implementation available instead of rejecting a valid server.
         fallback_root := file_root + ""
-        << serve_listener_root_legacy(lfd, handle, options, fallback_root) >>>
+        << serve_listener_root_legacy_ctrl(lfd, options, fallback_root, stop_ch, state, track_state, err_out, disp)
     }
-    events.watch(lfd, 0, poller.EVENT_READ) >>>
+    $watch_ok := true
+    events.watch(lfd, 0, poller.EVENT_READ) >>> (err) {
+        *err_out = err.msg()
+        watch_ok = false
+        << 1
+    }
+    if !watch_ok {
+        events.close() >>> (err) {
+            _ := err
+            << 1
+        }
+        << 1
+    }
     wake := events.wake_token()
+    loop_done := chan int{cap: 1}
+    if track_state {
+        xu watch_server_stop_wake(stop_ch, wake, loop_done)
+    } else {
+        close(loop_done)
+    }
     $listening_watch := true
     $init_cap := options.max_connections
     if init_cap > 256 { init_cap = 256 }
@@ -1093,6 +1317,10 @@ fn serve_listener_root_event_set(lfd int, handle fn(Context), options ServerOpti
     max_req_bytes := server_max_request_bytes(&options)
     $running := true
     while running {
+        if server_is_stopped(stop_ch) {
+            running = false
+            ->
+        }
         while sys_wait_cancel(done, 0) {
             result := <-done
             active_handlers -= 1
@@ -1122,7 +1350,7 @@ fn serve_listener_root_event_set(lfd int, handle fn(Context), options ServerOpti
             _ := <-finished
             pending_wakes -= 1
         }
-        drain_ready_event_set($&peers, $&generation, $&buffered, $&pending_wakes, $&active_handlers, $&active, $&ready_slots, $&free_slots, $&timers, $&events, handle, done, finished, &options, file_root, wake)
+        drain_ready_event_set($&peers, $&generation, $&buffered, $&pending_wakes, $&active_handlers, $&active, $&ready_slots, $&free_slots, $&timers, $&events, done, finished, &options, file_root, wake, state, track_state, disp)
         if !listening_watch && active < options.max_connections {
             events.watch(lfd, 0, poller.EVENT_READ) >>> (err) {
                 running = false
@@ -1138,6 +1366,10 @@ fn serve_listener_root_event_set(lfd int, handle fn(Context), options ServerOpti
         // contract without scanning live connections.
         if wait_ns == 0 || wait_ns > 100000000 { wait_ns = 100000000 }
         batch := events.wait(wait_ns) >>> (err) {
+            running = false
+            ->
+        }
+        if server_is_stopped(stop_ch) {
             running = false
             ->
         }
@@ -1194,9 +1426,9 @@ fn serve_listener_root_event_set(lfd int, handle fn(Context), options ServerOpti
                         } else if rd.status > 0 {
                             discard = !append_pending_request($&peers, slot, &rd.data, $&buffered, max_req_bytes, options.max_buffer_bytes)
                             if !discard {
-                                state := pending_complete($&peers, slot, &options)
-                                if state < 0 { discard = true }
-                                if state > 0 {
+                                req_state := pending_complete($&peers, slot, &options)
+                                if req_state < 0 { discard = true }
+                                if req_state > 0 {
                                     if !event_set_remove($&events, fd) { discard = true }
                                     if discard || !queue_complete_event_set(slot, $&peers, $&timers, $&ready_slots) {
                                         if !discard { discard = true }
@@ -1217,7 +1449,7 @@ fn serve_listener_root_event_set(lfd int, handle fn(Context), options ServerOpti
                 close_http_fd(fd)
             }
         }
-        drain_ready_event_set($&peers, $&generation, $&buffered, $&pending_wakes, $&active_handlers, $&active, $&ready_slots, $&free_slots, $&timers, $&events, handle, done, finished, &options, file_root, wake)
+        drain_ready_event_set($&peers, $&generation, $&buffered, $&pending_wakes, $&active_handlers, $&active, $&ready_slots, $&free_slots, $&timers, $&events, done, finished, &options, file_root, wake, state, track_state, disp)
         // Expire heap roots only; socket readiness and timer selection avoid
         // a per-connection probe on every event-loop iteration.
         while true {
@@ -1261,6 +1493,12 @@ fn serve_listener_root_event_set(lfd int, handle fn(Context), options ServerOpti
     while pending_wakes > 0 {
         _ := <-finished
         pending_wakes -= 1
+    }
+    if track_state {
+        select {
+            _ := <-loop_done {}
+            else { close(loop_done) }
+        }
     }
     events.close() >>> (err) { << 0 }
     << 0

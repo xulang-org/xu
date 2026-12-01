@@ -8,6 +8,15 @@ import subprocess
 import sys
 from pathlib import Path, PurePosixPath
 
+# The report is written in Chinese. A legacy Windows console defaults stdout to
+# cp1252 and raises UnicodeEncodeError on that text, which turns a passing
+# check into a failed job. Force UTF-8 so the message never blocks the gate.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL_ROOTS = {
     "docs", "tests", "tmp", "temp", "notes", "reports", "artifacts", "bin", "build",
@@ -58,6 +67,8 @@ def local_reason(name: str) -> str | None:
     if name in PAGES_FILES:
         return None
     path = PurePosixPath(name)
+    if path.parts[0] == "examples":
+        return "示例已迁移至独立仓库 xulang-org/examples，禁止上传至 xu 仓库"
     if path.parts[0] in LOCAL_ROOTS or name in LOCAL_FILES or name == "xu-site/xu-api-extract.md":
         return "本机文档或研发材料"
     if name.lower() == "readme.txt":
@@ -102,8 +113,9 @@ def check(root: Path) -> tuple[list[str], int]:
         if entries[name][2] != "0":
             errors.append(f"{name!r}: 未解决的合并冲突")
             blocked.add(name)
-        if local_reason(name):
-            errors.append(f"{name!r}: 本机材料仍在 Git 跟踪中；使用 git rm --cached 移除跟踪")
+        reason = local_reason(name)
+        if reason:
+            errors.append(f"{name!r}: {reason}；使用 git rm --cached 移除跟踪")
             blocked.add(name)
     if changed:
         # Ignore the user's global excludes, which may hide valid project rules.
@@ -153,8 +165,9 @@ def check_tree(root: Path, revision: str) -> list[str]:
         metadata, raw_name = raw.split(b"\t", 1)
         mode, kind, oid = metadata.decode("ascii").split()
         name = raw_name.decode("utf-8", "surrogateescape")
-        if local_reason(name):
-            errors.append(f"{revision}:{name!r}: 待推送版本仍包含禁止上传的本机文件")
+        reason = local_reason(name)
+        if reason:
+            errors.append(f"{revision}:{name!r}: 待推送版本仍包含禁止上传路径（{reason}）")
         elif kind == "blob":
             size = int(git(root, "cat-file", "-s", oid))
             if size > MAX_BYTES:
@@ -197,7 +210,7 @@ def main() -> int:
         for error in errors:
             print(f"  {error}", file=sys.stderr)
         return 1
-    print(f"Git 上传范围检查通过（{count} 个检查对象；本机文件与 tests/ 未进入提交范围）。")
+    print(f"Git 上传范围检查通过（{count} 个检查对象；本机文件、tests/ 与 examples/ 未进入提交范围）。")
     return 0
 
 

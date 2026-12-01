@@ -1,17 +1,24 @@
 @net/websocket
 
+#compress/flate
 #crypto/rand
 #crypto/sha1
+#crypto/tls
 #encoding/base64
 #encoding/hex
 #errors
+#net
 #net/http
+#net/url
 #os
+#strconv
 #strings
+#unicode/utf8
 
-// WebSocket protocol implementation (RFC 6455).
-// Supports frame encoding/decoding, masking/unmasking, handshake key negotiation,
-// and high-level message read/write connections for both clients and servers.
+// WebSocket protocol implementation (RFC 6455 & RFC 7692 permessage-deflate).
+// Supports frame encoding/decoding, masking/unmasking, message reassembly,
+// control frame handling, permessage-deflate compression, client dialer (ws/wss),
+// and server HTTP upgrade with origin/subprotocol/extension negotiation.
 
 pub const OP_CONTINUATION = 0
 pub const OP_TEXT = 1
@@ -24,8 +31,14 @@ pub const STATUS_NORMAL = 1000
 pub const STATUS_GOING_AWAY = 1001
 pub const STATUS_PROTOCOL_ERROR = 1002
 pub const STATUS_UNSUPPORTED = 1003
+pub const STATUS_INVALID_PAYLOAD = 1007
+pub const STATUS_MESSAGE_TOO_BIG = 1009
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+const DEFAULT_MAX_MESSAGE_BYTES = 16777216
+const DEFAULT_DIAL_TIMEOUT_NS = 30000000000
+const WS_MAX_HEADER_BYTES = 65536
+const WS_DEFLATE_MAX_BITS = 15
 
 // compute_accept_key computes the Sec-WebSocket-Accept response header value
 // from the client's Sec-WebSocket-Key challenge according to RFC 6455 §4.2.2.
@@ -46,6 +59,60 @@ pub struct Frame {
     pub payload string
 }
 
+pub struct DecodedFrame {
+    pub frame Frame
+    pub consumed int
+}
+
+pub struct Message {
+    pub opcode int
+    pub data string
+}
+
+pub struct DialOptions {
+    pub headers []string
+    pub subprotocols []string
+    pub enable_deflate bool
+    pub insecure_skip_verify bool
+    pub timeout_ns int
+    has_tls_cfg bool
+    tls_cfg_chan chan tls.Config
+}
+
+pub fn default_dial_options() DialOptions {
+    << DialOptions{
+        headers: []string{},
+        subprotocols: []string{},
+        enable_deflate: false,
+        insecure_skip_verify: false,
+        timeout_ns: DEFAULT_DIAL_TIMEOUT_NS,
+        has_tls_cfg: false,
+        tls_cfg_chan: chan tls.Config{cap: 1}
+    }
+}
+
+pub fn (o $&DialOptions) set_tls_config(cfg tls.Config) {
+    if o.has_tls_cfg {
+        _ := <-o.tls_cfg_chan
+    }
+    o.has_tls_cfg = true
+    o.tls_cfg_chan <- cfg
+}
+
+pub struct UpgradeOptions {
+    pub subprotocols []string
+    pub allowed_origins []string
+    pub enable_deflate bool
+}
+
+pub fn default_upgrade_options() UpgradeOptions {
+    << UpgradeOptions{
+        subprotocols: []string{},
+        allowed_origins: []string{},
+        enable_deflate: false
+    }
+}
+
 fn apply_mask(payload &string, m0 int, m1 int, m2 int, m3 int) string {
     $out := make_string(payload.len)
     for i in 0:payload.len {
@@ -64,11 +131,13 @@ fn apply_mask(payload &string, m0 int, m1 int, m2 int, m3 int) string {
     << out
 }
 
-// encode_frame serializes a WebSocket data frame into wire bytes.
-pub fn encode_frame(fin bool, opcode int, payload &string, mask bool) string {
+fn encode_frame_rsv(fin bool, rsv1 bool, opcode int, payload &string, mask bool) string {
     $b0 := opcode & 15
     if fin {
         b0 = b0 | 128
+    }
+    if rsv1 {
+        b0 = b0 | 64
     }
     $hdr := ""
     hdr.push_byte(b0)
@@ -111,9 +180,9 @@ pub fn encode_frame(fin bool, opcode int, payload &string, mask bool) string {
     << hdr
 }
 
-pub struct DecodedFrame {
-    pub frame Frame
-    pub consumed int
+// encode_frame serializes a WebSocket data frame into wire bytes.
+pub fn encode_frame(fin bool, opcode int, payload &string, mask bool) string {
+    << encode_frame_rsv(fin, false, opcode, payload, mask) >>>
 }
 
 fn decode_frame_into(raw &string, consumed $&int) Frame {
@@ -210,23 +279,402 @@ pub fn decode_frame(raw &string) Frame {
     << decode_frame_into(raw, $&n) >>>
 }
 
-// Conn represents an active WebSocket connection over an underlying socket.
+// --- RFC 7692 permessage-deflate sync-flush encoder ---
+
+struct WsBitWriter {
+    out strings.ByteBuilder
+    bitbuf int
+    bitcnt int
+}
+
+fn ws_bw_new() WsBitWriter {
+    << WsBitWriter{out: strings.new_byte_builder(256), bitbuf: 0, bitcnt: 0}
+}
+
+fn (w $&WsBitWriter) emit_byte(value int) {
+    out := $&w.out
+    out.write_byte(value)
+}
+
+fn (w $&WsBitWriter) bits(v int, n int) {
+    if n <= 0 { << }
+    w.bitbuf = w.bitbuf | ((v & ((1 << n) - 1)) << w.bitcnt)
+    w.bitcnt = w.bitcnt + n
+    while w.bitcnt >= 8 {
+        w.emit_byte(w.bitbuf & 255)
+        w.bitbuf = w.bitbuf >> 8
+        w.bitcnt = w.bitcnt - 8
+    }
+}
+
+fn (w $&WsBitWriter) bit1(v int) {
+    w.bits(v & 1, 1)
+}
+
+fn (w $&WsBitWriter) flush() {
+    if w.bitcnt > 0 {
+        w.emit_byte(w.bitbuf & 255)
+        w.bitbuf = 0
+        w.bitcnt = 0
+    }
+}
+
+fn ws_reverse_bits(v int, n int) int {
+    $x := v
+    $r := 0
+    for i in 0:n {
+        r = (r << 1) | (x & 1)
+        x = x >> 1
+        _ := i
+    }
+    << r
+}
+
+fn ws_fixed_lit_lengths() []int {
+    $lens := make_ints(288)
+    for i in 0:144 { lens[i] = 8 }
+    for i in 144:256 { lens[i] = 9 }
+    for i in 256:280 { lens[i] = 7 }
+    for i in 280:288 { lens[i] = 8 }
+    << lens
+}
+
+fn ws_length_base(sym int) int {
+    bases := [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+    << bases[sym - 257]
+}
+
+fn ws_length_extra(sym int) int {
+    extras := [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+    << extras[sym - 257]
+}
+
+fn ws_dist_base(sym int) int {
+    bases := [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+    << bases[sym]
+}
+
+fn ws_dist_extra(sym int) int {
+    extras := [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+    << extras[sym]
+}
+
+fn ws_build_encode_lut(lengths &[]int) [288]int {
+    $count := [16]int{}
+    for i in 0:lengths.len {
+        l := lengths[i]
+        if l != 0 { count[l] = count[l] + 1 }
+    }
+    $next_code := [16]int{}
+    $code := 0
+    for bits in 1:WS_DEFLATE_MAX_BITS + 1 {
+        code = (code + count[bits - 1]) << 1
+        next_code[bits] = code
+    }
+    $lut := [288]int{}
+    for sym in 0:lengths.len {
+        l := lengths[sym]
+        if l != 0 {
+            c := next_code[l]
+            next_code[l] = c + 1
+            lut[sym] = (ws_reverse_bits(c, l) << 4) | l
+        }
+    }
+    << lut
+}
+
+fn ws_build_dist_lut() [30]int {
+    $dlut := [30]int{}
+    for d in 0:30 {
+        dlut[d] = ws_reverse_bits(d, 5)
+    }
+    << dlut
+}
+
+fn ws_build_len_sym_lut() [259]int {
+    $lut := [259]int{}
+    $sym := 257
+    for length in 3:259 {
+        while sym < 285 && length >= ws_length_base(sym + 1) {
+            sym += 1
+        }
+        lut[length] = sym
+    }
+    << lut
+}
+
+fn ws_dist_to_sym(distance int) int {
+    if distance <= 4 { << distance - 1 }
+    if distance <= 8 { << 4 + ((distance - 5) >> 1) }
+    if distance <= 16 { << 6 + ((distance - 9) >> 2) }
+    if distance <= 32 { << 8 + ((distance - 17) >> 3) }
+    if distance <= 64 { << 10 + ((distance - 33) >> 4) }
+    if distance <= 128 { << 12 + ((distance - 65) >> 5) }
+    if distance <= 256 { << 14 + ((distance - 129) >> 6) }
+    if distance <= 512 { << 16 + ((distance - 257) >> 7) }
+    if distance <= 1024 { << 18 + ((distance - 513) >> 8) }
+    if distance <= 2048 { << 20 + ((distance - 1025) >> 9) }
+    if distance <= 4096 { << 22 + ((distance - 2049) >> 10) }
+    if distance <= 8192 { << 24 + ((distance - 4097) >> 11) }
+    if distance <= 16384 { << 26 + ((distance - 8193) >> 12) }
+    << 28 + ((distance - 16385) >> 13)
+}
+
+fn ws_match_hash(data &string, pos int) int {
+    << (((data[pos] & 255) * 251 + (data[pos + 1] & 255)) * 251 + (data[pos + 2] & 255)) & 32767
+}
+
+fn ws_emit_match(w $&WsBitWriter, lit_lut &[288]int, dist_lut &[30]int, len_syms &[259]int, length int, distance int) {
+    sym := len_syms[length]
+    lp := lit_lut[sym]
+    w.bits(lp >> 4, lp & 15)
+    w.bits(length - ws_length_base(sym), ws_length_extra(sym))
+    dsym := ws_dist_to_sym(distance)
+    w.bits(dist_lut[dsym], 5)
+    w.bits(distance - ws_dist_base(dsym), ws_dist_extra(dsym))
+}
+
+fn ws_stored_deflate(data &string) string {
+    $w := ws_bw_new()
+    $pos := 0
+    while pos < data.len {
+        $count := data.len - pos
+        if count > 65535 { count = 65535 }
+        w.bit1(0)
+        w.bits(0, 2)
+        w.flush()
+        w.bits(count, 16)
+        w.bits(count ^ 65535, 16)
+        out := $&w.out
+        out.write_str(data[pos:pos + count])
+        pos += count
+    }
+    // Emit sync-flush empty stored header byte (00 00 ff ff tail stripped per RFC 7692).
+    w.bit1(0)
+    w.bits(0, 2)
+    w.flush()
+    << w.out.to_string()
+}
+
+// ws_deflate compresses src using DEFLATE (BFINAL=0) followed by an RFC 7692
+// sync-flush empty stored block with the trailing 00 00 ff ff stripped.
+fn ws_deflate(src &string) string {
+    if src.len == 0 {
+        << string_from_byte(0)
+    }
+    lens := ws_fixed_lit_lengths()
+    lit_lut := ws_build_encode_lut(&lens)
+    dist_lut := ws_build_dist_lut()
+    len_syms := ws_build_len_sym_lut()
+    $w := ws_bw_new()
+    w.bit1(0)
+    w.bits(1, 2)
+    $heads := make_ints(32768)
+    $previous := make_ints(32768)
+    $pos := 0
+    while pos < src.len {
+        $length := 0
+        $distance := 0
+        if pos + 2 < src.len {
+            h := ws_match_hash(src, pos)
+            $cand_p1 := heads[h]
+            $remaining := 258
+            if src.len - pos < remaining { remaining = src.len - pos }
+            for probe in 0:64 {
+                if cand_p1 <= 0 { <- }
+                candidate := cand_p1 - 1
+                if candidate >= pos || pos - candidate > 32768 { <- }
+                $n := 0
+                while n < remaining && src[candidate + n] == src[pos + n] { n += 1 }
+                if n >= 3 && n > length {
+                    length = n
+                    distance = pos - candidate
+                    if n == remaining { <- }
+                }
+                next_p1 := previous[candidate & 32767]
+                if next_p1 >= cand_p1 { <- }
+                cand_p1 = next_p1
+                _ := probe
+            }
+        }
+        $consumed := 1
+        if length >= 3 {
+            ws_emit_match($&w, &lit_lut, &dist_lut, &len_syms, length, distance)
+            consumed = length
+        } else {
+            sym := src[pos] & 255
+            lp := lit_lut[sym]
+            w.bits(lp >> 4, lp & 15)
+        }
+        for offset in 0:consumed {
+            p := pos + offset
+            if p + 2 < src.len {
+                h := ws_match_hash(src, p)
+                previous[p & 32767] = heads[h]
+                heads[h] = p + 1
+            }
+        }
+        pos += consumed
+    }
+    eob := lit_lut[256]
+    w.bits(eob >> 4, eob & 15)
+    // Non-final empty stored block header, aligned (00 00 ff ff tail stripped).
+    w.bit1(0)
+    w.bits(0, 2)
+    w.flush()
+    stored_overhead := ((src.len - 1) / 65535 + 1) * 5 + 1
+    if w.out.len - src.len > stored_overhead {
+        << ws_stored_deflate(src)
+    }
+    << w.out.to_string()
+}
+
+fn ws_inflate(payload &string, limit int) string {
+    // Append RFC 7692 sync-flush tail (00 00 ff ff) plus a final empty stored
+    // block (01 00 00 ff ff) so flate.inflate_limit terminates cleanly whether
+    // the peer emitted BFINAL=0 or BFINAL=1.
+    $buf := payload + ""
+    buf.push_byte(0)
+    buf.push_byte(0)
+    buf.push_byte(255)
+    buf.push_byte(255)
+    buf.push_byte(1)
+    buf.push_byte(0)
+    buf.push_byte(0)
+    buf.push_byte(255)
+    buf.push_byte(255)
+    << flate.inflate_limit(&buf, limit) >>>
+}
+
+// Conn represents an active WebSocket connection over a TCP or TLS transport.
 pub struct Conn {
     pub fd int
     pub is_client bool
     pub closed bool
+    is_tls bool
+    tls_chan chan tls.Conn
+    rbuf string
+    rpos int
+    max_message_bytes int
+    subprotocol string
+    deflate_enabled bool
+    close_sent bool
+    close_received bool
+    read_deadline_ns int
+    write_deadline_ns int
 }
 
 pub fn new_conn(fd int, is_client bool) Conn {
-    << Conn{fd: fd, is_client: is_client, closed: false}
+    << Conn{
+        fd: fd,
+        is_client: is_client,
+        closed: false,
+        is_tls: false,
+        tls_chan: chan tls.Conn{cap: 1},
+        rbuf: "",
+        rpos: 0,
+        max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+        subprotocol: "",
+        deflate_enabled: false,
+        close_sent: false,
+        close_received: false,
+        read_deadline_ns: 0,
+        write_deadline_ns: 0
+    }
 }
 
-fn ws_write_all(fd int, data string) int {
+pub fn new_tls_conn(tc tls.Conn, is_client bool) Conn {
+    ch := chan tls.Conn{cap: 1}
+    ch <- tc
+    << Conn{
+        fd: -1,
+        is_client: is_client,
+        closed: false,
+        is_tls: true,
+        tls_chan: ch,
+        rbuf: "",
+        rpos: 0,
+        max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+        subprotocol: "",
+        deflate_enabled: false,
+        close_sent: false,
+        close_received: false,
+        read_deadline_ns: 0,
+        write_deadline_ns: 0
+    }
+}
+
+pub fn (c $&Conn) set_max_message_bytes(limit int) {
+    if limit > 0 {
+        c.max_message_bytes = limit
+    }
+}
+
+pub fn (c $&Conn) set_read_deadline(t_ns int) {
+    c.read_deadline_ns = t_ns
+    if c.is_tls && !c.closed {
+        $tc := <-c.tls_chan
+        _ := tc.set_read_deadline(t_ns) >>> (err) {
+            _ := err
+            c.tls_chan <- tc
+            <<
+        }
+        c.tls_chan <- tc
+    } else if !c.is_tls && c.fd >= 0 && t_ns <= 0 {
+        _ := os.set_sock_read_timeout(c.fd, 0) >>> (err) {
+            _ := err
+            <<
+        }
+    }
+}
+
+pub fn (c $&Conn) set_write_deadline(t_ns int) {
+    c.write_deadline_ns = t_ns
+    if c.is_tls && !c.closed {
+        $tc := <-c.tls_chan
+        _ := tc.set_write_deadline(t_ns) >>> (err) {
+            _ := err
+            c.tls_chan <- tc
+            <<
+        }
+        c.tls_chan <- tc
+    } else if !c.is_tls && c.fd >= 0 && t_ns <= 0 {
+        _ := os.set_sock_write_timeout(c.fd, 0) >>> (err) {
+            _ := err
+            <<
+        }
+    }
+}
+
+pub fn (c &Conn) subprotocol() string {
+    << c.subprotocol + ""
+}
+
+pub fn (c &Conn) deflate_enabled() bool {
+    << c.deflate_enabled
+}
+
+pub fn (c $&Conn) set_subprotocol(p string) {
+    c.subprotocol = p + ""
+}
+
+pub fn (c $&Conn) set_deflate_enabled(on bool) {
+    c.deflate_enabled = on
+}
+
+fn ws_write_all_deadline(fd int, data &string, deadline_ns int) int {
     $sent := 0
     while sent < data.len {
+        if deadline_ns > 0 {
+            rem := deadline_ns - now_ns()
+            if rem <= 0 {
+                >> errors.new("i/o timeout")
+            }
+            os.set_sock_write_timeout(fd, rem) >>>
+        }
         $chunk := ""
         if sent == 0 {
-            chunk = data
+            chunk = data + ""
         } else {
             chunk = data[sent:data.len]
         }
@@ -239,12 +687,421 @@ fn ws_write_all(fd int, data string) int {
     << sent
 }
 
-pub fn (c $&Conn) write_message(opcode int, payload string) int {
-    if c.closed || c.fd < 0 {
+fn ws_write_all(fd int, data string) int {
+    << ws_write_all_deadline(fd, &data, 0) >>>
+}
+
+fn ws_tls_write_all(tc $&tls.Conn, data &string) int {
+    $off := 0
+    while off < data.len {
+        $count := 0
+        if off == 0 {
+            count = tc.write(data) >>>
+        } else {
+            part := data[off:data.len]
+            count = tc.write(&part) >>>
+        }
+        if count <= 0 || count > data.len - off {
+            >> errors.new("net/websocket: short write")
+        }
+        off += count
+    }
+    << off
+}
+
+fn (c $&Conn) write_raw(data &string) int {
+    if c.closed {
         >> errors.new("net/websocket: write on closed connection")
     }
-    wire := encode_frame(true, opcode, &payload, c.is_client) >>>
-    << ws_write_all(c.fd, wire) >>>
+    if c.is_tls {
+        $tc := <-c.tls_chan
+        if c.write_deadline_ns > 0 {
+            _ := tc.set_write_deadline(c.write_deadline_ns) >>> (err) {
+                c.tls_chan <- tc
+                >> err
+            }
+        }
+        n := ws_tls_write_all($&tc, data) >>> (err) {
+            c.tls_chan <- tc
+            >> err
+        }
+        c.tls_chan <- tc
+        << n
+    }
+    if c.fd < 0 {
+        >> errors.new("net/websocket: write on closed connection")
+    }
+    << ws_write_all_deadline(c.fd, data, c.write_deadline_ns) >>>
+}
+
+fn (c $&Conn) read_chunk(want int) string {
+    if c.closed {
+        >> errors.new("net/websocket: read on closed connection")
+    }
+    if c.is_tls {
+        $tc := <-c.tls_chan
+        if c.read_deadline_ns > 0 {
+            _ := tc.set_read_deadline(c.read_deadline_ns) >>> (err) {
+                c.tls_chan <- tc
+                >> err
+            }
+        }
+        chunk := tc.read(want) >>> (err) {
+            c.tls_chan <- tc
+            >> err
+        }
+        c.tls_chan <- tc
+        << chunk
+    }
+    if c.fd < 0 {
+        >> errors.new("net/websocket: read on closed connection")
+    }
+    if c.read_deadline_ns > 0 {
+        rem := c.read_deadline_ns - now_ns()
+        if rem <= 0 {
+            >> errors.new("i/o timeout")
+        }
+        os.set_sock_read_timeout(c.fd, rem) >>>
+    }
+    << os.socket_read(c.fd, want) >>>
+}
+
+fn (c $&Conn) fill_buf(need int) int {
+    avail := c.rbuf.len - c.rpos
+    if avail >= need {
+        << 0
+    }
+    if c.rpos > 0 {
+        if avail <= 0 {
+            c.rbuf = ""
+            c.rpos = 0
+        } else {
+            c.rbuf = c.rbuf[c.rpos:c.rbuf.len]
+            c.rpos = 0
+        }
+    }
+    while c.rbuf.len - c.rpos < need {
+        missing := need - (c.rbuf.len - c.rpos)
+        $want := 16384
+        if missing > want {
+            want = missing
+        }
+        chunk := c.read_chunk(want) >>>
+        if chunk.len == 0 {
+            >> errors.new("net/websocket: unexpected EOF")
+        }
+        rb := $&c.rbuf
+        rb.push_str(chunk)
+    }
+    << 0
+}
+
+fn (c $&Conn) send_close_frame(code int, reason string) {
+    if c.close_sent || c.closed {
+        <<
+    }
+    if !c.is_tls && c.fd < 0 {
+        <<
+    }
+    c.close_sent = true
+    $payload := ""
+    payload.push_byte((code >> 8) & 255)
+    payload.push_byte(code & 255)
+    if reason.len <= 123 {
+        payload.push_str(reason)
+    }
+    wire := encode_frame(true, OP_CLOSE, &payload, c.is_client) >>> (err) {
+        _ := err
+        <<
+    }
+    _ := c.write_raw(&wire) >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn (c $&Conn) fail_close(code int, reason string) {
+    c.send_close_frame(code, reason)
+    c.abort_close()
+}
+
+fn (c $&Conn) read_raw_frame(out_rsv1 $&bool) Frame {
+    c.fill_buf(2) >>>
+    b0 := c.rbuf[c.rpos] & 255
+    b1 := c.rbuf[c.rpos + 1] & 255
+    rsv := b0 & 112
+    if (rsv & 48) != 0 {
+        c.fail_close(STATUS_PROTOCOL_ERROR, "")
+        >> errors.new("net/websocket: non-zero RSV bits")
+    }
+    rsv1 := (rsv & 64) != 0
+    if rsv1 && !c.deflate_enabled {
+        c.fail_close(STATUS_PROTOCOL_ERROR, "")
+        >> errors.new("net/websocket: unexpected RSV1 bit")
+    }
+    *out_rsv1 = rsv1
+    fin := (b0 & 128) != 0
+    opcode := b0 & 15
+    if (opcode >= 3 && opcode <= 7) || opcode >= 11 {
+        c.fail_close(STATUS_PROTOCOL_ERROR, "")
+        >> errors.new("net/websocket: reserved opcode")
+    }
+    if (opcode & 8) != 0 {
+        if !fin {
+            c.fail_close(STATUS_PROTOCOL_ERROR, "")
+            >> errors.new("net/websocket: fragmented control frame")
+        }
+        if rsv1 {
+            c.fail_close(STATUS_PROTOCOL_ERROR, "")
+            >> errors.new("net/websocket: compressed control frame")
+        }
+    }
+    masked := (b1 & 128) != 0
+    if !c.is_client && !masked {
+        c.fail_close(STATUS_PROTOCOL_ERROR, "unmasked client frame")
+        >> errors.new("net/websocket: client frame must be masked")
+    }
+    if c.is_client && masked {
+        c.fail_close(STATUS_PROTOCOL_ERROR, "masked server frame")
+        >> errors.new("net/websocket: server frame must not be masked")
+    }
+    len_code := b1 & 127
+    $hdr_len := 2
+    $plen := len_code
+    if len_code == 126 {
+        c.fill_buf(4) >>>
+        plen = ((c.rbuf[c.rpos + 2] & 255) << 8) | (c.rbuf[c.rpos + 3] & 255)
+        if plen < 126 {
+            c.fail_close(STATUS_PROTOCOL_ERROR, "")
+            >> errors.new("net/websocket: non-minimal 16-bit payload length")
+        }
+        hdr_len = 4
+    } else if len_code == 127 {
+        c.fill_buf(10) >>>
+        if (c.rbuf[c.rpos + 2] & 128) != 0 {
+            c.fail_close(STATUS_PROTOCOL_ERROR, "")
+            >> errors.new("net/websocket: negative 64-bit payload length")
+        }
+        $plen64 := 0
+        for i in 0:8 {
+            plen64 = (plen64 << 8) | (c.rbuf[c.rpos + 2 + i] & 255)
+        }
+        if plen64 < 65536 {
+            c.fail_close(STATUS_PROTOCOL_ERROR, "")
+            >> errors.new("net/websocket: non-minimal 64-bit payload length")
+        }
+        plen = plen64
+        hdr_len = 10
+    }
+    if (opcode & 8) != 0 && plen > 125 {
+        c.fail_close(STATUS_PROTOCOL_ERROR, "")
+        >> errors.new("net/websocket: control frame too large")
+    }
+    if c.max_message_bytes > 0 && plen > c.max_message_bytes {
+        c.fail_close(STATUS_MESSAGE_TOO_BIG, "message too big")
+        >> errors.new("net/websocket: message too big")
+    }
+    $mask_len := 0
+    if masked {
+        mask_len = 4
+    }
+    total := hdr_len + mask_len + plen
+    c.fill_buf(total) >>>
+    $payload := ""
+    if masked {
+        moff := c.rpos + hdr_len
+        m0 := c.rbuf[moff] & 255
+        m1 := c.rbuf[moff + 1] & 255
+        m2 := c.rbuf[moff + 2] & 255
+        m3 := c.rbuf[moff + 3] & 255
+        body := c.rbuf[(moff + 4):(moff + 4 + plen)]
+        payload = apply_mask(&body, m0, m1, m2, m3)
+    } else {
+        poff := c.rpos + hdr_len
+        payload = c.rbuf[poff:(poff + plen)]
+    }
+    c.rpos = c.rpos + total
+    if c.rpos >= c.rbuf.len {
+        c.rbuf = ""
+        c.rpos = 0
+    }
+    << Frame{fin: fin, opcode: opcode, masked: masked, payload: payload}
+}
+
+pub fn (c $&Conn) read_frame() Frame {
+    $rsv1 := false
+    << c.read_raw_frame($&rsv1) >>>
+}
+
+fn valid_close_code(code int) bool {
+    if code < 1000 || code >= 5000 { << false }
+    if code == 1004 || code == 1005 || code == 1006 || code == 1015 { << false }
+    << true
+}
+
+pub fn (c $&Conn) read_message() Message {
+    $in_frag := false
+    $msg_opcode := 0
+    $msg_compressed := false
+    $buf := ""
+    while true {
+        $rsv1 := false
+        f := c.read_raw_frame($&rsv1) >>>
+        if (f.opcode & 8) != 0 {
+            if f.opcode == OP_PING {
+                c.write_pong(f.payload) >>>
+                ->
+            }
+            if f.opcode == OP_PONG {
+                ->
+            }
+            if f.opcode == OP_CLOSE {
+                c.close_received = true
+                if f.payload.len == 1 {
+                    c.fail_close(STATUS_PROTOCOL_ERROR, "")
+                    >> errors.new("net/websocket: invalid close payload length")
+                }
+                $code := 1005
+                $reason := ""
+                if f.payload.len >= 2 {
+                    code = ((f.payload[0] & 255) << 8) | (f.payload[1] & 255)
+                    reason = f.payload[2:f.payload.len]
+                    if !utf8.valid(&reason) {
+                        c.fail_close(STATUS_INVALID_PAYLOAD, "")
+                        >> errors.new("net/websocket: invalid UTF-8 in close reason")
+                    }
+                    if !valid_close_code(code) {
+                        c.fail_close(STATUS_PROTOCOL_ERROR, "")
+                        >> errors.new("net/websocket: invalid close status code")
+                    }
+                }
+                if !c.close_sent {
+                    if f.payload.len >= 2 {
+                        c.send_close_frame(code, reason)
+                    } else {
+                        c.send_close_frame(STATUS_NORMAL, "")
+                    }
+                }
+                c.abort_close()
+                >> errors.new("net/websocket: close " + strconv.itoa(code) + ": " + reason)
+            }
+            c.fail_close(STATUS_PROTOCOL_ERROR, "")
+            >> errors.new("net/websocket: unknown control opcode")
+        }
+        if !in_frag {
+            if f.opcode == OP_CONTINUATION {
+                c.fail_close(STATUS_PROTOCOL_ERROR, "")
+                >> errors.new("net/websocket: unexpected continuation frame")
+            }
+            msg_opcode = f.opcode
+            msg_compressed = rsv1
+            if c.max_message_bytes > 0 && f.payload.len > c.max_message_bytes {
+                c.fail_close(STATUS_MESSAGE_TOO_BIG, "message too big")
+                >> errors.new("net/websocket: message too big")
+            }
+            buf.push_str(f.payload)
+            if !f.fin {
+                in_frag = true
+                ->
+            }
+        } else {
+            if f.opcode != OP_CONTINUATION {
+                c.fail_close(STATUS_PROTOCOL_ERROR, "")
+                >> errors.new("net/websocket: expected continuation frame")
+            }
+            if rsv1 {
+                c.fail_close(STATUS_PROTOCOL_ERROR, "")
+                >> errors.new("net/websocket: RSV1 must be 0 on continuation frame")
+            }
+            if c.max_message_bytes > 0 && f.payload.len > c.max_message_bytes - buf.len {
+                c.fail_close(STATUS_MESSAGE_TOO_BIG, "message too big")
+                >> errors.new("net/websocket: message too big")
+            }
+            buf.push_str(f.payload)
+            if !f.fin {
+                ->
+            }
+        }
+        if msg_compressed {
+            $inf_limit := c.max_message_bytes
+            if inf_limit <= 0 {
+                inf_limit = DEFAULT_MAX_MESSAGE_BYTES
+            }
+            decompressed := ws_inflate(&buf, inf_limit) >>> (err) {
+                if strings.contains(&err.msg(), "limit") {
+                    c.fail_close(STATUS_MESSAGE_TOO_BIG, "message too big")
+                } else {
+                    c.fail_close(STATUS_INVALID_PAYLOAD, "deflate error")
+                }
+                >> err
+            }
+            buf = decompressed
+        }
+        if msg_opcode == OP_TEXT && !utf8.valid(&buf) {
+            c.fail_close(STATUS_INVALID_PAYLOAD, "invalid utf-8")
+            >> errors.new("net/websocket: invalid UTF-8 in text message")
+        }
+        << Message{opcode: msg_opcode, data: buf}
+    }
+}
+
+pub fn (c $&Conn) write_message(opcode int, payload string) int {
+    if c.closed || (!c.is_tls && c.fd < 0) {
+        >> errors.new("net/websocket: write on closed connection")
+    }
+    $rsv1 := false
+    $body := payload
+    if c.deflate_enabled && (opcode == OP_TEXT || opcode == OP_BINARY) {
+        body = ws_deflate(&body)
+        rsv1 = true
+    }
+    wire := encode_frame_rsv(true, rsv1, opcode, &body, c.is_client) >>>
+    << c.write_raw(&wire) >>>
+}
+
+pub fn (c $&Conn) write_message_fragmented(opcode int, payload string, chunk_size int) int {
+    if c.closed || (!c.is_tls && c.fd < 0) {
+        >> errors.new("net/websocket: write on closed connection")
+    }
+    if opcode != OP_TEXT && opcode != OP_BINARY {
+        >> errors.new("net/websocket: cannot fragment control frame")
+    }
+    if chunk_size <= 0 {
+        >> errors.new("net/websocket: invalid chunk size")
+    }
+    $rsv1 := false
+    $body := payload
+    if c.deflate_enabled {
+        body = ws_deflate(&body)
+        rsv1 = true
+    }
+    if body.len <= chunk_size {
+        wire := encode_frame_rsv(true, rsv1, opcode, &body, c.is_client) >>>
+        << c.write_raw(&wire) >>>
+    }
+    $off := 0
+    $total_sent := 0
+    $first := true
+    while off < body.len {
+        $end := off + chunk_size
+        if end > body.len {
+            end = body.len
+        }
+        is_last := end == body.len
+        part := body[off:end]
+        $op := OP_CONTINUATION
+        $frag_rsv1 := false
+        if first {
+            op = opcode
+            frag_rsv1 = rsv1
+            first = false
+        }
+        wire := encode_frame_rsv(is_last, frag_rsv1, op, &part, c.is_client) >>>
+        n := c.write_raw(&wire) >>>
+        total_sent += n
+        off = end
+    }
+    << total_sent
 }
 
 pub fn (c $&Conn) write_text(text string) int {
@@ -263,17 +1120,6 @@ pub fn (c $&Conn) write_pong(data string) int {
     << c.write_message(OP_PONG, data) >>>
 }
 
-fn try_write_close(fd int, is_client bool, payload string) {
-    wire := encode_frame(true, OP_CLOSE, &payload, is_client) >>> (err) {
-        _ := err
-        <<
-    }
-    _ := ws_write_all(fd, wire) >>> (err) {
-        _ := err
-        <<
-    }
-}
-
 pub fn (c $&Conn) close(code int, reason string) int {
     if c.closed {
         << 0
@@ -281,30 +1127,47 @@ pub fn (c $&Conn) close(code int, reason string) int {
     if reason.len > 123 {
         >> errors.new("net/websocket: close reason exceeds 123 bytes")
     }
+    c.send_close_frame(code, reason)
     c.closed = true
+    if c.is_tls {
+        c.is_tls = false
+        $tc := <-c.tls_chan
+        << tc.close() >>>
+    }
     if c.fd < 0 {
         << 0
     }
-    $payload := ""
-    payload.push_byte((code >> 8) & 255)
-    payload.push_byte(code & 255)
-    payload.push_str(reason)
-    try_write_close(c.fd, c.is_client, payload)
     fd := c.fd
     c.fd = -1
     << os.socket_close(fd) >>>
 }
 
-fn (c $&Conn) drop() {
+fn (c $&Conn) abort_close() {
     if c.closed {
         <<
     }
     c.closed = true
+    if c.is_tls {
+        c.is_tls = false
+        $tc := <-c.tls_chan
+        _ := tc.close() >>> (err) {
+            _ := err
+            <<
+        }
+        <<
+    }
     if c.fd >= 0 {
         fd := c.fd
         c.fd = -1
-        _ := os.socket_close(fd) >>> (err) { << }
+        _ := os.socket_close(fd) >>> (err) {
+            _ := err
+            <<
+        }
     }
+}
+
+fn (c $&Conn) drop() {
+    c.abort_close()
 }
 
 fn header_has_token_ci(hdr &string, token string) bool {
@@ -313,6 +1176,21 @@ fn header_has_token_ci(hdr &string, token string) bool {
         trimmed := strings.trim_space(&parts[i])
         if strings.to_lower(&trimmed) == token {
             << true
+        }
+    }
+    << false
+}
+
+fn header_has_deflate_ext(hdr &string) bool {
+    offers := strings.split(hdr, ",")
+    for i in 0:offers.len {
+        offer := strings.trim_space(&offers[i])
+        params := strings.split(&offer, ";")
+        if params.len > 0 {
+            name := strings.trim_space(&params[0])
+            if strings.to_lower(&name) == "permessage-deflate" {
+                << true
+            }
         }
     }
     << false
@@ -342,10 +1220,42 @@ fn send_upgrade_error(ctx http.Context, status int, body string) {
     }
 }
 
-// upgrade upgrades an HTTP server request to a WebSocket connection.
-// It verifies the required headers, computes the Sec-WebSocket-Accept token,
-// sends the HTTP 101 Switching Protocols response, hijacks the fd, and returns Conn.
-pub fn upgrade(ctx http.Context) Conn {
+fn origin_allowed(origin &string, allowed &[]string) bool {
+    if origin.len == 0 {
+        << false
+    }
+    low := strings.to_lower(origin)
+    for i in 0:allowed.len {
+        a := strings.trim_space(&allowed[i])
+        if a == "*" || strings.to_lower(&a) == low {
+            << true
+        }
+    }
+    << false
+}
+
+fn select_subprotocol(req_hdr &string, server_protos &[]string) string {
+    if req_hdr.len == 0 || server_protos.len == 0 {
+        << ""
+    }
+    offered := strings.split(req_hdr, ",")
+    for i in 0:offered.len {
+        cand := strings.trim_space(&offered[i])
+        if cand.len == 0 {
+            ->
+        }
+        for j in 0:server_protos.len {
+            if cand == server_protos[j] {
+                << cand
+            }
+        }
+    }
+    << ""
+}
+
+// upgrade_with_options upgrades an HTTP server request to a WebSocket connection,
+// validating optional origin restrictions and negotiating subprotocols / permessage-deflate.
+pub fn upgrade_with_options(ctx http.Context, opts &UpgradeOptions) Conn {
     if ctx.method() != "GET" {
         send_upgrade_error(ctx, 405, "Method Not Allowed\r\n")
         >> errors.new("net/websocket: upgrade requires GET")
@@ -366,17 +1276,361 @@ pub fn upgrade(ctx http.Context) Conn {
         send_upgrade_error(ctx, 426, "Unsupported WebSocket Version\r\n")
         >> errors.new("net/websocket: unsupported Sec-WebSocket-Version")
     }
+    if opts.allowed_origins.len > 0 {
+        orig_raw := ctx.header("origin")
+        orig := strings.trim_space(&orig_raw)
+        if !origin_allowed(&orig, &opts.allowed_origins) {
+            send_upgrade_error(ctx, 403, "Forbidden Origin\r\n")
+            >> errors.new("net/websocket: origin not allowed")
+        }
+    }
     raw_key := ctx.header("sec-websocket-key")
     challenge := strings.trim_space(&raw_key)
     if !valid_ws_key(challenge) {
         send_upgrade_error(ctx, 400, "Invalid Sec-WebSocket-Key\r\n")
         >> errors.new("net/websocket: missing or invalid Sec-WebSocket-Key header")
     }
+    req_proto := ctx.header("sec-websocket-protocol")
+    selected_proto := select_subprotocol(&req_proto, &opts.subprotocols)
+    $deflate_ok := false
+    if opts.enable_deflate {
+        ext_hdr := ctx.header("sec-websocket-extensions")
+        if header_has_deflate_ext(&ext_hdr) {
+            deflate_ok = true
+        }
+    }
     accept_val := compute_accept_key(challenge)
     $response := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
     response.push_str(accept_val)
-    response.push_str("\r\n\r\n")
+    response.push_str("\r\n")
+    if selected_proto.len > 0 {
+        response.push_str("Sec-WebSocket-Protocol: ")
+        response.push_str(selected_proto)
+        response.push_str("\r\n")
+    }
+    if deflate_ok {
+        response.push_str("Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover\r\n")
+    }
+    response.push_str("\r\n")
+    if ctx.is_tls_conn() {
+        $tc := ctx.hijack_tls() >>>
+        _ := ws_tls_write_all($&tc, &response) >>> (err) {
+            close_tls_ignore($&tc)
+            >> err
+        }
+        $c := new_tls_conn(tc, false)
+        c.subprotocol = selected_proto
+        c.deflate_enabled = deflate_ok
+        << c
+    }
     ws_write_all(ctx.fd, response) >>>
     fd := ctx.hijack()
-    << new_conn(fd, false)
+    $c := new_conn(fd, false)
+    c.subprotocol = selected_proto
+    c.deflate_enabled = deflate_ok
+    << c
+}
+
+// upgrade upgrades an HTTP server request to a WebSocket connection.
+// It verifies the required headers, computes the Sec-WebSocket-Accept token,
+// sends the HTTP 101 Switching Protocols response, hijacks the fd, and returns Conn.
+pub fn upgrade(ctx http.Context) Conn {
+    opts := default_upgrade_options()
+    << upgrade_with_options(ctx, &opts) >>>
+}
+
+// --- Client Dialer (ws:// & wss://) ---
+
+fn has_ctl_bytes(s &string) bool {
+    for i in 0:s.len {
+        c := s[i] & 255
+        if c == 0 || c == 10 || c == 13 {
+            << true
+        }
+    }
+    << false
+}
+
+fn strip_host_userinfo(h &string) string {
+    $at := -1
+    for i in 0:h.len {
+        if (h[i] & 255) == 64 {
+            at = i
+        }
+    }
+    if at >= 0 {
+        << h[(at + 1):h.len]
+    }
+    << h + ""
+}
+
+fn find_header_end(buf &string) int {
+    if buf.len < 4 { << -1 }
+    limit := buf.len - 3
+    for i in 0:limit {
+        if (buf[i] & 255) == 13 && (buf[i + 1] & 255) == 10 && (buf[i + 2] & 255) == 13 && (buf[i + 3] & 255) == 10 {
+            << i
+        }
+    }
+    << -1
+}
+
+fn find_header_value(lines &[]string, target_lower string) string {
+    for i in 1:lines.len {
+        line := lines[i]
+        $colon := -1
+        for j in 0:line.len {
+            if (line[j] & 255) == 58 {
+                colon = j
+                <-
+            }
+        }
+        if colon > 0 {
+            k := line[0:colon]
+            k_trim := strings.trim_space(&k)
+            if strings.to_lower(&k_trim) == target_lower {
+                v := line[(colon + 1):line.len]
+                << strings.trim_space(&v)
+            }
+        }
+    }
+    << ""
+}
+
+fn subprotocol_offered(proto &string, offered &[]string) bool {
+    for i in 0:offered.len {
+        if offered[i] == *proto {
+            << true
+        }
+    }
+    << false
+}
+
+fn parse_handshake_response(hdr_part &string, expected_accept &string, opts &DialOptions, out_proto $&string, out_deflate $&bool) int {
+    lines := strings.split(hdr_part, "\r\n")
+    if lines.len == 0 {
+        >> errors.new("net/websocket: empty handshake response")
+    }
+    status_line := lines[0]
+    if !strings.has_prefix(&status_line, "HTTP/1.1 101") {
+        >> errors.new("net/websocket: unexpected handshake status: " + status_line)
+    }
+    if status_line.len > 12 && (status_line[12] & 255) != 32 {
+        >> errors.new("net/websocket: unexpected handshake status: " + status_line)
+    }
+    up := find_header_value(&lines, "upgrade")
+    if !header_has_token_ci(&up, "websocket") {
+        >> errors.new("net/websocket: missing Upgrade: websocket in 101 response")
+    }
+    conn_h := find_header_value(&lines, "connection")
+    if !header_has_token_ci(&conn_h, "upgrade") {
+        >> errors.new("net/websocket: missing Connection: Upgrade in 101 response")
+    }
+    acc := find_header_value(&lines, "sec-websocket-accept")
+    if acc != *expected_accept {
+        >> errors.new("net/websocket: invalid Sec-WebSocket-Accept")
+    }
+    proto := find_header_value(&lines, "sec-websocket-protocol")
+    if proto.len > 0 {
+        if opts.subprotocols.len == 0 || !subprotocol_offered(&proto, &opts.subprotocols) {
+            >> errors.new("net/websocket: server selected unrequested subprotocol")
+        }
+        *out_proto = proto
+    }
+    ext := find_header_value(&lines, "sec-websocket-extensions")
+    if ext.len > 0 && opts.enable_deflate && header_has_deflate_ext(&ext) {
+        *out_deflate = true
+    }
+    << 0
+}
+
+fn close_net_ignore(nc $&net.Conn) {
+    _ := nc.close() >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn close_tls_ignore(tc $&tls.Conn) {
+    _ := tc.close() >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn dial_wss_conn(dial_addr string, hostname string, opts &DialOptions) tls.Conn {
+    $nd := net.new_dialer()
+    nd.timeout_ns = opts.timeout_ns
+    $nc := nd.dial("tcp", dial_addr) >>>
+    if opts.timeout_ns > 0 {
+        _ := nc.set_deadline(now_ns() + opts.timeout_ns) >>> (err) {
+            close_net_ignore($&nc)
+            >> err
+        }
+    }
+    if opts.has_tls_cfg {
+        $tcfg := <-opts.tls_cfg_chan
+        if tcfg.server_name.len == 0 {
+            tcfg.server_name = hostname
+        }
+        if opts.insecure_skip_verify {
+            tcfg.insecure_skip_verify = true
+        }
+        tcfg.set_next_protos(["http/1.1"])
+        $tc := tls.client(nc, &tcfg) >>> (err) {
+            opts.tls_cfg_chan <- tcfg
+            >> err
+        }
+        opts.tls_cfg_chan <- tcfg
+        if opts.timeout_ns > 0 {
+            _ := tc.set_deadline(0) >>> (err) {
+                close_tls_ignore($&tc)
+                >> err
+            }
+        }
+        << tc
+    }
+    $tcfg := tls.new_config(hostname)
+    if opts.insecure_skip_verify {
+        tcfg.insecure_skip_verify = true
+    }
+    tcfg.set_next_protos(["http/1.1"])
+    $tc := tls.client(nc, &tcfg) >>>
+    if opts.timeout_ns > 0 {
+        _ := tc.set_deadline(0) >>> (err) {
+            close_tls_ignore($&tc)
+            >> err
+        }
+    }
+    << tc
+}
+pub fn dial_with_options(raw_url string, opts &DialOptions) Conn {
+    if opts.timeout_ns < 0 {
+        >> errors.new("net/websocket: negative timeout")
+    }
+    u := url.parse_strict(raw_url) >>>
+    scheme := strings.to_lower(&u.scheme)
+    if scheme != "ws" && scheme != "wss" {
+        >> errors.new("net/websocket: unsupported URL scheme: " + scheme)
+    }
+    host_hdr := strip_host_userinfo(&u.host)
+    if host_hdr.len == 0 || has_ctl_bytes(&host_hdr) {
+        >> errors.new("net/websocket: invalid URL host")
+    }
+    $dial_addr := host_hdr + ""
+    if u.port().len == 0 {
+        $default_port := "80"
+        if scheme == "wss" {
+            default_port = "443"
+        }
+        hn := u.hostname()
+        if (host_hdr[0] & 255) == 91 {
+            dial_addr = "[" + hn + "]:" + default_port
+        } else {
+            dial_addr = hn + ":" + default_port
+        }
+    }
+    req_uri := u.request_uri()
+    if has_ctl_bytes(&req_uri) {
+        >> errors.new("net/websocket: invalid request URI")
+    }
+    key_raw := rand.read(16) >>>
+    if key_raw.len != 16 {
+        >> errors.new("net/websocket: short key entropy")
+    }
+    sec_key := base64.encode_to_string(key_raw)
+    expected_accept := compute_accept_key(sec_key + "")
+
+    $req := "GET "
+    req.push_str(req_uri)
+    req.push_str(" HTTP/1.1\r\nHost: ")
+    req.push_str(host_hdr)
+    req.push_str("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
+    req.push_str(sec_key)
+    req.push_str("\r\nSec-WebSocket-Version: 13\r\n")
+    if opts.subprotocols.len > 0 {
+        req.push_str("Sec-WebSocket-Protocol: ")
+        for i in 0:opts.subprotocols.len {
+            if i > 0 { req.push_str(", ") }
+            if has_ctl_bytes(&opts.subprotocols[i]) {
+                >> errors.new("net/websocket: invalid subprotocol")
+            }
+            req.push_str(opts.subprotocols[i])
+        }
+        req.push_str("\r\n")
+    }
+    if opts.enable_deflate {
+        req.push_str("Sec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover; server_no_context_takeover\r\n")
+    }
+    for i in 0:opts.headers.len {
+        h := opts.headers[i]
+        if has_ctl_bytes(&h) {
+            >> errors.new("net/websocket: invalid custom header")
+        }
+        req.push_str(h)
+        req.push_str("\r\n")
+    }
+    req.push_str("\r\n")
+
+    $c := new_conn(-1, true)
+    if scheme == "wss" {
+        tc := dial_wss_conn(dial_addr, u.hostname(), opts) >>>
+        c = new_tls_conn(tc, true)
+    } else {
+        fd := net.dial_ns(dial_addr, opts.timeout_ns) >>>
+        c = new_conn(fd, true)
+    }
+
+    $deadline := 0
+    if opts.timeout_ns > 0 {
+        deadline = now_ns() + opts.timeout_ns
+        c.set_read_deadline(deadline)
+        c.set_write_deadline(deadline)
+    }
+
+    c.write_raw(&req) >>> (err) {
+        c.abort_close()
+        >> err
+    }
+
+    $resp_buf := ""
+    $hdr_end := -1
+    while hdr_end < 0 {
+        chunk := c.read_chunk(4096) >>> (err) {
+            c.abort_close()
+            >> err
+        }
+        if chunk.len == 0 {
+            c.abort_close()
+            >> errors.new("net/websocket: unexpected EOF during handshake")
+        }
+        if chunk.len > WS_MAX_HEADER_BYTES - resp_buf.len {
+            c.abort_close()
+            >> errors.new("net/websocket: handshake response headers too large")
+        }
+        resp_buf.push_str(chunk)
+        hdr_end = find_header_end(&resp_buf)
+    }
+
+    hdr_part := resp_buf[0:hdr_end]
+    leftover := resp_buf[(hdr_end + 4):resp_buf.len]
+    $neg_proto := ""
+    $neg_deflate := false
+    parse_handshake_response(&hdr_part, &expected_accept, opts, $&neg_proto, $&neg_deflate) >>> (err) {
+        c.abort_close()
+        >> err
+    }
+
+    c.set_read_deadline(0)
+    c.set_write_deadline(0)
+    c.rbuf = leftover
+    c.rpos = 0
+    c.subprotocol = neg_proto
+    c.deflate_enabled = neg_deflate
+    << c
+}
+
+pub fn dial(raw_url string) Conn {
+    opts := default_dial_options()
+    << dial_with_options(raw_url, &opts) >>>
 }

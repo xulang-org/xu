@@ -73,10 +73,14 @@ private typealias TextCreate = @convention(c) (UnsafePointer<CChar>?, UInt32, Un
 private typealias TextDestroy = @convention(c) (UnsafeMutableRawPointer?) -> Void
 private typealias TextQuery = @convention(c) (UnsafeMutableRawPointer?, UInt32, UInt32, UInt32,
   Double, Double, UnsafeMutablePointer<Double>?) -> Int32
+private typealias TextSelect = @convention(c) (UnsafeMutableRawPointer?, UInt32, UInt32,
+  UnsafeMutablePointer<Double>?, UInt32) -> Int32
 @_silgen_name("xu_ui_text_set_backend")
 private func xuTextSetBackend(_ create: TextCreate, _ destroy: TextDestroy) -> Int32
 @_silgen_name("xu_ui_text_set_query_backend")
 private func xuTextSetQueryBackend(_ query: TextQuery) -> Int32
+@_silgen_name("xu_ui_text_set_select_backend")
+private func xuTextSetSelectBackend(_ select: TextSelect) -> Int32
 @_silgen_name("xu_ui_frame_text")
 private func xuFrameText(_ frame: UnsafeRawPointer?, _ id: UInt64) -> UnsafeMutableRawPointer?
 @_silgen_name("xu_ui_frame_path")
@@ -91,12 +95,21 @@ private func xuTextRelease(_ text: UnsafeMutableRawPointer?)
 // CoreText objects retain the shaped lines used for both metrics and drawing.
 // No NSView, NSFontManager, or UI-thread text container is accessed by workers.
 private final class NativeTextLayout {
+  struct LineMetric {
+    let range: NSRange
+    let ascent: CGFloat
+    let descent: CGFloat
+    let width: Double
+    let top: Double
+    let bottom: Double
+  }
   let frame: CTFrame
   let height: CGFloat
   let source: NSString
   let byteOffsets: [UInt32]
   let lines: [CTLine]
   let origins: [CGPoint]
+  let lineMetrics: [LineMetric]
   let lock = NSLock()
   init(_ frame: CTFrame, _ height: CGFloat, _ source: String, _ lines: [CTLine], _ origins: [CGPoint]) {
     self.frame = frame; self.height = height; self.source = source as NSString; self.lines = lines; self.origins = origins
@@ -106,6 +119,39 @@ private final class NativeTextLayout {
       bytes += UInt32(scalar.utf8.count)
     }
     offsets.append(bytes); byteOffsets = offsets
+    var metrics = [LineMetric]()
+    metrics.reserveCapacity(lines.count)
+    for i in lines.indices {
+      let line = lines[i]
+      let range = CTLineGetStringRange(line)
+      var ascent: CGFloat = 0, descent: CGFloat = 0
+      let width = Double(CTLineGetTypographicBounds(line, &ascent, &descent, nil))
+      let top = Double(height - origins[i].y - ascent)
+      metrics.append(LineMetric(range: NSRange(location: range.location, length: range.length),
+                                ascent: ascent, descent: descent, width: width,
+                                top: top, bottom: top + Double(ascent + descent)))
+    }
+    self.lineMetrics = metrics
+  }
+  func utf16Index(forByteOffset target: UInt32) -> Int? {
+    var lo = 0, hi = byteOffsets.count
+    while lo < hi {
+      let mid = (lo + hi) >> 1
+      if byteOffsets[mid] < target { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < byteOffsets.count && byteOffsets[lo] == target { return lo }
+    return nil
+  }
+  func lineIndex(forUtf16 position: Int) -> Int {
+    var lo = 0, hi = lineMetrics.count
+    while lo < hi {
+      let mid = (lo + hi) >> 1
+      let r = lineMetrics[mid].range
+      if position < r.location { hi = mid }
+      else if position >= r.location + r.length { lo = mid + 1 }
+      else { return mid }
+    }
+    return max(0, lineMetrics.count - 1)
   }
 }
 private func createTextNative(_ family: UnsafePointer<CChar>?, _ familyLength: UInt32,
@@ -194,30 +240,23 @@ private func queryTextNative(_ pointer: UnsafeMutableRawPointer?, _ mode: UInt32
   var lineIndex = text.lines.count - 1, at = text.source.length, edge = trailing != 0, inside = true
   if mode == 0 {
     var closest = Double.infinity
-    for i in text.lines.indices {
-      var ascent: CGFloat = 0, descent: CGFloat = 0
-      _ = CTLineGetTypographicBounds(text.lines[i], &ascent, &descent, nil)
-      let top = Double(text.height - text.origins[i].y - ascent), bottom = top + Double(ascent + descent)
-      let distance = max(top - y, y - bottom, 0)
+    for i in text.lineMetrics.indices {
+      let m = text.lineMetrics[i]
+      let distance = max(m.top - y, y - m.bottom, 0)
       if distance < closest { closest = distance; lineIndex = i }
     }
     let line = text.lines[lineIndex], origin = text.origins[lineIndex]
-    let range = CTLineGetStringRange(line)
+    let m = text.lineMetrics[lineIndex]
+    let range = m.range
     let position = CTLineGetStringIndexForPosition(line, CGPoint(x: x - Double(origin.x), y: 0))
     at = position == kCFNotFound ? (x < Double(origin.x) ? range.location : range.location + range.length) : position
     at = max(0, min(at, text.source.length))
     if at > range.location && at >= range.location + range.length { at -= 1 }
-    var ascent: CGFloat = 0, descent: CGFloat = 0
-    let width = CTLineGetTypographicBounds(line, &ascent, &descent, nil)
-    let top = Double(text.height - origin.y - ascent)
-    inside = x >= Double(origin.x) && x <= Double(origin.x) + width && y >= top && y <= top + Double(ascent + descent)
+    inside = x >= Double(origin.x) && x <= Double(origin.x) + m.width && y >= m.top && y <= m.bottom
   } else {
-    guard let position = text.byteOffsets.firstIndex(of: index) else { return 0 }
+    guard let position = text.utf16Index(forByteOffset: index) else { return 0 }
     at = position
-    for i in text.lines.indices {
-      let range = CTLineGetStringRange(text.lines[i])
-      if at >= range.location && at < range.location + range.length { lineIndex = i; break }
-    }
+    lineIndex = text.lineIndex(forUtf16: at)
   }
   var range = at < text.source.length ? text.source.rangeOfComposedCharacterSequence(at: at) : NSRange(location: at, length: 0)
   let line = text.lines[lineIndex], origin = text.origins[lineIndex]
@@ -227,7 +266,7 @@ private func queryTextNative(_ pointer: UnsafeMutableRawPointer?, _ mode: UInt32
     var candidates = [range]
     if at > 0 { candidates.append(text.source.rangeOfComposedCharacterSequence(at: at - 1)) }
     var nearest = Double.infinity
-    let lineRange = CTLineGetStringRange(line)
+    let lineRange = text.lineMetrics[lineIndex].range
     for candidate in candidates where candidate.location >= lineRange.location && candidate.location <= lineRange.location + lineRange.length {
       let a = Double(CTLineGetOffsetForStringIndex(line, candidate.location, nil)) + Double(origin.x)
       let b = Double(CTLineGetOffsetForStringIndex(line, candidate.location + candidate.length, nil)) + Double(origin.x)
@@ -238,20 +277,59 @@ private func queryTextNative(_ pointer: UnsafeMutableRawPointer?, _ mode: UInt32
   let leading = Double(CTLineGetOffsetForStringIndex(line, range.location, nil)) + Double(origin.x)
   let ending = Double(CTLineGetOffsetForStringIndex(line, range.location + range.length, nil)) + Double(origin.x)
   if mode == 0 { edge = abs(x - ending) < abs(x - leading) }
-  var ascent: CGFloat = 0, descent: CGFloat = 0
-  _ = CTLineGetTypographicBounds(line, &ascent, &descent, nil)
+  let lm = text.lineMetrics[lineIndex]
   guard range.location + range.length < text.byteOffsets.count else { return 0 }
   out[0] = Double(text.byteOffsets[range.location])
   out[1] = Double(text.byteOffsets[range.location + range.length]) - out[0]
   out[2] = edge ? 1 : 0; out[3] = inside ? 1 : 0
-  out[4] = edge ? ending : leading; out[5] = Double(text.height - origin.y - ascent); out[6] = Double(ascent + descent)
+  out[4] = edge ? ending : leading; out[5] = lm.top; out[6] = Double(lm.ascent + lm.descent)
   return 1
+}
+private func selectionRectsNative(_ pointer: UnsafeMutableRawPointer?, _ startByte: UInt32, _ endByte: UInt32,
+  _ outRects: UnsafeMutablePointer<Double>?, _ maxRects: UInt32) -> Int32 {
+  guard let pointer else { return -1 }
+  let text = Unmanaged<NativeTextLayout>.fromOpaque(pointer).takeUnretainedValue()
+  text.lock.lock(); defer { text.lock.unlock() }
+  guard let startU16 = text.utf16Index(forByteOffset: startByte),
+        let endU16 = text.utf16Index(forByteOffset: endByte) else { return -1 }
+  if startU16 >= endU16 { return 0 }
+  var lo = 0, hi = text.lineMetrics.count
+  while lo < hi {
+    let mid = (lo + hi) >> 1
+    let r = text.lineMetrics[mid].range
+    if r.location + r.length <= startU16 { lo = mid + 1 } else { hi = mid }
+  }
+  var count = 0
+  let limit = Int(maxRects)
+  var i = lo
+  while i < text.lineMetrics.count {
+    let m = text.lineMetrics[i]
+    if m.range.location >= endU16 { break }
+    let segStart = max(startU16, m.range.location)
+    let segEnd = min(endU16, m.range.location + m.range.length)
+    if segStart < segEnd {
+      let ox = Double(text.origins[i].x)
+      let x0 = Double(CTLineGetOffsetForStringIndex(text.lines[i], segStart, nil)) + ox
+      let x1 = Double(CTLineGetOffsetForStringIndex(text.lines[i], segEnd, nil)) + ox
+      if count < limit, let outRects {
+        let base = count * 4
+        outRects[base] = min(x0, x1)
+        outRects[base + 1] = m.top
+        outRects[base + 2] = max(1.0, abs(x1 - x0))
+        outRects[base + 3] = Double(m.ascent + m.descent)
+      }
+      count += 1
+    }
+    i += 1
+  }
+  return Int32(count)
 }
 @_cdecl("xu_draw_text_init")
 func xuDrawTextInit() {
   _ = xuSurfaceSetBackend(renderSurfaceNative,1)
   _ = xuListSetBackend(compileListNative,destroyListNative)
   _ = xuTextSetQueryBackend(queryTextNative)
+  _ = xuTextSetSelectBackend(selectionRectsNative)
   _ = xuTextSetBackend(createTextNative, { pointer in
     if let pointer { Unmanaged<NativeTextLayout>.fromOpaque(pointer).release() }
   })
@@ -430,7 +508,9 @@ struct NativeInputState {
     func u32(_ offset: Int) -> UInt32 { p.loadUnaligned(fromByteOffset: offset, as: UInt32.self).littleEndian }
     func u64(_ offset: Int) -> UInt64 { p.loadUnaligned(fromByteOffset: offset, as: UInt64.self).littleEndian }
     func f64(_ offset: Int) -> Double { Double(bitPattern: u64(offset)) }
-    guard u32(0) == 0x31534958, u16(4) == 1, u16(6) <= 15, u16(6) & 9 != 9, u64(8) == id, id > 0, id <= Int64.max,
+    let flags = u16(6)
+    guard u32(0) == 0x31534958, u16(4) == 1, flags <= 0x07FF, (flags & 9) != 9,
+          ((flags >> 4) & 0x0F) <= 6, ((flags >> 8) & 0x07) <= 5, u64(8) == id, id > 0, id <= Int64.max,
           u32(20) == canvas, u32(24) == generation, generation != 0, u32(28) == 2, u32(108) == 0,
           u64(32) > 0, u64(32) <= Int64.max, u32(104) != 0,
           u32(80) <= 16384, u32(84) <= 16384, length == 112 + u32(80) + u32(84) else { return nil }

@@ -183,7 +183,7 @@ xu build app/ --phone --target android-arm64 --bundle-id org.example.app -o buil
 ```
 
 Каждый каталог вывода содержит сборочный скрипт платформы и скомпилированный объектный файл приложения Xu. Слой дизайна `#ui/phone` включает сенсорные цели, нижнюю навигацию, адаптивные каркасы, карточки, сгруппированные строки и нижние шторки. Профиль UI рисует кадры Draw в локальном системном WebView Canvas и поддерживает ввод текста через системный IME.
-См. [требования и границы Phone](src/ui/host/phone/README.md) и [галерею мобильного дизайна](examples/phone_gallery/README.md).
+См. [требования и границы Phone](src/ui/host/phone/README.md) и [галерею мобильного дизайна](https://github.com/xulang-org/examples/blob/main/phone_gallery/README.md).
 
 ---
 

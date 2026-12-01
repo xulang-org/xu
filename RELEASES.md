@@ -6,6 +6,38 @@
 
 ---
 
+## Xu 0.16.3
+
+- **OS Substrate (Phases 0–3) — Writing Freestanding Kernels in Xu**:
+  - **Language & Toolchain**: OS attributes, `@section` custom sections, `@interrupt("machine" | "supervisor")` interrupt handlers with privilege-mode return, `cfg` tags, and inline `asm!` / `asm` blocks with explicit operands (`src/xu/parser/ffi.xu`, `src/xu/parser/expressions.xu`, `src/xu/checker/expr.xu`, `src/xu/types/schema.xu`); raw pointer indexing and arithmetic plus freestanding runtime hooks for bare-metal targets (`src/xu/checker/stmt.xu`, `src/xu/mir/lower.xu`).
+  - **Kernel Library**: C-ABI fieldless enums, ARM64 GICv3 SGI and distributor access, RISC-V and generic cache-barrier (`cbo`) stubs (`src/core/arch/gicv3_arm64.xu`, `src/core/arch/cbo_rv64.xu`), ACPI SRAT/DMAR table discovery, and PCI MSI-X / BAR64 decoding (`src/core/acpi/mod.xu`, `src/core/pci/mod.xu`).
+  - **Soundness**: alignment and GVN barrier soundness fixes so kernel code paths keep the guarantees the optimizer relies on (`src/xu/mir/opt_gvn.xu`, `src/xu/mir/opt_local.xu`).
+- **Standard Library Phase 5 — Compression, Cryptography, PKIX, Unicode Regexp and Image Codecs**:
+  - **`compress/zstd`**: RFC 8878 compressed-block codec — 1-Stream / 4-Stream Huffman literal coding, FSE state tables (Predefined / RLE / FSE_Compressed / Repeat_Mode), the `rep[0..2]` repeated-offset state machine and the `RingWindow` sliding window across blocks; compression levels `0 / 1 / 3 / 9` with streaming `StreamEncoder#W` / `StreamDecoder#R`, verified byte-for-byte against the system `zstd` CLI (`src/compress/zstd/`).
+  - **`compress/bzip2`**: native Burrows–Wheeler transform (16-bit radix counting sort with cyclic-doubling suffix ordering, worst case `O(N log N)`), RLE1, MTF, the bijective `RUNA`/`RUNB` zero-run coding, and 17-bit length-limited 2–6 table iterative Canonical Huffman coding with a stream-level rolling CRC-32; streaming `StreamEncoder#W`, `StreamDecoder#R`, `copy_stream` and `decompress_stream`, verified byte-for-byte against `/usr/bin/bzip2` (`src/compress/bzip2/`).
+  - **`crypto/pbkdf2` / `crypto/password`**: multi-hash midstate fast paths for SHA-1/SHA-256/SHA-384/SHA-512/SHA3-256/SM3 with a generic `key_with_digests#H:Hash`, plus `$pbkdf2-sha384$` and `$pbkdf2-sha512$` password hashing and constant-time verification (`src/crypto/pbkdf2/midstate.xu`, `src/crypto/password/`).
+  - **`crypto/x509/pkix`**: RFC 4514 / RFC 5280 codec — `RDNSequence`, `AttributeTypeAndValue`, `AlgorithmIdentifier`, `Extension`, RFC 4514 string escaping/parsing, and bidirectional DER coding for UTF8String / PrintableString / IA5String / TeletexString / BMPString; `crypto/x509` DN coding and extension wrapping converge onto `pkix`, with new `subject_rdns` / `issuer_rdns` / `extensions` accessors and custom-`[]pkix.Extension` issuance (`src/crypto/x509/pkix/`).
+  - **`regexp` / `image`**: Unicode property classes wired into PikeVM (`\p{...}` / `\P{...}`, POSIX classes, inline and scoped `(?ims:...)` flags, non-capturing and named groups, word boundaries, `{m,n}` quantifiers), and a zero-cycle `image/codec` dispatcher over PNG / JPEG / GIF / BMP / WebP `decode` / `decode_config` / `encode` on top of `image.detect_format` (`src/regexp/`, `src/image/`).
+  - **Housekeeping**: every `possible division by zero` static warning cleared across `strconv`, `math/big`, `time`, `crypto/argon2`, `crypto/scrypt` and `image/*`, with the self-host and product build scripts hardened (`src/`, `scripts/`).
+- **Post-Quantum and Privacy-Friendly Cryptography**:
+  - **`crypto/ristretto255`**: RFC 9496 prime-order group over 10-limb GF(2^255-19) with zero `math/big` allocations, canonical encode/decode, Elligator 2 double-map from `uniform_bytes`, `hash_to_element`, constant-shape scalar multiplication and 4-bit windowed verification (`src/crypto/ristretto255/mod.xu`).
+  - **`crypto/ring`**: compact unlinkable SAG and domain-separated Scoped bLSAG over ristretto255, with constant-time signer-index lookup, oblivious ring traversal and duplicate/identity member rejection (`src/crypto/ring/mod.xu`).
+  - **`crypto/mlkem` / `crypto/kem`**: NIST FIPS 203 ML-KEM-768 and ML-KEM-1024 with implicit rejection, and an X25519 + ML-KEM-768 hybrid post-quantum KEM (`src/crypto/mlkem/mod.xu`, `src/crypto/kem/mod.xu`).
+  - **`crypto/subtle` / `crypto/sha3`**: branchless helpers synced against the `XU-CT-CONTRACT` v1 four-function set, plus SHA3-384/512 and SHAKE256 helpers (`src/crypto/subtle/`, `src/crypto/sha3/`).
+- **MIR and Codegen Optimization (Waves 2–3)**:
+  - **Bounds & GVN**: local and arithmetic constant-interval propagation plus slice element bounds in `opt_gvn` (`src/xu/mir/opt_gvn.xu`); non-negativity propagation across non-escaping int slices and byte loads in `opt_divc` (`src/xu/mir/opt_divc.xu`); dominance-versioned length guards tightened under shifted primary checks, and multi-slice push reserve/fill generalized to struct-field slices (`src/xu/mir/opt_loop.xu`).
+  - **Loop & Inlining**: single-callsite loop inlining and counted slice length/element bounds with byte-slice narrowing (`src/xu/mir/opt_inl.xu`, `src/xu/mir/opt_local.xu`, `src/xu/driver/driver.xu`).
+  - **Codegen**: direct-register unsigned `div`/`mod` with redundant local stack traffic elided, SIB FP loads folded into FMA, spilled temporaries compared in memory (`src/xu/codegen/x64_base.xu`).
+  - **Runtime**: small channel rings inlined with a per-M channel freelist, non-blocking `connect` with netpoller/`select` on Windows, and a compact small-input LSB-8 fast path for `compress/lzw` (`src/runtime/core/chan.xu`, `src/runtime/core/host_win.xu`, `src/net/runtime.xu`, `src/compress/lzw/mod.xu`).
+- **Correctness and Self-Hosting Hardening**:
+  - Counted push length DP relaxed to a fixed point across inner loop back-edges, fixing the Wave 3 regression (`src/xu/mir/lower.xu`).
+  - Aliased module and receiver calls disambiguated in cycle analysis, removing false positives in the checker and the risk analyzer (`src/xu/checker/checker.xu`, `src/xu/risks/risks.xu`).
+  - A duplicate `string_reserve` definition that broke the self-host chain was dropped (`src/runtime/core/core.xu`).
+- **UI Hardening — Secret Input Rendering and Copying**:
+  - `secret_input` now enables password mode, so a secret input renders masked on screen instead of showing its value in plaintext, and copying its content is disabled. The XACP `RAW` permission still reads the plaintext back as the protocol requires (`src/ui/widgets/screen_controls.xu`, `src/ui/widgets/screen_password.xu`).
+- **Repository Layout — Flattened Companion Examples**:
+  - The `xulang-org/examples` repository was flattened (the `examples/` prefix removed) and gained the `baremetal`, `esp32`, `llm_engine`, `phone` and `xacp` examples migrated out of the core repository, which no longer ships an `examples/` directory. Companion resolution accepts both the flattened and the legacy layout (`scripts/companion_repos.py`).
+
 ## Xu 0.16.2
 
 - **Compiler, MIR, Codegen & Runtime Optimization Batch (Phases 1–6)**:

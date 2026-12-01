@@ -8,6 +8,7 @@ struct XuUiNativeView {
 static XuUiNativeView g_native_views[XU_UI_NATIVE_VIEW_MAX_COUNT];
 static unsigned g_native_view_serial=0;
 static XuUiNativeView *native_view_find(unsigned id,unsigned generation) {
+  if(!id)return NULL;
   for(auto &view:g_native_views)if(view.id==id && view.generation==generation)return &view;
   return NULL;
 }

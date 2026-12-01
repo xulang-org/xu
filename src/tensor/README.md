@@ -63,13 +63,13 @@ when bounds and aliasing checks pass.
 
 ## Inference
 
-The [LLM engine](../../examples/llm_engine/main.xu) accepts F32, F16, BF16
+The [LLM engine](https://github.com/xulang-org/examples/blob/main/llm_engine/main.xu) accepts F32, F16, BF16
 and all four FP8 formats in Safetensors checkpoints. Dense F16, BF16 and
 E4M3FN GGUF weights also retain their on-disk widths in memory. CPU
 inference decodes low-precision values to F32 for arithmetic and accumulation.
 
 ```sh
-xu run examples/llm_engine/main.xu -- verify model.safetensors --kv-dtype bf16
+xu run ../examples/llm_engine/main.xu -- verify model.safetensors --kv-dtype bf16
 ```
 
 The paged key/value cache defaults to `f32`. It also accepts `f16`, `bf16`,

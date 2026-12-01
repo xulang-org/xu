@@ -1660,12 +1660,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
       } else { status = 0 }
     } else if fields.count == 9 {
       let digits = Array(fields[8].utf8)
-      var bytes: [UInt8] = []
-      func nibble(_ c: UInt8) -> UInt8 { c <= 57 ? c - 48 : c - 87 }
-      for i in stride(from: 0,to: digits.count,by: 2) { bytes.append(nibble(digits[i]) * 16 + nibble(digits[i+1])) }
-      if let value = String(bytes: bytes,encoding: .utf8),xuDesktopRequestAlive(id) != 0 {
-        pasteboard.clearContents()
-        if pasteboard.setString(value,forType: .string) { status = 0 }
+      if digits.count % 2 == 0 {
+        func nibble(_ c: UInt8) -> UInt8? {
+          if c >= 48 && c <= 57 { return c - 48 }
+          if c >= 65 && c <= 70 { return c - 55 }
+          if c >= 97 && c <= 102 { return c - 87 }
+          return nil
+        }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(digits.count / 2)
+        var ok = true
+        for i in stride(from: 0, to: digits.count, by: 2) {
+          guard let hi = nibble(digits[i]), let lo = nibble(digits[i + 1]) else {
+            ok = false
+            break
+          }
+          let b = hi * 16 + lo
+          if b == 0 {
+            ok = false
+            break
+          }
+          bytes.append(b)
+        }
+        if ok, let value = String(bytes: bytes,encoding: .utf8),xuDesktopRequestAlive(id) != 0 {
+          pasteboard.clearContents()
+          if pasteboard.setString(value,forType: .string) { status = 0 }
+        }
       }
     }
     _ = result.withCString { xuDesktopRequestComplete(id,status,$0,UInt32(result.utf8.count)) }
@@ -1888,8 +1908,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
     if s == "open_external" {
       let u = readTrimmed("xu_ui_open_url.txt")
-      if let url = URL(string: u), !u.isEmpty {
-        NSWorkspace.shared.open(url)
+      if !u.isEmpty {
+        var hasCtrl = false
+        for scalar in u.unicodeScalars {
+          if scalar.value < 0x20 || scalar.value == 0x7f {
+            hasCtrl = true
+            break
+          }
+        }
+        if !hasCtrl && !u.hasPrefix("\\\\") && !u.hasPrefix("//"), let url = URL(string: u),
+           let scheme = url.scheme?.lowercased(),
+           (scheme == "mailto" || ((scheme == "http" || scheme == "https") && !(url.host ?? "").isEmpty)) {
+          NSWorkspace.shared.open(url)
+        }
       }
       return true
     }

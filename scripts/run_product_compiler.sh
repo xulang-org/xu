@@ -43,7 +43,7 @@ if ! COMPILER=$(XU_SEED="$COMPILER_INPUT" ./scripts/xu_host_seed.sh); then
 fi
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$tmp"' EXIT
 cache="$tmp/cache"
 home="$tmp/home"
 mkdir -p "$cache" "$home"

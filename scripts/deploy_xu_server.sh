@@ -13,7 +13,12 @@ elif [ -d "$ROOT_DIR/../examples" ]; then
 else
     EXAMPLES_DIR="$ROOT_DIR/../xu-examples"
 fi
-SOURCE_DEFAULT="$EXAMPLES_DIR/examples/11_http_server/main.xu"
+if [ -d "$EXAMPLES_DIR/examples" ]; then
+    EXAMPLES_SRC="$EXAMPLES_DIR/examples"
+else
+    EXAMPLES_SRC="$EXAMPLES_DIR"
+fi
+SOURCE_DEFAULT="$EXAMPLES_SRC/11_http_server/main.xu"
 OUT_DIR_DEFAULT="$ROOT_DIR/dist/xu-server"
 HEALTH_URL_DEFAULT="http://127.0.0.1:18080/health"
 
@@ -40,7 +45,7 @@ Commands:
   systemd-unit            Print a hardened systemd unit template (no install)
 
 Options:
-  --source PATH           Xu source (default xu-examples/examples/11_http_server/main.xu)
+  --source PATH           Xu source (default ../examples/11_http_server/main.xu)
   --output PATH           Output path (default .../<target>; Windows uses .exe)
   --compiler PATH         Hosted Xu compiler (or set XU_COMPILER/XU_SEED/XU)
   --lane product   Select compiler lane (default product)

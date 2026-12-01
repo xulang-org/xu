@@ -183,7 +183,7 @@ xu build app/ --phone --target android-arm64 --bundle-id org.example.app -o buil
 ```
 
 Cada salida contiene un script de compilación para la plataforma y un objeto de aplicación Xu compilado. La capa de diseño `#ui/phone` incluye objetivos táctiles, navegación inferior, plantillas adaptativas, tarjetas, filas agrupadas y hojas inferiores. El perfil de UI dibuja fotogramas Draw en un Canvas local del WebView del sistema y admite entrada de texto mediante el IME del sistema.
-Consulta los [requisitos y límites de Phone](src/ui/host/phone/README.md) y la [galería de diseño móvil](examples/phone_gallery/README.md).
+Consulta los [requisitos y límites de Phone](src/ui/host/phone/README.md) y la [galería de diseño móvil](https://github.com/xulang-org/examples/blob/main/phone_gallery/README.md).
 
 ---
 

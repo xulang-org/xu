@@ -101,6 +101,114 @@ pub fn host_env_get(out int, name int) {
     bytes_new(out, v, host_strlen(v))
 }
 
+fn env_key_match(entry int, np int, nl int, fold_case bool) bool {
+    $j := 0
+    while j < nl {
+        $actual := rt_load(entry + j, 1)
+        $expected := rt_load(np + j, 1)
+        if fold_case {
+            if actual >= 65 && actual <= 90 { actual += 32 }
+            if expected >= 65 && expected <= 90 { expected += 32 }
+        }
+        if actual == 0 || actual != expected {
+            << false
+        }
+        j += 1
+    }
+    << rt_load(entry + nl, 1) == 61
+}
+
+pub fn host_setenv(name &string, val &string) string {
+    if name.len == 0 {
+        << "os: invalid environment variable name"
+    }
+    np := desc_ptr(rt_addr(name))
+    for i in 0:name.len {
+        b := rt_load(np + i, 1)
+        if b == 0 || b == 61 {
+            << "os: invalid environment variable name"
+        }
+    }
+    vp := desc_ptr(rt_addr(val))
+    for i in 0:val.len {
+        if rt_load(vp + i, 1) == 0 {
+            << "os: invalid environment variable value"
+        }
+    }
+    win_init_args()
+    mt := rt_mt_active()
+    if mt { spin_lock(G_IO_LOCK) }
+    envp := gword(G_ENVP)
+    fold_case := host_win()
+    $cnt := 0
+    $match_idx := -1
+    if envp != 0 {
+        while rt_load(envp + cnt * 8, 8) != 0 {
+            if match_idx < 0 && env_key_match(rt_load(envp + cnt * 8, 8), np, name.len, fold_case) {
+                match_idx = cnt
+            }
+            cnt += 1
+        }
+    }
+    ebuf := alloc(name.len + val.len + 2)
+    mem_copy(ebuf, np, name.len)
+    rt_store(ebuf + name.len, 1, 61)
+    if val.len > 0 {
+        mem_copy(ebuf + name.len + 1, vp, val.len)
+    }
+    rt_store(ebuf + name.len + 1 + val.len, 1, 0)
+    if match_idx >= 0 {
+        rt_store(envp + match_idx * 8, 8, ebuf)
+    } else {
+        ncnt := cnt + 1
+        nenv := alloc((ncnt + 1) * 8)
+        for i in 0:cnt {
+            rt_store(nenv + i * 8, 8, rt_load(envp + i * 8, 8))
+        }
+        rt_store(nenv + cnt * 8, 8, ebuf)
+        rt_store(nenv + ncnt * 8, 8, 0)
+        set_gword(G_ENVP, nenv)
+        if gword(G_ENVP_OWNED) != 0 && envp != 0 {
+            free(envp)
+        }
+        set_gword(G_ENVP_OWNED, 1)
+    }
+    if host_win() {
+        win_set_env_var(rt_addr(name), rt_addr(val), false)
+    }
+    if mt { spin_unlock(G_IO_LOCK) }
+    << ""
+}
+
+pub fn host_unsetenv(name &string) {
+    if name.len == 0 {
+        <<
+    }
+    np := desc_ptr(rt_addr(name))
+    win_init_args()
+    mt := rt_mt_active()
+    if mt { spin_lock(G_IO_LOCK) }
+    envp := gword(G_ENVP)
+    fold_case := host_win()
+    if envp != 0 {
+        $r := 0
+        $w := 0
+        while rt_load(envp + r * 8, 8) != 0 {
+            e := rt_load(envp + r * 8, 8)
+            if !env_key_match(e, np, name.len, fold_case) {
+                rt_store(envp + w * 8, 8, e)
+                w += 1
+            }
+            r += 1
+        }
+        rt_store(envp + w * 8, 8, 0)
+    }
+    if host_win() {
+        win_set_env_var(rt_addr(name), 0, true)
+    }
+    if mt { spin_unlock(G_IO_LOCK) }
+}
+
 pub fn host_tmp_dir(out int) {
     if host_win() {
         $tk := "TEMP"
@@ -482,17 +590,24 @@ fn host_execve(path int, argv int) {
     rt_syscall(host_nr(59, 221), path, argv, gword(G_ENVP), 0, 0, 0)
 }
 
-fn signal_get_state() int {
+fn signal_ensure_state_locked(mt bool) int {
     $st := gword(G_SIGNAL_STATE)
     if st != 0 {
         << st
     }
-    st = alloc(512)
-    rt_store(st, 8, 16)
-    rt_store(st + 8, 8, 0)
-    rt_store(st + 16, 8, 0)
-    set_gword(G_SIGNAL_STATE, st)
-    << st
+    if mt { spin_unlock(G_IO_LOCK) }
+    nst := alloc(24 + 16 * 24)
+    if mt { spin_lock(G_IO_LOCK) }
+    st = gword(G_SIGNAL_STATE)
+    if st != 0 {
+        free(nst)
+        << st
+    }
+    rt_store(nst, 8, 16)
+    rt_store(nst + 8, 8, 0)
+    rt_store(nst + 16, 8, 0)
+    set_gword(G_SIGNAL_STATE, nst)
+    << nst
 }
 
 fn signal_posix_macos() bool {
@@ -708,7 +823,18 @@ fn signal_update_os_hook() {
     }
     signal_apply_linux_mask(cur_mask, want)
     nsfd := rt_syscall(74, sfd, rt_addr($&want_mask), 8, 0x80800, 0, 0)
-    if nsfd >= 0 && ev == 0 {
+    if nsfd < 0 {
+        // No signalfd on this host: keep the newly wanted signals unblocked so
+        // the default disposition (or a later hook) can still deliver them.
+        $added := want & (0 - 1 ^ cur_mask)
+        if added != 0 {
+            $unblock_mask := signal_linux_mask(added)
+            _ := rt_syscall(135, 1, rt_addr($&unblock_mask), 0, 8, 0, 0) // SIG_UNBLOCK
+        }
+        atomic_store(c_ptr(rt_globals() + G_SIGNAL_ACTIVE_MASK * 8), 0)
+        <<
+    }
+    if ev == 0 {
         ev = nsfd + 1
         atomic_store(c_ptr(rt_globals() + G_SIGNAL_EVENT * 8), ev)
     }
@@ -730,54 +856,73 @@ pub fn rt_signal_notify(c chan int, sig int) {
     }
     mt := rt_mt_active()
     if mt { spin_lock(G_IO_LOCK) }
-    st := signal_get_state()
-    count := rt_load(st + 8, 8)
-    cap := rt_load(st, 8)
-    $found := -1
-    $free_idx := -1
-    for i in 0:count {
-        entry := st + 24 + i * 24
-        ech := rt_load(entry, 8)
-        esig := rt_load(entry + 8, 8)
-        act := rt_load(entry + 16, 8)
-        if ech == ch && esig == sig {
-            found = i
-            ->
+    while true {
+        st := signal_ensure_state_locked(mt)
+        count := rt_load(st + 8, 8)
+        cap := rt_load(st, 8)
+        $found := -1
+        $free_idx := -1
+        for i in 0:count {
+            entry := st + 24 + i * 24
+            ech := rt_load(entry, 8)
+            esig := rt_load(entry + 8, 8)
+            act := rt_load(entry + 16, 8)
+            if ech == ch && esig == sig {
+                found = i
+                ->
+            }
+            if act == 0 && free_idx < 0 {
+                free_idx = i
+            }
         }
-        if act == 0 && free_idx < 0 {
-            free_idx = i
-        }
-    }
-    $did_update := false
-    if found >= 0 {
-        entry := st + 24 + found * 24
-        if rt_load(entry + 16, 8) == 0 {
+        $did_update := false
+        if found >= 0 {
+            entry := st + 24 + found * 24
+            if rt_load(entry + 16, 8) == 0 {
+                rt_store(entry + 16, 8, 1)
+                chan_retain(ch)
+            }
+            signal_update_os_hook()
+            did_update = true
+        } else if free_idx >= 0 {
+            entry := st + 24 + free_idx * 24
+            rt_store(entry, 8, ch)
+            rt_store(entry + 8, 8, sig)
             rt_store(entry + 16, 8, 1)
             chan_retain(ch)
+            signal_update_os_hook()
+            did_update = true
+        } else if count < cap {
+            entry := st + 24 + count * 24
+            rt_store(entry, 8, ch)
+            rt_store(entry + 8, 8, sig)
+            rt_store(entry + 16, 8, 1)
+            rt_store(st + 8, 8, count + 1)
+            chan_retain(ch)
+            signal_update_os_hook()
+            did_update = true
         }
-        signal_update_os_hook()
-        did_update = true
-    } else if free_idx >= 0 {
-        entry := st + 24 + free_idx * 24
-        rt_store(entry, 8, ch)
-        rt_store(entry + 8, 8, sig)
-        rt_store(entry + 16, 8, 1)
-        chan_retain(ch)
-        signal_update_os_hook()
-        did_update = true
-    } else if count < cap {
-        entry := st + 24 + count * 24
-        rt_store(entry, 8, ch)
-        rt_store(entry + 8, 8, sig)
-        rt_store(entry + 16, 8, 1)
-        rt_store(st + 8, 8, count + 1)
-        chan_retain(ch)
-        signal_update_os_hook()
-        did_update = true
-    }
-    if mt { spin_unlock(G_IO_LOCK) }
-    if did_update {
-        signal_sync_mt_after_hook()
+        if did_update {
+            if mt { spin_unlock(G_IO_LOCK) }
+            signal_sync_mt_after_hook()
+            <<
+        }
+        $ncap := cap * 2
+        if ncap < 16 { ncap = 16 }
+        if mt { spin_unlock(G_IO_LOCK) }
+        nst := alloc(24 + ncap * 24)
+        if mt { spin_lock(G_IO_LOCK) }
+        cur := gword(G_SIGNAL_STATE)
+        cur_cap := rt_load(cur, 8)
+        if cur_cap >= ncap {
+            free(nst)
+        } else {
+            cur_cnt := rt_load(cur + 8, 8)
+            mem_copy(nst, cur, 24 + cur_cnt * 24)
+            rt_store(nst, 8, ncap)
+            set_gword(G_SIGNAL_STATE, nst)
+            free(cur)
+        }
     }
 }
 
@@ -825,7 +970,7 @@ pub fn rt_signal_ignore(sig int) {
     }
     mt := rt_mt_active()
     if mt { spin_lock(G_IO_LOCK) }
-    st := signal_get_state()
+    st := signal_ensure_state_locked(mt)
     ignored := rt_load(st + 16, 8)
     rt_store(st + 16, 8, ignored | (1 << sig))
     if !host_win() && !host_wasi() && xu_target_os() != OS_NONE && sig > 0 {
@@ -858,6 +1003,7 @@ pub fn rt_signal_dispatch(sig int) bool {
     }
     $chs := [16]int{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
     $nch := 0
+    $total := 0
     count := rt_load(st + 8, 8)
     for i in 0:count {
         entry := st + 24 + i * 24
@@ -865,18 +1011,93 @@ pub fn rt_signal_dispatch(sig int) bool {
             esig := rt_load(entry + 8, 8)
             if esig == 0 || esig == sig {
                 ch := rt_load(entry, 8)
-                if ch != 0 && rt_load(ch + C_CLOSED, 8) == 0 && nch < 16 {
-                    chan_retain(ch)
-                    chs[nch] = ch
-                    nch += 1
+                if ch != 0 && rt_load(ch + C_CLOSED, 8) == 0 {
+                    total += 1
+                    if nch < 16 {
+                        chan_retain(ch)
+                        chs[nch] = ch
+                        nch += 1
+                    }
                 }
             }
         }
     }
+    if total <= 16 {
+        if mt { spin_unlock(G_IO_LOCK) }
+        $delivered := false
+        for i in 0:nch {
+            ch := chs[i]
+            $v := sig
+            if signal_try_send_nonclosed(ch, rt_addr(&v)) {
+                delivered = true
+            }
+            if chan_release(ch) != 0 {
+                chan_free(ch)
+            }
+        }
+        << delivered
+    }
+    for i in 0:nch {
+        ch := chs[i]
+        if chan_release(ch) != 0 {
+            chan_free(ch)
+        }
+    }
+    $cap := total
+    $buf := 0
+    while true {
+        if mt { spin_unlock(G_IO_LOCK) }
+        buf = alloc(cap * 8)
+        if mt { spin_lock(G_IO_LOCK) }
+        st2 := gword(G_SIGNAL_STATE)
+        if st2 == 0 {
+            if mt { spin_unlock(G_IO_LOCK) }
+            free(buf)
+            << false
+        }
+        ign2 := rt_load(st2 + 16, 8)
+        if sig >= 0 && sig < 64 && (ign2 & (1 << sig)) != 0 {
+            if mt { spin_unlock(G_IO_LOCK) }
+            free(buf)
+            << true
+        }
+        cnt2 := rt_load(st2 + 8, 8)
+        $filled := 0
+        $need := 0
+        for i in 0:cnt2 {
+            entry := st2 + 24 + i * 24
+            if rt_load(entry + 16, 8) != 0 {
+                esig := rt_load(entry + 8, 8)
+                if esig == 0 || esig == sig {
+                    ch := rt_load(entry, 8)
+                    if ch != 0 && rt_load(ch + C_CLOSED, 8) == 0 {
+                        need += 1
+                        if filled < cap {
+                            chan_retain(ch)
+                            rt_store(buf + filled * 8, 8, ch)
+                            filled += 1
+                        }
+                    }
+                }
+            }
+        }
+        if need <= cap {
+            nch = filled
+            <-
+        }
+        for i in 0:filled {
+            ch := rt_load(buf + i * 8, 8)
+            if chan_release(ch) != 0 {
+                chan_free(ch)
+            }
+        }
+        free(buf)
+        cap = need
+    }
     if mt { spin_unlock(G_IO_LOCK) }
     $delivered := false
     for i in 0:nch {
-        ch := chs[i]
+        ch := rt_load(buf + i * 8, 8)
         $v := sig
         if signal_try_send_nonclosed(ch, rt_addr(&v)) {
             delivered = true
@@ -885,6 +1106,7 @@ pub fn rt_signal_dispatch(sig int) bool {
             chan_free(ch)
         }
     }
+    free(buf)
     << delivered
 }
 
@@ -1053,6 +1275,30 @@ fn host_wait4(pid int, st int, options int) int {
     << 0
 }
 
+fn child_restore_watched_signals() {
+    interest := gword(G_SIGNAL_INTEREST)
+    if interest == 0 { << }
+    st := gword(G_SIGNAL_STATE)
+    $ignored := 0
+    if st != 0 {
+        ignored = rt_load(st + 16, 8)
+    }
+    restore := interest & (0 - 1 ^ ignored)
+    if restore == 0 { << }
+    if signal_posix_linux() {
+        $mask := signal_linux_mask(restore)
+        _ := rt_syscall(135, 1, rt_addr($&mask), 0, 8, 0, 0) // SIG_UNBLOCK
+        <<
+    }
+    if signal_posix_macos() {
+        for s in 1:32 {
+            if (restore & (1 << s)) != 0 {
+                signal_set_action(s, 0) // SIG_DFL
+            }
+        }
+    }
+}
+
 // os_system(cmd): wait(2) status of `/bin/sh -c cmd`.
 pub fn host_system(cmd int) int {
     if host_win() {
@@ -1070,6 +1316,7 @@ pub fn host_system(cmd int) int {
     rt_store(argv + 16, 8, host_cstr(cmd))
     pid := host_fork()
     if pid == 0 {
+        child_restore_watched_signals()
         host_execve(shp, argv)
         child_exit(127)
     }
@@ -1355,6 +1602,7 @@ fn host_exec_run(path int, pathz int, blob int, bz int, redir int, cancel_ptr in
                 }
             }
         }
+        child_restore_watched_signals()
         host_execve(pathz, argv)
         child_exit(127)
     }
@@ -1409,4 +1657,182 @@ fn host_exec_run(path int, pathz int, blob int, bz int, redir int, cancel_ptr in
         }
     }
     << -3
+}
+
+pub fn host_spawn_proc(path &string, args &[]string, dir &string, env &[]string, has_env bool, in_fd int, out_fd int, err_fd int) HostIntRes {
+    if host_win() {
+        << win_spawn_proc(rt_addr(path), rt_addr(args), rt_addr(dir), rt_addr(env), has_env, in_fd, out_fd, err_fd)
+    }
+    if host_wasi() {
+        << HostIntRes{val: -1, err: "os/exec: unsupported on wasi"}
+    }
+    pathz := host_cstr(rt_addr(path))
+    $dirz := 0
+    if dir.len > 0 {
+        dirz = host_cstr(rt_addr(dir))
+    }
+    $nargs := args.len
+    $argv := 0
+    if nargs <= 0 {
+        argv = alloc(16)
+        rt_store(argv, 8, pathz)
+        rt_store(argv + 8, 8, 0)
+    } else {
+        argv = alloc((nargs + 1) * 8)
+        for i in 0:nargs {
+            s := args[i]
+            rt_store(argv + i * 8, 8, host_cstr(rt_addr(&s)))
+        }
+        rt_store(argv + nargs * 8, 8, 0)
+    }
+    $envp := gword(G_ENVP)
+    $env_alloc := 0
+    $nenv := 0
+    if has_env {
+        nenv = env.len
+        env_alloc = alloc((nenv + 1) * 8)
+        for i in 0:nenv {
+            ev := env[i]
+            rt_store(env_alloc + i * 8, 8, host_cstr(rt_addr(&ev)))
+        }
+        rt_store(env_alloc + nenv * 8, 8, 0)
+        envp = env_alloc
+    }
+    pid := host_fork()
+    if pid == 0 {
+        if dirz != 0 {
+            if rt_syscall(host_nr(12, 49), dirz, 0, 0, 0, 0, 0) < 0 {
+                child_exit(127)
+            }
+        }
+        $src := [3]int{in_fd, out_fd, err_fd}
+        for t in 0:3 {
+            if src[t] >= 0 && src[t] < 3 && src[t] != t {
+                old := src[t]
+                nfd := rt_syscall(host_nr(92, 25), old, 0, 3, 0, 0, 0)
+                if nfd < 0 {
+                    child_exit(127)
+                }
+                for k in 0:3 {
+                    if src[k] == old {
+                        src[k] = nfd
+                    }
+                }
+            }
+        }
+        for t in 0:3 {
+            if src[t] >= 0 {
+                if child_dup2(src[t], t) < 0 {
+                    child_exit(127)
+                }
+            }
+        }
+        for t in 0:3 {
+            fd := src[t]
+            if fd >= 3 {
+                child_close(fd)
+                for k in t:3 {
+                    if src[k] == fd {
+                        src[k] = -1
+                    }
+                }
+            }
+        }
+        child_restore_watched_signals()
+        rt_syscall(host_nr(59, 221), pathz, argv, envp, 0, 0, 0)
+        child_exit(127)
+    }
+    free(pathz)
+    if dirz != 0 {
+        free(dirz)
+    }
+    if nargs > 0 {
+        for i in 0:nargs {
+            p := rt_load(argv + i * 8, 8)
+            if p != 0 { free(p) }
+        }
+    }
+    free(argv)
+    if env_alloc != 0 {
+        for i in 0:nenv {
+            p := rt_load(env_alloc + i * 8, 8)
+            if p != 0 { free(p) }
+        }
+        free(env_alloc)
+    }
+    if pid < 0 {
+        << HostIntRes{val: -1, err: host_err_string("fork", 0, 0 - pid)}
+    }
+    << HostIntRes{val: pid, err: ""}
+}
+
+pub fn host_wait_proc(pid int, nohang bool) HostIntRes {
+    if host_win() {
+        << win_wait_proc(pid, nohang)
+    }
+    $stv := HostTimespec{sec: 0, nsec: 0}
+    st := rt_addr($&stv)
+    $options := 0
+    if nohang {
+        options = 1
+    }
+    r := host_wait4(pid, st, options)
+    if r == 0 && nohang {
+        << HostIntRes{val: -256, err: ""}
+    }
+    if r < 0 {
+        << HostIntRes{val: -3, err: host_err_string("wait4", 0, 0 - r)}
+    }
+    << HostIntRes{val: rt_load(st, 4), err: ""}
+}
+
+pub fn host_kill_proc(pid int, sig int) string {
+    if host_win() {
+        << win_kill_proc(pid, sig)
+    }
+    r := host_kill(pid, sig)
+    if r < 0 {
+        << host_err_string("kill", 0, 0 - r)
+    }
+    << ""
+}
+
+pub fn host_num_cpu() int {
+    os := os_code()
+    if os == OS_LINUX {
+        if host_wasi() { << 1 }
+        n := mt_linux_ncpu()
+        if n > 0 { << n }
+        << 1
+    }
+    if os == OS_WINDOWS {
+        << win_num_cpu()
+    }
+    // macOS: sysctl({CTL_HW=6, HW_NCPU=3}, 2, &ncpu, &len, 0, 0)
+    mib := alloc(8)
+    out := alloc(8)
+    lenp := alloc(8)
+    rt_store(mib, 4, 6)
+    rt_store(mib + 4, 4, 3)
+    rt_store(out, 8, 0)
+    rt_store(lenp, 8, 4)
+    r := rt_syscall(202, mib, 2, out, lenp, 0, 0)
+    ncpu := rt_load(out, 4)
+    free(mib)
+    free(out)
+    free(lenp)
+    if r == 0 && ncpu > 0 {
+        << ncpu
+    }
+    << 1
+}
+
+pub fn host_gosched() {
+    if task_others() {
+        task_yield()
+        <<
+    }
+    if os_code() == OS_LINUX && !host_wasi() {
+        _ := rt_syscall(124, 0, 0, 0, 0, 0, 0)
+    }
 }

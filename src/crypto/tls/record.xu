@@ -3,6 +3,7 @@
 #errors
 #net
 #crypto/aes
+#crypto/chacha20poly1305
 #crypto/cipher
 #crypto/rand
 #io
@@ -145,7 +146,10 @@ fn io_write(c $&Conn, data string) int {
         << p.write(data) >>>
     }
     n := $&c.nc
-    << n.write(&data) >>>
+    << n.write(&data) >>> (err) {
+        c.peer_closed = true
+        >> err
+    }
 }
 
 fn io_read_n(c $&Conn, n int) string {
@@ -159,8 +163,12 @@ fn io_read_n(c $&Conn, n int) string {
     $got := 0
     while got < n {
         nc := $&c.nc
-        chunk := nc.read(n - got) >>>
+        chunk := nc.read(n - got) >>> (err) {
+            c.peer_closed = true
+            >> err
+        }
         if chunk.len == 0 {
+            c.peer_closed = true
             >> errors.new("tls: eof")
         }
         out.write(&chunk)
@@ -244,6 +252,52 @@ fn tls13_aad(n int) string {
     << b
 }
 
+fn is_tls13_suite(suite int) bool {
+    << suite == TLS_AES_128_GCM_SHA256 || suite == TLS_AES_256_GCM_SHA384 || suite == TLS_CHACHA20_POLY1305_SHA256
+}
+
+fn is_chacha_suite(suite int) bool {
+    << suite == TLS_CHACHA20_POLY1305_SHA256 || suite == TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 || suite == TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+}
+
+fn is_sha384_suite(suite int) bool {
+    << suite == TLS_AES_256_GCM_SHA384 || suite == TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 || suite == TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+}
+
+fn suite_key_len(suite int) int {
+    if suite == TLS_AES_256_GCM_SHA384 || suite == TLS_CHACHA20_POLY1305_SHA256 || suite == TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 || suite == TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 || suite == TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 || suite == TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 {
+        << 32
+    }
+    << 16
+}
+
+fn suite_hash_len(suite int) int {
+    if is_sha384_suite(suite) {
+        << 48
+    }
+    << 32
+}
+
+fn aead_seal(c $&Conn, nonce &string, plain &string, aad &string) string {
+    if is_chacha_suite(c.cipher_suite) {
+        if c.wchacha.len == 0 {
+            >> errors.new("tls: chacha20poly1305 write key not initialized")
+        }
+        << c.wchacha[0].seal(nonce, plain, aad) >>>
+    }
+    << c.wgcm.seal(nonce, plain, aad) >>>
+}
+
+fn aead_open(c $&Conn, nonce &string, ct &string, aad &string) string {
+    if is_chacha_suite(c.cipher_suite) {
+        if c.rchacha.len == 0 {
+            >> errors.new("tls: chacha20poly1305 read key not initialized")
+        }
+        << c.rchacha[0].open(nonce, ct, aad) >>>
+    }
+    << c.rgcm.open(nonce, ct, aad) >>>
+}
+
 fn rec_write_enc13_one(c $&Conn, typ int, plain &string) int {
     if plain.len > MAX_PLAINTEXT_LEN {
         >> errors.new("tls: record overflow")
@@ -257,7 +311,7 @@ fn rec_write_enc13_one(c $&Conn, typ int, plain &string) int {
     check_seq_limit(seq) >>>
     nonce := tls13_nonce(&c.wiv, seq) >>>
     aad := tls13_aad(inner_s.len + 16)
-    sealed := c.wgcm.seal(&nonce, &inner_s, &aad) >>>
+    sealed := aead_seal(c, &nonce, &inner_s, &aad) >>>
     c.wseq = seq + 1
     << rec_write(c, REC_APP, &sealed) >>>
 }
@@ -289,7 +343,7 @@ fn rec_open13(c $&Conn, rec &Rec) Rec {
     check_seq_limit(seq) >>>
     nonce := tls13_nonce(&c.riv, seq) >>>
     aad := tls13_aad(rec.frag.len)
-    plain := c.rgcm.open(&nonce, &rec.frag, &aad) >>>
+    plain := aead_open(c, &nonce, &rec.frag, &aad) >>>
     c.rseq = seq + 1
     $end := plain.len - 1
     while end >= 0 && (plain[end] & 255) == 0 {
@@ -328,10 +382,17 @@ fn rec_write_enc12_one(c $&Conn, typ int, plain &string) int {
     }
     seq := c.wseq
     check_seq_limit(seq) >>>
+    if is_chacha_suite(c.cipher_suite) {
+        nonce := tls13_nonce(&c.wiv, seq) >>>
+        aad := gcm_aad(seq, typ, plain.len)
+        sealed := aead_seal(c, &nonce, plain, &aad) >>>
+        c.wseq = seq + 1
+        << rec_write(c, typ, &sealed) >>>
+    }
     nonce := gcm_nonce(&c.wiv, seq)
     aad := gcm_aad(seq, typ, plain.len)
     expl := be64(seq)
-    sealed := c.wgcm.seal(&nonce, plain, &aad) >>>
+    sealed := aead_seal(c, &nonce, plain, &aad) >>>
     $frag_s := make_string(8 + sealed.len)
     for i in 0:8 { frag_s[i] = expl[i] & 255 }
     for i in 0:sealed.len { frag_s[8 + i] = sealed[i] & 255 }
@@ -367,6 +428,22 @@ fn rec_read_enc(c $&Conn) Rec {
     }
     rec := rec_read(c) >>>
     frag := rec.frag
+    if is_chacha_suite(c.cipher_suite) {
+        if frag.len < 16 || frag.len > MAX_CIPHERTEXT_LEN {
+            >> errors.new("tls: short chacha20poly1305")
+        }
+        seq := c.rseq
+        check_seq_limit(seq) >>>
+        nonce := tls13_nonce(&c.riv, seq) >>>
+        pt_len := frag.len - 16
+        if pt_len < 0 || pt_len > MAX_PLAINTEXT_LEN {
+            >> errors.new("tls: short chacha20poly1305")
+        }
+        aad := gcm_aad(seq, rec.typ, pt_len)
+        plain := aead_open(c, &nonce, &frag, &aad) >>>
+        c.rseq = seq + 1
+        << Rec{typ: rec.typ, ver: rec.ver, frag: plain}
+    }
     if frag.len < 24 || frag.len > MAX_CIPHERTEXT_LEN {
         >> errors.new("tls: short gcm")
     }
@@ -383,7 +460,7 @@ fn rec_read_enc(c $&Conn) Rec {
         >> errors.new("tls: short gcm")
     }
     aad := gcm_aad(seq, rec.typ, pt_len)
-    plain := c.rgcm.open(&nonce_s, &sealed, &aad) >>>
+    plain := aead_open(c, &nonce_s, &sealed, &aad) >>>
     c.rseq = seq + 1
     << Rec{typ: rec.typ, ver: rec.ver, frag: plain}
 }

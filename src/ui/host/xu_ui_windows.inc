@@ -8,6 +8,7 @@ static XuUiWindowSlot g_windows[XU_UI_WINDOW_MAX_COUNT];
 static unsigned g_window_id=0;
 static bool g_windows_stopped=false;
 static XuUiWindowSlot *window_find(unsigned id,unsigned generation) {
+  if(!id)return NULL;
   for(auto &w:g_windows) if(w.id==id && w.generation==generation)return &w;
   return NULL;
 }

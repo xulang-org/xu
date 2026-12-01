@@ -1,0 +1,742 @@
+@net/http
+
+#context
+#crypto/tls
+#errors
+#net
+#net/http/cookiejar
+#net/url
+#strconv
+#strings
+
+const STREAM_MODE_EMPTY = 0
+const STREAM_MODE_CL = 1
+const STREAM_MODE_CHUNKED = 2
+const STREAM_MODE_UNTIL_CLOSE = 3
+
+const CHUNK_PHASE_SIZE = 0
+const CHUNK_PHASE_DATA = 1
+const CHUNK_PHASE_CRLF = 2
+const CHUNK_PHASE_TRAILERS = 3
+const CHUNK_PHASE_EOF = 4
+
+pub struct SSEEvent {
+    pub event string
+    pub data string
+    pub id string
+    pub ok bool
+}
+
+pub struct StreamResponse {
+    pub status_code int
+    pub status string
+    pub headers string
+    mode int
+    remaining int
+    chunk_phase int
+    chunk_rem int
+    is_tls bool
+    nc_chan chan net.Conn
+    tls_chan chan tls.Conn
+    tls_fd int
+    wire_buf MsgBuf
+    line_buf string
+    eof bool
+    closed bool
+    reusable bool
+    pool chan ConnPoolState
+    pool_key string
+    has_pool bool
+    slot_acquired int
+    conn_returned bool
+}
+
+pub fn (r &StreamResponse) header(name string) string {
+    << header_lookup(&r.headers, name)
+}
+
+pub fn (r &StreamResponse) header_values(name string) []string {
+    << header_values_lookup(&r.headers, name)
+}
+
+fn (r $&StreamResponse) return_conn_if_clean() {
+    if r.conn_returned { << }
+    if r.eof && r.reusable && r.wire_buf.data.len == 0 && r.has_pool {
+        r.conn_returned = true
+        if r.is_tls {
+            select {
+                tc := <-r.tls_chan {
+                    pool_put_tls(r.pool, r.pool_key, tc, r.tls_fd)
+                }
+                else {}
+            }
+        } else {
+            select {
+                nc := <-r.nc_chan {
+                    pool_put_tcp(r.pool, r.pool_key + "", nc)
+                }
+                else {}
+            }
+        }
+        if r.slot_acquired != 0 {
+            pool_release_host_slot(r.pool, r.pool_key + "", r.slot_acquired)
+            r.slot_acquired = 0
+        }
+        <<
+    }
+    if r.closed || r.eof {
+        r.conn_returned = true
+        if r.is_tls {
+            select {
+                tc := <-r.tls_chan {
+                    $t := tc
+                    close_tls_quiet($&t)
+                }
+                else {}
+            }
+        } else {
+            select {
+                nc := <-r.nc_chan {
+                    $n := nc
+                    close_net_quiet($&n)
+                }
+                else {}
+            }
+        }
+        if r.has_pool && r.slot_acquired != 0 {
+            pool_release_host_slot(r.pool, r.pool_key + "", r.slot_acquired)
+            r.slot_acquired = 0
+        }
+    }
+}
+
+pub fn (r $&StreamResponse) close() int {
+    if r.closed { << 0 }
+    r.closed = true
+    r.return_conn_if_clean()
+    << 0
+}
+
+fn (r $&StreamResponse) drop() {
+    _ := r.close() >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn (r $&StreamResponse) read_more_wire() int {
+    $chunk := ""
+    dl := r.wire_buf.body_deadline_ns
+    if r.is_tls {
+        $tc := <-r.tls_chan
+        if dl > 0 {
+            _ := http_remaining(dl) >>> (err) {
+                r.tls_chan <- tc
+                >> err
+            }
+            tc.set_deadline(dl) >>> (err) {
+                r.tls_chan <- tc
+                >> err
+            }
+        }
+        chunk = tc.read(READ_CHUNK_BYTES) >>> (err) {
+            r.tls_chan <- tc
+            >> err
+        }
+        r.tls_chan <- tc
+    } else {
+        if dl > 0 {
+            apply_http_deadline(r.wire_buf.fd, dl) >>>
+        }
+        chunk = net.conn_read(r.wire_buf.fd, READ_CHUNK_BYTES) >>>
+    }
+    if chunk.len == 0 {
+        << 0
+    }
+    wb := $&r.wire_buf
+    wb.append_wire(&chunk)
+    << chunk.len
+}
+
+fn (r $&StreamResponse) read_raw_decoded(max0 int) string {
+    $max := max0
+    if max <= 0 { max = READ_CHUNK_BYTES }
+    if r.eof || r.closed { << "" }
+    if r.mode == STREAM_MODE_EMPTY {
+        r.eof = true
+        r.return_conn_if_clean()
+        << ""
+    }
+    if r.mode == STREAM_MODE_CL {
+        if r.remaining <= 0 {
+            r.eof = true
+            r.return_conn_if_clean()
+            << ""
+        }
+        if r.wire_buf.data.len == 0 {
+            if r.read_more_wire() >>> == 0 {
+                >> errors.new("net/http: truncated stream body")
+            }
+        }
+        $take := r.wire_buf.data.len
+        if take > r.remaining { take = r.remaining }
+        if take > max { take = max }
+        out := r.wire_buf.data[0:take]
+        wb := $&r.wire_buf
+        wb.discard_prefix(take)
+        r.remaining -= take
+        if r.remaining == 0 {
+            r.eof = true
+            r.return_conn_if_clean()
+        }
+        << out
+    }
+    if r.mode == STREAM_MODE_CHUNKED {
+        while true {
+            if r.chunk_phase == CHUNK_PHASE_SIZE {
+                $le := find_crlf_from(&r.wire_buf.data, 0)
+                while le < 0 {
+                    if r.wire_buf.data.len > MAX_HEADER_BYTES {
+                        >> errors.new("net/http: chunk header too large")
+                    }
+                    if r.read_more_wire() >>> == 0 {
+                        >> errors.new("net/http: truncated chunk size")
+                    }
+                    le = find_crlf_from(&r.wire_buf.data, 0)
+                }
+                size_line := r.wire_buf.data[0:le]
+                sz := parse_hex_size_limit(size_line, MAX_MESSAGE_BYTES) >>>
+                wb := $&r.wire_buf
+                wb.discard_prefix(le + 2)
+                if sz == 0 {
+                    r.chunk_phase = CHUNK_PHASE_TRAILERS
+                } else {
+                    r.chunk_rem = sz
+                    r.chunk_phase = CHUNK_PHASE_DATA
+                }
+            } else if r.chunk_phase == CHUNK_PHASE_DATA {
+                if r.wire_buf.data.len == 0 {
+                    if r.read_more_wire() >>> == 0 {
+                        >> errors.new("net/http: truncated chunk")
+                    }
+                }
+                $take := r.wire_buf.data.len
+                if take > r.chunk_rem { take = r.chunk_rem }
+                if take > max { take = max }
+                out := r.wire_buf.data[0:take]
+                wb := $&r.wire_buf
+                wb.discard_prefix(take)
+                r.chunk_rem -= take
+                if r.chunk_rem == 0 {
+                    r.chunk_phase = CHUNK_PHASE_CRLF
+                }
+                << out
+            } else if r.chunk_phase == CHUNK_PHASE_CRLF {
+                while r.wire_buf.data.len < 2 {
+                    if r.read_more_wire() >>> == 0 {
+                        >> errors.new("net/http: truncated chunk")
+                    }
+                }
+                if (r.wire_buf.data[0] & 255) != 13 || (r.wire_buf.data[1] & 255) != 10 {
+                    >> errors.new("net/http: bad chunk CRLF")
+                }
+                wb := $&r.wire_buf
+                wb.discard_prefix(2)
+                r.chunk_phase = CHUNK_PHASE_SIZE
+            } else if r.chunk_phase == CHUNK_PHASE_TRAILERS {
+                $le := find_crlf_from(&r.wire_buf.data, 0)
+                while le < 0 {
+                    if r.wire_buf.data.len > MAX_HEADER_BYTES {
+                        >> errors.new("net/http: chunk trailers too large")
+                    }
+                    if r.read_more_wire() >>> == 0 {
+                        >> errors.new("net/http: truncated chunk trailers")
+                    }
+                    le = find_crlf_from(&r.wire_buf.data, 0)
+                }
+                empty := le == 0
+                wb := $&r.wire_buf
+                wb.discard_prefix(le + 2)
+                if empty {
+                    r.chunk_phase = CHUNK_PHASE_EOF
+                    r.eof = true
+                    r.return_conn_if_clean()
+                    << ""
+                }
+            } else {
+                r.eof = true
+                r.return_conn_if_clean()
+                << ""
+            }
+        }
+        << ""
+    }
+    if r.wire_buf.data.len == 0 {
+        if r.read_more_wire() >>> == 0 {
+            r.eof = true
+            r.return_conn_if_clean()
+            << ""
+        }
+    }
+    $take := r.wire_buf.data.len
+    if take > max { take = max }
+    out := r.wire_buf.data[0:take]
+    wb := $&r.wire_buf
+    wb.discard_prefix(take)
+    << out
+}
+
+pub fn (r $&StreamResponse) read(max int) string {
+    if r.closed { << "" }
+    if r.line_buf.len > 0 {
+        if max <= 0 || max >= r.line_buf.len {
+            out := r.line_buf
+            r.line_buf = ""
+            << out
+        }
+        out := r.line_buf[0:max]
+        r.line_buf = r.line_buf[max:r.line_buf.len]
+        << out
+    }
+    << r.read_raw_decoded(max) >>>
+}
+
+pub fn (r $&StreamResponse) read_line() string {
+    if r.closed { << "" }
+    while true {
+        $nl := -1
+        for i in 0:r.line_buf.len {
+            if (r.line_buf[i] & 255) == 10 {
+                nl = i
+                <-
+            }
+        }
+        if nl >= 0 {
+            line := r.line_buf[0:(nl + 1)]
+            if nl + 1 == r.line_buf.len {
+                r.line_buf = ""
+            } else {
+                r.line_buf = r.line_buf[(nl + 1):r.line_buf.len]
+            }
+            << line
+        }
+        chunk := r.read_raw_decoded(READ_CHUNK_BYTES) >>>
+        if chunk.len == 0 {
+            if r.line_buf.len > 0 {
+                tail := r.line_buf
+                r.line_buf = ""
+                << tail
+            }
+            << ""
+        }
+        lb := $&r.line_buf
+        lb.push_str(chunk)
+    }
+    << ""
+}
+
+pub fn (r $&StreamResponse) read_sse_event() SSEEvent {
+    $event_name := ""
+    $data_buf := ""
+    $has_data := false
+    $has_fields := false
+    $ev_id := ""
+    while true {
+        raw := r.read_line() >>>
+        if raw.len == 0 {
+            if has_data || has_fields {
+                << SSEEvent{event: event_name, data: data_buf, id: ev_id, ok: true}
+            }
+            << SSEEvent{event: "", data: "", id: "", ok: false}
+        }
+        $end := raw.len
+        if end > 0 && (raw[end - 1] & 255) == 10 { end -= 1 }
+        if end > 0 && (raw[end - 1] & 255) == 13 { end -= 1 }
+        if end == 0 {
+            if has_data || has_fields {
+                << SSEEvent{event: event_name, data: data_buf, id: ev_id, ok: true}
+            }
+            ->
+        }
+        line := raw[0:end]
+        if (line[0] & 255) == 58 {
+            ->
+        }
+        $colon := -1
+        for i in 0:line.len {
+            if (line[i] & 255) == 58 {
+                colon = i
+                <-
+            }
+        }
+        $field := line + ""
+        $val := ""
+        if colon >= 0 {
+            field = line[0:colon]
+            if colon + 1 < line.len {
+                $vs := colon + 1
+                if (line[vs] & 255) == 32 { vs += 1 }
+                val = line[vs:line.len]
+            }
+        }
+        if field == "event" {
+            event_name = val
+            has_fields = true
+        } else if field == "data" {
+            if has_data { data_buf.push_byte(10) }
+            data_buf.push_str(val)
+            has_data = true
+        } else if field == "id" {
+            ev_id = val
+            has_fields = true
+        }
+    }
+    << SSEEvent{event: "", data: "", id: "", ok: false}
+}
+
+pub fn (r $&StreamResponse) read_all() string {
+    $out := ""
+    while true {
+        chunk := r.read(16384) >>> (err) {
+            _ := r.close()
+            >> err
+        }
+        if chunk.len == 0 {
+            <-
+        }
+        out.push_str(chunk)
+    }
+    _ := r.close()
+    << out
+}
+
+fn read_stream_headers_from_buf(b $&MsgBuf, method string) HttpHeaderSummary {
+    for interim in 0:MAX_INTERIM_RESPONSES {
+        $header_end := -1
+        $header_scan := 0
+        for round in 0:MAX_READ_ITERATIONS {
+            header_end = find_crlf_crlf_from(&b.data, header_scan)
+            if header_end >= 0 { <- }
+            if b.data.len > MAX_HEADER_BYTES {
+                >> errors.new("net/http: response headers too large")
+            }
+            header_scan = b.data.len - 3
+            if header_scan < 0 { header_scan = 0 }
+            if b.read_more(0, 0) >>> == 0 {
+                >> errors.new("net/http: incomplete response headers")
+            }
+        }
+        if header_end < 0 { >> errors.new("net/http: incomplete response headers") }
+        if header_end > MAX_HEADER_BYTES { >> errors.new("net/http: response headers too large") }
+        summary := parse_http_headers_strict(&b.data, header_end, MAX_MESSAGE_BYTES, true) >>>
+        if summary.status_code >= 100 && summary.status_code < 200 {
+            if summary.status_code == 101 {
+                >> errors.new("net/http: unexpected 101 switching protocols")
+            }
+            b.discard_prefix(header_end + 4)
+            ->
+        }
+        // Switch from header timeout to body deadline once final headers are received.
+        b.deadline_ns = b.body_deadline_ns
+        << summary
+    }
+    >> errors.new("net/http: too many informational responses")
+}
+
+fn (c $&Client) open_stream_once(method string, raw_url string, extra0 string, body &string, deadline_ns int, retry_safe bool) StreamResponse {
+    http_remaining(deadline_ns) >>>
+    url0 := raw_url + ""
+    $u := url.new_url()
+    u.parse(url0 + "") >>>
+    $extra := extra0 + ""
+    if c.jar_on != 0 {
+        cs := c.locked_cookie_list(&u)
+        ch := cookiejar.cookie_header(&cs)
+        if ch.len > 0 {
+            extra = extra + "Cookie: " + ch + "\r\n"
+        }
+    }
+    scheme := u.scheme()
+    https := scheme == "https"
+    if scheme != "http" && !https {
+        >> errors.new("net/http: unsupported scheme")
+    }
+    host := u.host()
+    if host.len == 0 {
+        >> errors.new("net/http: missing host")
+    }
+    h := host + ""
+    addr := dial_addr_for_url(h + "", https)
+    sni := host_no_port(h)
+    px := resolve_proxy_for_client(c, &u) >>>
+    eff_insecure := c.effective_insecure()
+    pool_key := build_pool_key(https, addr + "", sni + "", eff_insecure, px.raw_url, c.tls_tag)
+    req := c.build_client_request(method + "", &u, body, extra, &px, https) >>>
+    bg := context.background()
+    slot := pool_acquire_host_slot(c.pool, pool_key + "", deadline_ns) >>>
+    $reused := false
+    nc_ch := chan net.Conn{cap: 1}
+    $tls_ch := chan tls.Conn{cap: 1}
+    $tls_fd := -1
+    $fd_val := -1
+    $tls_h := 1
+    if https {
+        $tc := pool_take_tls(c.pool, pool_key + "", $&reused, $&tls_fd)
+        if !reused {
+            tc = c.dial_tls_conn(&bg, false, addr + "", sni + "", &px, deadline_ns, $&tls_fd) >>> (err) {
+                pool_release_host_slot(c.pool, pool_key + "", slot)
+                >> err
+            }
+        }
+        tc.set_deadline(deadline_ns) >>> (err) {
+            close_tls_quiet($&tc)
+            pool_release_host_slot(c.pool, pool_key + "", slot)
+            >> err
+        }
+        tc.write(&req) >>> (err) {
+            close_tls_quiet($&tc)
+            pool_release_host_slot(c.pool, pool_key + "", slot)
+            if reused && retry_safe {
+                << c.open_stream_once(method, raw_url, extra0, body, deadline_ns, false) >>>
+            }
+            >> err
+        }
+        tls_ch <- tc
+    } else {
+        tls_h = 0
+        $nc := pool_take_tcp(c.pool, pool_key + "")
+        if !nc.is_closed() {
+            reused = true
+        } else {
+            nc = c.dial_tcp_conn(&bg, false, addr + "", &px, deadline_ns) >>> (err) {
+                pool_release_host_slot(c.pool, pool_key + "", slot)
+                >> err
+            }
+        }
+        fd := nc.descriptor() >>> (err) {
+            close_net_quiet($&nc)
+            pool_release_host_slot(c.pool, pool_key + "", slot)
+            >> err
+        }
+        fd_val = fd
+        $sent := 0
+        while sent < req.len {
+            apply_http_deadline(fd, deadline_ns) >>> (err) {
+                close_net_quiet($&nc)
+                pool_release_host_slot(c.pool, pool_key + "", slot)
+                if reused && retry_safe {
+                    << c.open_stream_once(method, raw_url, extra0, body, deadline_ns, false) >>>
+                }
+                >> err
+            }
+            $n := 0
+            if sent == 0 {
+                n = net.conn_write(fd, &req) >>> (err) {
+                    close_net_quiet($&nc)
+                    pool_release_host_slot(c.pool, pool_key + "", slot)
+                    if reused && retry_safe {
+                        << c.open_stream_once(method, raw_url, extra0, body, deadline_ns, false) >>>
+                    }
+                    >> err
+                }
+            } else {
+                part := req[sent:req.len]
+                n = net.conn_write(fd, &part) >>> (err) {
+                    close_net_quiet($&nc)
+                    pool_release_host_slot(c.pool, pool_key + "", slot)
+                    if reused && retry_safe {
+                        << c.open_stream_once(method, raw_url, extra0, body, deadline_ns, false) >>>
+                    }
+                    >> err
+                }
+            }
+            if n <= 0 {
+                close_net_quiet($&nc)
+                pool_release_host_slot(c.pool, pool_key + "", slot)
+                if reused && retry_safe {
+                    << c.open_stream_once(method, raw_url, extra0, body, deadline_ns, false) >>>
+                }
+                >> errors.new("net/http: write failed")
+            }
+            sent += n
+        }
+        nc_ch <- nc
+    }
+    $hdr_dl := 0
+    if c.response_header_timeout_ns > 0 {
+        hdr_dl = http_deadline(c.response_header_timeout_ns) >>> (err) {
+            if https {
+                $t := <-tls_ch
+                close_tls_quiet($&t)
+            } else {
+                select {
+                    nc2 := <-nc_ch {
+                        $n2 := nc2
+                        close_net_quiet($&n2)
+                    }
+                    else {}
+                }
+            }
+            pool_release_host_slot(c.pool, pool_key + "", slot)
+            >> err
+        }
+    }
+    eff_hdr_dl := http_min_deadline(deadline_ns, hdr_dl)
+    $b := MsgBuf{
+        data: "",
+        fd: fd_val,
+        tls_h: tls_h,
+        tls_chan: tls_ch,
+        deadline_ns: eff_hdr_dl,
+        body_deadline_ns: deadline_ns,
+        max_bytes: 0,
+        progress: download_progress(no_download_progress)
+    }
+    summary := read_stream_headers_from_buf($&b, method + "") >>> (err) {
+        if https {
+            $t := <-tls_ch
+            close_tls_quiet($&t)
+        } else {
+            select {
+                nc2 := <-nc_ch {
+                    $n2 := nc2
+                    close_net_quiet($&n2)
+                }
+                else {}
+            }
+        }
+        pool_release_host_slot(c.pool, pool_key + "", slot)
+        if reused && retry_safe {
+            << c.open_stream_once(method, raw_url, extra0, body, deadline_ns, false) >>>
+        }
+        >> err
+    }
+    header_end := find_crlf_crlf(&b.data)
+    status_line := b.data[0:summary.first_end]
+    $hdrs := ""
+    if summary.first_end + 2 < header_end {
+        hdrs = b.data[(summary.first_end + 2):header_end]
+    }
+    b.discard_prefix(header_end + 4)
+    if c.jar_on != 0 {
+        c.locked_ingest_cookies(&u, &hdrs)
+    }
+    $reusable := (summary.conn_flags & 1) == 0 && !(summary.is_http10 && (summary.conn_flags & 2) == 0)
+    $mode := STREAM_MODE_UNTIL_CLOSE
+    $rem := 0
+    if method == "HEAD" || summary.status_code == 204 || summary.status_code == 304 {
+        mode = STREAM_MODE_EMPTY
+    } else if summary.chunked {
+        mode = STREAM_MODE_CHUNKED
+    } else if summary.has_cl {
+        if summary.cl == 0 {
+            mode = STREAM_MODE_EMPTY
+        } else {
+            mode = STREAM_MODE_CL
+            rem = summary.cl
+        }
+    } else {
+        reusable = false
+        mode = STREAM_MODE_UNTIL_CLOSE
+    }
+    $sr := StreamResponse{
+        status_code: summary.status_code,
+        status: status_line,
+        headers: hdrs,
+        mode: mode,
+        remaining: rem,
+        chunk_phase: CHUNK_PHASE_SIZE,
+        chunk_rem: 0,
+        is_tls: https,
+        nc_chan: nc_ch,
+        tls_chan: tls_ch,
+        tls_fd: tls_fd,
+        wire_buf: b,
+        line_buf: "",
+        eof: mode == STREAM_MODE_EMPTY,
+        closed: false,
+        reusable: reusable,
+        pool: c.pool,
+        pool_key: pool_key,
+        has_pool: true,
+        slot_acquired: slot,
+        conn_returned: false
+    }
+    if sr.eof {
+        sr.return_conn_if_clean()
+    }
+    << sr
+}
+
+pub fn (c $&Client) do_stream(method string, raw_url string, extra string, body &string) StreamResponse {
+    m := method + ""
+    u := raw_url + ""
+    deadline_ns := http_deadline(c.timeout_ns) >>>
+    retry_safe := m == "GET" || m == "HEAD"
+    $sr := c.open_stream_once(m + "", u + "", extra + "", body, deadline_ns, retry_safe) >>>
+    if c.max_redirects < 0 || !is_redirect(sr.status_code) {
+        << sr
+    }
+    $cur_url := u + ""
+    $cur_method := m + ""
+    $cur_body := body + ""
+    $cur_extra := extra + ""
+    $lim := c.max_redirects
+    if lim < 1 {
+        lim = DEFAULT_MAX_REDIRECTS
+    }
+    $n := 0
+    while n < lim {
+        if !is_redirect(sr.status_code) {
+            << sr
+        }
+        loc := sr.header("Location")
+        if loc.len == 0 {
+            << sr
+        }
+        $base := url.new_url()
+        base.parse(cur_url + "") >>> (err) {
+            _ := sr.close()
+            >> err
+        }
+        nextu := base.resolve_reference(loc + "") >>> (err) {
+            _ := sr.close()
+            >> err
+        }
+        same_orig := redirect_same_origin(&base, &nextu)
+        next := nextu.to_string()
+        nxt_method := redirect_method(sr.status_code, cur_method)
+        $nxt_body := cur_body + ""
+        $dropped_body := false
+        if nxt_method != cur_method {
+            nxt_body = ""
+            dropped_body = true
+        }
+        if nxt_method == "GET" || nxt_method == "HEAD" {
+            if sr.status_code == 301 || sr.status_code == 302 || sr.status_code == 303 {
+                nxt_body = ""
+                dropped_body = true
+            }
+        }
+        _ := sr.close()
+        cur_extra = redirect_filter_headers(&cur_extra, same_orig, dropped_body)
+        hop := next + ""
+        meth := nxt_method + ""
+        rs := meth == "GET" || meth == "HEAD"
+        sr = c.open_stream_once(meth + "", hop + "", cur_extra + "", &nxt_body, deadline_ns, rs) >>>
+        cur_url = hop + ""
+        cur_method = meth + ""
+        cur_body = nxt_body + ""
+        n = n + 1
+    }
+    if !is_redirect(sr.status_code) || sr.header("Location").len == 0 {
+        << sr
+    }
+    _ := sr.close()
+    >> errors.new("net/http: stopped after " + strconv.itoa(lim) + " redirects")
+}
+
+pub fn (c $&Client) get_stream(raw_url string) StreamResponse {
+    empty := ""
+    << c.do_stream("GET", raw_url, "", &empty) >>>
+}

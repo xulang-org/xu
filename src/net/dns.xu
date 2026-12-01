@@ -38,6 +38,21 @@ const DNS_CLASS_IN = 1
 
 // Maximum wire-encoded domain name length in bytes (RFC 1035 §2.3.4).
 const DNS_NAME_MAX_BYTES = 255
+const DNS_DEFAULT_TIMEOUT_NS = 5000000000
+const DNS_EXCHANGE_DEFAULT_TIMEOUT_NS = 2000000000
+const DNS_DEFAULT_NDOTS = 1
+const DNS_DEFAULT_ATTEMPTS = 2
+const DNS_MAX_CACHE_TTL_S = 300
+const DNS_MAX_CACHE_ENTRIES = 256
+
+pub struct ResolvConfig {
+    pub nameservers []string
+    pub search []string
+    pub domain string
+    pub ndots int
+    pub timeout_ns int
+    pub attempts int
+}
 
 struct DnsName {
     text string
@@ -343,27 +358,29 @@ fn dns_verify_response(msg &DnsMsg, id int, name &string, qtype int) int {
     << 0
 }
 
-fn dns_dial_ns_tcp(ns_ip &string, port int) int {
+fn dns_dial_ns_tcp_timeout(ns_ip &string, port int, timeout_ns int) int {
     v4 := ip_to4(ns_ip)
     if v4.len == 4 {
-        << sys_dial_tcp4_timeout(v4[0] & 255, v4[1] & 255, v4[2] & 255, v4[3] & 255, port, 2000000000) >>>
+        << sys_dial_tcp4_timeout(v4[0] & 255, v4[1] & 255, v4[2] & 255, v4[3] & 255, port, timeout_ns) >>>
     }
     if ns_ip.len == 16 {
-        << sys_dial_tcp6(ns_ip + "", port, 2000000000) >>>
+        << sys_dial_tcp6(ns_ip + "", port, timeout_ns) >>>
     }
     >> errors.new("dns: invalid nameserver address")
 }
 
-fn dns_exchange_tcp(ns_ip string, port int, name string, qtype int) DnsMsg {
+fn dns_exchange_tcp_timeout(ns_ip string, port int, name string, qtype int, timeout_ns int) DnsMsg {
+    $eff_ns := timeout_ns
+    if eff_ns <= 0 { eff_ns = DNS_EXCHANGE_DEFAULT_TIMEOUT_NS }
     id := dns_random_txid() >>>
     q := dns_pack_query(id, name + "", qtype) >>>
     frame := be16(q.len) + q
-    fd := dns_dial_ns_tcp(&ns_ip, port) >>>
-    os.set_sock_read_timeout(fd, 2000000000) >>> (err) {
+    fd := dns_dial_ns_tcp_timeout(&ns_ip, port, eff_ns) >>>
+    os.set_sock_read_timeout(fd, eff_ns) >>> (err) {
         close_quiet(fd)
         >> err
     }
-    os.set_sock_write_timeout(fd, 2000000000) >>> (err) {
+    os.set_sock_write_timeout(fd, eff_ns) >>> (err) {
         close_quiet(fd)
         >> err
     }
@@ -404,7 +421,9 @@ fn close_packet_quiet(c $&PacketConn) {
     }
 }
 
-fn dns_exchange_udp(ns_ip string, port int, name string, qtype int) DnsMsg {
+fn dns_exchange_udp_timeout(ns_ip string, port int, name string, qtype int, timeout_ns int) DnsMsg {
+    $eff_ns := timeout_ns
+    if eff_ns <= 0 { eff_ns = DNS_EXCHANGE_DEFAULT_TIMEOUT_NS }
     $netw := "udp4"
     $remote_ip := ip_to4(&ns_ip)
     if remote_ip.len != 4 {
@@ -417,7 +436,7 @@ fn dns_exchange_udp(ns_ip string, port int, name string, qtype int) DnsMsg {
     local := UDPAddr{ip: "", port: 0, zone: ""}
     remote := UDPAddr{ip: remote_ip, port: port, zone: ""}
     $conn := dial_udp(netw, local, remote) >>>
-    conn.set_deadline(now_ns() + 2000000000) >>>
+    conn.set_deadline(now_ns() + eff_ns) >>>
     written := conn.write(&query) >>> (err) {
         close_packet_quiet($&conn)
         >> err
@@ -436,7 +455,7 @@ fn dns_exchange_udp(ns_ip string, port int, name string, qtype int) DnsMsg {
     flags := u16_be(&body, 2)
     if (flags & 32768) == 0 { >> errors.new("dns: not a response") }
     if (flags & 512) != 0 {
-        << dns_exchange_tcp(ns_ip, port, name, qtype) >>>
+        << dns_exchange_tcp_timeout(ns_ip, port, name, qtype, eff_ns) >>>
     }
     msg := dns_unpack_msg(&body) >>>
     dns_verify_response(&msg, id, &name, qtype) >>>
@@ -446,13 +465,17 @@ fn dns_exchange_udp(ns_ip string, port int, name string, qtype int) DnsMsg {
     << msg
 }
 
-fn dns_exchange(ns_ip string, port int, name string, qtype int) DnsMsg {
-    << dns_exchange_udp(ns_ip + "", port, name + "", qtype) >>> (err) {
+fn dns_exchange_timeout(ns_ip string, port int, name string, qtype int, timeout_ns int) DnsMsg {
+    << dns_exchange_udp_timeout(ns_ip + "", port, name + "", qtype, timeout_ns) >>> (err) {
         if err.msg() == "no such host" {
             >> err
         }
-        << dns_exchange_tcp(ns_ip, port, name, qtype) >>>
+        << dns_exchange_tcp_timeout(ns_ip, port, name, qtype, timeout_ns) >>>
     }
+}
+
+fn dns_exchange(ns_ip string, port int, name string, qtype int) DnsMsg {
+    << dns_exchange_timeout(ns_ip, port, name, qtype, DNS_EXCHANGE_DEFAULT_TIMEOUT_NS) >>>
 }
 
 fn resolv_conf_path() string {
@@ -496,17 +519,39 @@ fn default_nameservers() []string {
     << s
 }
 
-fn read_nameservers() []string {
-    $out := env_nameservers()
-    if out.len > 0 {
-        << out
+fn strip_resolv_comment(line &string) string {
+    for i in 0:line.len {
+        c := line[i] & 255
+        if c == 35 || c == 59 {
+            << (*line)[0:i]
+        }
     }
-    if xu_target_os() == 2 {
-        << default_nameservers()
+    << *line + ""
+}
+
+fn parse_resolv_opt_int(opt &string, prefix string) int {
+    if opt.len <= prefix.len {
+        << -1
     }
-    body := read_file(resolv_conf_path()) >>> (err) {
-        << default_nameservers()
+    for i in 0:prefix.len {
+        $c := opt[i] & 255
+        if c >= 65 && c <= 90 { c = c + 32 }
+        if c != (prefix[i] & 255) {
+            << -1
+        }
     }
+    num_s := (*opt)[prefix.len:opt.len]
+    << dtoi_full(&num_s)
+}
+
+pub fn parse_resolv_conf(body &string) ResolvConfig {
+    $nameservers := []string{}
+    $search := []string{}
+    $domain := ""
+    $ndots := DNS_DEFAULT_NDOTS
+    $timeout_ns := DNS_DEFAULT_TIMEOUT_NS
+    $attempts := DNS_DEFAULT_ATTEMPTS
+
     $i := 0
     while i < body.len {
         $line_end := i
@@ -516,21 +561,55 @@ fn read_nameservers() []string {
             }
             line_end = line_end + 1
         }
-        $line := body[i:line_end]
-        if line.len > 0 {
-            c0 := line[0] & 255
-            if c0 != 35 && c0 != 59 {
-                f := get_fields(&line)
-                if f.len >= 2 {
-                    f0 := f[0] + ""
-                    k := ascii_lower(&f0)
-                    if k == "nameserver" {
-                        addr := f[1] + ""
-                        hz := split_host_zone(addr)
-                        host_part := hz.host + ""
-                        ip := parse_ip(&host_part)
-                        if ip.len == 4 || ip.len == 16 {
-                            out.push(host_part)
+        $raw_line := (*body)[i:line_end]
+        if raw_line.len > 0 && (raw_line[raw_line.len - 1] & 255) == 13 {
+            raw_line = raw_line[0:(raw_line.len - 1)]
+        }
+        clean := strip_resolv_comment(&raw_line)
+        if clean.len > 0 {
+            f := get_fields(&clean)
+            if f.len >= 2 {
+                f0 := f[0] + ""
+                k := ascii_lower(&f0)
+                if k == "nameserver" {
+                    addr := f[1] + ""
+                    hz := split_host_zone(addr)
+                    host_part := hz.host + ""
+                    ip := parse_ip(&host_part)
+                    if ip.len == 4 || ip.len == 16 {
+                        nameservers.push(host_part)
+                    }
+                } else if k == "domain" {
+                    domain = f[1] + ""
+                    $ds := []string{}
+                    ds.push(domain + "")
+                    search = ds
+                } else if k == "search" {
+                    search = []string{}
+                    for j in 1:f.len {
+                        search.push(f[j] + "")
+                    }
+                } else if k == "options" {
+                    for j in 1:f.len {
+                        opt := f[j] + ""
+                        $nd := parse_resolv_opt_int(&opt, "ndots:")
+                        if nd >= 0 {
+                            if nd > 15 { nd = 15 }
+                            ndots = nd
+                        } else {
+                            $to := parse_resolv_opt_int(&opt, "timeout:")
+                            if to >= 0 {
+                                if to < 1 { to = 1 }
+                                if to > 30 { to = 30 }
+                                timeout_ns = to * 1000000000
+                            } else {
+                                $att := parse_resolv_opt_int(&opt, "attempts:")
+                                if att >= 0 {
+                                    if att < 1 { att = 1 }
+                                    if att > 5 { att = 5 }
+                                    attempts = att
+                                }
+                            }
                         }
                     }
                 }
@@ -542,8 +621,57 @@ fn read_nameservers() []string {
             i = body.len
         }
     }
-    if out.len == 0 {
-        << default_nameservers()
+    << ResolvConfig{
+        nameservers: nameservers,
+        search: search,
+        domain: domain,
+        ndots: ndots,
+        timeout_ns: timeout_ns,
+        attempts: attempts
+    }
+}
+
+fn read_resolv_conf_or_empty() string {
+    << read_file(resolv_conf_path()) >>> (err) {
+        _ := err
+        << ""
+    }
+}
+
+pub fn read_resolv_config() ResolvConfig {
+    $cfg := ResolvConfig{
+        nameservers: []string{},
+        search: []string{},
+        domain: "",
+        ndots: DNS_DEFAULT_NDOTS,
+        timeout_ns: DNS_DEFAULT_TIMEOUT_NS,
+        attempts: DNS_DEFAULT_ATTEMPTS
+    }
+    if xu_target_os() != 2 {
+        body := read_resolv_conf_or_empty()
+        if body.len > 0 {
+            cfg = parse_resolv_conf(&body)
+        }
+    }
+    env_ns := env_nameservers()
+    if env_ns.len > 0 {
+        $copied := []string{}
+        for i in 0:env_ns.len {
+            copied.push(env_ns[i] + "")
+        }
+        cfg.nameservers = copied
+    }
+    if cfg.nameservers.len == 0 {
+        cfg.nameservers = default_nameservers()
+    }
+    << cfg
+}
+
+fn read_nameservers() []string {
+    cfg := read_resolv_config()
+    $out := []string{}
+    for i in 0:cfg.nameservers.len {
+        out.push(cfg.nameservers[i] + "")
     }
     << out
 }

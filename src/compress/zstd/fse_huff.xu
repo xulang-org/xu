@@ -1,0 +1,647 @@
+@compress/zstd
+#errors
+
+const LL_DEFAULT_LOG = 6
+const ML_DEFAULT_LOG = 6
+const OF_DEFAULT_LOG = 5
+const HUFF_MAX_BITS = 11
+
+struct BackBitReader {
+    start int
+    end_pos int
+    total_bits int
+    rem_bits int
+}
+
+struct FseDecTable {
+    log int
+    sym []int
+    nbits []int
+    base []int
+    is_rle bool
+    valid bool
+}
+
+struct FseNormResult {
+    norm []int
+    table_log int
+    bytes_read int
+}
+
+struct HuffWeightsResult {
+    weights []int
+    bytes_read int
+}
+
+struct HuffDecTable {
+    max_bits int
+    sym []int
+    nbits []int
+    valid bool
+}
+
+fn high_bit32(val int) int {
+    $hb := 0
+    $v := val
+    while v > 1 {
+        v = ushr(v, 1)
+        hb += 1
+    }
+    << hb
+}
+
+fn new_back_bit_reader(src &string, start int, end_pos int) BackBitReader {
+    if end_pos <= start || start < 0 || end_pos > src.len {
+        >> errors.new("compress/zstd: invalid backward bitstream bounds")
+    }
+    last_byte := u8_at(src, end_pos - 1)
+    if last_byte == 0 {
+        >> errors.new("compress/zstd: backward bitstream missing sentinel bit")
+    }
+    sentinel := high_bit32(last_byte)
+    total := (end_pos - start - 1) * 8 + sentinel
+    << BackBitReader{
+        start: start,
+        end_pos: end_pos,
+        total_bits: total,
+        rem_bits: total
+    }
+}
+
+fn (r &BackBitReader) extract_at(src &string, bit_idx int, n int) int {
+    byte_idx := r.start + ushr(bit_idx, 3)
+    bit_off := bit_idx & 7
+    $acc := 0
+    for k in 0:6 {
+        p := byte_idx + k
+        if p < r.end_pos {
+            acc = acc | (u8_at(src, p) << (8 * k))
+        }
+    }
+    << ushr(acc, bit_off) & ((1 << n) - 1)
+}
+
+fn (r $&BackBitReader) read_bits(src &string, n int) int {
+    if n == 0 {
+        << 0
+    }
+    if n < 0 || n > 32 || n > r.rem_bits {
+        >> errors.new("compress/zstd: backward bitstream underflow")
+    }
+    r.rem_bits -= n
+    << r.extract_at(src, r.rem_bits, n)
+}
+
+fn (r &BackBitReader) peek_top_padded(src &string, n int) int {
+    if n <= 0 {
+        << 0
+    }
+    if r.rem_bits >= n {
+        << r.extract_at(src, r.rem_bits - n, n)
+    }
+    if r.rem_bits == 0 {
+        << 0
+    }
+    val := r.extract_at(src, 0, r.rem_bits)
+    << (val << (n - r.rem_bits)) & ((1 << n) - 1)
+}
+
+fn empty_fse_dec_table() FseDecTable {
+    << FseDecTable{
+        log: 0,
+        sym: []int{},
+        nbits: []int{},
+        base: []int{},
+        is_rle: false,
+        valid: false
+    }
+}
+
+fn empty_huff_dec_table() HuffDecTable {
+    << HuffDecTable{
+        max_bits: 0,
+        sym: []int{},
+        nbits: []int{},
+        valid: false
+    }
+}
+
+fn build_fse_rle_table(symbol_val int) FseDecTable {
+    $sym := []int{}
+    sym.push(symbol_val)
+    $nb := []int{}
+    nb.push(0)
+    $bs := []int{}
+    bs.push(0)
+    << FseDecTable{
+        log: 0,
+        sym: sym,
+        nbits: nb,
+        base: bs,
+        is_rle: true,
+        valid: true
+    }
+}
+
+fn build_fse_dec_table_unchecked(norm &[]int, table_log int) FseDecTable {
+    table_size := 1 << table_log
+    table_mask := table_size - 1
+    $sym := make_ints(table_size, 0)
+    $nbits := make_ints(table_size, 0)
+    $base := make_ints(table_size, 0)
+    $symbol_next := make_ints(norm.len, 0)
+
+    $high_threshold := table_size - 1
+    for s in 0:norm.len {
+        p := norm[s]
+        if p == -1 {
+            sym[high_threshold] = s
+            high_threshold -= 1
+            symbol_next[s] = 1
+        } else if p > 0 {
+            symbol_next[s] = p
+        }
+    }
+
+    step := ushr(table_size, 1) + ushr(table_size, 3) + 3
+    $pos := 0
+    for s in 0:norm.len {
+        p := norm[s]
+        if p <= 0 {
+            ->
+        }
+        $k := 0
+        while k < p {
+            sym[pos] = s
+            pos = (pos + step) & table_mask
+            while pos > high_threshold {
+                pos = (pos + step) & table_mask
+            }
+            k += 1
+        }
+    }
+
+    for i in 0:table_size {
+        s := sym[i]
+        next_state := symbol_next[s]
+        symbol_next[s] = next_state + 1
+        nb := table_log - high_bit32(next_state)
+        nbits[i] = nb
+        base[i] = (next_state << nb) - table_size
+    }
+
+    << FseDecTable{
+        log: table_log,
+        sym: sym,
+        nbits: nbits,
+        base: base,
+        is_rle: false,
+        valid: true
+    }
+}
+
+fn build_fse_dec_table(norm &[]int, table_log int) FseDecTable {
+    if table_log < 5 || table_log > 9 {
+        >> errors.new("compress/zstd: invalid FSE table accuracy log")
+    }
+    table_size := 1 << table_log
+    table_mask := table_size - 1
+    $sym := make_ints(table_size, 0)
+    $nbits := make_ints(table_size, 0)
+    $base := make_ints(table_size, 0)
+    $symbol_next := make_ints(norm.len, 0)
+
+    $high_threshold := table_size - 1
+    $total_prob := 0
+    for s in 0:norm.len {
+        p := norm[s]
+        if p == -1 {
+            if high_threshold < 0 {
+                >> errors.new("compress/zstd: FSE low-prob symbol overflow")
+            }
+            sym[high_threshold] = s
+            high_threshold -= 1
+            symbol_next[s] = 1
+            total_prob += 1
+        } else if p > 0 {
+            symbol_next[s] = p
+            total_prob += p
+        } else if p < -1 {
+            >> errors.new("compress/zstd: invalid negative FSE probability")
+        }
+    }
+    if total_prob != table_size {
+        >> errors.new("compress/zstd: FSE normalized sum mismatch")
+    }
+
+    step := ushr(table_size, 1) + ushr(table_size, 3) + 3
+    $pos := 0
+    for s in 0:norm.len {
+        p := norm[s]
+        if p <= 0 {
+            ->
+        }
+        $k := 0
+        while k < p {
+            sym[pos] = s
+            pos = (pos + step) & table_mask
+            while pos > high_threshold {
+                pos = (pos + step) & table_mask
+            }
+            k += 1
+        }
+    }
+    if pos != 0 {
+        >> errors.new("compress/zstd: corrupted FSE state spread")
+    }
+
+    for i in 0:table_size {
+        s := sym[i]
+        next_state := symbol_next[s]
+        symbol_next[s] = next_state + 1
+        nb := table_log - high_bit32(next_state)
+        nbits[i] = nb
+        base[i] = (next_state << nb) - table_size
+    }
+
+    << FseDecTable{
+        log: table_log,
+        sym: sym,
+        nbits: nbits,
+        base: base,
+        is_rle: false,
+        valid: true
+    }
+}
+
+fn default_ll_norm() []int {
+    << [
+        4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1,
+        2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+        -1, -1, -1, -1
+    ]
+}
+
+fn default_ml_norm() []int {
+    << [
+        1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1,
+        -1, -1, -1, -1, -1
+    ]
+}
+
+fn default_of_norm() []int {
+    << [
+        1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1
+    ]
+}
+
+fn build_default_ll_dec_table() FseDecTable {
+    norm := default_ll_norm()
+    << build_fse_dec_table_unchecked(&norm, LL_DEFAULT_LOG)
+}
+
+fn build_default_ml_dec_table() FseDecTable {
+    norm := default_ml_norm()
+    << build_fse_dec_table_unchecked(&norm, ML_DEFAULT_LOG)
+}
+
+fn build_default_of_dec_table() FseDecTable {
+    norm := default_of_norm()
+    << build_fse_dec_table_unchecked(&norm, OF_DEFAULT_LOG)
+}
+
+fn peek_fwd_bits(src &string, offset int, limit_end int, bit_pos int, n int) int {
+    if n <= 0 {
+        << 0
+    }
+    byte_idx := offset + ushr(bit_pos, 3)
+    bit_off := bit_pos & 7
+    $acc := 0
+    for k in 0:5 {
+        p := byte_idx + k
+        if p < limit_end {
+            acc = acc | (u8_at(src, p) << (8 * k))
+        }
+    }
+    << ushr(acc, bit_off) & ((1 << n) - 1)
+}
+
+fn read_fse_norm(src &string, offset int, limit_end int, max_symbol int, max_log int) FseNormResult {
+    if offset >= limit_end || limit_end > src.len {
+        >> errors.new("compress/zstd: truncated FSE header")
+    }
+    total_bits_avail := (limit_end - offset) * 8
+    if total_bits_avail < 4 {
+        >> errors.new("compress/zstd: FSE header too short")
+    }
+
+    $bit_pos := 0
+    table_log := peek_fwd_bits(src, offset, limit_end, bit_pos, 4) + 5
+    bit_pos += 4
+    if table_log > max_log {
+        >> errors.new("compress/zstd: FSE accuracy log exceeds allowed maximum")
+    }
+
+    $remaining := (1 << table_log) + 1
+    $threshold := 1 << table_log
+    $nb_bits := table_log + 1
+    $norm := []int{}
+    $sym := 0
+    $got_nonzero := 0
+
+    while remaining > 1 && sym <= max_symbol {
+        max_val := (2 * threshold - 1) - remaining
+        if bit_pos + (nb_bits - 1) > total_bits_avail {
+            >> errors.new("compress/zstd: FSE distribution bitstream overflow")
+        }
+        v_low := peek_fwd_bits(src, offset, limit_end, bit_pos, nb_bits - 1)
+        $val := 0
+        if v_low < max_val {
+            val = v_low
+            bit_pos += nb_bits - 1
+        } else {
+            if bit_pos + nb_bits > total_bits_avail {
+                >> errors.new("compress/zstd: FSE distribution bitstream overflow")
+            }
+            v_full := peek_fwd_bits(src, offset, limit_end, bit_pos, nb_bits)
+            if v_full >= threshold {
+                val = v_full - max_val
+            } else {
+                val = v_full
+            }
+            bit_pos += nb_bits
+        }
+
+        prob := val - 1
+        norm.push(prob)
+        sym += 1
+
+        if prob != 0 {
+            got_nonzero += 1
+            if prob == -1 {
+                remaining -= 1
+            } else {
+                remaining -= prob
+            }
+            if remaining < 1 {
+                >> errors.new("compress/zstd: FSE probability sum exceeded scale")
+            }
+            while remaining < threshold && nb_bits > 1 {
+                nb_bits -= 1
+                threshold = ushr(threshold, 1)
+            }
+        } else {
+            while true {
+                if bit_pos + 2 > total_bits_avail {
+                    >> errors.new("compress/zstd: FSE zero-run repeat overflow")
+                }
+                rep := peek_fwd_bits(src, offset, limit_end, bit_pos, 2)
+                bit_pos += 2
+                $z := 0
+                while z < rep {
+                    norm.push(0)
+                    sym += 1
+                    z += 1
+                }
+                if rep < 3 {
+                    <-
+                }
+            }
+        }
+    }
+
+    if remaining != 1 || sym > max_symbol + 1 || got_nonzero < 1 {
+        >> errors.new("compress/zstd: invalid FSE normalized distribution")
+    }
+    bytes_read := ushr(bit_pos + 7, 3)
+    if offset + bytes_read > limit_end {
+        >> errors.new("compress/zstd: FSE header exceeds block boundary")
+    }
+    << FseNormResult{
+        norm: norm,
+        table_log: table_log,
+        bytes_read: bytes_read
+    }
+}
+
+fn decode_huff_weights(src &string, offset int, max_end int) HuffWeightsResult {
+    if offset >= max_end || max_end > src.len {
+        >> errors.new("compress/zstd: truncated Huffman tree header")
+    }
+    hdr := u8_at(src, offset)
+    $weights := []int{}
+
+    if hdr >= 128 {
+        num_sym := hdr - 127
+        bytes_needed := ushr(num_sym + 1, 1)
+        if offset + 1 + bytes_needed > max_end {
+            >> errors.new("compress/zstd: truncated direct Huffman weights")
+        }
+        for i in 0:num_sym {
+            b := u8_at(src, offset + 1 + ushr(i, 1))
+            if (i & 1) == 0 {
+                weights.push(ushr(b, 4) & 15)
+            } else {
+                weights.push(b & 15)
+            }
+        }
+        << HuffWeightsResult{
+            weights: weights,
+            bytes_read: 1 + bytes_needed
+        }
+    }
+
+    if hdr == 0 {
+        >> errors.new("compress/zstd: invalid zero-sized FSE Huffman tree header")
+    }
+    comp_size := hdr
+    huff_end := offset + 1 + comp_size
+    if huff_end > max_end {
+        >> errors.new("compress/zstd: truncated FSE Huffman weights")
+    }
+
+    fse_res := read_fse_norm(src, offset + 1, huff_end, 12, 6) >>>
+    if fse_res.bytes_read >= comp_size {
+        >> errors.new("compress/zstd: empty FSE Huffman weights bitstream")
+    }
+    tbl := build_fse_dec_table(&fse_res.norm, fse_res.table_log) >>>
+    $br := new_back_bit_reader(src, offset + 1 + fse_res.bytes_read, huff_end) >>>
+    tlog := tbl.log
+    if br.rem_bits < 2 * tlog {
+        >> errors.new("compress/zstd: truncated FSE Huffman initial states")
+    }
+
+    $state1 := br.read_bits(src, tlog) >>>
+    $state2 := br.read_bits(src, tlog) >>>
+
+    while true {
+        weights.push(tbl.sym[state1])
+        if weights.len > 255 {
+            >> errors.new("compress/zstd: too many Huffman weights")
+        }
+        nb1 := tbl.nbits[state1]
+        if br.rem_bits < nb1 {
+            weights.push(tbl.sym[state2])
+            if weights.len > 255 {
+                >> errors.new("compress/zstd: too many Huffman weights")
+            }
+            <-
+        }
+        state1 = tbl.base[state1] + (br.read_bits(src, nb1) >>>)
+
+        weights.push(tbl.sym[state2])
+        if weights.len > 255 {
+            >> errors.new("compress/zstd: too many Huffman weights")
+        }
+        nb2 := tbl.nbits[state2]
+        if br.rem_bits < nb2 {
+            weights.push(tbl.sym[state1])
+            if weights.len > 255 {
+                >> errors.new("compress/zstd: too many Huffman weights")
+            }
+            <-
+        }
+        state2 = tbl.base[state2] + (br.read_bits(src, nb2) >>>)
+    }
+
+    << HuffWeightsResult{
+        weights: weights,
+        bytes_read: 1 + comp_size
+    }
+}
+
+fn build_huff_dec_table(weights &[]int) HuffDecTable {
+    if weights.len == 0 || weights.len > 255 {
+        >> errors.new("compress/zstd: invalid Huffman symbol count")
+    }
+    $w_sum := 0
+    for i in 0:weights.len {
+        w := weights[i]
+        if w < 0 || w > HUFF_MAX_BITS {
+            >> errors.new("compress/zstd: Huffman weight exceeds max code length 11")
+        }
+        if w > 0 {
+            w_sum += 1 << (w - 1)
+        }
+    }
+    if w_sum <= 0 {
+        >> errors.new("compress/zstd: Huffman weights all zero")
+    }
+
+    max_bits := high_bit32(w_sum) + 1
+    if max_bits > HUFF_MAX_BITS {
+        >> errors.new("compress/zstd: Huffman tree depth exceeds 11 bits")
+    }
+    total_space := 1 << max_bits
+    rem := total_space - w_sum
+    if rem <= 0 || (rem & (rem - 1)) != 0 {
+        >> errors.new("compress/zstd: corrupted Huffman tree weight sum")
+    }
+    last_w := high_bit32(rem) + 1
+
+    $full_weights := []int{}
+    for i in 0:weights.len {
+        full_weights.push(weights[i])
+    }
+    full_weights.push(last_w)
+
+    table_size := 1 << max_bits
+    $sym_tbl := make_ints(table_size, 0)
+    $nb_tbl := make_ints(table_size, 0)
+
+    $idx := 0
+    for w in 1:(max_bits + 1) {
+        nb := max_bits + 1 - w
+        span := 1 << (max_bits - nb)
+        for s in 0:full_weights.len {
+            if full_weights[s] == w {
+                for k in 0:span {
+                    sym_tbl[idx + k] = s
+                    nb_tbl[idx + k] = nb
+                }
+                idx += span
+            }
+        }
+    }
+    if idx != table_size {
+        >> errors.new("compress/zstd: incomplete Huffman decoding table")
+    }
+
+    << HuffDecTable{
+        max_bits: max_bits,
+        sym: sym_tbl,
+        nbits: nb_tbl,
+        valid: true
+    }
+}
+
+fn decode_huff_segment(src &string, start int, end_pos int, regen_len int, huff &HuffDecTable) string {
+    if !huff.valid {
+        >> errors.new("compress/zstd: missing Huffman decoding table")
+    }
+    if regen_len == 0 {
+        if end_pos != start {
+            >> errors.new("compress/zstd: non-empty Huffman stream for zero literals")
+        }
+        << ""
+    }
+    $seg := make_string(regen_len)
+    $br := new_back_bit_reader(src, start, end_pos) >>>
+    max_bits := huff.max_bits
+    for i in 0:regen_len {
+        look := br.peek_top_padded(src, max_bits)
+        s := huff.sym[look]
+        nb := huff.nbits[look]
+        if nb <= 0 || nb > br.rem_bits {
+            >> errors.new("compress/zstd: Huffman stream bit underflow")
+        }
+        br.rem_bits -= nb
+        seg[i] = s
+    }
+    if br.rem_bits != 0 {
+        >> errors.new("compress/zstd: Huffman stream has unconsumed trailing bits")
+    }
+    << seg
+}
+
+fn decode_huff_1stream(src &string, start int, end_pos int, regen_len int, huff &HuffDecTable) string {
+    << decode_huff_segment(src, start, end_pos, regen_len, huff) >>>
+}
+
+fn decode_huff_4stream(src &string, start int, end_pos int, regen_len int, huff &HuffDecTable) string {
+    if regen_len < 6 || start + 6 > end_pos {
+        >> errors.new("compress/zstd: invalid 4-stream Huffman jump table")
+    }
+    s1_c := read_u16_le(src, start)
+    s2_c := read_u16_le(src, start + 2)
+    s3_c := read_u16_le(src, start + 4)
+    jt_end := start + 6
+    total_s := end_pos - jt_end
+    if s1_c + s2_c + s3_c > total_s {
+        >> errors.new("compress/zstd: 4-stream Huffman sizes exceed compressed block")
+    }
+    seg_r := ushr(regen_len + 3, 2)
+    if regen_len < 3 * seg_r {
+        >> errors.new("compress/zstd: invalid 4-stream regenerated size")
+    }
+    s4_r := regen_len - 3 * seg_r
+
+    p1 := jt_end
+    p2 := p1 + s1_c
+    p3 := p2 + s2_c
+    p4 := p3 + s3_c
+
+    seg1 := decode_huff_segment(src, p1, p2, seg_r, huff) >>>
+    seg2 := decode_huff_segment(src, p2, p3, seg_r, huff) >>>
+    seg3 := decode_huff_segment(src, p3, p4, seg_r, huff) >>>
+    seg4 := decode_huff_segment(src, p4, end_pos, s4_r, huff) >>>
+    $out := ""
+    out.push_str(seg1)
+    out.push_str(seg2)
+    out.push_str(seg3)
+    out.push_str(seg4)
+    << out
+}

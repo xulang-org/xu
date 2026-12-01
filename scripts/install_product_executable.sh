@@ -13,7 +13,7 @@ if [ ! -f "$install_source" ] || [ -d "$install_destination" ]; then
 fi
 mkdir -p "$(dirname "$install_destination")"
 install_staged=$(mktemp "${install_destination}.install.XXXXXX")
-trap 'rm -f "$install_staged"' EXIT
+trap 'python3 -c "import pathlib, sys; pathlib.Path(sys.argv[1]).unlink(missing_ok=True)" "$install_staged"' EXIT
 cp -p "$install_source" "$install_staged"
 chmod +x "$install_staged"
 mv -f "$install_staged" "$install_destination"

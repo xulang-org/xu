@@ -29,6 +29,7 @@ static bool input_enabled, redraw, reduced_motion, system_dark;
 static double font_scale_val = 1.0;
 static uint64_t active_input_id = 0;
 static std::string last_frame, last_insets;
+static uint64_t renderer_epoch = 0;
 static std::unordered_map<uint64_t, unsigned> uploaded_images;
 static XuContentHost content{};
 static std::atomic<xu_phone_clipboard_read_fn> g_clipboard_read{nullptr};
@@ -333,15 +334,15 @@ static std::string base64_encode(const unsigned char *data, size_t len) {
   }
   return out;
 }
-static std::string frame(const XuUiFrameLease *lease, unsigned depth=0);
-static void *list_create(const XuUiFrameLease *lease) { return new std::string(frame(lease,1)); }
+static std::string frame(const XuUiFrameLease *lease, unsigned depth=0, std::unordered_map<uint64_t, unsigned> *img_cache=&uploaded_images);
+static void *list_create(const XuUiFrameLease *lease) { return new std::string(frame(lease,1,nullptr)); }
 static void list_destroy(void *p) { delete (std::string *)p; }
 extern "C" void xu_draw_text_init() {
   xu_ui_text_set_query_backend(text_query_native);
   xu_ui_text_set_backend(text_create,text_destroy);
   xu_ui_display_list_set_backend(list_create,list_destroy);
 }
-static std::string frame(const XuUiFrameLease *lease, unsigned depth) {
+static std::string frame(const XuUiFrameLease *lease, unsigned depth, std::unordered_map<uint64_t, unsigned> *img_cache) {
   if (depth>16) return "[]";
   unsigned length=0, cursor=32;
   const void *data=xu_ui_frame_data(lease,&length);
@@ -376,10 +377,10 @@ static std::string frame(const XuUiFrameLease *lease, unsigned depth) {
       unsigned rev=xu_ui_bitmap_revision(bitmap);
       if(pixels && w>0 && h>0) {
         bool cached=false;
-        if(depth==0) {
-          auto it=uploaded_images.find(c.image_id);
-          if(it!=uploaded_images.end() && it->second==rev) cached=true;
-          else uploaded_images[c.image_id]=rev;
+        if(depth==0 && img_cache) {
+          auto it=img_cache->find(c.image_id);
+          if(it!=img_cache->end() && it->second==rev) cached=true;
+          else (*img_cache)[c.image_id]=rev;
         }
         if(cached) {
           out+=",["+std::to_string(w)+','+std::to_string(h)+','+std::to_string(c.image_id)+']';
@@ -402,12 +403,12 @@ static std::string frame(const XuUiFrameLease *lease, unsigned depth) {
     }
     out+=']';
   }
-  if(depth==0 && !uploaded_images.empty()) {
+  if(depth==0 && img_cache && !img_cache->empty()) {
     std::vector<uint64_t> evicted;
-    for(auto it=uploaded_images.begin();it!=uploaded_images.end();) {
+    for(auto it=img_cache->begin();it!=img_cache->end();) {
       if(!xu_ui_image_info(it->first,nullptr,nullptr,nullptr)) {
         evicted.push_back(it->first);
-        it=uploaded_images.erase(it);
+        it=img_cache->erase(it);
       } else {
         ++it;
       }
@@ -823,6 +824,7 @@ extern "C" void xu_phone_redraw() {
 extern "C" void xu_phone_renderer_reset() {
   {
     std::lock_guard<std::mutex> guard(host_lock);
+    renderer_epoch++;
     uploaded_images.clear();
     last_frame.clear();
     redraw=true;
@@ -836,6 +838,10 @@ extern "C" char *xu_phone_poll() {
   struct PendingClipboard { uint64_t id; unsigned kind; std::string text; };
   std::vector<PendingClipboard> clipboard_ops;
   std::string next;
+  uint64_t ticket_to_draw=0;
+  bool has_ticket=false;
+  uint64_t gen_snap=0, epoch_snap=0;
+  std::unordered_map<uint64_t, unsigned> local_images;
   {
     std::lock_guard<std::mutex> guard(host_lock);
     if(!generation) {
@@ -860,9 +866,8 @@ extern "C" char *xu_phone_poll() {
       if(!strncmp(command,"content.",8))command+=8;
       else if(!strncmp(command,"shell.",6))command+=6;
       if(!strncmp(command,"__draw_frame\t",13)) {
-        auto ticket=strtoull(command+13,nullptr,10);
-        auto *lease=xu_ui_draw_acquire_for(ticket,1,generation);
-        if(lease){next=frame(lease);xu_ui_frame_release(lease);}
+        ticket_to_draw=strtoull(command+13,nullptr,10);
+        has_ticket=true;
       } else if(!strncmp(command,"input_enabled\t",14))input_enabled=strcmp(command+14,"0")!=0;
       else if(!strncmp(command,"__request\t",10)) {
         uint64_t cid=0; unsigned ckind=0; std::string ctext;
@@ -890,6 +895,23 @@ extern "C" char *xu_phone_poll() {
     }
     xu_ui_text_input_poll();
     if(active_input_id && !xu_ui_text_input_active(active_input_id)) active_input_id=0;
+    if(has_ticket) {
+      gen_snap=generation;
+      epoch_snap=renderer_epoch;
+      local_images=uploaded_images;
+    } else {
+      if(redraw)next=last_frame;
+      redraw=false;
+    }
+  }
+  if(has_ticket) {
+    auto *lease=xu_ui_draw_acquire_for(ticket_to_draw,1,gen_snap);
+    if(lease){next=frame(lease,0,&local_images);xu_ui_frame_release(lease);}
+    std::lock_guard<std::mutex> guard(host_lock);
+    if(!generation)return nullptr;
+    if(generation==gen_snap && renderer_epoch==epoch_snap && lease) {
+      uploaded_images=std::move(local_images);
+    }
     if(!next.empty())last_frame=next;
     else if(redraw)next=last_frame;
     redraw=false;

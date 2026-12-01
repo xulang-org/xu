@@ -2,6 +2,7 @@
 
 #errors
 #os
+core #runtime/core
 
 // 高层 net runtime：只通过 #os 碰 socket（规划 §0）。
 
@@ -51,6 +52,7 @@ fn apply_connect_timeout(fd int, ns int) {
     if xu_target_os() == 1 {
         $ms := (ns + 999999) / 1000000
         if ms < 1 { ms = 1 }
+        if ms > 2147483647 { ms = 2147483647 }
         // Linux TCP_USER_TIMEOUT = 18 on IPPROTO_TCP (6) bounds SYN connect retries.
         os.setsockopt_int(fd, IPPROTO_TCP, 18, ms) >>> (err) { << }
     }
@@ -64,6 +66,81 @@ fn clear_connect_timeout(fd int, ns int) {
     }
 }
 
+fn is_connect_pending(msg string) bool {
+    << msg == "connect: errno 36" || msg == "connect: errno 115" || msg == "connect: resource temporarily unavailable"
+}
+
+fn set_nonblock_or_close(fd int, on bool) int {
+    rc := core.host_sock_set_nonblock(fd, on)
+    if rc < 0 {
+        close_quiet(fd)
+        >> errors.new(core.host_sock_errno_msg("fcntl", 0 - rc))
+    }
+    << 0
+}
+
+fn wait_nonblock_connect(fd int, ns int) int {
+    ready := os.socket_wait(fd, 2, ns) >>> (err) {
+        close_quiet(fd)
+        >> err
+    }
+    if ready == 0 {
+        close_quiet(fd)
+        >> errors.new("i/o timeout")
+    }
+    so_err := core.host_sock_so_error(fd)
+    if so_err < 0 {
+        close_quiet(fd)
+        >> errors.new(core.host_sock_errno_msg("connect", 0 - so_err))
+    }
+    if so_err > 0 {
+        close_quiet(fd)
+        >> errors.new(core.host_sock_errno_msg("connect", so_err))
+    }
+    set_nonblock_or_close(fd, false) >>>
+    << 0
+}
+
+fn try_connect_unix(fd int, remote string, ns int) bool {
+    _ := os.connect_unix(fd, remote) >>> (err) {
+        if ns > 0 && is_connect_pending(err.msg()) {
+            << true
+        }
+        >> err
+    }
+    << false
+}
+
+fn try_connect4(fd int, a int, b int, c int, d int, port int, ns int) bool {
+    _ := os.connect4(fd, a, b, c, d, port) >>> (err) {
+        if ns > 0 && is_connect_pending(err.msg()) {
+            << true
+        }
+        >> err
+    }
+    << false
+}
+
+fn try_connect6(fd int, ip string, port int, ns int) bool {
+    _ := os.connect6(fd, ip, port) >>> (err) {
+        if ns > 0 && is_connect_pending(err.msg()) {
+            << true
+        }
+        >> err
+    }
+    << false
+}
+
+fn finish_nonblock_connect(fd int, pending bool, ns int) int {
+    if pending {
+        wait_nonblock_connect(fd, ns) >>>
+    } else if ns > 0 {
+        set_nonblock_or_close(fd, false) >>>
+    }
+    clear_connect_timeout(fd, ns)
+    << 0
+}
+
 fn sys_dial_unix_timeout(local string, remote string, ns int) int {
     fd := os.socket(AF_UNIX, SOCK_STREAM, 0) >>>
     if local.len > 0 {
@@ -72,15 +149,24 @@ fn sys_dial_unix_timeout(local string, remote string, ns int) int {
             >> err
         }
     }
+    if ns > 0 {
+        set_nonblock_or_close(fd, true) >>> (err) {
+            if local.len > 0 { remove_quiet_path(local + "") }
+            >> err
+        }
+    }
     apply_connect_timeout(fd, ns)
-    _ := os.connect_unix(fd, remote + "") >>> (err) {
+    pending := try_connect_unix(fd, remote + "", ns) >>> (err) {
         close_quiet(fd)
         if local.len > 0 {
             remove_quiet_path(local + "")
         }
         >> err
     }
-    clear_connect_timeout(fd, ns)
+    finish_nonblock_connect(fd, pending, ns) >>> (err) {
+        if local.len > 0 { remove_quiet_path(local + "") }
+        >> err
+    }
     << fd
 }
 
@@ -97,59 +183,6 @@ fn sys_listen_unix(path string) int {
     << fd
 }
 
-fn win_bounded_connect4(fd int, a int, b int, c int, d int, port int, ns int, done chan string) {
-    _ := ns
-    _ := os.connect4(fd, a, b, c, d, port) >>> (err) {
-        done <- err.msg()
-        <<
-    }
-    done <- ""
-}
-
-fn win_bounded_connect6(fd int, ip string, port int, ns int, done chan string) {
-    _ := ns
-    _ := os.connect6(fd, ip, port) >>> (err) {
-        done <- err.msg()
-        <<
-    }
-    done <- ""
-}
-
-fn wait_win_connect(fd int, ns int, done chan string) int {
-    $elapsed := 0
-    $step := 5000000
-    while elapsed < ns {
-        select {
-            msg := <-done {
-                if msg.len > 0 {
-                    close_quiet(fd)
-                    >> errors.new(msg)
-                }
-                << 0
-            }
-            else {
-            }
-        }
-        rem := ns - elapsed
-        if rem < step { step = rem }
-        sleep_ns(step)
-        elapsed += step
-    }
-    select {
-        msg := <-done {
-            if msg.len > 0 {
-                close_quiet(fd)
-                >> errors.new(msg)
-            }
-            << 0
-        }
-        else {
-        }
-    }
-    close_quiet(fd)
-    >> errors.new("i/o timeout")
-}
-
 fn sys_dial_tcp4_timeout(a int, b int, c int, d int, port int, ns int) int {
     << sys_dial_tcp4_bound(0, 0, 0, 0, 0, false, a, b, c, d, port, ns) >>>
 }
@@ -162,18 +195,15 @@ fn sys_dial_tcp4_bound(la int, lb int, lc int, ld int, lport int, bind_local boo
             >> err
         }
     }
-    if ns > 0 && xu_target_os() == 2 {
-        done := chan string{cap: 1}
-        xu win_bounded_connect4(fd, a, b, c, d, port, ns, done)
-        wait_win_connect(fd, ns, done) >>>
-        << fd
+    if ns > 0 {
+        set_nonblock_or_close(fd, true) >>>
     }
     apply_connect_timeout(fd, ns)
-    _ := os.connect4(fd, a, b, c, d, port) >>> (err) {
+    pending := try_connect4(fd, a, b, c, d, port, ns) >>> (err) {
         close_quiet(fd)
         >> err
     }
-    clear_connect_timeout(fd, ns)
+    finish_nonblock_connect(fd, pending, ns) >>>
     << fd
 }
 
@@ -192,18 +222,15 @@ fn sys_dial_tcp6_bound(local string, lport int, bind_local bool, ip string, port
             >> err
         }
     }
-    if ns > 0 && xu_target_os() == 2 {
-        done := chan string{cap: 1}
-        xu win_bounded_connect6(fd, ip + "", port, ns, done)
-        wait_win_connect(fd, ns, done) >>>
-        << fd
+    if ns > 0 {
+        set_nonblock_or_close(fd, true) >>>
     }
     apply_connect_timeout(fd, ns)
-    _ := os.connect6(fd, ip + "", port) >>> (err) {
+    pending := try_connect6(fd, ip + "", port, ns) >>> (err) {
         close_quiet(fd)
         >> err
     }
-    clear_connect_timeout(fd, ns)
+    finish_nonblock_connect(fd, pending, ns) >>>
     << fd
 }
 
@@ -211,6 +238,13 @@ fn setsockopt_ignore(fd int, level int, opt int, val int) {
     os.setsockopt_int(fd, level, opt, val) >>> (err) {
         <<
     }
+}
+
+fn effective_backlog(backlog int) int {
+    if backlog <= 0 {
+        << LISTEN_BACKLOG
+    }
+    << backlog
 }
 
 fn sys_listen_tcp4(a int, b int, c int, d int, port int) int {
@@ -222,6 +256,10 @@ fn sys_listen_tcp4_reuse(a int, b int, c int, d int, port int, reuse bool) int {
 }
 
 fn sys_listen_tcp4_opts(a int, b int, c int, d int, port int, reuse bool, reuse_port bool) int {
+    << sys_listen_tcp4_opts_backlog(a, b, c, d, port, reuse, reuse_port, LISTEN_BACKLOG) >>>
+}
+
+fn sys_listen_tcp4_opts_backlog(a int, b int, c int, d int, port int, reuse bool, reuse_port bool, backlog int) int {
     fd := os.socket(AF_INET, SOCK_STREAM, 0) >>>
     if reuse {
         setsockopt_ignore(fd, sol_socket(), so_reuseaddr(), 1)
@@ -236,7 +274,7 @@ fn sys_listen_tcp4_opts(a int, b int, c int, d int, port int, reuse bool, reuse_
         close_quiet(fd)
         >> err
     }
-    os.listen(fd, LISTEN_BACKLOG) >>> (err) {
+    os.listen(fd, effective_backlog(backlog)) >>> (err) {
         close_quiet(fd)
         >> err
     }
@@ -252,6 +290,10 @@ fn sys_listen_tcp6_reuse(ip string, port int, reuse bool) int {
 }
 
 fn sys_listen_tcp6_opts(ip string, port int, reuse bool, reuse_port bool) int {
+    << sys_listen_tcp6_opts_backlog(ip, port, reuse, reuse_port, LISTEN_BACKLOG) >>>
+}
+
+fn sys_listen_tcp6_opts_backlog(ip string, port int, reuse bool, reuse_port bool, backlog int) int {
     if ip.len != 16 {
         >> errors.new("net: IPv6 address must be 16 bytes")
     }
@@ -265,11 +307,14 @@ fn sys_listen_tcp6_opts(ip string, port int, reuse bool, reuse_port bool) int {
             setsockopt_ignore(fd, sol_socket(), rp, 1)
         }
     }
+    if ip_is_zeros(&ip) {
+        setsockopt_ignore(fd, IPPROTO_IPV6, ipv6_v6only(), 0)
+    }
     os.bind6(fd, ip + "", port) >>> (err) {
         close_quiet(fd)
         >> err
     }
-    os.listen(fd, LISTEN_BACKLOG) >>> (err) {
+    os.listen(fd, effective_backlog(backlog)) >>> (err) {
         close_quiet(fd)
         >> err
     }
@@ -281,9 +326,15 @@ fn sys_listen_udp4(a int, b int, c int, d int, port int) int {
 }
 
 fn sys_listen_udp4_reuse(a int, b int, c int, d int, port int, reuse bool) int {
+    << sys_listen_udp4_opts(a, b, c, d, port, reuse, reuse) >>>
+}
+
+fn sys_listen_udp4_opts(a int, b int, c int, d int, port int, reuse bool, reuse_port bool) int {
     fd := os.socket(AF_INET, SOCK_DGRAM, 0) >>>
     if reuse {
         setsockopt_ignore(fd, sol_socket(), so_reuseaddr(), 1)
+    }
+    if reuse_port {
         rp := so_reuseport()
         if rp > 0 {
             setsockopt_ignore(fd, sol_socket(), rp, 1)
@@ -301,16 +352,25 @@ fn sys_listen_udp6(ip string, port int) int {
 }
 
 fn sys_listen_udp6_reuse(ip string, port int, reuse bool) int {
+    << sys_listen_udp6_opts(ip, port, reuse, reuse) >>>
+}
+
+fn sys_listen_udp6_opts(ip string, port int, reuse bool, reuse_port bool) int {
     if ip.len != 16 {
         >> errors.new("net: IPv6 address must be 16 bytes")
     }
     fd := os.socket(af_inet6(), SOCK_DGRAM, 0) >>>
     if reuse {
         setsockopt_ignore(fd, sol_socket(), so_reuseaddr(), 1)
+    }
+    if reuse_port {
         rp := so_reuseport()
         if rp > 0 {
             setsockopt_ignore(fd, sol_socket(), rp, 1)
         }
+    }
+    if ip_is_zeros(&ip) {
+        setsockopt_ignore(fd, IPPROTO_IPV6, ipv6_v6only(), 0)
     }
     os.bind6(fd, ip + "", port) >>> (err) {
         close_quiet(fd)

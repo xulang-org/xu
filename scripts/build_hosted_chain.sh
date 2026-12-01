@@ -59,10 +59,10 @@ cleanup() {
         if [ "$KEEP_FAILURES" = 1 ]; then
             echo "build_hosted_chain: preserved failure artifacts in $tmp" >&2
         else
-            rm -rf -- "$tmp"
+            python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$tmp"
         fi
     else
-        rm -rf -- "$tmp"
+        python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$tmp"
     fi
     # EXIT traps must not turn a failing compiler hop into a successful chain.
     return "$rc"

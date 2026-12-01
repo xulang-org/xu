@@ -162,12 +162,20 @@ extern "C" XU_WEAK int xu_phone_callback_pop(void *out_event_bytes, char *text_b
 extern "C" XU_EXPORT void xu_phone_game_mapped(void *address, size_t bytes) {
     if (!current) std::abort();
     size_t page = static_cast<size_t>(getpagesize());
-    current->mappings[reinterpret_cast<uintptr_t>(address)] = (bytes + page - 1) / page * page;
+    if (page == 0 || bytes > SIZE_MAX - (page - 1)) std::abort();
+    size_t rounded = ((bytes + page - 1) / page) * page;
+    uintptr_t addr = reinterpret_cast<uintptr_t>(address);
+    if (rounded > UINTPTR_MAX - addr) std::abort();
+    current->mappings[addr] = rounded;
 }
 extern "C" XU_EXPORT void xu_phone_game_unmapped(void *address, size_t bytes) {
     if (!current) std::abort();
     size_t page = static_cast<size_t>(getpagesize());
-    uintptr_t first = reinterpret_cast<uintptr_t>(address), end = first + (bytes + page - 1) / page * page;
+    if (page == 0 || bytes > SIZE_MAX - (page - 1)) std::abort();
+    size_t rounded = ((bytes + page - 1) / page) * page;
+    uintptr_t first = reinterpret_cast<uintptr_t>(address);
+    if (rounded > UINTPTR_MAX - first) std::abort();
+    uintptr_t end = first + rounded;
     auto &maps = current->mappings;
     for (auto it = maps.begin(); it != maps.end();) {
         uintptr_t low = it->first, high = low + it->second;
@@ -216,6 +224,12 @@ extern "C" XU_EXPORT int xu_phone_game_create(XuPhoneGame **out) {
     }
     game->application.sp = reinterpret_cast<uintptr_t>(base + usable);
     game->application.registers[11] = reinterpret_cast<uintptr_t>(enter);
+#if defined(__aarch64__) || defined(_M_ARM64)
+    uint64_t fpcr = 0, fpsr = 0;
+    __asm__ volatile("mrs %0, fpcr; mrs %1, fpsr" : "=r"(fpcr), "=r"(fpsr));
+    game->application.fpcr = fpcr;
+    game->application.fpsr = fpsr;
+#endif
     *out = game;
     return resume(game);
 }
