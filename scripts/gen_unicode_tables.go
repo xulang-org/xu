@@ -70,8 +70,8 @@ func main() {
 	fmt.Fprintln(&b, "// Bits: digit, letter, space, upper, lower, title, number, punct, symbol,")
 	fmt.Fprintln(&b, "// print, graphic, control. Page zero is all false; IDs are deterministic.")
 	fmt.Fprintf(&b, "// %d pages; index %d bytes; property data %d bytes.\n", len(pages)/256, len(index)*2, len(pages)*2)
-	fmt.Fprintf(&b, "const classification_index = %s\n", strconv.Quote(packed12(index)))
-	fmt.Fprintf(&b, "const classification_pages = %s\n", strconv.Quote(packed12(pages)))
+	fmt.Fprintf(&b, "const CLASSIFICATION_INDEX = %s\n", strconv.Quote(packed12(index)))
+	fmt.Fprintf(&b, "const CLASSIFICATION_PAGES = %s\n", strconv.Quote(packed12(pages)))
 	if *check {
 		data, err := os.ReadFile(*out)
 		if err != nil || !bytes.Equal(data, b.Bytes()) {
