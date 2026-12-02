@@ -24,7 +24,7 @@ from pathlib import Path
 
 UPPER_SNAKE_RE = re.compile(r"^_?[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$")
 CONST_DECL_RE = re.compile(
-    r"(?:^|(?<=[;\s]))(?:pub\s+)?const\s+([A-Za-z0-9_]+)\s*="
+    r"(?:^|(?<=[;\s]))(?:pub\s+)?const\s+([A-Za-z0-9_]+)(?:\s+(?:\[[0-9A-Za-z_]+\])*[A-Za-z_][A-Za-z0-9_.]*)?\s*=(?!=)"
 )
 
 
