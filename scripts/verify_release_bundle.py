@@ -93,6 +93,14 @@ def verify_archive(path, version, target, host):
                     consume(entry.name, source)
     assert metadata and metadata["version"] == version and metadata["target"] == target
     assert metadata["lane"] == "product" and editor
+    if "provenance" in metadata:
+        prov = metadata["provenance"]
+        assert isinstance(prov, dict), "bundle.json provenance must be a JSON object"
+        for hex_key in ("source_closure_sha256", "seed_sha256", "host_compiler_sha256"):
+            val = prov.get(hex_key, "")
+            assert isinstance(val, str) and len(val) == 64 and all(c in "0123456789abcdef" for c in val), hex_key
+        assert prov.get("fixed_point_pair") in ("gen2_gen3", "gen3_gen4"), prov.get("fixed_point_pair")
+        assert prov.get("host_target") in TARGETS, prov.get("host_target")
     assert set(actual) == set(metadata["files"]) | {"bundle.json"}
     assert all(actual[name] == expected for name, expected in metadata["files"].items())
     if target == "devkit-all":
