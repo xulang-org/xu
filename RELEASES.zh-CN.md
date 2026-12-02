@@ -6,6 +6,14 @@
 
 ---
 
+## Xu 0.16.7
+
+- **编译器、标准库与 CLI 工具的类型化只读 `const` 查找表优化**：
+  - **只读 `const` 查找表降级与提升**：在 `const_eval.xu` 与 MIR `lower.xu`（`lower_const_fix_index_addr`、`collect_str_field_offs`）中完善类型化只读定长数组与字符串/结构体表支持，并将 `src/xu/`、标准库各模块及 `src/cmd/` 工具中的只读查找表统一提升为文件顶部 `UPPER_SNAKE_CASE` `const` 声明（`scripts/check_const_casing.py`）。
+- **Regexp DFA、运行时及 MIR / 驱动优化**：
+  - **Regexp DFA 与 Unicode 一致性**：新增 `regexp/dfa.xu`、Unicode 属性表、slab/切片快速路径以及降级与寄存器分配阶段的多项 SIMD/MIR 优化（`src/regexp/`、`src/runtime/core/`、`src/xu/mir/`、`src/xu/codegen/`）。
+  - **标准库 AST / 函数缓存与内存安全回归加固**：新增标准库 AST 缓存（`ast_cache.xu`）、函数代码生成缓存（`fn_cache.xu`）、惰性检查与冷热 IPO 一致性，收紧限定方法调用检查（`src/xu/checker/method.xu`），新增 `scripts/memsafe_leak_audit_test.py`，并在包协议离线缓存测试中忽略编译器自身构建缓存文件（`scripts/test_package_protocol.py`）。
+
 ## Xu 0.16.6
 
 - **MIR 降级与张量优化测试加固**：

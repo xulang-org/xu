@@ -279,10 +279,16 @@ class PackageProtocol(unittest.TestCase):
             self.assertTrue((root / "latest").is_file())
             self.assertTrue(list((root / "nodes").iterdir()))
             # Close both servers: offline success must use persisted proofs.
-        before = {str(p.relative_to(self.cache)): p.read_bytes() for p in self.cache.rglob("*") if p.is_file()}
+        def pkg_cache_snapshot() -> dict[str, bytes]:
+            return {
+                str(p.relative_to(self.cache)): p.read_bytes()
+                for p in self.cache.rglob("*")
+                if p.is_file() and p.relative_to(self.cache).parts[0] not in ("ast_cache", "fn_cache", "exe_hash_v1.txt")
+            }
+        before = pkg_cache_snapshot()
         self.build_run(b"42\n", "--offline")
         self.build_run(b"42\n", "--frozen")
-        after = {str(p.relative_to(self.cache)): p.read_bytes() for p in self.cache.rglob("*") if p.is_file()}
+        after = pkg_cache_snapshot()
         self.assertEqual(before, after)
         shutil.rmtree(root / "nodes")
         self.xu("build", "main.xu", "--offline", error="offline/frozen build needs cached proof")
