@@ -6,6 +6,14 @@
 
 ---
 
+## Xu 0.16.7
+
+- **Typed Read-Only `const` Lookup Tables Across Compiler, Stdlib & CLI Tools**:
+  - **Typed Read-Only `const` Table Lowering**: extend `const_eval.xu` and MIR `lower.xu` (`lower_const_fix_index_addr`, `collect_str_field_offs`) for typed read-only fixed-size lookup tables and string/struct fields, and hoist read-only lookup tables to `UPPER_SNAKE_CASE` top-of-file `const` declarations across `src/xu/`, stdlib modules, and `src/cmd/` tools (`scripts/check_const_casing.py`).
+- **Regexp DFA, Runtime & MIR / Driver Optimizations**:
+  - **Regexp DFA & Unicode Parity**: add `regexp/dfa.xu`, Unicode property tables, slab/slice fast paths, and SIMD/MIR optimizations across lowering and register allocation (`src/regexp/`, `src/runtime/core/`, `src/xu/mir/`, `src/xu/codegen/`).
+  - **Stdlib AST/Fn Caches & Checker/Memory Safety Regression**: add stdlib AST cache (`ast_cache.xu`), function codegen cache (`fn_cache.xu`), lazy checking, cold/warm IPO parity, qualified-method call check hardening (`src/xu/checker/method.xu`), `scripts/memsafe_leak_audit_test.py`, and exclude compiler build-cache artifacts from package-protocol cache snapshots (`scripts/test_package_protocol.py`).
+
 ## Xu 0.16.6
 
 - **MIR Lowering & Tensor Test Hardening**:
