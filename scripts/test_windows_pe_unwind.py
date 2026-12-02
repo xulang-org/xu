@@ -29,16 +29,19 @@ extern "C" {
     fn c_qsort(base c_ptr, count c_size, size c_size, cmp fn(c_ptr, c_ptr) c_int) = "qsort"
 }
 
+@noinline
 fn leaf_helper(a int, b int) int {
     << a * 3 + b * 5 + 7
 }
 
+@noinline
 fn frame_capture(out_buf c_ptr) int {
     unsafe {
         << int(c_capture_bt(u32(0), u32(32), out_buf, ffi.null()))
     }
 }
 
+@noinline
 fn frame_compact(n int) int {
     unsafe {
         buf := ffi.calloc(256)
@@ -55,6 +58,7 @@ fn frame_compact(n int) int {
     }
 }
 
+@noinline
 fn frame_shrinkwrap(n int) int {
     if n <= 0 {
         << 7
@@ -65,6 +69,7 @@ fn frame_shrinkwrap(n int) int {
     << frame_shrinkwrap(n - 1) + n
 }
 
+@noinline
 fn frame_callee_saves(n int, fx f64, fy f64) int {
     a0 := n + 1
     a1 := n + 2
@@ -84,6 +89,7 @@ fn frame_callee_saves(n int, fx f64, fy f64) int {
     << r1 + r2 + s
 }
 
+@noinline
 fn frame_big(n int) int {
     $big := [700]int{''' + ", ".join(["0"] * 700) + r'''}
     for i in 0:700 {

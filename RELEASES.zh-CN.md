@@ -6,6 +6,23 @@
 
 ---
 
+## Xu 0.16.6
+
+- **MIR 降级与张量优化测试加固**：
+  - **MIR 降级 `const_of` 重载槽位守卫**：在 `lower_addr`、`wants_clone`、`fresh_temp` 与 `transfer_safe` 中统一使用 `is_const_ref` 守卫，防止 `NK_CALL` / `NK_METHOD_CALL` / `NK_OR_CATCH` 等复用 `nconst` 槽位的节点越界访问 `const_tys`（`src/xu/mir/lower.xu`）。
+  - **张量内核测试保持**：为 `scripts/test_tensor_opt.py` 中的 `fn kernel_*` 内核函数补充 `@noinline`，避免全局 DFE 消除独立内核后导致 MIR 检查缺失。
+
+## Xu 0.16.5
+
+- **只读 `const` 常量系统完善与表达式级临时对象延迟释放**：
+  - **只读 `const` 类型声明与多态常量池**：parser、checker、MIR、`xu-doc` 与 8 字节对齐代码生成只读池完整支持显式类型标注、浮点/标量/字符串常量表达式、定长 `[N]T` 数组以及非联合/无 drop 常量结构体（`src/xu/parser/`、`src/xu/checker/`、`src/xu/mir/`、`src/xu/codegen/`、`src/cmd/doc/`）。
+  - **表达式与块级临时对象延迟释放**：精确追踪借用、投影、方法接收者与 `foreach` 表达式产生的临时所有权，消除堆泄漏并避免双重释放或悬空引用（`src/xu/checker/`、`src/xu/mir/`）。
+- **标准库 Phase 7 — Brotli、ESP32-C3 HAL 与调用栈剖析**：
+  - **`compress/brotli`**：纯 Xu 实现 RFC 7932 Brotli 编解码器与流式 `StreamEncoder#W` / `StreamDecoder#R`（`src/compress/brotli/`）。
+  - **`embedded/chips/esp32c3` / `runtime/pprof`**：RISC-V ESP32-C3 GPIO、IO_MUX、UART0 与 LEDC PWM HAL 驱动（`src/embedded/chips/esp32c3/`），以及确定性调用栈剖析器与 SVG FlameGraph 生成器（`src/runtime/pprof/`、`tests_stdlib_ext/test_phase7_brotli_pprof_esp32c3.xu`）。
+- **常量时间与 CI / 发布门禁加固**：
+  - **`crypto/subtle` `@noinline` / `@used` 与边界清理**：为 `crypto/subtle` `XU-CT-CONTRACT v1` 契约原语添加 `@noinline` 与 `@used`（`src/crypto/subtle/mod.xu`），防止调用点内联折叠、过程间特化与 DFE 改写或消除契约符号；通过 `inl_skip_entries` 统一驱动过程间优化跳过表（`src/xu/mir/opt_local.xu`、`src/xu/driver/driver.xu`），并在 DFE 下为 Windows PE unwind 探针函数保留独立栈帧（`scripts/test_windows_pe_unwind.py`）。
+
 ## Xu 0.16.4
 
 - **标准库 Phase 6 — 后量子签名、HPKE、结构化编解码、文件系统与嵌入式 HAL**：
