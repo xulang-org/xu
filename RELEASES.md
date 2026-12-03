@@ -6,6 +6,15 @@
 
 ---
 
+## Xu 0.16.8
+
+- **Persistent GVN Call Summaries & MIR Optimization Expansion**:
+  - **Cached Interprocedural GVN Summaries**: persist `GvnFnSummary` call-effect and no-escape metadata across `fn_cache.xu`, `driver.xu`, and `opt_gvn.xu` (`gvn_summarize_call_effects_cached`, `gvn_extract_fn_summary`, `dfe_compact_gvn_summaries`) so cached builds retain interprocedural aliasing and purity precision.
+  - **Narrowing, `divc`, If-Conversion & Small-Loop Unrolling**: expand bounded byte-slice narrowing and conditional bound refinement (`narrow_refine_cond_bounds`, `narrow_unscale_op`, `src/xu/mir/opt_local.xu`), signed/non-negative propagation (`opt_divc_fn_full`, `src/xu/mir/opt_divc.xu`), tiny/shared-store triangle if-conversion (`ifc_shared_store_arm_ok`, `ifc_arm_tiny_tri_ok`, `src/xu/mir/opt_ifconv.xu`), early-exit Shape-B full loop unrolling (`opt_full_unroll_small`, `src/xu/mir/opt_loop.xu`), and single-task DFE specialization (`opt_dfe_cfg`, `src/xu/mir/opt_dce.xu`).
+- **Compiler Correctness & Release Provenance Fixes**:
+  - **MIR Reallocation & M:N Scheduler Entry Fixes**: evaluate `narrow_unscale_op` before mutating `f.instrs[ii]` to avoid slice reallocation hazards (`src/xu/mir/opt_local.xu`), and keep `_xu_runtime_core_sched_m0_entry` and `_xu_runtime_core_sched_worker_run` in `inl_is_noinline_fn` (`src/xu/mir/opt_inl.xu`) so M:N multi-core worker entries are always retained under typed inlining and DFE.
+  - **SDK Provenance Metadata**: embed verified provenance metadata in SDK `bundle.json` (`scripts/pack_release_bundle.py`, `scripts/verify_release_bundle.py`).
+
 ## Xu 0.16.7
 
 - **Typed Read-Only `const` Lookup Tables Across Compiler, Stdlib & CLI Tools**:
