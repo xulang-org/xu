@@ -6,6 +6,15 @@
 
 ---
 
+## Xu 0.16.8
+
+- **GVN 过程间摘要持久化与 MIR 优化扩展**：
+  - **`fn_cache` 持久化 GVN 调用摘要**：在 `fn_cache.xu`、`driver.xu` 与 `opt_gvn.xu` 中保存并压缩 `GvnFnSummary`（`gvn_summarize_call_effects_cached`、`gvn_extract_fn_summary`、`dfe_compact_gvn_summaries`），使启用函数缓存的构建仍能保留过程间副作用与无逃逸分析精度。
+  - **窄化、`divc`、If-Conversion 与小循环完全展开**：扩展有界字节切片窄化与条件区间细化（`narrow_refine_cond_bounds`、`narrow_unscale_op`、`src/xu/mir/opt_local.xu`）、非负与除法强度削减（`opt_divc_fn_full`、`src/xu/mir/opt_divc.xu`）、共享存储/微三角形分支消除（`ifc_shared_store_arm_ok`、`ifc_arm_tiny_tri_ok`、`src/xu/mir/opt_ifconv.xu`）、带提前退出的小循环完全展开（`opt_full_unroll_small`、`src/xu/mir/opt_loop.xu`）以及单任务 DFE 特化路径（`opt_dfe_cfg`、`src/xu/mir/opt_dce.xu`）。
+- **编译器正确性与发布溯源加固**：
+  - **指令切片重分配与 M:N 调度入口修复**：在写回 `f.instrs[ii]` 前先求值 `narrow_unscale_op` 以消除插指扩容导致的悬空写入风险（`src/xu/mir/opt_local.xu`），并将 `_xu_runtime_core_sched_m0_entry` 与 `_xu_runtime_core_sched_worker_run` 加入 `inl_is_noinline_fn`（`src/xu/mir/opt_inl.xu`），确保类型化内联与 DFE 不会裁掉 M:N 多核调度入口。
+  - **SDK 溯源元数据**：在 SDK `bundle.json` 中写入经校验的发布溯源元数据（`scripts/pack_release_bundle.py`、`scripts/verify_release_bundle.py`）。
+
 ## Xu 0.16.7
 
 - **编译器、标准库与 CLI 工具的类型化只读 `const` 查找表优化**：

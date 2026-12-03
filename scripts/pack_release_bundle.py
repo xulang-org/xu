@@ -479,6 +479,7 @@ def main():
     from check_release_identity import xu_cli_version
     if xu_cli_version(xu_bin) != version:
         raise ValueError(f"Compiler version does not match VERSION ({version}): {xu_bin}")
+    provenance_meta = None
     if args.lane == "product":
         from verify_product_provenance import verify
         report = subprocess.run([sys.executable, str(REPO_ROOT / "scripts/check_bootstrap_xu_boundary.py"),
@@ -487,7 +488,14 @@ def main():
         closure = json.loads(report.stdout)["source_manifest"]
         if not closure["complete"]:
             raise ValueError("Product SDK requires a complete current source closure")
-        verify(xu_bin, closure["closure_sha256"])
+        provenance = verify(xu_bin, closure["closure_sha256"])
+        provenance_meta = {
+            "source_closure_sha256": provenance["source_closure_sha256"],
+            "seed_sha256": provenance["seed_sha256"],
+            "fixed_point_pair": provenance["fixed_point_pair"],
+            "host_target": host_target,
+            "host_compiler_sha256": provenance["confirmed_sha256"],
+        }
     else:
         sidecar = xu_bin.parent / "chain.env"
         values = dict(line.split("=", 1) for line in sidecar.read_text().splitlines() if "=" in line)
@@ -532,12 +540,15 @@ def main():
         ensure_compiler_built(xu_bin, target, cache_dir)
         assemble_bundle_dir(target, stage_dir, xu_bin, cache_dir, version)
         (stage_dir / "TARGET").write_text(target + "\n", encoding="utf-8")
-        (stage_dir / "bundle.json").write_text(json.dumps({
+        bundle_payload = {
             "schema": 1, "version": version, "target": target, "lane": args.lane,
             "binaries": {p.name: compute_sha256(p) for p in sorted((stage_dir / "bin").iterdir())},
             "files": {p.relative_to(stage_dir).as_posix(): compute_sha256(p)
                       for p in sorted(stage_dir.rglob("*")) if p.is_file() and p.relative_to(stage_dir).as_posix() != "bundle.json"},
-        }, indent=2) + "\n", encoding="utf-8")
+        }
+        if provenance_meta is not None:
+            bundle_payload["provenance"] = provenance_meta
+        (stage_dir / "bundle.json").write_text(json.dumps(bundle_payload, indent=2) + "\n", encoding="utf-8")
 
         archive_stem = f"xu-v{version}-{target}"
         if target.startswith("windows"):
@@ -614,12 +625,15 @@ def main():
             assemble_bundle_dir(target, platform_stage, xu_bin, cache_dir, version)
             shutil.copytree(platform_stage / "bin", bin_platform_dir / target)
         (devkit_stage / "TARGET").write_text("devkit-all\n", encoding="utf-8")
-        (devkit_stage / "bundle.json").write_text(json.dumps({
+        devkit_payload = {
             "schema": 1, "version": version, "target": "devkit-all", "lane": args.lane,
             "platforms": SUPPORTED_TARGETS,
             "files": {p.relative_to(devkit_stage).as_posix(): compute_sha256(p)
                       for p in sorted(devkit_stage.rglob("*")) if p.is_file() and p.relative_to(devkit_stage).as_posix() != "bundle.json"},
-        }, indent=2) + "\n", encoding="utf-8")
+        }
+        if provenance_meta is not None:
+            devkit_payload["provenance"] = provenance_meta
+        (devkit_stage / "bundle.json").write_text(json.dumps(devkit_payload, indent=2) + "\n", encoding="utf-8")
 
         devkit_archive = out_dir / f"xu-v{version}-devkit-all.tar.gz"
         print(f"  [archive] Creating TAR.GZ: {devkit_archive.name}...")
