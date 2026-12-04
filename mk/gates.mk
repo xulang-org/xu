@@ -1,0 +1,57 @@
+# Architecture, boundary, safety, equivalence, and CI gate targets.
+
+ncall:
+	$(PYTHON) scripts/check_ncall_registry.py
+
+stdlib-matrix:
+	$(PYTHON) scripts/generate_stdlib_matrix.py
+
+stdlib-matrix-check:
+	$(PYTHON) scripts/generate_stdlib_matrix.py --check
+
+safety: xu
+	./scripts/safety_test.sh --xu=$(CURDIR)/bin/xu
+
+# Product-lane multi-instance memory-safety batteries.
+# Override compiler: make memsafe XU=/path/to/xu
+XU_PRODUCT ?= /tmp/xu_prod
+.PHONY: memsafe memsafe-gate
+memsafe:
+	XU="$(XU_PRODUCT)" python3 scripts/memsafe_multi_test.py --xu "$(XU_PRODUCT)"
+	XU="$(XU_PRODUCT)" python3 scripts/tests/memsafe_drop_multi_test.py
+	XU="$(XU_PRODUCT)" python3 scripts/tests/memsafe_field_assign_ledger_test.py
+	XU="$(XU_PRODUCT)" python3 scripts/tests/memsafe_string_hold_test.py
+	XU="$(XU_PRODUCT)" python3 scripts/tests/memsafe_foreach_ledger_test.py
+	XU="$(XU_PRODUCT)" python3 scripts/tests/memsafe_heap_ledger_test.py
+
+memsafe-gate: xu
+	$(PYTHON) scripts/test_memory_safety.py --xu $(CURDIR)/bin/xu
+
+safety-cross: xu
+	./scripts/safety_cross_target.sh
+
+safety-embedded: xu
+	./scripts/safety_embedded.sh
+
+safety-escape: xu
+	./scripts/safety_escape_test.sh
+
+hardening-gate: xu
+	./scripts/hardening_gate.sh $(HARDENING_GATE_ARGS)
+
+boundary:
+	$(PYTHON) scripts/check_bootstrap_xu_boundary.py --strict-freeze
+
+compiler-layers:
+	$(PYTHON) scripts/check_compiler_layers.py
+
+equiv-oracle:
+	$(PYTHON) scripts/tools/equiv_oracle.py --base $(BIN)/xu.base --candidate $(XU)
+
+bench-compiler:
+	$(PYTHON) scripts/bench/bench_compiler.py --base $(BIN)/xu.base --candidate $(XU)
+
+# Run the executable policy gate on every CI bundle, even when
+# bin/xu is already up to date and the self-host recipe is not re-evaluated.
+ci-fast: boundary compiler-layers ncall fixtures
+ci: ci-fast safety memsafe-gate safety-cross safety-embedded verify-gen3

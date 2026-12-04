@@ -6,6 +6,22 @@
 
 ---
 
+## Xu 0.17.0
+
+- **Compiler Layered Architecture, Codegen Evolution (P0–P3) & Parallel Codegen**:
+  - **Enforced DAG Compiler Layers & Modular Codebase**: restructured the compiler into an explicit DAG module hierarchy (`src/xu/{span,sym,token,rtabi,ast,lexer,parser,typeenv,types,borrow,checker,mir,lower,opt,mc,codegen,obj,driver}/`), added parallel per-function codegen (`src/xu/driver/par_codegen.xu`), split all `>2000`-line files across compiler, stdlib, runtime, and LSP into same-package modules, split `Makefile` into `mk/*.mk`, organized `scripts/{bench,release,tests,tools}/`, and added CI layer, equivalence, and benchmark gates (`scripts/check_compiler_layers.py`, `scripts/tools/equiv_oracle.py`, `scripts/bench/bench_compiler.py`).
+  - **Proof-Driven Optimizations, Obligations, Stub Pruning & Static Aspects (P0–P3)**: added proof-driven guarded recurrence folding (`src/xu/opt/opt_recurrence.xu`), compile-time `@obligation` linear resource verification (`src/xu/checker/scope_move.xu`), on-demand vec/atomic/symtab stub pruning with an 8-backend `validate_mir_target_constraints` fail-loud matrix (`src/xu/driver/driver_build.xu`), zero-overhead static `@tap(enter, exit)` hooks, and layout-specialized `encoding/json` marshaling (`src/xu/lower/lower_json_spec.xu`, `src/encoding/json/encode.xu`).
+- **Diagnostics, Static Analysis & `xu introspect` / `xu-lsp` Upgrade**:
+  - **Diagnostic Codes & Error Matrix**: added registered diagnostic codes (`XU001`–`XU099` / `XUW01`–`XUW99`), machine-readable `xu check --diag-format=json`, and the error matrix generator (`scripts/tools/generate_error_matrix.py`, `src/xu/typeenv/env.xu`, `src/xu/checker/`, `src/xu/driver/driver_cli.xu`).
+  - **Call-Graph Purity, Concurrency Flood & GVN ABI Guard**: added bottom-up purity and top-down single-thread concurrency flood analysis (`src/xu/checker/diag.xu`, `src/xu/opt/opt_gvn.xu`) and guarded the pure-call GVN fast-path against `.sret` and non-scalar ABI writes (`src/xu/opt/opt_gvn.xu`).
+  - **Compiler-Backed `xu introspect` & `xu-lsp` Integration**: added `xu introspect` (`--hover`, `--def`, `--complete`, resident `--jsonl`) (`src/xu/checker/typed_export.xu`, `src/xu/driver/driver_build.xu`) and upgraded `xu-lsp` with JSON diagnostics and compiler-backed hover (preserving source doc comments), go-to-definition, and completion (`src/cmd/lsp/`).
+- **XuOS Native Targets & Safety/Debug Tooling**:
+  - **XuOS Targets & Runtime**: added `xuos-x64` / `xuos-arm64` targets, `.xex` executable emitter (`src/xu/obj/xex.xu`), XuCore VFS/`sleep`/`pread`/`pwrite`/`munmap` syscalls (`src/runtime/core/host_xuos.xu`), and platform stubs (`src/crypto/x509/system_xuos.xu`, `src/ui/host_open_xuos.xu`).
+  - **Allocator Reuse Mode & `@prototype` Gate**: added `XU_DEBUG_FREE=reuse` allocator reuse-hazard detection (`src/runtime/core/core.xu`) and module-level `@prototype` release build gating (`src/xu/parser/parser.xu`, `src/xu/ast/program.xu`, `src/xu/driver/driver.xu`).
+- **Codegen & Standard Library Performance**:
+  - **ARM64/x64 `f32` FP Register Allocation**: allocated `f32` values directly in FP registers on ARM64 and x86-64 (`src/xu/codegen/regalloc.xu`, `src/xu/codegen/arm64_base*.xu`, `src/xu/codegen/x64_base*.xu`).
+  - **Precompiled `net/http` `ServeMux` Routing**: compiled `ServeMux` routes into a segment prefix decision tree (`src/net/http/mux.xu`).
+
 ## Xu 0.16.8
 
 - **Persistent GVN Call Summaries & MIR Optimization Expansion**:

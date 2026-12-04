@@ -38,7 +38,7 @@ flowchart TD
    - `xu/src/cmd/**/xu.xun`（所有子命令模块的 `version:` 与 `xu:` 字段）
    - `xu/src/cmd/desktop/pack_macos.xu` (`CFBundleShortVersionString` 与 `XuToolchainVersion`)
    - `xu/src/cmd/setup/main.xu` (`$req_version`)
-   - `xu/src/xu/driver/driver.xu` (`compiler_version()`)
+   - `xu/src/xu/driver/driver_help.xu` (`compiler_version()`)
 2. **编写结构化发布说明**：
    - 在 `xu/RELEASES.md`（英文）与 `xu/RELEASES.zh-CN.md`（中文）顶部追加新版本的完整说明。
    - 必须按模块分类：底层特性（裸机/内核/硬件契约）、编译器优化（GVN/PGO/SROA）、并发与调度、工具链与打包、破坏性变更与迁移指引。
@@ -157,7 +157,7 @@ flowchart TD
 发布负责人在批准和触发发布前，必须逐项核对以下清单：
 
 - [ ] **[授权]** 本次发布的目标版本号明确；若为 Minor/Major 升级，已取得用户/负责人的明确批准。
-- [ ] **[版本一致性]** `xu/VERSION`、所有 `xu.xun`、`driver.xu`、`setup/main.xu` 与 `pack_macos.xu` 均已更新且完全一致。
+- [ ] **[版本一致性]** `xu/VERSION`、所有 `xu.xun`、`driver_help.xu`、`setup/main.xu` 与 `pack_macos.xu` 均已更新且完全一致。
 - [ ] **[发行说明]** `xu/RELEASES.md` 与 `xu/RELEASES.zh-CN.md` 已完整记录新版本变更、优化、特性与破坏性说明。
 - [ ] **[身份检查]** `python scripts/check_release_identity.py --require-cli` 运行结果为 `PASS`。
 - [ ] **[版本横测]** 6 大主流目标平台（ARM64/x64）横测数据已完整采纳，`www/benchmarks.json` 已校验，`gen-benchmarks.py` 成功生成多语言基准页面。

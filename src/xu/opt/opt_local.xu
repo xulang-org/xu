@@ -1,0 +1,1393 @@
+@xu/opt
+
+#xu/mir
+
+// Value forwarding and dead-store removal for scalar locals in typed MIR,
+// plus interprocedural element-width narrowing for byte-valued integer slices.
+//
+// A one-word local whose address is never taken can only change through
+// its own stores, so inside a block a load after a store (or after an
+// earlier load) is a copy of the value already at hand, and a store that
+// no path reads again before the next store is dead. Inlining and
+// tail-recursion elimination leave many such store/load pairs behind;
+// opt_fold then propagates the copies.
+
+const NARROW_BOUND_LIM = 1048576
+
+struct NarrowValCheck {
+    fi   int
+    bi   int
+    node int
+    val  int
+}
+
+struct NarrowFnState {
+    ndef          []int
+    def_ii        []int
+    def_blk       []int
+    desc_node     []int
+    desc_off      []int
+    raw_data_node []int
+    elem_node     []int
+    is_scaled8    []bool
+    tmp_addr_own  []int
+    push_tmp_node []int
+    iv_loc        []int
+    iv_blk        []int
+    iv_lb         []int
+    iv_ub         []int
+    scalar_ok     []bool
+    pred_head     []int
+    pred_cnt      []int
+    pred_from     []int
+    pred_next     []int
+    val_memo_st   []int
+    val_memo_lb   []int
+    val_memo_ub   []int
+}
+
+fn local_bit(bits &[]int, base int, i int) bool {
+    << ((bits[base + i / 32] >> (i % 32)) & 1) != 0
+}
+
+fn local_bit_set(bits $&[]int, base int, i int) {
+    bits[base + i / 32] = bits[base + i / 32] | (1 << (i % 32))
+}
+
+fn local_bit_clear(bits $&[]int, base int, i int) {
+    if local_bit(bits, base, i) {
+        bits[base + i / 32] = bits[base + i / 32] - (1 << (i % 32))
+    }
+}
+
+pub fn opt_locals(f $&mir.MFn) bool {
+    nl := f.locals.len
+    nt := f.temps.len
+    if nl == 0 || f.blocks.len == 0 {
+        << false
+    }
+    for ii in 0:f.instrs.len {
+        if !fold_known_kind(f.instrs[ii].kind) {
+            << false
+        }
+    }
+    // Candidates: one word, never address-taken, only read and written
+    // at word 0.
+    $cand := []bool{}
+    for l in 0:nl {
+        cand.push(f.locals_nslots[l] == 1)
+    }
+    $ndef := []int{}
+    for _ in 0:nt {
+        ndef.push(0)
+    }
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := ~f.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_ADDR && ins.b >= 0 && ins.b < nl {
+                cand[ins.b] = false
+            } else if k == mir.MI_LOAD_LOCAL && ins.b >= 0 && ins.b < nl && ins.c > 0 {
+                cand[ins.b] = false
+            } else if k == mir.MI_STORE_LOCAL && ins.a >= 0 && ins.a < nl && ins.c > 0 {
+                cand[ins.a] = false
+            }
+            if mir.fold_defines(k) && ins.a >= 0 && ins.a < nt {
+                ndef[ins.a] = ndef[ins.a] + 1
+            }
+            ii = ins.next
+        }
+    }
+    $changed := false
+    // Forwarding inside each block. known[l] is the value local l holds
+    // (a constant or a temp defined once) while kblk[l] is the block being
+    // scanned; otherwise nothing is known. A load whose temp is also read
+    // in other blocks is only replaced by a constant: opt_fold cannot
+    // propagate a copy of a temp across blocks, and the copy would keep
+    // two temps live where the register allocator gives the load the
+    // local's own register.
+    ub := fold_use_blocks(f)
+    $known := []int{}
+    $kblk := []int{}
+    for _ in 0:nl {
+        known.push(0 - 1)
+        kblk.push(0 - 1)
+    }
+    $nstores := 0
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := ~f.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_STORE_LOCAL && ins.a >= 0 && ins.a < nl && cand[ins.a] {
+                $v := 0 - 1
+                if ins.b <= 0 - 2 {
+                    v = ins.b
+                } else if ins.b >= 0 && ins.b < nt && ndef[ins.b] == 1 {
+                    v = ins.b
+                }
+                known[ins.a] = v
+                kblk[ins.a] = bi
+                nstores += 1
+            } else if k == mir.MI_LOAD_LOCAL && ins.b >= 0 && ins.b < nl && cand[ins.b] {
+                if kblk[ins.b] == bi && known[ins.b] != 0 - 1 && (known[ins.b] <= 0 - 2 || ins.a < 0 || ins.a >= nt || ub[ins.a] == bi || ub[ins.a] == 0 - 1) {
+                    f.instrs[ii].kind = mir.MI_COPY
+                    f.instrs[ii].b = known[ins.b]
+                    f.instrs[ii].c = 0 - 1
+                    changed = true
+                } else if ins.a >= 0 && ins.a < nt && ndef[ins.a] == 1 {
+                    known[ins.b] = ins.a
+                    kblk[ins.b] = bi
+                }
+            }
+            ii = ins.next
+        }
+    }
+    if nstores == 0 {
+        << changed
+    }
+    // Liveness of candidate locals: live-in sets per block, to a fixpoint.
+    nw := (nl + 31) / 32
+    nb := f.blocks.len
+    $gen := []int{}
+    $kill := []int{}
+    $live_in := []int{}
+    for _ in 0:nb * nw {
+        gen.push(0)
+        kill.push(0)
+        live_in.push(0)
+    }
+    for bi in 0:nb {
+        base := bi * nw
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := ~f.instrs[ii]
+            if ins.kind == mir.MI_LOAD_LOCAL && ins.b >= 0 && ins.b < nl && cand[ins.b] {
+                if !local_bit(&kill, base, ins.b) {
+                    local_bit_set($&gen, base, ins.b)
+                }
+            } else if ins.kind == mir.MI_STORE_LOCAL && ins.a >= 0 && ins.a < nl && cand[ins.a] {
+                local_bit_set($&kill, base, ins.a)
+            }
+            ii = ins.next
+        }
+        for w in 0:nw {
+            live_in[base + w] = gen[base + w]
+        }
+    }
+    $out := []int{}
+    for _ in 0:nw {
+        out.push(0)
+    }
+    $more := true
+    while more {
+        more = false
+        $bi := nb - 1
+        while bi >= 0 {
+            base := bi * nw
+            for w in 0:nw {
+                out[w] = 0
+            }
+            tk := f.blocks[bi].tkind
+            if tk == mir.TKIND_JUMP {
+                sb := f.blocks[bi].ta * nw
+                for w in 0:nw {
+                    out[w] = live_in[sb + w]
+                }
+            } else if tk == mir.TKIND_BRANCH {
+                sb := f.blocks[bi].tb * nw
+                sc := f.blocks[bi].tc * nw
+                for w in 0:nw {
+                    out[w] = live_in[sb + w] | live_in[sc + w]
+                }
+            }
+            for w in 0:nw {
+                // in = gen | (out & ~kill)
+                nv := gen[base + w] | (out[w] - (out[w] & kill[base + w]))
+                if nv != live_in[base + w] {
+                    live_in[base + w] = nv
+                    more = true
+                }
+            }
+            bi -= 1
+        }
+    }
+    // Backward over each block: a store to a local that is not live after
+    // it goes away.
+    for bi in 0:nb {
+        for w in 0:nw {
+            out[w] = 0
+        }
+        tk := f.blocks[bi].tkind
+        if tk == mir.TKIND_JUMP {
+            sb := f.blocks[bi].ta * nw
+            for w in 0:nw {
+                out[w] = live_in[sb + w]
+            }
+        } else if tk == mir.TKIND_BRANCH {
+            sb := f.blocks[bi].tb * nw
+            sc := f.blocks[bi].tc * nw
+            for w in 0:nw {
+                out[w] = live_in[sb + w] | live_in[sc + w]
+            }
+        }
+        ids := loop_ids(f, bi)
+        $dead := []bool{}
+        for _ in 0:ids.len {
+            dead.push(false)
+        }
+        $has_dead := false
+        $k := ids.len - 1
+        while k >= 0 {
+            ins := ~f.instrs[ids[k]]
+            if ins.kind == mir.MI_LOAD_LOCAL && ins.b >= 0 && ins.b < nl && cand[ins.b] {
+                local_bit_set($&out, 0, ins.b)
+            } else if ins.kind == mir.MI_STORE_LOCAL && ins.a >= 0 && ins.a < nl && cand[ins.a] {
+                if local_bit(&out, 0, ins.a) {
+                    local_bit_clear($&out, 0, ins.a)
+                } else {
+                    dead[k] = true
+                    has_dead = true
+                }
+            }
+            k -= 1
+        }
+        if !has_dead {
+            ->
+        }
+        $prev := 0 - 1
+        f.blocks[bi].head = 0 - 1
+        for k2 in 0:ids.len {
+            if dead[k2] {
+                ->
+            }
+            if prev < 0 {
+                f.blocks[bi].head = ids[k2]
+            } else {
+                f.instrs[prev].next = ids[k2]
+            }
+            prev = ids[k2]
+        }
+        if prev >= 0 {
+            f.instrs[prev].next = 0 - 1
+        }
+        f.blocks[bi].tail = prev
+        changed = true
+    }
+    << changed
+}
+
+fn narrow_hash_str(s &string) int {
+    $h := 5381
+    for i in 0:s.len {
+        h = ((h << 5) + h) ^ s[i]
+    }
+    << h & 2147483647
+}
+
+fn narrow_lookup_fn(u &mir.Mir, ht &[]int, mask int, label &string) int {
+    if label.len == 0 { << -1 }
+    $slot := narrow_hash_str(label) & mask
+    while true {
+        fi := ht[slot]
+        if fi < 0 { << -1 }
+        if u.fns[fi].label == *label { << fi }
+        slot = (slot + 1) & mask
+    }
+    << -1
+}
+
+fn narrow_uf_find(par $&[]int, x int) int {
+    $r := x
+    while par[r] != r {
+        r = par[r]
+    }
+    $c := x
+    while par[c] != r {
+        nx := par[c]
+        par[c] = r
+        c = nx
+    }
+    << r
+}
+
+fn narrow_uf_union(par $&[]int, a int, b int) {
+    ra := narrow_uf_find(par, a)
+    rb := narrow_uf_find(par, b)
+    if ra != rb {
+        par[rb] = ra
+    }
+}
+
+fn narrow_known_kind(k int) bool {
+    << fold_known_kind(k) || k == mir.MI_VLOAD128 || k == mir.MI_VSTORE128 || k == mir.MI_VBIN128 ||
+       k == mir.MI_VPACK128 || k == mir.MI_VEXTRACT || k == mir.MI_MADD || k == mir.MI_MSUB ||
+       k == mir.MI_CRYPTO_CRC32 || k == mir.MI_CRYPTO_AES
+}
+
+fn narrow_defines(k int) bool {
+    << mir.fold_defines(k) || k == mir.MI_VLOAD128 || k == mir.MI_VBIN128 || k == mir.MI_VPACK128 ||
+       k == mir.MI_VEXTRACT || k == mir.MI_MADD || k == mir.MI_MSUB ||
+       k == mir.MI_CRYPTO_CRC32 || k == mir.MI_CRYPTO_AES
+}
+
+fn narrow_norm_w(d int) int {
+    if d == 1 || d == 2 || d == 4 || d == -4 { << d }
+    << 8
+}
+
+fn narrow_peel_copy(st &NarrowFnState, f &mir.MFn, v_in int) int {
+    $v := v_in
+    for _ in 0:8 {
+        if v < 0 || v >= st.ndef.len || st.ndef[v] != 1 { <- }
+        ii := st.def_ii[v]
+        if ii < 0 || f.instrs[ii].kind != mir.MI_COPY { <- }
+        v = f.instrs[ii].b
+    }
+    << v
+}
+
+fn narrow_any_ptr_node(st &NarrowFnState, t int) int {
+    if t < 0 || t >= st.desc_node.len { << -1 }
+    if st.desc_node[t] >= 0 { << st.desc_node[t] }
+    if st.raw_data_node[t] >= 0 { << st.raw_data_node[t] }
+    << st.elem_node[t]
+}
+
+fn narrow_can_reach(f &mir.MFn, src int, dst int, avoid int) bool {
+    nb := f.blocks.len
+    if src < 0 || src >= nb || dst < 0 || dst >= nb || src == avoid { << false }
+    $vis := []bool{}
+    for _ in 0:nb { vis.push(false) }
+    $q := []int{}
+    vis[src] = true
+    q.push(src)
+    $qi := 0
+    while qi < q.len {
+        b := q[qi]
+        qi += 1
+        tk := f.blocks[b].tkind
+        for side in 0:2 {
+            $nx := -1
+            if tk == mir.TKIND_JUMP {
+                if side == 0 { nx = f.blocks[b].ta }
+            } else if tk == mir.TKIND_BRANCH {
+                if side == 0 { nx = f.blocks[b].tb } else { nx = f.blocks[b].tc }
+            }
+            if nx < 0 || nx >= nb || nx == avoid { -> }
+            if nx == dst { << true }
+            if !vis[nx] {
+                vis[nx] = true
+                q.push(nx)
+            }
+        }
+    }
+    << false
+}
+
+fn narrow_dom(f &mir.MFn, dom_b int, tgt_b int) bool {
+    if dom_b == tgt_b { << true }
+    if dom_b < 0 || tgt_b <= 0 || dom_b >= f.blocks.len || tgt_b >= f.blocks.len { << false }
+    << !narrow_can_reach(f, 0, tgt_b, dom_b)
+}
+
+fn narrow_only_used_at(f &mir.MFn, v int, only_ii int) bool {
+    if v < 0 { << false }
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if ii == only_ii {
+                if k != mir.MI_BIN || ins.c != v || ins.d == v {
+                    << false
+                }
+            } else {
+                if !narrow_known_kind(k) { << false }
+                if k == mir.MI_COPY || k == mir.MI_STORE_LOCAL || k == mir.MI_LOAD_PTR || k == mir.MI_CALL_IND {
+                    if ins.b == v { << false }
+                } else if k == mir.MI_STORE_PTR {
+                    if ins.a == v || ins.b == v { << false }
+                } else if k == mir.MI_UN {
+                    if ins.c == v { << false }
+                } else if k == mir.MI_BIN {
+                    if ins.c == v || ins.d == v { << false }
+                } else if k == mir.MI_SELECT {
+                    if ins.b == v || ins.c == v || ins.d == v { << false }
+                }
+                if k == mir.MI_CALL || k == mir.MI_CALL_IND || (k == mir.MI_ASM && ins.c >= 0) {
+                    $ap := ins.c
+                    while ap >= 0 && ap < f.margs.len {
+                        if f.margs[ap].v == v { << false }
+                        ap = f.margs[ap].next
+                    }
+                }
+            }
+            ii = ins.next
+        }
+        tk := f.blocks[bi].tkind
+        if (tk == mir.TKIND_BRANCH || tk == mir.TKIND_RETURN) && f.blocks[bi].ta == v {
+            << false
+        }
+    }
+    << true
+}
+
+fn narrow_compute_bounded_ivs(f &mir.MFn, st $&NarrowFnState) {
+    nl := f.locals.len
+    nb := f.blocks.len
+    if nl <= f.nparams || nb < 1 { << }
+    $scalar_ok := []bool{}
+    for l in 0:nl {
+        scalar_ok.push(l >= f.nparams && l < f.locals_nslots.len && f.locals_nslots[l] == 1)
+    }
+    for b in 0:nb {
+        $ii := f.blocks[b].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind == mir.MI_ADDR && ins.b >= 0 && ins.b < nl {
+                scalar_ok[ins.b] = false
+            } else if ins.kind == mir.MI_LOAD_LOCAL && ins.b >= 0 && ins.b < nl && ins.c > 0 {
+                scalar_ok[ins.b] = false
+            } else if ins.kind == mir.MI_STORE_LOCAL && ins.a >= 0 && ins.a < nl && ins.c > 0 {
+                scalar_ok[ins.a] = false
+            }
+            ii = ins.next
+        }
+    }
+
+    $pred_head := []int{}
+    $pred_cnt := []int{}
+    for _ in 0:nb {
+        pred_head.push(-1)
+        pred_cnt.push(0)
+    }
+    $pred_from := []int{}
+    $pred_next := []int{}
+    for b in 0:nb {
+        tk := f.blocks[b].tkind
+        for side in 0:2 {
+            $s := -1
+            if tk == mir.TKIND_JUMP {
+                if side == 0 { s = f.blocks[b].ta }
+            } else if tk == mir.TKIND_BRANCH {
+                if side == 0 { s = f.blocks[b].tb } else { s = f.blocks[b].tc }
+                if side == 1 && s == f.blocks[b].tb { s = -1 }
+            }
+            if s >= 0 && s < nb {
+                pred_next.push(pred_head[s])
+                pred_from.push(b)
+                pred_head[s] = pred_from.len - 1
+                pred_cnt[s] = pred_cnt[s] + 1
+            }
+        }
+    }
+    if nb < 3 {
+        st.scalar_ok = ~scalar_ok
+        st.pred_head = ~pred_head
+        st.pred_cnt = ~pred_cnt
+        st.pred_from = ~pred_from
+        st.pred_next = ~pred_next
+        <<
+    }
+
+    dt := dom_tree_build(f)
+    for hdr_b in 1:nb {
+        if f.blocks[hdr_b].tkind != mir.TKIND_BRANCH { -> }
+        body_b := f.blocks[hdr_b].tb
+        exit_b := f.blocks[hdr_b].tc
+        if body_b <= 0 || body_b >= nb || body_b == hdr_b || body_b == exit_b || pred_cnt[body_b] != 1 { -> }
+        cond := narrow_peel_copy(st, f, f.blocks[hdr_b].ta)
+        if cond < 0 || cond >= st.ndef.len || st.ndef[cond] != 1 || st.def_blk[cond] != hdr_b { -> }
+        c_ii := st.def_ii[cond]
+        cins := &f.instrs[c_ii]
+        dc := narrow_peel_copy(st, f, cins.d)
+        if cins.kind != mir.MI_BIN || cins.b != mir.BIN_LT || dc > -2 { -> }
+        lim := f.consts[0 - dc - 2]
+        if lim <= 0 || lim > NARROW_BOUND_LIM { -> }
+        clv := narrow_peel_copy(st, f, cins.c)
+        if clv < 0 || clv >= st.ndef.len || st.ndef[clv] != 1 || st.def_blk[clv] != hdr_b { -> }
+        cl_ii := st.def_ii[clv]
+        clins := &f.instrs[cl_ii]
+        l := clins.b
+        if clins.kind != mir.MI_LOAD_LOCAL || l < f.nparams || l >= nl || !scalar_ok[l] { -> }
+        // Ensure hdr_b does not modify l.
+        $hdr_clean := true
+        $hii := f.blocks[hdr_b].head
+        while hii >= 0 {
+            if f.instrs[hii].kind == mir.MI_STORE_LOCAL && f.instrs[hii].a == l {
+                hdr_clean = false
+                <-
+            }
+            hii = f.instrs[hii].next
+        }
+        if !hdr_clean { -> }
+
+        // Find natural loop blocks via backward walk from back-edge predecessors dominated by body_b.
+        $in_lp := []bool{}
+        for _ in 0:nb { in_lp.push(false) }
+        in_lp[hdr_b] = true
+        $q := []int{}
+        $back_preds := []int{}
+        $pre_b := -1
+        $lp_ok := true
+        $pe := pred_head[hdr_b]
+        while pe >= 0 {
+            p := pred_from[pe]
+            if dt.dominates(body_b, p) {
+                back_preds.push(p)
+                if !in_lp[p] {
+                    in_lp[p] = true
+                    q.push(p)
+                }
+            } else {
+                if pre_b < 0 {
+                    pre_b = p
+                } else if pre_b != p {
+                    lp_ok = false
+                    <-
+                }
+            }
+            pe = pred_next[pe]
+        }
+        if !lp_ok || back_preds.len == 0 || pre_b < 0 { -> }
+        $qi := 0
+        while qi < q.len {
+            cur := q[qi]
+            qi += 1
+            $cpe := pred_head[cur]
+            while cpe >= 0 {
+                p := pred_from[cpe]
+                if !in_lp[p] {
+                    if p == 0 || !dt.dominates(body_b, p) || q.len >= 96 {
+                        lp_ok = false
+                        <-
+                    }
+                    in_lp[p] = true
+                    q.push(p)
+                }
+                cpe = pred_next[cpe]
+            }
+            if !lp_ok { <- }
+        }
+        if !lp_ok || !in_lp[body_b] { -> }
+
+        // Walk up unique-predecessor chain from pre_b to find initial constant store to l.
+        $init_c := -1
+        $init_b := -1
+        $cur_p := pre_b
+        for _ in 0:5 {
+            if cur_p < 0 || in_lp[cur_p] { <- }
+            $pii := f.blocks[cur_p].head
+            while pii >= 0 {
+                if f.instrs[pii].kind == mir.MI_STORE_LOCAL && f.instrs[pii].a == l {
+                    rhs := narrow_peel_copy(st, f, f.instrs[pii].b)
+                    if rhs <= -2 {
+                        init_c = f.consts[0 - rhs - 2]
+                        init_b = cur_p
+                    } else {
+                        init_c = -1
+                        init_b = -1
+                    }
+                }
+                pii = f.instrs[pii].next
+            }
+            if init_b >= 0 || pred_cnt[cur_p] != 1 { <- }
+            cur_p = pred_from[pred_head[cur_p]]
+        }
+        if init_b < 0 || init_c < 0 || init_c >= lim || !dt.dominates(init_b, hdr_b) { -> }
+
+        // Find the unique increment block `inc_b` inside `in_lp` (excluding `hdr_b`) storing `l = load(l) + 1`,
+        // dominating all back-edge predecessors and having no load of `l` on paths from `inc_b` to `hdr_b`.
+        $inc_b := -1
+        $tot_st := 0
+        for bi in 0:nb {
+            if !in_lp[bi] || bi == hdr_b { -> }
+            $bii := f.blocks[bi].head
+            while bii >= 0 {
+                if f.instrs[bii].kind == mir.MI_STORE_LOCAL && f.instrs[bii].a == l {
+                    inc_b = bi
+                    tot_st += 1
+                }
+                bii = f.instrs[bii].next
+            }
+        }
+        if tot_st != 1 || inc_b < 0 || narrow_can_reach(f, inc_b, inc_b, hdr_b) { -> }
+        for bpi in 0:back_preds.len {
+            if !dt.dominates(inc_b, back_preds[bpi]) {
+                lp_ok = false
+                <-
+            }
+        }
+        if !lp_ok { -> }
+
+        $inc_ok := false
+        $inc_ii := -1
+        $seen_ld_top := false
+        $bii := f.blocks[inc_b].head
+        while bii >= 0 {
+            if f.instrs[bii].kind == mir.MI_LOAD_LOCAL && f.instrs[bii].b == l {
+                if inc_ii >= 0 {
+                    lp_ok = false
+                    <-
+                }
+                seen_ld_top = true
+            } else if f.instrs[bii].kind == mir.MI_STORE_LOCAL && f.instrs[bii].a == l {
+                inc_ii = bii
+                rhs := narrow_peel_copy(st, f, f.instrs[bii].b)
+                if seen_ld_top && rhs >= 0 && rhs < st.ndef.len && st.ndef[rhs] == 1 && st.def_blk[rhs] == inc_b {
+                    r_ii := st.def_ii[rhs]
+                    rins := &f.instrs[r_ii]
+                    rd := narrow_peel_copy(st, f, rins.d)
+                    rc := narrow_peel_copy(st, f, rins.c)
+                    $lv_t := -1
+                    if rins.kind == mir.MI_BIN && rins.b == mir.BIN_ADD && rd <= -2 && f.consts[0 - rd - 2] == 1 {
+                        lv_t = rc
+                    } else if rins.kind == mir.MI_BIN && rins.b == mir.BIN_ADD && rc <= -2 && f.consts[0 - rc - 2] == 1 {
+                        lv_t = rd
+                    }
+                    if lv_t >= 0 && lv_t < st.ndef.len && st.ndef[lv_t] == 1 && st.def_blk[lv_t] == inc_b &&
+                       f.instrs[st.def_ii[lv_t]].kind == mir.MI_LOAD_LOCAL && f.instrs[st.def_ii[lv_t]].b == l {
+                        inc_ok = true
+                    }
+                }
+            }
+            bii = f.instrs[bii].next
+        }
+        if !lp_ok || !inc_ok { -> }
+
+        for bi in 0:nb {
+            if !in_lp[bi] || bi == hdr_b || bi == inc_b { -> }
+            if narrow_can_reach(f, inc_b, bi, hdr_b) {
+                $cii := f.blocks[bi].head
+                while cii >= 0 {
+                    if f.instrs[cii].kind == mir.MI_LOAD_LOCAL && f.instrs[cii].b == l {
+                        lp_ok = false
+                        <-
+                    }
+                    cii = f.instrs[cii].next
+                }
+                if !lp_ok { <- }
+            }
+        }
+        if !lp_ok { -> }
+
+        for bi in 0:nb {
+            if in_lp[bi] && bi != hdr_b {
+                st.iv_loc.push(l)
+                st.iv_blk.push(bi)
+                st.iv_lb.push(init_c)
+                st.iv_ub.push(lim - 1)
+            }
+        }
+    }
+
+    // Also recognize rotated (bottom-tested) counted loops: latch_b branches (next_v < lim) -> hdr_b, exit_b.
+    for latch_b in 1:nb {
+        if f.blocks[latch_b].tkind != mir.TKIND_BRANCH { -> }
+        hdr_b := f.blocks[latch_b].tb
+        exit_b := f.blocks[latch_b].tc
+        if hdr_b <= 0 || hdr_b >= nb || exit_b <= 0 || exit_b >= nb || hdr_b == exit_b { -> }
+        if !dt.dominates(hdr_b, latch_b) { -> }
+        cond := narrow_peel_copy(st, f, f.blocks[latch_b].ta)
+        if cond < 0 || cond >= st.ndef.len || st.ndef[cond] != 1 || st.def_blk[cond] != latch_b { -> }
+        c_ii := st.def_ii[cond]
+        cins := &f.instrs[c_ii]
+        dc := narrow_peel_copy(st, f, cins.d)
+        if cins.kind != mir.MI_BIN || cins.b != mir.BIN_LT || dc > -2 { -> }
+        lim := f.consts[0 - dc - 2]
+        if lim <= 0 || lim > NARROW_BOUND_LIM { -> }
+
+        $in_lp := []bool{}
+        for _ in 0:nb { in_lp.push(false) }
+        in_lp[hdr_b] = true
+        $q := []int{}
+        if latch_b != hdr_b {
+            in_lp[latch_b] = true
+            q.push(latch_b)
+        }
+        $lp_ok := true
+        $qi := 0
+        while qi < q.len {
+            cur := q[qi]
+            qi += 1
+            $cpe := pred_head[cur]
+            if cpe < 0 { lp_ok = false  <- }
+            while cpe >= 0 {
+                p := pred_from[cpe]
+                if !in_lp[p] {
+                    if p == 0 || !dt.dominates(hdr_b, p) || q.len >= 96 {
+                        lp_ok = false
+                        <-
+                    }
+                    in_lp[p] = true
+                    q.push(p)
+                }
+                cpe = pred_next[cpe]
+            }
+            if !lp_ok { <- }
+        }
+        if !lp_ok { -> }
+
+        $pre_b := -1
+        $hpe := pred_head[hdr_b]
+        while hpe >= 0 {
+            p := pred_from[hpe]
+            if in_lp[p] {
+                if p != latch_b {
+                    lp_ok = false
+                    <-
+                }
+            } else {
+                if pre_b < 0 {
+                    pre_b = p
+                } else if pre_b != p {
+                    lp_ok = false
+                    <-
+                }
+            }
+            hpe = pred_next[hpe]
+        }
+        if !lp_ok || pre_b < 0 { -> }
+
+        cmp_lhs := narrow_peel_copy(st, f, cins.c)
+        if cmp_lhs < 0 || cmp_lhs >= st.ndef.len || st.ndef[cmp_lhs] != 1 || st.def_blk[cmp_lhs] != latch_b { -> }
+        $inc_b := latch_b
+        $next_v := cmp_lhs
+        $reload_ii := -1
+        lhs_ii := st.def_ii[cmp_lhs]
+        if f.instrs[lhs_ii].kind == mir.MI_LOAD_LOCAL && f.instrs[lhs_ii].c == 0 &&
+           cins.c == cmp_lhs && narrow_only_used_at(f, cmp_lhs, c_ii) {
+            rl := f.instrs[lhs_ii].b
+            if rl < f.nparams || rl >= nl || !scalar_ok[rl] { -> }
+            $found_b := -1
+            $found_ii := -1
+            $tot_st := 0
+            for bi in 0:nb {
+                if !in_lp[bi] { -> }
+                $sii := f.blocks[bi].head
+                while sii >= 0 {
+                    if f.instrs[sii].kind == mir.MI_STORE_LOCAL && f.instrs[sii].a == rl {
+                        found_b = bi
+                        found_ii = sii
+                        tot_st += 1
+                    }
+                    sii = f.instrs[sii].next
+                }
+            }
+            if tot_st != 1 || found_b < 0 || found_ii < 0 { -> }
+            if found_b != latch_b {
+                if !dt.dominates(found_b, latch_b) || narrow_can_reach(f, found_b, found_b, hdr_b) { -> }
+            }
+            inc_b = found_b
+            reload_ii = lhs_ii
+            next_v = narrow_peel_copy(st, f, f.instrs[found_ii].b)
+        }
+        if next_v < 0 || next_v >= st.ndef.len || st.ndef[next_v] != 1 || st.def_blk[next_v] != inc_b { -> }
+        n_ii := st.def_ii[next_v]
+        nins := &f.instrs[n_ii]
+        nd := narrow_peel_copy(st, f, nins.d)
+        nc := narrow_peel_copy(st, f, nins.c)
+        $lv := -1
+        if nins.kind == mir.MI_BIN && nins.b == mir.BIN_ADD && nd <= -2 && f.consts[0 - nd - 2] == 1 {
+            lv = nc
+        } else if nins.kind == mir.MI_BIN && nins.b == mir.BIN_ADD && nc <= -2 && f.consts[0 - nc - 2] == 1 {
+            lv = nd
+        }
+        if lv < 0 || lv >= st.ndef.len || st.ndef[lv] != 1 || st.def_blk[lv] != inc_b { -> }
+        ld_ii := st.def_ii[lv]
+        lins := &f.instrs[ld_ii]
+        l := lins.b
+        if lins.kind != mir.MI_LOAD_LOCAL || l < f.nparams || l >= nl || !scalar_ok[l] { -> }
+        if reload_ii >= 0 && f.instrs[reload_ii].b != l { -> }
+
+        $st_cnt := 0
+        $inc_ii := -1
+        $seen_ld := false
+        $seen_add := false
+        $seen_reload := reload_ii < 0 || inc_b != latch_b
+        $latch_ok := true
+        $lii := f.blocks[inc_b].head
+        while lii >= 0 {
+            if lii == ld_ii { seen_ld = true }
+            if lii == n_ii {
+                if !seen_ld { latch_ok = false }
+                seen_add = true
+            }
+            if inc_b == latch_b && lii == reload_ii {
+                if inc_ii < 0 { latch_ok = false }
+                seen_reload = true
+            }
+            if f.instrs[lii].kind == mir.MI_STORE_LOCAL && f.instrs[lii].a == l {
+                st_cnt += 1
+                inc_ii = lii
+                if !seen_ld || !seen_add || narrow_peel_copy(st, f, f.instrs[lii].b) != next_v {
+                    latch_ok = false
+                }
+            } else if inc_ii >= 0 && !(inc_b == latch_b && lii == reload_ii) &&
+                      f.instrs[lii].kind == mir.MI_LOAD_LOCAL && f.instrs[lii].b == l {
+                latch_ok = false
+                <-
+            }
+            lii = f.instrs[lii].next
+        }
+        if st_cnt != 1 || !seen_reload || !latch_ok { -> }
+
+        $init_c := -1
+        $init_b := -1
+        $cur_p := pre_b
+        for _ in 0:5 {
+            if cur_p < 0 || in_lp[cur_p] { <- }
+            $pii := f.blocks[cur_p].head
+            while pii >= 0 {
+                if f.instrs[pii].kind == mir.MI_STORE_LOCAL && f.instrs[pii].a == l {
+                    rhs := narrow_peel_copy(st, f, f.instrs[pii].b)
+                    if rhs <= -2 {
+                        init_c = f.consts[0 - rhs - 2]
+                        init_b = cur_p
+                    } else {
+                        init_c = -1
+                        init_b = -1
+                    }
+                }
+                pii = f.instrs[pii].next
+            }
+            if init_b >= 0 || pred_cnt[cur_p] != 1 { <- }
+            cur_p = pred_from[pred_head[cur_p]]
+        }
+        if init_b < 0 || init_c < 0 || init_c >= lim || !dt.dominates(init_b, hdr_b) { -> }
+
+        for bi in 0:nb {
+            if !in_lp[bi] || bi == inc_b { -> }
+            check_loads := bi == latch_b || (inc_b != hdr_b && narrow_can_reach(f, inc_b, bi, hdr_b))
+            $bii := f.blocks[bi].head
+            while bii >= 0 {
+                if f.instrs[bii].kind == mir.MI_STORE_LOCAL && f.instrs[bii].a == l {
+                    lp_ok = false
+                    <-
+                }
+                if check_loads && bii != reload_ii && f.instrs[bii].kind == mir.MI_LOAD_LOCAL && f.instrs[bii].b == l {
+                    lp_ok = false
+                    <-
+                }
+                bii = f.instrs[bii].next
+            }
+            if !lp_ok { <- }
+        }
+        if !lp_ok { -> }
+
+        for bi in 0:nb {
+            if in_lp[bi] {
+                st.iv_loc.push(l)
+                st.iv_blk.push(bi)
+                st.iv_lb.push(init_c)
+                st.iv_ub.push(lim - 1)
+            }
+        }
+    }
+    st.scalar_ok = ~scalar_ok
+    st.pred_head = ~pred_head
+    st.pred_cnt = ~pred_cnt
+    st.pred_from = ~pred_from
+    st.pred_next = ~pred_next
+}
+
+fn narrow_blk_has_store_before(f &mir.MFn, bi int, stop_ii int, loc int) bool {
+    $cur := f.blocks[bi].head
+    while cur >= 0 && cur != stop_ii {
+        if f.instrs[cur].kind == mir.MI_STORE_LOCAL && f.instrs[cur].a == loc {
+            << true
+        }
+        cur = f.instrs[cur].next
+    }
+    << false
+}
+
+fn narrow_blk_last_store_val(f &mir.MFn, st &NarrowFnState, bi int, loc int, out_v $&int) bool {
+    $found := false
+    $last_v := -1
+    $cur := f.blocks[bi].head
+    while cur >= 0 {
+        if f.instrs[cur].kind == mir.MI_STORE_LOCAL && f.instrs[cur].a == loc {
+            if f.instrs[cur].c != 0 { << false }
+            last_v = narrow_peel_copy(st, f, f.instrs[cur].b)
+            found = true
+        }
+        cur = f.instrs[cur].next
+    }
+    if !found { << false }
+    *out_v = last_v
+    << true
+}
+
+fn narrow_blk_no_store(f &mir.MFn, bi int, loc int) bool {
+    $cur := f.blocks[bi].head
+    while cur >= 0 {
+        if f.instrs[cur].kind == mir.MI_STORE_LOCAL && f.instrs[cur].a == loc {
+            << false
+        }
+        cur = f.instrs[cur].next
+    }
+    << true
+}
+
+fn narrow_blk_reaching_val(f &mir.MFn, st &NarrowFnState, bi int, loc int, depth int, out_v $&int) bool {
+    if depth > 6 || bi < 0 || bi >= f.blocks.len { << false }
+    if narrow_blk_last_store_val(f, st, bi, loc, out_v) { << true }
+    if !narrow_blk_no_store(f, bi, loc) { << false }
+    if bi >= st.pred_cnt.len { << false }
+    if st.pred_cnt[bi] == 1 {
+        p := st.pred_from[st.pred_head[bi]]
+        if p >= 0 && p != bi {
+            << narrow_blk_reaching_val(f, st, p, loc, depth + 1, out_v)
+        }
+    } else if st.pred_cnt[bi] == 2 {
+        e0 := st.pred_head[bi]
+        e1 := st.pred_next[e0]
+        p0 := st.pred_from[e0]
+        p1 := st.pred_from[e1]
+        $p := -1
+        $arm_b := -1
+        if p1 > 0 && st.pred_cnt[p1] == 1 && st.pred_from[st.pred_head[p1]] == p0 &&
+           f.blocks[p1].tkind == mir.TKIND_JUMP && f.blocks[p1].ta == bi {
+            p = p0
+            arm_b = p1
+        } else if p0 > 0 && st.pred_cnt[p0] == 1 && st.pred_from[st.pred_head[p0]] == p1 &&
+                  f.blocks[p0].tkind == mir.TKIND_JUMP && f.blocks[p0].ta == bi {
+            p = p1
+            arm_b = p0
+        }
+        if p >= 0 && arm_b > 0 && p != bi && arm_b != bi && narrow_blk_no_store(f, arm_b, loc) {
+            << narrow_blk_reaching_val(f, st, p, loc, depth + 1, out_v)
+        }
+    }
+    << false
+}
+
+fn narrow_same_or_reload(f &mir.MFn, st &NarrowFnState, cand int, base_v int, src_blk int, loc int) bool {
+    c := narrow_peel_copy(st, f, cand)
+    if c == base_v { << true }
+    if loc >= 0 && c >= 0 && c < st.ndef.len && st.ndef[c] == 1 && st.def_blk[c] == src_blk {
+        cii := st.def_ii[c]
+        if cii >= 0 && f.instrs[cii].kind == mir.MI_LOAD_LOCAL && f.instrs[cii].b == loc && f.instrs[cii].c == 0 {
+            $after_last := false
+            $cur := f.blocks[src_blk].head
+            while cur >= 0 {
+                if f.instrs[cur].kind == mir.MI_STORE_LOCAL && f.instrs[cur].a == loc {
+                    after_last = false
+                } else if cur == cii {
+                    after_last = true
+                }
+                cur = f.instrs[cur].next
+            }
+            << after_last
+        }
+    }
+    << false
+}
+
+fn narrow_is_neg_of(f &mir.MFn, st &NarrowFnState, expr_v int, base_v int, arm_blk int, loc int) bool {
+    ev := narrow_peel_copy(st, f, expr_v)
+    if ev < 0 || ev >= st.ndef.len || st.ndef[ev] != 1 { << false }
+    eii := st.def_ii[ev]
+    if eii < 0 { << false }
+    eins := &f.instrs[eii]
+    if eins.kind != mir.MI_BIN || eins.b != mir.BIN_SUB { << false }
+    ec := narrow_peel_copy(st, f, eins.c)
+    ed := narrow_peel_copy(st, f, eins.d)
+    if ec > -2 || f.consts[0 - ec - 2] != 0 { << false }
+    if ed == base_v { << true }
+    if loc >= 0 && arm_blk > 0 && ed >= 0 && ed < st.ndef.len && st.ndef[ed] == 1 && st.def_blk[ed] == arm_blk {
+        dii := st.def_ii[ed]
+        if dii >= 0 && f.instrs[dii].kind == mir.MI_LOAD_LOCAL && f.instrs[dii].b == loc && f.instrs[dii].c == 0 &&
+           !narrow_blk_has_store_before(f, arm_blk, dii, loc) {
+            << true
+        }
+    }
+    << false
+}
+
+fn narrow_refine_cond_bounds(
+    f &mir.MFn,
+    st &NarrowFnState,
+    cond_v int,
+    vt int,
+    vf int,
+    lb_t int,
+    ub_t int,
+    lb_f int,
+    ub_f int,
+    src_blk int,
+    arm_blk int,
+    loc int,
+    out_lb $&int,
+    out_ub $&int
+) {
+    $rlb := lb_t
+    if lb_f < rlb { rlb = lb_f }
+    $rub := ub_t
+    if ub_f > rub { rub = ub_f }
+    cond := narrow_peel_copy(st, f, cond_v)
+    if cond >= 0 && cond < st.ndef.len && st.ndef[cond] == 1 {
+        cii := st.def_ii[cond]
+        if cii >= 0 && f.instrs[cii].kind == mir.MI_BIN {
+            $cop := f.instrs[cii].b
+            $ca := narrow_peel_copy(st, f, f.instrs[cii].c)
+            $cb := narrow_peel_copy(st, f, f.instrs[cii].d)
+            if ca <= -2 && cb >= 0 {
+                if cop == mir.BIN_LT { cop = mir.BIN_GT }
+                else if cop == mir.BIN_LE { cop = mir.BIN_GE }
+                else if cop == mir.BIN_GT { cop = mir.BIN_LT }
+                else if cop == mir.BIN_GE { cop = mir.BIN_LE }
+                tmp := ca
+                ca = cb
+                cb = tmp
+            }
+            if ca >= 0 && cb <= -2 {
+                kv := f.consts[0 - cb - 2]
+                if kv >= 0 - NARROW_BOUND_LIM && kv <= NARROW_BOUND_LIM {
+                    vtu := narrow_peel_copy(st, f, vt)
+                    vfu := narrow_peel_copy(st, f, vf)
+                    if (cop == mir.BIN_GT || cop == mir.BIN_GE) && narrow_same_or_reload(f, st, ca, vfu, src_blk, loc) && lb_t == kv && ub_t == kv {
+                        rlb = lb_f
+                        if kv < rlb { rlb = kv }
+                        rub = ub_f
+                        if kv < rub { rub = kv }
+                    } else if (cop == mir.BIN_LT || cop == mir.BIN_LE) && narrow_same_or_reload(f, st, ca, vtu, src_blk, loc) && lb_f == kv && ub_f == kv {
+                        rlb = lb_t
+                        if kv < rlb { rlb = kv }
+                        rub = ub_t
+                        if kv < rub { rub = kv }
+                    } else if (cop == mir.BIN_LT || cop == mir.BIN_LE) && narrow_same_or_reload(f, st, ca, vfu, src_blk, loc) && lb_t == kv && ub_t == kv {
+                        rlb = lb_f
+                        if kv > rlb { rlb = kv }
+                        rub = ub_f
+                        if kv > rub { rub = kv }
+                    } else if (cop == mir.BIN_GT || cop == mir.BIN_GE) && narrow_same_or_reload(f, st, ca, vtu, src_blk, loc) && lb_f == kv && ub_f == kv {
+                        rlb = lb_t
+                        if kv > rlb { rlb = kv }
+                        rub = ub_t
+                        if kv > rub { rub = kv }
+                    } else if kv == 0 && (cop == mir.BIN_LT || cop == mir.BIN_LE) && narrow_same_or_reload(f, st, ca, vfu, src_blk, loc) &&
+                              narrow_is_neg_of(f, st, vtu, vfu, arm_blk, loc) {
+                        $m := ub_f
+                        if 0 - lb_f > m { m = 0 - lb_f }
+                        if m >= 0 && m <= NARROW_BOUND_LIM {
+                            rlb = 0
+                            rub = m
+                        }
+                    } else if kv == 0 && (cop == mir.BIN_GT || cop == mir.BIN_GE) && narrow_same_or_reload(f, st, ca, vtu, src_blk, loc) &&
+                              narrow_is_neg_of(f, st, vfu, vtu, arm_blk, loc) {
+                        $m := ub_t
+                        if 0 - lb_t > m { m = 0 - lb_t }
+                        if m >= 0 && m <= NARROW_BOUND_LIM {
+                            rlb = 0
+                            rub = m
+                        }
+                    }
+                }
+            }
+        }
+    }
+    *out_lb = rlb
+    *out_ub = rub
+}
+
+fn narrow_memo_ret(st $&NarrowFnState, v int, ok bool, lb int, ub int, out_lb $&int, out_ub $&int) bool {
+    if v >= 0 && v < st.val_memo_st.len {
+        if ok {
+            st.val_memo_st[v] = 1
+            st.val_memo_lb[v] = lb
+            st.val_memo_ub[v] = ub
+        } else {
+            st.val_memo_st[v] = -1
+        }
+    }
+    if ok {
+        *out_lb = lb
+        *out_ub = ub
+    }
+    << ok
+}
+
+fn narrow_val_interval(
+    f &mir.MFn,
+    st $&NarrowFnState,
+    use_blk int,
+    v_in int,
+    depth int,
+    uf_par $&[]int,
+    comp_poisoned &[]bool,
+    out_lb $&int,
+    out_ub $&int
+) bool {
+    v := narrow_peel_copy(st, f, v_in)
+    if v <= -2 {
+        cv := f.consts[0 - v - 2]
+        if cv < 0 - NARROW_BOUND_LIM || cv > NARROW_BOUND_LIM { << false }
+        *out_lb = cv
+        *out_ub = cv
+        << true
+    }
+    if depth > 32 || v < 0 || v >= st.ndef.len || st.ndef[v] != 1 { << false }
+    if v < st.val_memo_st.len {
+        ms := st.val_memo_st[v]
+        if ms == 1 {
+            *out_lb = st.val_memo_lb[v]
+            *out_ub = st.val_memo_ub[v]
+            << true
+        }
+        if ms != 0 {
+            << false
+        }
+        st.val_memo_st[v] = -2
+    }
+    ii := st.def_ii[v]
+    if ii < 0 { << narrow_memo_ret(st, v, false, 0, 0, out_lb, out_ub) }
+    ins := &f.instrs[ii]
+    k := ins.kind
+    if k == mir.MI_LOAD_PTR {
+        if ins.d == 1 {
+            << narrow_memo_ret(st, v, true, 0, 255, out_lb, out_ub)
+        }
+        if ins.d == 2 {
+            << narrow_memo_ret(st, v, true, 0, 65535, out_lb, out_ub)
+        }
+        if narrow_norm_w(ins.d) == 8 && ins.b >= 0 && ins.b < st.raw_data_node.len {
+            $pn := st.raw_data_node[ins.b]
+            if pn < 0 { pn = st.elem_node[ins.b] }
+            if pn >= 0 && !comp_poisoned[narrow_uf_find(uf_par, pn)] {
+                << narrow_memo_ret(st, v, true, 0, 255, out_lb, out_ub)
+            }
+        }
+        << narrow_memo_ret(st, v, false, 0, 0, out_lb, out_ub)
+    }
+    if k == mir.MI_LOAD_LOCAL {
+        l := ins.b
+        dblk := st.def_blk[v]
+        if ins.c <= 0 && l >= f.nparams && dblk >= 0 {
+            for ki in 0:st.iv_loc.len {
+                if st.iv_loc[ki] == l && st.iv_blk[ki] == dblk {
+                    << narrow_memo_ret(st, v, true, st.iv_lb[ki], st.iv_ub[ki], out_lb, out_ub)
+                }
+            }
+            if l < st.scalar_ok.len && st.scalar_ok[l] && dblk > 0 && dblk < st.pred_cnt.len &&
+               !narrow_blk_has_store_before(f, dblk, ii, l) {
+                if st.pred_cnt[dblk] == 1 {
+                    p := st.pred_from[st.pred_head[dblk]]
+                    $v0 := -1
+                    $lb0 := 0
+                    $ub0 := 0
+                    if p >= 0 && p != dblk && narrow_blk_reaching_val(f, st, p, l, 0, $&v0) &&
+                       narrow_val_interval(f, st, dblk, v0, depth + 1, uf_par, comp_poisoned, $&lb0, $&ub0) {
+                        << narrow_memo_ret(st, v, true, lb0, ub0, out_lb, out_ub)
+                    }
+                } else if st.pred_cnt[dblk] == 2 {
+                    e0 := st.pred_head[dblk]
+                    e1 := st.pred_next[e0]
+                    p0 := st.pred_from[e0]
+                    p1 := st.pred_from[e1]
+                    $p := -1
+                    $arm_b := -1
+                    if p1 > 0 && st.pred_cnt[p1] == 1 && st.pred_from[st.pred_head[p1]] == p0 &&
+                       f.blocks[p1].tkind == mir.TKIND_JUMP && f.blocks[p1].ta == dblk {
+                        p = p0
+                        arm_b = p1
+                    } else if p0 > 0 && st.pred_cnt[p0] == 1 && st.pred_from[st.pred_head[p0]] == p1 &&
+                              f.blocks[p0].tkind == mir.TKIND_JUMP && f.blocks[p0].ta == dblk {
+                        p = p1
+                        arm_b = p0
+                    }
+                    if p >= 0 && arm_b > 0 && p != dblk && arm_b != dblk && f.blocks[p].tkind == mir.TKIND_BRANCH {
+                        tb := f.blocks[p].tb
+                        tc := f.blocks[p].tc
+                        if (tb == arm_b && tc == dblk) || (tc == arm_b && tb == dblk) {
+                            $v0 := -1
+                            $v_arm := -1
+                            $lb0 := 0
+                            $ub0 := 0
+                            $lba := 0
+                            $uba := 0
+                            if narrow_blk_reaching_val(f, st, p, l, 0, $&v0) &&
+                               narrow_blk_last_store_val(f, st, arm_b, l, $&v_arm) &&
+                               narrow_val_interval(f, st, dblk, v0, depth + 1, uf_par, comp_poisoned, $&lb0, $&ub0) &&
+                               narrow_val_interval(f, st, dblk, v_arm, depth + 1, uf_par, comp_poisoned, $&lba, $&uba) {
+                                $rlb := 0
+                                $rub := 0
+                                if tb == arm_b {
+                                    narrow_refine_cond_bounds(f, st, f.blocks[p].ta, v_arm, v0, lba, uba, lb0, ub0, p, arm_b, l, $&rlb, $&rub)
+                                } else {
+                                    narrow_refine_cond_bounds(f, st, f.blocks[p].ta, v0, v_arm, lb0, ub0, lba, uba, p, arm_b, l, $&rlb, $&rub)
+                                }
+                                << narrow_memo_ret(st, v, true, rlb, rub, out_lb, out_ub)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        << narrow_memo_ret(st, v, false, 0, 0, out_lb, out_ub)
+    }
+    if k == mir.MI_SELECT {
+        $lb1 := 0
+        $ub1 := 0
+        $lb2 := 0
+        $ub2 := 0
+        if narrow_val_interval(f, st, use_blk, ins.c, depth + 1, uf_par, comp_poisoned, $&lb1, $&ub1) &&
+           narrow_val_interval(f, st, use_blk, ins.d, depth + 1, uf_par, comp_poisoned, $&lb2, $&ub2) {
+            $rlb := 0
+            $rub := 0
+            narrow_refine_cond_bounds(f, st, ins.b, ins.c, ins.d, lb1, ub1, lb2, ub2, -1, -1, -1, $&rlb, $&rub)
+            << narrow_memo_ret(st, v, true, rlb, rub, out_lb, out_ub)
+        }
+        << narrow_memo_ret(st, v, false, 0, 0, out_lb, out_ub)
+    }
+    if k == mir.MI_BIN {
+        op := ins.b
+        dc := narrow_peel_copy(st, f, ins.d)
+        cc := narrow_peel_copy(st, f, ins.c)
+        if op == mir.BIN_AND {
+            if dc <= -2 {
+                m := f.consts[0 - dc - 2]
+                if m >= 0 && m <= 65535 {
+                    << narrow_memo_ret(st, v, true, 0, m, out_lb, out_ub)
+                }
+            }
+            if cc <= -2 {
+                m := f.consts[0 - cc - 2]
+                if m >= 0 && m <= 65535 {
+                    << narrow_memo_ret(st, v, true, 0, m, out_lb, out_ub)
+                }
+            }
+            << narrow_memo_ret(st, v, false, 0, 0, out_lb, out_ub)
+        }
+        if op == mir.BIN_OR || op == mir.BIN_XOR {
+            $lb1 := 0
+            $ub1 := 0
+            $lb2 := 0
+            $ub2 := 0
+            if narrow_val_interval(f, st, use_blk, ins.c, depth + 1, uf_par, comp_poisoned, $&lb1, $&ub1) &&
+               narrow_val_interval(f, st, use_blk, ins.d, depth + 1, uf_par, comp_poisoned, $&lb2, $&ub2) &&
+               lb1 >= 0 && ub1 <= 65535 && lb2 >= 0 && ub2 <= 65535 {
+                $mask := 0
+                $hi := ub1
+                if ub2 > hi { hi = ub2 }
+                while mask < hi {
+                    mask = (mask << 1) | 1
+                }
+                << narrow_memo_ret(st, v, true, 0, mask, out_lb, out_ub)
+            }
+            << narrow_memo_ret(st, v, false, 0, 0, out_lb, out_ub)
+        }
+        if op == mir.BIN_MOD && dc <= -2 {
+            dv := f.consts[0 - dc - 2]
+            if dv >= 1 && dv <= 4096 {
+                $lb1 := 0
+                $ub1 := 0
+                if mir.mfn_sval_eq(f, ins.sym, "u") ||
+                   (narrow_val_interval(f, st, use_blk, ins.c, depth + 1, uf_par, comp_poisoned, $&lb1, $&ub1) && lb1 >= 0) {
+                    << narrow_memo_ret(st, v, true, 0, dv - 1, out_lb, out_ub)
+                }
+                << narrow_memo_ret(st, v, true, 0 - (dv - 1), dv - 1, out_lb, out_ub)
+            }
+            << narrow_memo_ret(st, v, false, 0, 0, out_lb, out_ub)
+        }
+        if op == mir.BIN_DIV && dc <= -2 {
+            dv := f.consts[0 - dc - 2]
+            if dv >= 1 {
+                $lb1 := 0
+                $ub1 := 0
+                if narrow_val_interval(f, st, use_blk, ins.c, depth + 1, uf_par, comp_poisoned, $&lb1, $&ub1) && lb1 >= 0 {
+                    << narrow_memo_ret(st, v, true, lb1 / dv, ub1 / dv, out_lb, out_ub)
+                }
+            }
+            << narrow_memo_ret(st, v, false, 0, 0, out_lb, out_ub)
+        }
+        if op == mir.BIN_SHR && dc <= -2 {
+            sh := f.consts[0 - dc - 2]
+            if sh >= 0 && sh <= 62 {
+                if mir.mfn_sval_eq(f, ins.sym, "u") && sh >= 56 {
+                    << narrow_memo_ret(st, v, true, 0, (1 << (64 - sh)) - 1, out_lb, out_ub)
+                }
+                $lb1 := 0
+                $ub1 := 0
+                if narrow_val_interval(f, st, use_blk, ins.c, depth + 1, uf_par, comp_poisoned, $&lb1, $&ub1) && lb1 >= 0 {
+                    << narrow_memo_ret(st, v, true, lb1 >> sh, ub1 >> sh, out_lb, out_ub)
+                }
+            }
+            << narrow_memo_ret(st, v, false, 0, 0, out_lb, out_ub)
+        }
+        if op == mir.BIN_SHL && dc <= -2 {
+            sh := f.consts[0 - dc - 2]
+            if sh >= 0 && sh <= 12 {
+                $lb1 := 0
+                $ub1 := 0
+                if narrow_val_interval(f, st, use_blk, ins.c, depth + 1, uf_par, comp_poisoned, $&lb1, $&ub1) &&
+                   lb1 >= -65536 && ub1 <= 65536 {
+                    rlb := lb1 << sh
+                    rub := ub1 << sh
+                    if rlb >= 0 - NARROW_BOUND_LIM && rub <= NARROW_BOUND_LIM {
+                        << narrow_memo_ret(st, v, true, rlb, rub, out_lb, out_ub)
+                    }
+                }
+            }
+            << narrow_memo_ret(st, v, false, 0, 0, out_lb, out_ub)
+        }
+        if op == mir.BIN_MUL {
+            $lb1 := 0
+            $ub1 := 0
+            $lb2 := 0
+            $ub2 := 0
+            if narrow_val_interval(f, st, use_blk, ins.c, depth + 1, uf_par, comp_poisoned, $&lb1, $&ub1) &&
+               narrow_val_interval(f, st, use_blk, ins.d, depth + 1, uf_par, comp_poisoned, $&lb2, $&ub2) &&
+               lb1 >= -32768 && ub1 <= 32768 && lb2 >= -32768 && ub2 <= 32768 {
+                p1 := lb1 * lb2
+                p2 := lb1 * ub2
+                p3 := ub1 * lb2
+                p4 := ub1 * ub2
+                $rlb := p1
+                if p2 < rlb { rlb = p2 }
+                if p3 < rlb { rlb = p3 }
+                if p4 < rlb { rlb = p4 }
+                $rub := p1
+                if p2 > rub { rub = p2 }
+                if p3 > rub { rub = p3 }
+                if p4 > rub { rub = p4 }
+                if rlb >= 0 - NARROW_BOUND_LIM && rub <= NARROW_BOUND_LIM {
+                    << narrow_memo_ret(st, v, true, rlb, rub, out_lb, out_ub)
+                }
+            }
+            << narrow_memo_ret(st, v, false, 0, 0, out_lb, out_ub)
+        }
+        if op == mir.BIN_ADD || op == mir.BIN_SUB {
+            $lb1 := 0
+            $ub1 := 0
+            $lb2 := 0
+            $ub2 := 0
+            if narrow_val_interval(f, st, use_blk, ins.c, depth + 1, uf_par, comp_poisoned, $&lb1, $&ub1) &&
+               narrow_val_interval(f, st, use_blk, ins.d, depth + 1, uf_par, comp_poisoned, $&lb2, $&ub2) {
+                $rlb := lb1 + lb2
+                $rub := ub1 + ub2
+                if op == mir.BIN_SUB {
+                    rlb = lb1 - ub2
+                    rub = ub1 - lb2
+                }
+                if rlb >= 0 - NARROW_BOUND_LIM && rub <= NARROW_BOUND_LIM {
+                    << narrow_memo_ret(st, v, true, rlb, rub, out_lb, out_ub)
+                }
+            }
+            << narrow_memo_ret(st, v, false, 0, 0, out_lb, out_ub)
+        }
+    }
+    << narrow_memo_ret(st, v, false, 0, 0, out_lb, out_ub)
+}
+
+pub fn opt_narrow_byte_slices_unit(u $&mir.Mir) []bool {
+    empty_skip := []bool{}
+    << opt_narrow_byte_slices_unit_ex(u, &empty_skip)
+}
+
+pub fn opt_narrow_byte_slices_unit_ex(u $&mir.Mir, skip_fns &[]bool) []bool {
+    << opt_narrow_byte_slices_unit_dbg(u, skip_fns, false)
+}
