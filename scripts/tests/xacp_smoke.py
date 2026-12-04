@@ -12,6 +12,10 @@ import subprocess
 import sys
 import tempfile
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[1])
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
 from xacp_cross_protocol_probe import probe, wait_listener
 from xacp_screen_marshal_smoke import Attached, checked, example_path, run_screen_smoke, stdio_checks
 from xacp_screen_marshal_smoke import frame as screen_frame, hello as screen_hello

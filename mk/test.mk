@@ -4,12 +4,12 @@ check test: verify-gen3
 
 # The smoke also runs xacp_cross_protocol_probe against token/no-token TCP peers.
 xacp-test: xu-xacp
-	XU="$(abspath $(XU))" $(PYTHON) scripts/tests/xacp_write_timeout_smoke.py
-	XU="$(abspath $(XU))" $(PYTHON) scripts/tests/fd_wait_read_smoke.py
-	XU="$(abspath $(XU))" $(PYTHON) scripts/tests/xacp_proc_output_smoke.py
-	XU="$(abspath $(XU))" $(PYTHON) scripts/tests/xacp_screenshot_smoke.py
-	XU="$(abspath $(XU))" $(PYTHON) scripts/tests/xacp_ui_record_smoke.py
-	XU="$(abspath $(XU))" $(PYTHON) scripts/tests/xacp_smoke.py
+	PYTHONPATH="$(abspath $(CURDIR)/scripts)" XU="$(abspath $(XU))" $(PYTHON) scripts/tests/xacp_write_timeout_smoke.py
+	PYTHONPATH="$(abspath $(CURDIR)/scripts)" XU="$(abspath $(XU))" $(PYTHON) scripts/tests/fd_wait_read_smoke.py
+	PYTHONPATH="$(abspath $(CURDIR)/scripts)" XU="$(abspath $(XU))" $(PYTHON) scripts/tests/xacp_proc_output_smoke.py
+	PYTHONPATH="$(abspath $(CURDIR)/scripts)" XU="$(abspath $(XU))" $(PYTHON) scripts/tests/xacp_screenshot_smoke.py
+	PYTHONPATH="$(abspath $(CURDIR)/scripts)" XU="$(abspath $(XU))" $(PYTHON) scripts/tests/xacp_ui_record_smoke.py
+	PYTHONPATH="$(abspath $(CURDIR)/scripts)" XU="$(abspath $(XU))" $(PYTHON) scripts/tests/xacp_smoke.py
 
 # Local peers need no external databases or credentials. Product rebuilds are
 # explicit (make xu); this target never silently swaps in the Rust oracle.

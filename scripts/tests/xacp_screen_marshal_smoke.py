@@ -7,8 +7,13 @@ from pathlib import Path
 import select
 import socket
 import subprocess
+import sys
 import tempfile
 import time
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[1])
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 
 from xacp_cross_protocol_probe import probe, wait_listener
 from companion_repos import examples_source_root

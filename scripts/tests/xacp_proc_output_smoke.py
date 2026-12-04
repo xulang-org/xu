@@ -17,6 +17,10 @@ import tempfile
 import threading
 import time
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[1])
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
 from xacp_frame import fd_reader, read_frame
 from xacp_screen_marshal_smoke import checked, frame, hello
 

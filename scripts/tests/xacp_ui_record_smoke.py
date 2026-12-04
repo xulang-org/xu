@@ -11,6 +11,10 @@ import sys
 import tempfile
 import time
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[1])
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
 from xacp_screen_marshal_smoke import Attached, frame, hello
 from xacp_screenshot_smoke import build_fixture, run, scalar
 

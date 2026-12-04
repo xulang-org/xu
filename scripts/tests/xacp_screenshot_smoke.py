@@ -18,6 +18,10 @@ import sys
 import tempfile
 import zlib
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[1])
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
 from xacp_screen_marshal_smoke import Attached, example_path, frame, hello
 from xacp_frame import fd_reader, read_frame
 from xacp_screen_marshal_smoke import checked
