@@ -6,6 +6,22 @@
 
 ---
 
+## Xu 0.17.0
+
+- **编译器分层架构、代码生成演进（P0–P3）与并行代码生成**：
+  - **强制 DAG 编译器分层与代码库模块化**：将编译器重构为显式 DAG 分层模块体系（`src/xu/{span,sym,token,rtabi,ast,lexer,parser,typeenv,types,borrow,checker,mir,lower,opt,mc,codegen,obj,driver}/`），新增函数级并行代码生成（`src/xu/driver/par_codegen.xu`），将编译器、标准库、运行时与 LSP 中全部超过 2000 行的文件拆分为同包模块，将 `Makefile` 拆分为 `mk/*.mk`，整理 `scripts/{bench,release,tests,tools}/`，并新增层级、等价性与编译器基准门禁（`scripts/check_compiler_layers.py`、`scripts/tools/equiv_oracle.py`、`scripts/bench/bench_compiler.py`）。
+  - **证明驱动优化、线性资源义务、按需 Stub 裁剪与静态切面（P0–P3）**：新增证明驱动的守卫递推折叠（`src/xu/opt/opt_recurrence.xu`）、编译期 `@obligation` 线性资源履行检查（`src/xu/checker/scope_move.xu`）、按需裁剪 vec/atomic/symtab stub 与 8 后端 `validate_mir_target_constraints` 显式报错矩阵（`src/xu/driver/driver_build.xu`）、零开销静态 `@tap(enter, exit)` 切面钩子，以及基于结构体布局特化的 `encoding/json` 序列化路径（`src/xu/lower/lower_json_spec.xu`、`src/encoding/json/encode.xu`）。
+- **诊断系统、静态分析与 `xu introspect` / `xu-lsp` 升级**：
+  - **诊断错误码与错误矩阵**：新增注册诊断错误码体系（`XU001`–`XU099` / `XUW01`–`XUW99`）、机器可读 `xu check --diag-format=json` 输出以及错误矩阵生成器（`scripts/tools/generate_error_matrix.py`、`src/xu/typeenv/env.xu`、`src/xu/checker/`、`src/xu/driver/driver_cli.xu`）。
+  - **调用图纯度、并发泛洪分析与 GVN ABI 守卫**：新增自底向上纯度与自顶向下单线程并发泛洪分析（`src/xu/checker/diag.xu`、`src/xu/opt/opt_gvn.xu`），并在纯调用 GVN 快速路径中增加 `.sret` 与非标量 ABI 写入守卫（`src/xu/opt/opt_gvn.xu`）。
+  - **编译器前端 `xu introspect` 与 `xu-lsp` 升级**：新增 `xu introspect`（支持 `--hover`、`--def`、`--complete` 及常驻 `--jsonl` 模式，`src/xu/checker/typed_export.xu`、`src/xu/driver/driver_build.xu`），并将 `xu-lsp` 升级为接入 JSON 诊断及编译器语义悬停（保留源码注释文档）、跳转定义与补全（`src/cmd/lsp/`）。
+- **XuOS 原生目标与安全/调试工具链**：
+  - **XuOS 目标与运行时**：新增 `xuos-x64` / `xuos-arm64` 编译目标、`.xex` 可执行文件发射器（`src/xu/obj/xex.xu`）、XuCore VFS/`sleep`/`pread`/`pwrite`/`munmap` 系统调用（`src/runtime/core/host_xuos.xu`）及对应平台桩实现（`src/crypto/x509/system_xuos.xu`、`src/ui/host_open_xuos.xu`）。
+  - **内存复用调试模式与 `@prototype` 发布门禁**：新增 `XU_DEBUG_FREE=reuse` 释放后复用风险调试模式（`src/runtime/core/core.xu`）以及模块级 `@prototype` 发布构建拦截门禁（`src/xu/parser/parser.xu`、`src/xu/ast/program.xu`、`src/xu/driver/driver.xu`）。
+- **代码生成与标准库性能优化**：
+  - **ARM64/x64 `f32` 浮点寄存器分配**：在 ARM64 与 x86-64 后端直接将 `f32` 值分配至浮点寄存器（`src/xu/codegen/regalloc.xu`、`src/xu/codegen/arm64_base*.xu`、`src/xu/codegen/x64_base*.xu`）。
+  - **`net/http` `ServeMux` 前缀决策树预编译**：将 `ServeMux` 路由表预编译为段前缀决策树以加速路由分发（`src/net/http/mux.xu`）。
+
 ## Xu 0.16.8
 
 - **GVN 过程间摘要持久化与 MIR 优化扩展**：
