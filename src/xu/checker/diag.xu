@@ -1620,3 +1620,216 @@ fn (c &Checker) canonical_fn(fi int) int {
     }
     << fi
 }
+
+fn cg_param_allows_purity(ty int) bool {
+    if types.is_mut_ref_type(ty) || types.is_raw_ptr_type(ty) { << false }
+    if types.is_chan_type(ty) || types.is_map_type(ty) || types.is_fn_type(ty) { << false }
+    if types.is_interface_type(ty) || types.is_temp_type(ty) || types.is_any_type(ty) { << false }
+    << true
+}
+
+fn (c &Checker) fn_body_is_locally_pure(p &ast.Program, fi int) bool {
+    if fi < 0 || fi >= c.env.fns.len { << false }
+    f := &c.env.fns[fi]
+    if f.is_extern || f.is_template || f.variadic || f.recv_mut { << false }
+    if f.tap_enter.len > 0 || f.tap_exit.len > 0 { << false }
+    if fi < c.env.fn_may_throw.len && c.env.fn_may_throw[fi] != 0 { << false }
+    if c.lazy.active && fi < c.n_src_fns && (fi >= c.lazy.fn_checked.len || !c.lazy.fn_checked[fi]) { << false }
+    if f.recv >= 0 && !cg_param_allows_purity(f.recv) { << false }
+    for pi in 0:f.params.len {
+        if !cg_param_allows_purity(f.params[pi]) { << false }
+    }
+    if fi >= c.env.fndecl.len { << false }
+    d := c.env.fndecl[fi]
+    if d < 0 || d >= p.nodes.len { << false }
+    body := p.nodes[d].c
+    if body < 0 { << false }
+    $stk := []int{}
+    $cur := body
+    while cur >= 0 {
+        stk.push(cur)
+        cur = p.nodes[cur].next
+    }
+    $si := 0
+    while si < stk.len {
+        if si > 4096 { << false }
+        u := stk[si]
+        si += 1
+        if u < 0 || u >= p.nodes.len { -> }
+        k := p.nodes[u].kind
+        if k == ast.NK_XU || k == ast.NK_SEND || k == ast.NK_SELECT || k == ast.NK_RECV ||
+           k == ast.NK_EXIT || k == ast.NK_THROW || k == ast.NK_INLINE_ASM ||
+           k == ast.NK_CHAN_INIT || k == ast.NK_MAP_INIT || k == ast.NT_FN_LIT {
+            << false
+        }
+        if k == ast.NK_IF && p.nodes[u].sval == "unsafe" {
+            << false
+        }
+        if k == ast.NK_IDENT || k == ast.NK_FIELD {
+            if c.env.node_global(u) >= 0 { << false }
+        }
+        if k == ast.NK_ASSIGN {
+            t := p.nodes[u].a
+            if t < 0 || t >= p.nodes.len || p.nodes[t].kind != ast.NK_IDENT { << false }
+            if t >= c.env.nlocal.len || c.env.nlocal[t] < 0 { << false }
+        }
+        if k == ast.NK_CALL || k == ast.NK_METHOD_CALL {
+            if u >= c.env.ncall.len || c.env.ncall[u] < 0 { << false }
+        }
+        a := p.nodes[u].a
+        b := p.nodes[u].b
+        cc := p.nodes[u].c
+        if k == ast.NK_CALL || k == ast.NK_ARRAY_LIT || k == ast.NK_IF {
+            $ch := a
+            while ch >= 0 {
+                stk.push(ch)
+                ch = p.nodes[ch].next
+            }
+        } else if k == ast.NK_METHOD_CALL || k == ast.NK_BRANCH || k == ast.NK_MATCH {
+            if a >= 0 { stk.push(a) }
+            $ch := b
+            while ch >= 0 {
+                stk.push(ch)
+                ch = p.nodes[ch].next
+            }
+        } else if k == ast.NK_FOR {
+            if a >= 0 { stk.push(a) }
+            if b >= 0 { stk.push(b) }
+            $ch := cc
+            while ch >= 0 {
+                stk.push(ch)
+                ch = p.nodes[ch].next
+            }
+        } else if k == ast.NK_FOR_EACH || k == ast.NK_WHILE {
+            if a >= 0 { stk.push(a) }
+            $ch := cc
+            while ch >= 0 {
+                stk.push(ch)
+                ch = p.nodes[ch].next
+            }
+        } else if k == ast.NK_ARM_INT || k == ast.NK_ARM_RANGE || k == ast.NK_ARM_ELSE || k == ast.NK_ARM_STR || k == ast.NK_ARM_ENUM {
+            $ch := cc
+            while ch >= 0 {
+                stk.push(ch)
+                ch = p.nodes[ch].next
+            }
+        } else if k == ast.NK_STRUCT_INIT {
+            $ch := a
+            while ch >= 0 {
+                stk.push(ch)
+                ch = p.nodes[ch].next
+            }
+            $ch2 := b
+            while ch2 >= 0 {
+                stk.push(ch2)
+                ch2 = p.nodes[ch2].next
+            }
+        } else {
+            if a >= 0 { stk.push(a) }
+            if b >= 0 && k != ast.NK_LET { stk.push(b) }
+            if cc >= 0 { stk.push(cc) }
+        }
+    }
+    << true
+}
+
+fn cg_is_mt_root_name(name &string) bool {
+    << *name == "rt_mt_enable" || *name == "sched_init_mt_n" ||
+       *name == "task_spawn" || *name == "task_spawn_tiny" ||
+       *name == "task_spawn_word" || *name == "task_spawn_inline" ||
+       *name == "task_init_and_enqueue"
+}
+
+// Linear O(V + E) fixed-point call-graph analysis:
+// 1. Purity bottom-up aggregation (fn_pure): impure callees taint callers.
+// 2. Concurrency top-down flood (fn_single_thread): xu/MT roots flood callees.
+fn (c $&Checker) analyze_call_graph(p &ast.Program) {
+    nf := c.env.fns.len
+    c.fn_pure = []bool{}
+    c.fn_single_thread = []bool{}
+    if nf == 0 { << }
+    $impure := []bool{}
+    $conc := []bool{}
+    $rev_head := []int{}
+    $fwd_head := []int{}
+    for fi in 0:nf {
+        impure.push(!c.fn_body_is_locally_pure(p, fi))
+        $is_mt := fi < c.env.fn_safe_name.len && cg_is_mt_root_name(&c.env.fn_safe_name[fi])
+        conc.push(is_mt)
+        rev_head.push(-1)
+        fwd_head.push(-1)
+    }
+    for ri in 0:c.cg_xu_roots.len {
+        r := c.cg_xu_roots[ri]
+        if r >= 0 && r < nf {
+            conc[r] = true
+        }
+    }
+    $rev_to := []int{}
+    $rev_next := []int{}
+    $fwd_to := []int{}
+    $fwd_next := []int{}
+    for ei in 0:c.cg_from.len {
+        u := c.cg_from[ei]
+        v := c.cg_to[ei]
+        if u < 0 || u >= nf || v < 0 || v >= nf { -> }
+        rev_to.push(u)
+        rev_next.push(rev_head[v])
+        rev_head[v] = rev_to.len - 1
+        fwd_to.push(v)
+        fwd_next.push(fwd_head[u])
+        fwd_head[u] = fwd_to.len - 1
+    }
+    // 1. Bottom-up purity propagation: impure callees mark all transitive callers impure.
+    $iq := []int{}
+    for fi in 0:nf {
+        if impure[fi] { iq.push(fi) }
+    }
+    $iqh := 0
+    while iqh < iq.len {
+        u := iq[iqh]
+        iqh += 1
+        $e := rev_head[u]
+        while e >= 0 {
+            caller := rev_to[e]
+            if !impure[caller] {
+                impure[caller] = true
+                iq.push(caller)
+            }
+            e = rev_next[e]
+        }
+    }
+    // 2. Top-down concurrency flood: xu/MT roots mark all transitive callees concurrent.
+    $cq := []int{}
+    for fi in 0:nf {
+        if conc[fi] { cq.push(fi) }
+    }
+    $cqh := 0
+    while cqh < cq.len {
+        u := cq[cqh]
+        cqh += 1
+        $e := fwd_head[u]
+        while e >= 0 {
+            callee := fwd_to[e]
+            if !conc[callee] {
+                conc[callee] = true
+                cq.push(callee)
+            }
+            e = fwd_next[e]
+        }
+    }
+    for fi in 0:nf {
+        c.fn_pure.push(!impure[fi])
+        c.fn_single_thread.push(!conc[fi])
+    }
+}
+
+pub fn (c &Checker) fn_is_pure(fi int) bool {
+    if fi < 0 || fi >= c.fn_pure.len { << false }
+    << c.fn_pure[fi]
+}
+
+pub fn (c &Checker) fn_is_single_thread(fi int) bool {
+    if fi < 0 || fi >= c.fn_single_thread.len { << false }
+    << c.fn_single_thread[fi]
+}
