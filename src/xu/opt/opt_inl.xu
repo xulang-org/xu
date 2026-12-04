@@ -1,0 +1,1330 @@
+@xu/opt
+
+#xu/mir
+
+#xu/rtabi
+
+// Inlining of small functions for typed MIR.
+//
+// A call to a small, non-recursive function whose locals are never
+// address-taken is replaced by a copy of its body: the callee's locals and
+// temps become fresh ones of the caller, the arguments are stored into the
+// copies of its incoming locals, and each return stores the result into a
+// local read where the call was. A call whose result the caller returns
+// at once turns the callee's returns into the caller's, so a mutually
+// recursive pair becomes a self tail call that opt_tail can turn into a
+// loop. Functions with a hidden result or error word are left alone.
+//
+// Native entries (native_entries[i], the list opt_inline gets: stdlib
+// functions whose bodies the arm64 / x64 backend replaces by hardware
+// AES / SHA-256 / hex code) take part in neither role: their MIR bodies
+// are software stubs (an empty hex_hw_encode, an aes_hw_supported that
+// returns false), so copying one into a caller would drop the hardware
+// path or the call's effect, and rewriting one as a caller is wasted.
+//
+// Arguments are stored into fresh copies of the callee's incoming locals
+// 0..nparams-1, which lower_fn creates first, one word each, for every
+// function; with no hidden .okp / .sret word they are the call's
+// arguments in order. That is all the splice needs, so unlike opt_tail it
+// does not require scalar_params (bool, f64, reference and receiver words
+// are copied like ints); wide by-value parameters are excluded because
+// their copy takes an address.
+//
+// A function changed in a round is not inlined into later callers of the
+// same round; the driver cleans up between rounds.
+//
+// What gets inlined: a single-block callee of at most INL_TINY
+// instructions that never stores to its parameters, anywhere; its
+// instructions are spliced in place of the call with the arguments
+// substituted, so the caller's blocks stay as they are. A callee of at
+// most INL_MAX_INSTRS at a call inside a loop, or one that calls the caller
+// back (breaking mutual recursion), is copied block by block; only those
+// callers need the scalar passes again.
+
+const INL_TINY = 8
+const INL_LEAF = 72
+const INL_LOOP_LEAF = 56
+const INL_MAX_INSTRS = 84
+const INL_CONST_DEAD_INSTRS = 128
+const INL_CONST_DEAD_REAL_BLOCKS = 24
+const INL_CONST_DEAD_GROWTH = 560
+const INL_MAX_BLOCKS = 40
+const INL_MAX_REAL_BLOCKS = 16
+const INL_MAX_GROWTH = 420
+const INL_SINGLE_INSTRS = 240
+const INL_SINGLE_BLOCKS = 80
+const INL_SINGLE_REAL_BLOCKS = 48
+const INL_SINGLE_SLOTS = 48
+const INL_SINGLE_GROWTH = 600
+const INL_SINGLE_LP_INSTRS = 1400
+const INL_SINGLE_LP_BLOCKS = 520
+const INL_SINGLE_LP_REAL_BLOCKS = 220
+const INL_SINGLE_LP_SLOTS = 180
+const INL_SINGLE_LP_GROWTH = 1500
+const INL_MAX_STR_LIT = 256
+const INL_MAX_STR_TOTAL = 512
+
+struct InlOut {
+    base int
+    nblk int
+    cont int
+}
+
+fn inl_is_panic_call(f &mir.MFn, ins &mir.MInstr) bool {
+    << ins.kind == mir.MI_CALL && (mir.mfn_sval_eq(f, ins.sym, rtabi.RT_RT_PANIC) ||
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_INDEX_PANIC) ||
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_IFACE_TAG_PANIC) ||
+       mir.mfn_sval_eq(f, ins.sym, "panic") || mir.mfn_sval_eq(f, ins.sym, "rt_panic"))
+}
+
+fn inl_is_drop_call(f &mir.MFn, ins &mir.MInstr) bool {
+    << ins.kind == mir.MI_CALL && mir.mfn_sval_eq(f, ins.sym, rtabi.RT_FREE_OWNED)
+}
+
+fn inl_is_noinline_fn(label &string) bool {
+    << *label == rtabi.RT_SLICE_PUSH ||
+       *label == rtabi.RT_STR_PUSH_BYTE ||
+       *label == rtabi.RT_STR_PUSH_BYTE_SLOW ||
+       *label == rtabi.RT_STR_PUSH ||
+       *label == rtabi.RT_STR_PUSH_SLOW ||
+       *label == rtabi.RT_DESC_RESERVE ||
+       *label == rtabi.RT_INTRIN_MAKE_INTS ||
+       *label == rtabi.RT_INTRIN_MAKE_STRING ||
+       *label == rtabi.RT_INTRIN_MAKE_BYTES ||
+       *label == rtabi.RT_INTRIN_MAKE_F32S ||
+       *label == rtabi.RT_INTRIN_MAKE_F64S ||
+       *label == rtabi.RT_BYTES_NEW ||
+       *label == rtabi.RT_STR_SLICE ||
+       *label == rtabi.RT_ALLOC ||
+       *label == rtabi.RT_REALLOC ||
+       *label == rtabi.RT_FREE_OWNED ||
+       *label == rtabi.RT_WRITE_FD ||
+       *label == rtabi.RT_EXIT_PROCESS ||
+       *label == rtabi.RT_FFI_FLUSH ||
+       *label == rtabi.RT_SCHED_M0_ENTRY ||
+       *label == rtabi.RT_SCHED_WORKER_RUN ||
+       *label == "_xu_errors_new"
+}
+
+fn inl_is_forbidden_call(f &mir.MFn, ins &mir.MInstr) bool {
+    << ins.kind == mir.MI_CALL && (
+       mir.mfn_sval_eq(f, ins.sym, "__xu_syscall") ||
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_WRITE_FD) ||
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_EXIT_PROCESS))
+}
+
+fn inl_is_cold_call(f &mir.MFn, ins &mir.MInstr) bool {
+    << ins.kind == mir.MI_CALL && (
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_ALLOC) ||
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_REALLOC) ||
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_DESC_RESERVE) ||
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_BYTES_NEW) ||
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_SLICE_PUSH) ||
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_STR_PUSH_BYTE) ||
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_STR_PUSH_BYTE_SLOW) ||
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_STR_PUSH) ||
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_STR_PUSH_SLOW) ||
+       mir.mfn_sval_eq(f, ins.sym, "_xu_errors_new"))
+}
+
+fn inl_is_append_slow_call(f &mir.MFn, ins &mir.MInstr) bool {
+    << ins.kind == mir.MI_CALL && (
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_SLICE_PUSH) ||
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_STR_PUSH_BYTE_SLOW) ||
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_STR_PUSH_SLOW) ||
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_DESC_RESERVE))
+}
+
+fn inl_block_has_cold_call(f &mir.MFn, bi int) bool {
+    $ii := f.blocks[bi].head
+    while ii >= 0 {
+        ins := &f.instrs[ii]
+        if ins.kind != mir.MI_NOP && inl_is_cold_call(f, ins) {
+            << true
+        }
+        ii = ins.next
+    }
+    << false
+}
+
+fn inl_is_cold_loop_branch_arm(f &mir.MFn, bi int, lps &[]mir.LoopInfo) bool {
+    nb := f.blocks.len
+    if bi <= 0 || bi >= nb {
+        << false
+    }
+    for li in 0:lps.len {
+        if lps[li].header == bi {
+            << false
+        }
+    }
+    $ii := f.blocks[bi].head
+    while ii >= 0 {
+        ins := &f.instrs[ii]
+        if ins.kind != mir.MI_NOP && inl_is_cold_call(f, ins) && !inl_is_append_slow_call(f, ins) {
+            << false
+        }
+        ii = ins.next
+    }
+    $preds := 0
+    for p in 0:nb {
+        tk := f.blocks[p].tkind
+        if tk == mir.TKIND_JUMP {
+            if f.blocks[p].ta == bi {
+                << false
+            }
+        } else if tk == mir.TKIND_BRANCH {
+            tb := f.blocks[p].tb
+            tc := f.blocks[p].tc
+            if tb == bi || tc == bi {
+                if tb == tc {
+                    << false
+                }
+                preds += 1
+                $sib := tb
+                if sib == bi {
+                    sib = tc
+                }
+                if sib < 0 || sib >= nb {
+                    << false
+                }
+                if inl_block_has_cold_call(f, sib) || inl_is_panic_block(f, sib) {
+                    << false
+                }
+            }
+        }
+    }
+    << preds >= 1
+}
+
+fn inl_mark_loop_blocks(lps &[]mir.LoopInfo, nb int) []bool {
+    $res := []bool{}
+    for _ in 0:nb {
+        res.push(false)
+    }
+    for li in 0:lps.len {
+        for lbi in 0:lps[li].blocks.len {
+            lb := lps[li].blocks[lbi]
+            if lb >= 0 && lb < nb {
+                res[lb] = true
+            }
+        }
+    }
+    << res
+}
+
+fn inl_loop_blocks(f &mir.MFn) []bool {
+    lps := mir.find_loops(f, false)
+    << inl_mark_loop_blocks(&lps, f.blocks.len)
+}
+
+fn inl_is_panic_block(f &mir.MFn, bi int) bool {
+    $ii := f.blocks[bi].head
+    while ii >= 0 {
+        ins := &f.instrs[ii]
+        if ins.kind != mir.MI_NOP {
+            << inl_is_panic_call(f, ins)
+        }
+        ii = ins.next
+    }
+    << false
+}
+
+// Linked instruction count of f within budgets, or -1 when f cannot be inlined.
+fn inl_measure(f &mir.MFn, max_instrs int, max_blocks int, max_real_blocks int, max_slots int, has_cold $&bool) int {
+    *has_cold = false
+    if f.is_extern || f.is_weak || f.is_naked || f.is_interrupt || f.is_noinline || f.blocks.len == 0 || f.blocks.len > max_blocks || f.label == "_xu_main" || inl_is_noinline_fn(&f.label) {
+        << 0 - 1
+    }
+    if f.nparams > f.locals.len || f.nparams > f.local_names.len || f.nparams > f.locals_nslots.len {
+        << 0 - 1
+    }
+    for i in 0:f.nparams {
+        if f.locals_nslots[i] != 1 {
+            << 0 - 1
+        }
+    }
+    nb := f.blocks.len
+    $reach := []bool{}
+    for _ in 0:nb {
+        reach.push(false)
+    }
+    $q := []int{}
+    reach[0] = true
+    q.push(0)
+    $qh := 0
+    while qh < q.len {
+        cur_b := q[qh]
+        qh += 1
+        tk := f.blocks[cur_b].tkind
+        if tk == mir.TKIND_JUMP {
+            s := f.blocks[cur_b].ta
+            if s >= 0 && s < nb && !reach[s] {
+                reach[s] = true
+                q.push(s)
+            }
+        } else if tk == mir.TKIND_BRANCH {
+            sb := f.blocks[cur_b].tb
+            if sb >= 0 && sb < nb && !reach[sb] {
+                reach[sb] = true
+                q.push(sb)
+            }
+            sc := f.blocks[cur_b].tc
+            if sc >= 0 && sc < nb && !reach[sc] {
+                reach[sc] = true
+                q.push(sc)
+            }
+        }
+    }
+    $lp_computed := false
+    $lps := []mir.LoopInfo{}
+    $in_real_lp := []bool{}
+    $n := 0
+    $real_blks := 0
+    $cold_calls := 0
+    $cold_instrs := 0
+    $cold_found := false
+    $has_addr := false
+    $str_bytes := 0
+    for bi in 0:nb {
+        if !reach[bi] {
+            ->
+        }
+        tk := f.blocks[bi].tkind
+        if tk != mir.TKIND_JUMP && tk != mir.TKIND_BRANCH && tk != mir.TKIND_RETURN {
+            << 0 - 1
+        }
+        $cold_blk := false
+        $blk_non_nop := 0
+        $blk_non_panic := 0
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_NOP {
+                ii = ins.next
+                ->
+            }
+            if !fold_known_kind(k) {
+                << 0 - 1
+            }
+            if k == mir.MI_STR_CONST {
+                if mir.mfn_sval_len(f, ins.sym) > INL_MAX_STR_LIT {
+                    << 0 - 1
+                }
+                str_bytes += mir.mfn_sval_len(f, ins.sym)
+                if str_bytes > INL_MAX_STR_TOTAL {
+                    << 0 - 1
+                }
+            }
+            if k == mir.MI_ADDR {
+                has_addr = true
+            }
+            if k == mir.MI_CALL && mir.mfn_sval_eq(f, ins.sym, f.label) {
+                << 0 - 1
+            }
+            if inl_is_forbidden_call(f, ins) {
+                << 0 - 1
+            }
+            if inl_is_cold_call(f, ins) {
+                if bi == 0 || (f.label.len >= 12 && f.label[0:12] == "_xu_runtime_") {
+                    << 0 - 1
+                }
+                if !lp_computed {
+                    lp_computed = true
+                    lps = mir.find_loops(f, false)
+                    in_real_lp = inl_mark_loop_blocks(&lps, nb)
+                }
+                if in_real_lp[bi] && !inl_is_cold_loop_branch_arm(f, bi, &lps) {
+                    << 0 - 1
+                }
+                cold_blk = true
+                cold_calls += 1
+                if cold_calls > 3 {
+                    << 0 - 1
+                }
+            }
+            blk_non_nop += 1
+            if !inl_is_panic_call(f, ins) && !(k == mir.MI_BIN && mir.mfn_sval_eq(f, ins.sym, "bounds")) {
+                blk_non_panic += 1
+            }
+            ii = ins.next
+        }
+        if cold_blk {
+            cold_found = true
+            cold_instrs += blk_non_nop
+            if cold_instrs > 48 {
+                << 0 - 1
+            }
+        } else {
+            is_panic_guard := f.blocks[bi].tkind == mir.TKIND_BRANCH &&
+                              (inl_is_panic_block(f, f.blocks[bi].tb) || inl_is_panic_block(f, f.blocks[bi].tc))
+            if !inl_is_panic_block(f, bi) && !is_panic_guard {
+                real_blks += 1
+                if real_blks > max_real_blocks {
+                    << 0 - 1
+                }
+            }
+            n += blk_non_panic
+            if n > max_instrs {
+                << 0 - 1
+            }
+        }
+    }
+    if has_addr {
+        $slot_sum := 0
+        for i in 0:f.locals.len {
+            slot_sum += f.locals_nslots[i]
+        }
+        if slot_sum > max_slots {
+            << 0 - 1
+        }
+    }
+    *has_cold = cold_found
+    << n
+}
+
+fn inl_size(f &mir.MFn, has_cold $&bool) int {
+    << inl_measure(f, INL_MAX_INSTRS, INL_MAX_BLOCKS, INL_MAX_REAL_BLOCKS, 32, has_cold)
+}
+
+fn inl_single_size(f &mir.MFn, has_cold $&bool) int {
+    << inl_measure(f, INL_SINGLE_INSTRS, INL_SINGLE_BLOCKS, INL_SINGLE_REAL_BLOCKS, INL_SINGLE_SLOTS, has_cold)
+}
+
+fn inl_single_lp_size(f &mir.MFn, has_cold $&bool) int {
+    << inl_measure(f, INL_SINGLE_LP_INSTRS, INL_SINGLE_LP_BLOCKS, INL_SINGLE_LP_REAL_BLOCKS, INL_SINGLE_LP_SLOTS, has_cold)
+}
+
+fn inl_uses_agg(f &mir.MFn) bool {
+    if f.nparams > 0 && f.local_names.len > 0 && (f.local_names[0] == ".sret" || f.local_names[0] == ".okp") {
+        << true
+    }
+    nb := f.blocks.len
+    if nb == 0 {
+        << false
+    }
+    $reach := []bool{}
+    for _ in 0:nb {
+        reach.push(false)
+    }
+    $q := []int{}
+    reach[0] = true
+    q.push(0)
+    $qh := 0
+    while qh < q.len {
+        cur_b := q[qh]
+        qh += 1
+        tk := f.blocks[cur_b].tkind
+        if tk == mir.TKIND_JUMP {
+            s := f.blocks[cur_b].ta
+            if s >= 0 && s < nb && !reach[s] {
+                reach[s] = true
+                q.push(s)
+            }
+        } else if tk == mir.TKIND_BRANCH {
+            sb := f.blocks[cur_b].tb
+            if sb >= 0 && sb < nb && !reach[sb] {
+                reach[sb] = true
+                q.push(sb)
+            }
+            sc := f.blocks[cur_b].tc
+            if sc >= 0 && sc < nb && !reach[sc] {
+                reach[sc] = true
+                q.push(sc)
+            }
+        }
+    }
+    for bi in 0:nb {
+        if !reach[bi] { -> }
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            if f.instrs[ii].kind == mir.MI_ADDR {
+                << true
+            }
+            ii = f.instrs[ii].next
+        }
+    }
+    << false
+}
+
+fn inl_live_instrs(f &mir.MFn) int {
+    $n := 0
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            if f.instrs[ii].kind != mir.MI_NOP {
+                n += 1
+            }
+            ii = f.instrs[ii].next
+        }
+    }
+    << n
+}
+
+fn inl_argc(f &mir.MFn, call int) int {
+    $n := 0
+    $a := f.instrs[call].c
+    while a >= 0 {
+        n += 1
+        a = f.margs[a].next
+    }
+    << n
+}
+
+fn inl_const_argc(f &mir.MFn, call int) int {
+    $n := 0
+    $a := f.instrs[call].c
+    while a >= 0 {
+        if f.margs[a].v <= 0 - 2 {
+            n += 1
+        }
+        a = f.margs[a].next
+    }
+    << n
+}
+
+// A callee operand as the caller sees it.
+fn inl_val(f $&mir.MFn, g &mir.MFn, v int, tbase int) int {
+    if v >= 0 {
+        << tbase + v
+    }
+    if v <= 0 - 2 {
+        << mir.alloc_const(f, g.consts[0 - v - 2])
+    }
+    << v
+}
+
+fn inl_dst(a int, tbase int) int {
+    if a >= 0 {
+        << tbase + a
+    }
+    << a
+}
+
+fn inl_args(f $&mir.MFn, g &mir.MFn, first int, tbase int) int {
+    $vals := []int{}
+    $a := first
+    while a >= 0 {
+        vals.push(inl_val(f, g, g.margs[a].v, tbase))
+        a = g.margs[a].next
+    }
+    if vals.len == 0 {
+        << 0 - 1
+    }
+    head := f.margs.len
+    for i in 0:vals.len {
+        $nx := 0 - 1
+        if i + 1 < vals.len {
+            nx = head + i + 1
+        }
+        f.margs.push(mir.MArg{v: vals[i], next: nx})
+    }
+    << head
+}
+
+fn inl_emit(f $&mir.MFn, b int, kind int, a int, bb int, c int, line int) {
+    $ins := mir.minstr_new(kind)
+    ins.a = a
+    ins.b = bb
+    ins.c = c
+    ins.line = line
+    mir.emit_to_bb(f, b, ins)
+}
+
+fn inl_new_local(f $&mir.MFn, ty int, nslots int, owning bool, name string) int {
+    id := f.locals.len
+    f.locals.push(ty)
+    f.locals_nslots.push(nslots)
+    f.locals_owning.push(owning)
+    f.local_names.push(name)
+    << id
+}
+
+struct InlPtrInfo {
+    def_cnt []int
+    def_ii []int
+    store_cnt []int
+    addr_taken []bool
+}
+
+fn inl_ptr_info(f &mir.MFn) InlPtrInfo {
+    nt := f.temps.len
+    nl := f.locals.len
+    $info := InlPtrInfo{
+        def_cnt: []int{},
+        def_ii: []int{},
+        store_cnt: []int{},
+        addr_taken: []bool{}
+    }
+    for _ in 0:nt {
+        info.def_cnt.push(0)
+        info.def_ii.push(0 - 1)
+    }
+    for _ in 0:nl {
+        info.store_cnt.push(0)
+        info.addr_taken.push(false)
+    }
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if k != mir.MI_NOP {
+                if mir.fold_defines(k) {
+                    if ins.a >= 0 && ins.a < nt {
+                        info.def_cnt[ins.a] = info.def_cnt[ins.a] + 1
+                        info.def_ii[ins.a] = ii
+                    }
+                } else if k == mir.MI_STORE_LOCAL {
+                    if ins.a >= 0 && ins.a < nl {
+                        info.store_cnt[ins.a] = info.store_cnt[ins.a] + 1
+                    }
+                }
+                if k == mir.MI_ADDR {
+                    if ins.b >= 0 && ins.b < nl {
+                        info.addr_taken[ins.b] = true
+                    }
+                }
+            }
+            ii = ins.next
+        }
+    }
+    << info
+}
+
+// Traces temp `v` back through up to 6 MI_COPY / MI_BIN(ADD/SUB const) steps
+// across single-def temps to MI_LOAD_LOCAL (kind 1) or MI_ADDR (kind 2).
+fn inl_trace_ptr(f &mir.MFn, info &InlPtrInfo, v int, out_kind $&int, out_local $&int, out_off $&int) bool {
+    $cur := v
+    $byte_off := 0
+    $steps := 0
+    while steps <= 6 {
+        if cur < 0 || cur >= info.def_cnt.len || info.def_cnt[cur] != 1 {
+            << false
+        }
+        ii := info.def_ii[cur]
+        if ii < 0 {
+            << false
+        }
+        ins := &f.instrs[ii]
+        k := ins.kind
+        if k == mir.MI_LOAD_LOCAL {
+            *out_kind = 1
+            *out_local = ins.b
+            *out_off = ins.c
+            << true
+        }
+        if k == mir.MI_ADDR {
+            *out_kind = 2
+            *out_local = ins.b
+            *out_off = byte_off
+            << true
+        }
+        if steps == 6 {
+            << false
+        }
+        if k == mir.MI_COPY {
+            cur = ins.b
+        } else if k == mir.MI_BIN {
+            if ins.b == mir.BIN_ADD {
+                if ins.c >= 0 && ins.d <= 0 - 2 {
+                    ci := 0 - ins.d - 2
+                    if ci < 0 || ci >= f.consts.len {
+                        << false
+                    }
+                    byte_off += f.consts[ci]
+                    cur = ins.c
+                } else if ins.d >= 0 && ins.c <= 0 - 2 {
+                    ci := 0 - ins.c - 2
+                    if ci < 0 || ci >= f.consts.len {
+                        << false
+                    }
+                    byte_off += f.consts[ci]
+                    cur = ins.d
+                } else {
+                    << false
+                }
+            } else if ins.b == mir.BIN_SUB {
+                if ins.c >= 0 && ins.d <= 0 - 2 {
+                    ci := 0 - ins.d - 2
+                    if ci < 0 || ci >= f.consts.len {
+                        << false
+                    }
+                    byte_off -= f.consts[ci]
+                    cur = ins.c
+                } else {
+                    << false
+                }
+            } else {
+                << false
+            }
+        } else {
+            << false
+        }
+        steps += 1
+    }
+    << false
+}
+
+fn inl_mapped_scope(scope_map &[]int, s int) int {
+    if s > 0 && s < scope_map.len {
+        << scope_map[s]
+    }
+    << 0
+}
+
+// Computes sound remapping from callee scope_id to caller scope_id at `call`.
+fn inl_scope_map(f &mir.MFn, g &mir.MFn, call int) []int {
+    $max_s := 0
+    for bi in 0:g.blocks.len {
+        $ii := g.blocks[bi].head
+        while ii >= 0 {
+            ins := &g.instrs[ii]
+            if ins.kind != mir.MI_NOP && ins.scope_id > max_s {
+                max_s = ins.scope_id
+            }
+            ii = ins.next
+        }
+    }
+    $scope_map := []int{}
+    if max_s <= 0 {
+        << scope_map
+    }
+    $s_owner := []int{}
+    for _ in 0:max_s + 1 {
+        scope_map.push(0)
+        s_owner.push(0 - 1)
+    }
+    g_info := inl_ptr_info(g)
+    for bi in 0:g.blocks.len {
+        $ii := g.blocks[bi].head
+        while ii >= 0 {
+            ins := &g.instrs[ii]
+            if ins.kind != mir.MI_NOP && ins.scope_id > 0 {
+                s := ins.scope_id
+                if s_owner[s] != 0 - 2 {
+                    $base_v := 0 - 1
+                    if ins.kind == mir.MI_LOAD_PTR {
+                        base_v = ins.b
+                    } else if ins.kind == mir.MI_STORE_PTR {
+                        base_v = ins.a
+                    }
+                    if base_v < 0 {
+                        s_owner[s] = 0 - 2
+                    } else {
+                        $tk := 0
+                        $tl := 0 - 1
+                        $toff := 0
+                        if !inl_trace_ptr(g, &g_info, base_v, $&tk, $&tl, $&toff) ||
+                           tk != 1 || tl < 0 || tl >= g.nparams || toff != 0 ||
+                           g_info.store_cnt[tl] != 0 || g_info.addr_taken[tl] {
+                            s_owner[s] = 0 - 2
+                        } else if s_owner[s] == 0 - 1 {
+                            s_owner[s] = tl
+                        } else if s_owner[s] != tl {
+                            s_owner[s] = 0 - 2
+                        }
+                    }
+                }
+            }
+            ii = ins.next
+        }
+    }
+    $need_pi := []bool{}
+    $any_owned := false
+    for _ in 0:g.nparams {
+        need_pi.push(false)
+    }
+    for s in 1:max_s + 1 {
+        if s_owner[s] >= 0 && s_owner[s] < g.nparams {
+            need_pi[s_owner[s]] = true
+            any_owned = true
+        }
+    }
+    if !any_owned {
+        << scope_map
+    }
+    $args := []int{}
+    $a := f.instrs[call].c
+    while a >= 0 {
+        args.push(f.margs[a].v)
+        a = f.margs[a].next
+    }
+    f_info := inl_ptr_info(f)
+    $param_cs := []int{}
+    for pi in 0:g.nparams {
+        $cs := 0
+        if need_pi[pi] && pi < args.len {
+            $tk := 0
+            $tl := 0 - 1
+            $toff := 0
+            if inl_trace_ptr(f, &f_info, args[pi], $&tk, $&tl, $&toff) && tl >= 0 && tl < f.locals.len {
+                $safe_l := tk == 2
+                if tk == 1 {
+                    safe_l = !f_info.addr_taken[tl] &&
+                             ((tl < f.nparams && f_info.store_cnt[tl] == 0) ||
+                              (tl >= f.nparams && f_info.store_cnt[tl] <= 1))
+                }
+                if safe_l {
+                    $conflict := false
+                    for bi in 0:f.blocks.len {
+                        $ii := f.blocks[bi].head
+                        while ii >= 0 {
+                            ins := &f.instrs[ii]
+                            if ins.kind != mir.MI_NOP && ins.scope_id > 0 &&
+                               (ins.kind == mir.MI_LOAD_PTR || ins.kind == mir.MI_STORE_PTR) {
+                                $base_v := ins.b
+                                if ins.kind == mir.MI_STORE_PTR {
+                                    base_v = ins.a
+                                }
+                                $ak := 0
+                                $al := 0 - 1
+                                $aoff := 0
+                                if inl_trace_ptr(f, &f_info, base_v, $&ak, $&al, $&aoff) &&
+                                   ak == tk && al == tl && aoff == toff {
+                                    if cs == 0 {
+                                        cs = ins.scope_id
+                                    } else if cs != ins.scope_id {
+                                        conflict = true
+                                        <-
+                                    }
+                                }
+                            }
+                            ii = ins.next
+                        }
+                        if conflict {
+                            <-
+                        }
+                    }
+                    if conflict {
+                        cs = 0
+                    }
+                }
+            }
+        }
+        param_cs.push(cs)
+    }
+    for s in 1:max_s + 1 {
+        pi := s_owner[s]
+        if pi >= 0 && pi < param_cs.len {
+            scope_map[s] = param_cs[pi]
+        }
+    }
+    << scope_map
+}
+
+// Replaces the call instruction `call` of block b (prev is the instruction
+// before it, or -1) by a copy of g. With tail, b returns the call's result
+// and the copy returns in its place.
+fn inl_site(f $&mir.MFn, g &mir.MFn, b int, prev int, call int, tail bool) InlOut {
+    scope_map := inl_scope_map(f, g, call)
+    t := f.instrs[call].a
+    first := f.instrs[call].c
+    line := f.instrs[call].line
+    tbase := f.temps.len
+    for _ in 0:g.temps.len {
+        mir.alloc_temp(f)
+    }
+    lbase := f.locals.len
+    for i in 0:g.locals.len {
+        inl_new_local(f, g.locals[i], g.locals_nslots[i], g.locals_owning[i], "." + g.local_names[i])
+    }
+    $ret_local := 0 - 1
+    $cont := 0 - 1
+    if !tail {
+        // The rest of b moves to a new block that starts by reading the
+        // result; the call instruction itself becomes that read.
+        ret_local = inl_new_local(f, 1, 1, false, ".ret")
+        cont = f.blocks.len
+        f.blocks.push(mir.mblock_new())
+        f.blocks[cont].head = call
+        f.blocks[cont].tail = f.blocks[b].tail
+        f.blocks[cont].tkind = f.blocks[b].tkind
+        f.blocks[cont].ta = f.blocks[b].ta
+        f.blocks[cont].tb = f.blocks[b].tb
+        f.blocks[cont].tc = f.blocks[b].tc
+        f.blocks[cont].line = f.blocks[b].line
+        f.instrs[call].kind = mir.MI_LOAD_LOCAL
+        f.instrs[call].a = t
+        f.instrs[call].b = ret_local
+        f.instrs[call].c = 0
+        f.instrs[call].d = 0 - 1
+        f.instrs[call].sym = 0
+    }
+    if prev >= 0 {
+        f.instrs[prev].next = 0 - 1
+        f.blocks[b].tail = prev
+    } else {
+        f.blocks[b].head = 0 - 1
+        f.blocks[b].tail = 0 - 1
+    }
+    $a := first
+    $pi := 0
+    while a >= 0 {
+        inl_emit(f, b, mir.MI_STORE_LOCAL, lbase + pi, f.margs[a].v, 0, line)
+        pi += 1
+        a = f.margs[a].next
+    }
+    base := f.blocks.len
+    for _ in 0:g.blocks.len {
+        f.blocks.push(mir.mblock_new())
+    }
+    f.blocks[b].tkind = mir.TKIND_JUMP
+    f.blocks[b].ta = base
+    f.blocks[b].tb = 0 - 1
+    f.blocks[b].tc = 0 - 1
+    for j in 0:g.blocks.len {
+        nbi := base + j
+        f.blocks[nbi].line = g.blocks[j].line
+        $ii := g.blocks[j].head
+        while ii >= 0 {
+            src := ~g.instrs[ii]
+            k := src.kind
+            $ins := mir.minstr_new(k)
+            ins.line = src.line
+            ins.col = src.col
+            ins.file = src.file
+            if src.sym > 0 { ins.sym = mir.mfn_intern_sval(f, mir.mfn_sval_ref(g, src.sym)) }
+            ins.scope_id = inl_mapped_scope(&scope_map, src.scope_id)
+            if k == mir.MI_COPY {
+                ins.a = inl_dst(src.a, tbase)
+                ins.b = inl_val(f, g, src.b, tbase)
+            } else if k == mir.MI_LOAD_LOCAL {
+                ins.a = inl_dst(src.a, tbase)
+                ins.b = lbase + src.b
+                ins.c = src.c
+            } else if k == mir.MI_STORE_LOCAL {
+                ins.a = lbase + src.a
+                ins.b = inl_val(f, g, src.b, tbase)
+                ins.c = src.c
+            } else if k == mir.MI_ADDR {
+                ins.a = inl_dst(src.a, tbase)
+                ins.b = lbase + src.b
+            } else if k == mir.MI_LOAD_PTR {
+                ins.a = inl_dst(src.a, tbase)
+                ins.b = inl_val(f, g, src.b, tbase)
+                ins.c = src.c
+                ins.d = src.d
+            } else if k == mir.MI_STORE_PTR {
+                ins.a = inl_val(f, g, src.a, tbase)
+                ins.b = inl_val(f, g, src.b, tbase)
+                ins.c = src.c
+                ins.d = src.d
+            } else if k == mir.MI_BIN {
+                ins.a = inl_dst(src.a, tbase)
+                ins.b = src.b
+                ins.c = inl_val(f, g, src.c, tbase)
+                ins.d = inl_val(f, g, src.d, tbase)
+            } else if k == mir.MI_UN {
+                ins.a = inl_dst(src.a, tbase)
+                ins.b = src.b
+                ins.c = inl_val(f, g, src.c, tbase)
+            } else if k == mir.MI_SELECT {
+                ins.a = inl_dst(src.a, tbase)
+                ins.b = inl_val(f, g, src.b, tbase)
+                ins.c = inl_val(f, g, src.c, tbase)
+                ins.d = inl_val(f, g, src.d, tbase)
+            } else if k == mir.MI_CALL || (k == mir.MI_ASM && src.c >= 0) {
+                ins.a = inl_dst(src.a, tbase)
+                ins.c = inl_args(f, g, src.c, tbase)
+            } else if k == mir.MI_CALL_IND {
+                ins.a = inl_dst(src.a, tbase)
+                ins.b = inl_val(f, g, src.b, tbase)
+                ins.c = inl_args(f, g, src.c, tbase)
+            } else if k == mir.MI_STR_CONST {
+                ins.a = inl_dst(src.a, tbase)
+                ins.d = src.d
+            } else {
+                ins.a = inl_dst(src.a, tbase)
+            }
+            mir.emit_to_bb(f, nbi, ins)
+            ii = src.next
+        }
+        tk := g.blocks[j].tkind
+        if tk == mir.TKIND_JUMP {
+            f.blocks[nbi].tkind = mir.TKIND_JUMP
+            f.blocks[nbi].ta = base + g.blocks[j].ta
+        } else if tk == mir.TKIND_BRANCH {
+            f.blocks[nbi].tkind = mir.TKIND_BRANCH
+            f.blocks[nbi].ta = inl_val(f, g, g.blocks[j].ta, tbase)
+            f.blocks[nbi].tb = base + g.blocks[j].tb
+            f.blocks[nbi].tc = base + g.blocks[j].tc
+        } else if tk == mir.TKIND_RETURN {
+            v := inl_val(f, g, g.blocks[j].ta, tbase)
+            if tail {
+                f.blocks[nbi].tkind = mir.TKIND_RETURN
+                f.blocks[nbi].ta = v
+            } else {
+                inl_emit(f, nbi, mir.MI_STORE_LOCAL, ret_local, v, 0, g.blocks[j].line)
+                f.blocks[nbi].tkind = mir.TKIND_JUMP
+                f.blocks[nbi].ta = cont
+            }
+        }
+    }
+    << InlOut{base: base, nblk: g.blocks.len, cont: cont}
+}
+
+// Whether f can be spliced: one block, small (or pure leaf up to INL_LEAF),
+// parameters only read.
+fn inl_spliceable(f &mir.MFn, size int) bool {
+    if size < 0 || size > INL_LEAF || f.blocks.len != 1 || f.blocks[0].tkind != mir.TKIND_RETURN {
+        << false
+    }
+    if f.nparams > 0 && f.local_names.len > 0 && (f.local_names[0] == ".sret" || f.local_names[0] == ".okp") {
+        << false
+    }
+    if size > INL_TINY && inl_uses_agg(f) {
+        << false
+    }
+    need_pure := size > INL_TINY
+    if need_pure && f.nparams > 4 {
+        << false
+    }
+    $ii := f.blocks[0].head
+    while ii >= 0 {
+        if inl_is_forbidden_call(f, &f.instrs[ii]) || inl_is_cold_call(f, &f.instrs[ii]) {
+            << false
+        }
+        k := f.instrs[ii].kind
+        if k == mir.MI_ADDR && f.instrs[ii].b < f.nparams {
+            << false
+        }
+        if need_pure && (k == mir.MI_CALL || k == mir.MI_CALL_IND || k == mir.MI_STORE_PTR || k == mir.MI_ASM) {
+            << false
+        }
+        if k == mir.MI_STORE_LOCAL && f.instrs[ii].a < f.nparams {
+            << false
+        }
+        if k == mir.MI_LOAD_LOCAL && f.instrs[ii].b < f.nparams && f.instrs[ii].c > 0 {
+            << false
+        }
+        ii = f.instrs[ii].next
+    }
+    << true
+}
+
+// A callee operand during a splice: sub[t] is the caller operand standing
+// for callee temp t (an argument), or -1.
+fn inl_sval(f $&mir.MFn, g &mir.MFn, v int, tbase int, sub &[]int) int {
+    if v >= 0 {
+        if sub[v] != 0 - 1 {
+            << sub[v]
+        }
+        << tbase + v
+    }
+    if v <= 0 - 2 {
+        << mir.alloc_const(f, g.consts[0 - v - 2])
+    }
+    << v
+}
+
+fn inl_sargs(f $&mir.MFn, g &mir.MFn, first int, tbase int, sub &[]int) int {
+    $vals := []int{}
+    $a := first
+    while a >= 0 {
+        vals.push(inl_sval(f, g, g.margs[a].v, tbase, sub))
+        a = g.margs[a].next
+    }
+    if vals.len == 0 {
+        << 0 - 1
+    }
+    head := f.margs.len
+    for i in 0:vals.len {
+        $nx := 0 - 1
+        if i + 1 < vals.len {
+            nx = head + i + 1
+        }
+        f.margs.push(mir.MArg{v: vals[i], next: nx})
+    }
+    << head
+}
+
+// Splices the single block of g in front of the call instruction `call`
+// of block b, which becomes a copy of the returned value.
+fn inl_splice(f $&mir.MFn, g &mir.MFn, b int, prev int, call int) {
+    scope_map := inl_scope_map(f, g, call)
+    t := f.instrs[call].a
+    $args := []int{}
+    $a := f.instrs[call].c
+    while a >= 0 {
+        args.push(f.margs[a].v)
+        a = f.margs[a].next
+    }
+    tbase := f.temps.len
+    $sub := []int{}
+    for _ in 0:g.temps.len {
+        mir.alloc_temp(f)
+        sub.push(0 - 1)
+    }
+    // Only the callee's own locals need copies; parameters are read
+    // straight from the arguments.
+    lbase := f.locals.len - g.nparams
+    for i in g.nparams:g.locals.len {
+        inl_new_local(f, g.locals[i], g.locals_nslots[i], g.locals_owning[i], "." + g.local_names[i])
+    }
+    $last := prev
+    $ii := g.blocks[0].head
+    while ii >= 0 {
+        src := ~g.instrs[ii]
+        k := src.kind
+        if k == mir.MI_NOP {
+            ii = src.next
+            ->
+        }
+        if k == mir.MI_LOAD_LOCAL && src.b < g.nparams {
+            if src.a >= 0 && src.b < args.len {
+                sub[src.a] = args[src.b]
+            }
+            ii = src.next
+            ->
+        }
+        $ins := mir.minstr_new(k)
+        ins.line = f.instrs[call].line
+        ins.col = f.instrs[call].col
+        ins.file = f.instrs[call].file
+        if src.sym > 0 { ins.sym = mir.mfn_intern_sval(f, mir.mfn_sval_ref(g, src.sym)) }
+        ins.scope_id = inl_mapped_scope(&scope_map, src.scope_id)
+        if k == mir.MI_COPY {
+            ins.a = inl_dst(src.a, tbase)
+            ins.b = inl_sval(f, g, src.b, tbase, &sub)
+        } else if k == mir.MI_LOAD_LOCAL {
+            ins.a = inl_dst(src.a, tbase)
+            ins.b = lbase + src.b
+            ins.c = src.c
+        } else if k == mir.MI_STORE_LOCAL {
+            ins.a = lbase + src.a
+            ins.b = inl_sval(f, g, src.b, tbase, &sub)
+            ins.c = src.c
+        } else if k == mir.MI_ADDR {
+            ins.a = inl_dst(src.a, tbase)
+            ins.b = lbase + src.b
+        } else if k == mir.MI_LOAD_PTR {
+            ins.a = inl_dst(src.a, tbase)
+            ins.b = inl_sval(f, g, src.b, tbase, &sub)
+            ins.c = src.c
+            ins.d = src.d
+        } else if k == mir.MI_STORE_PTR {
+            ins.a = inl_sval(f, g, src.a, tbase, &sub)
+            ins.b = inl_sval(f, g, src.b, tbase, &sub)
+            ins.c = src.c
+            ins.d = src.d
+        } else if k == mir.MI_BIN {
+            ins.a = inl_dst(src.a, tbase)
+            ins.b = src.b
+            ins.c = inl_sval(f, g, src.c, tbase, &sub)
+            ins.d = inl_sval(f, g, src.d, tbase, &sub)
+        } else if k == mir.MI_UN {
+            ins.a = inl_dst(src.a, tbase)
+            ins.b = src.b
+            ins.c = inl_sval(f, g, src.c, tbase, &sub)
+        } else if k == mir.MI_SELECT {
+            ins.a = inl_dst(src.a, tbase)
+            ins.b = inl_sval(f, g, src.b, tbase, &sub)
+            ins.c = inl_sval(f, g, src.c, tbase, &sub)
+            ins.d = inl_sval(f, g, src.d, tbase, &sub)
+        } else if k == mir.MI_CALL || (k == mir.MI_ASM && src.c >= 0) {
+            ins.a = inl_dst(src.a, tbase)
+            ins.c = inl_sargs(f, g, src.c, tbase, &sub)
+        } else if k == mir.MI_CALL_IND {
+            ins.a = inl_dst(src.a, tbase)
+            ins.b = inl_sval(f, g, src.b, tbase, &sub)
+            ins.c = inl_sargs(f, g, src.c, tbase, &sub)
+        } else if k == mir.MI_STR_CONST {
+            ins.a = inl_dst(src.a, tbase)
+            ins.d = src.d
+        } else {
+            ins.a = inl_dst(src.a, tbase)
+        }
+        idx := f.instrs.len
+        f.instrs.push(ins)
+        if last >= 0 {
+            f.instrs[last].next = idx
+        } else {
+            f.blocks[b].head = idx
+        }
+        last = idx
+        ii = src.next
+    }
+    if last >= 0 {
+        f.instrs[last].next = call
+    } else {
+        f.blocks[b].head = call
+    }
+    v := inl_sval(f, g, g.blocks[0].ta, tbase, &sub)
+    f.instrs[call].kind = mir.MI_COPY
+    f.instrs[call].a = t
+    f.instrs[call].b = v
+    f.instrs[call].c = 0 - 1
+    f.instrs[call].d = 0 - 1
+    f.instrs[call].sym = 0
+}
+
+// Lays the blocks out in `order` (a permutation that keeps block 0 first).
+fn inl_reorder(f $&mir.MFn, order &[]int) {
+    if order.len != f.blocks.len || order.len == 0 || order[0] != 0 {
+        <<
+    }
+    $pos := []int{}
+    for _ in 0:f.blocks.len {
+        pos.push(0 - 1)
+    }
+    for ni in 0:order.len {
+        if order[ni] < 0 || order[ni] >= pos.len || pos[order[ni]] != 0 - 1 {
+            <<
+        }
+        pos[order[ni]] = ni
+    }
+    $nbl := []mir.MBlock{}
+    for ni in 0:order.len {
+        $blk := ~f.blocks[order[ni]]
+        if blk.tkind == mir.TKIND_JUMP {
+            blk.ta = pos[blk.ta]
+        } else if blk.tkind == mir.TKIND_BRANCH {
+            blk.tb = pos[blk.tb]
+            blk.tc = pos[blk.tc]
+        }
+        nbl.push(~blk)
+    }
+    f.blocks = ~nbl
+}
+
+// Whether g calls the function labelled `label`.
+fn inl_calls(g &mir.MFn, label &string) bool {
+    for bi in 0:g.blocks.len {
+        $ii := g.blocks[bi].head
+        while ii >= 0 {
+            if g.instrs[ii].kind == mir.MI_CALL && mir.mfn_sval(g, g.instrs[ii].sym) == *label {
+                << true
+            }
+            ii = g.instrs[ii].next
+        }
+    }
+    << false
+}
+
+fn inl_has_loop(g &mir.MFn) bool {
+    << mir.find_loops(g, false).len > 0
+}
+
+// Number of non-panic function calls (direct or indirect) in g.
+fn inl_non_panic_calls(g &mir.MFn) int {
+    $ncalls := 0
+    for bi in 0:g.blocks.len {
+        $ii := g.blocks[bi].head
+        while ii >= 0 {
+            ins := &g.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_CALL_IND || (k == mir.MI_CALL && !inl_is_panic_call(g, ins) && !inl_is_drop_call(g, ins)) {
+                ncalls += 1
+            }
+            ii = g.instrs[ii].next
+        }
+    }
+    << ncalls
+}
+
+// Number of non-panic, non-drop, and (when allow_cold) non-cold calls in g.
+fn inl_hot_calls(g &mir.MFn, allow_cold bool) int {
+    $ncalls := 0
+    for bi in 0:g.blocks.len {
+        $ii := g.blocks[bi].head
+        while ii >= 0 {
+            ins := &g.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_CALL_IND {
+                ncalls += 1
+            } else if k == mir.MI_CALL && !inl_is_panic_call(g, ins) && !inl_is_drop_call(g, ins) {
+                if !allow_cold || !inl_is_cold_call(g, ins) {
+                    ncalls += 1
+                }
+            }
+            ii = g.instrs[ii].next
+        }
+    }
+    << ncalls
+}
+
+fn inl_frame_slots(g &mir.MFn) int {
+    $s := 0
+    for i in 0:g.locals_nslots.len {
+        s += g.locals_nslots[i]
+    }
+    << s
+}
+
+// For each block, whether a backward jump spans it in layout order: a
+// cheap stand-in for "inside a loop" that only steers what gets inlined.
+fn inl_in_loop(f &mir.MFn) []int {
+    $delta := []int{}
+    for _ in 0:f.blocks.len + 1 {
+        delta.push(0)
+    }
+    for bi in 0:f.blocks.len {
+        tk := f.blocks[bi].tkind
+        $h := 0 - 1
+        if tk == mir.TKIND_JUMP && f.blocks[bi].ta <= bi {
+            h = f.blocks[bi].ta
+        } else if tk == mir.TKIND_BRANCH {
+            if f.blocks[bi].tb <= bi {
+                h = f.blocks[bi].tb
+            }
+            if f.blocks[bi].tc <= bi && (h < 0 || f.blocks[bi].tc < h) {
+                h = f.blocks[bi].tc
+            }
+        }
+        if h >= 0 {
+            delta[h] = delta[h] + 1
+            delta[bi + 1] = delta[bi + 1] - 1
+        }
+    }
+    $res := []int{}
+    $cur := 0
+    for bi in 0:f.blocks.len {
+        cur += delta[bi]
+        res.push(cur)
+    }
+    << res
+}
+
+fn inl_peel_const(f &mir.MFn, def_cnt &[]int, def_ii &[]int, v int) int {
+    $cur := v
+    for _ in 0:8 {
+        if cur <= -2 { << cur }
+        if cur < 0 || cur >= def_cnt.len || def_cnt[cur] != 1 { << -1 }
+        dii := def_ii[cur]
+        if dii < 0 || f.instrs[dii].kind != mir.MI_COPY { << -1 }
+        cur = f.instrs[dii].b
+    }
+    if cur <= -2 { << cur }
+    << -1
+}
+
+fn inl_params_scalar(g &mir.MFn) bool {
+    for i in 0:g.nparams {
+        if g.locals_nslots[i] != 1 { << false }
+    }
+    << true
+}
+
+fn inl_build_def_table(f &mir.MFn, f_dc $&[]int, f_di $&[]int) {
+    f_nt := f.temps.len
+    while f_dc.len < f_nt {
+        f_dc.push(0)
+        f_di.push(-1)
+    }
+    for t in 0:f_nt {
+        f_dc[t] = 0
+        f_di[t] = -1
+    }
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind != mir.MI_NOP && mir.fold_defines(ins.kind) && ins.a >= 0 && ins.a < f_nt {
+                f_dc[ins.a] = f_dc[ins.a] + 1
+                f_di[ins.a] = ii
+            }
+            ii = ins.next
+        }
+    }
+}

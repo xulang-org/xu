@@ -1,0 +1,808 @@
+@xu/opt
+
+#xu/mir
+
+// Bounds-check removal for innermost counted loops by loop versioning.
+//
+// For a loop whose header tests i < hi, where the local i only changes by
+// one non-negative step at the end of an iteration, an index check a[i]
+// cannot fail when i starts >= 0 and hi <= len(a) at entry, provided the
+// loop cannot change a's descriptor. A guard block evaluates exactly that
+// before the loop and enters either a clone without those checks (with
+// the descriptor reads hoisted into the guard) or the original loop, so a
+// failing check still panics at the same iteration.
+
+const VEC_FILL = 1
+const VEC_COPY = 2
+const VEC_SUM = 3
+
+const SYM_UNK = 0
+const SYM_INV = 1
+const SYM_INVL = 2
+const SYM_IV = 3
+const SYM_DESC = 4
+const SYM_DATA = 5
+const SYM_IVS = 6
+const SYM_ADDR = 7
+const SYM_ELEM = 8
+const SYM_ACC = 9
+const SYM_SUM = 10
+const SYM_SUM8 = 11
+
+
+struct BceCheck {
+    blk int
+    ok_blk int
+    // Local holding the array (ADDR) or a pointer to its descriptor.
+    desc_local int
+    desc_is_ptr bool
+    // Single-def pre-loop descriptor temp (>= 0 if MI_LOAD_LOCAL/MI_ADDR outside loop).
+    desc_temp int
+    // Constant index offset from the induction variable (0 for a[i], -1 for a[i - 1]).
+    idx_off int
+    // Effective upper-bound offset used in clone_loop's guard (clamped by dominating IV checks).
+    hi_off int
+    // True for a constant non-negative index check a[const_idx] (0 <= const_idx < 64).
+    is_const_idx bool
+    const_idx int
+    // Loop-invariant base for a[inv_base + iv] (e.g. a[i*stride + j]).
+    inv_base_temp int
+    inv_base_local int
+    inv_base_op int
+    inv_base_const int
+    // Single-def pre-loop length temp (>= 0 if length load was GVN-hoisted outside loop).
+    inv_len_temp int
+    // True when GVN already folded away the upper check, leaving `idx < 0`.
+    lower_only bool
+    // Scope ID of the length load (for preserving scope_id on hoisted descriptor loads).
+    desc_scope int
+    // Base pointer temp of the length load (for alias verification under store_ptr).
+    len_ptr_t int
+    // Left shift on scaled IV expression `((iv + inv1 [+ inv2]) << idx_scale_shift) + idx_off`.
+    idx_scale_shift int
+    // Second pre-loop invariant temp for two-level scaled offsets.
+    inv_base2_temp int
+}
+
+fn loop_succs(f &mir.MFn, b int) []int {
+    $out := []int{}
+    tk := f.blocks[b].tkind
+    if tk == mir.TKIND_JUMP {
+        out.push(f.blocks[b].ta)
+    } else if tk == mir.TKIND_BRANCH {
+        out.push(f.blocks[b].tb)
+        out.push(f.blocks[b].tc)
+    }
+    << out
+}
+
+// Instruction ids of block b in order.
+fn loop_ids(f &mir.MFn, b int) []int {
+    $ids := []int{}
+    $ii := f.blocks[b].head
+    while ii >= 0 {
+        ids.push(ii)
+        ii = f.instrs[ii].next
+    }
+    << ids
+}
+
+
+// Defining instruction of temp t among the loop's blocks, or -1.
+fn loop_def(f &mir.MFn, lp &mir.LoopInfo, t int) int {
+    if t < 0 {
+        << -1
+    }
+    for bi in 0:lp.blocks.len {
+        $ii := f.blocks[lp.blocks[bi]].head
+        while ii >= 0 {
+            k := f.instrs[ii].kind
+            if mir.fold_defines(k) && f.instrs[ii].a == t {
+                << ii
+            }
+            ii = f.instrs[ii].next
+        }
+    }
+    << -1
+}
+
+// Defining instruction of t inside block b, or -1.
+fn block_def(f &mir.MFn, b int, t int) int {
+    $ii := f.blocks[b].head
+    $found := -1
+    while ii >= 0 {
+        if mir.fold_defines(f.instrs[ii].kind) && f.instrs[ii].a == t {
+            found = ii
+        }
+        ii = f.instrs[ii].next
+    }
+    << found
+}
+
+fn loop_stores_local(f &mir.MFn, lp &mir.LoopInfo, l int) int {
+    $n := 0
+    for bi in 0:lp.blocks.len {
+        $ii := f.blocks[lp.blocks[bi]].head
+        while ii >= 0 {
+            if f.instrs[ii].kind == mir.MI_STORE_LOCAL && f.instrs[ii].a == l {
+                n += 1
+            }
+            ii = f.instrs[ii].next
+        }
+    }
+    << n
+}
+
+fn str_has_suffix(s &string, suf string) bool {
+    if s.len < suf.len {
+        << false
+    }
+    off := s.len - suf.len
+    for i in 0:suf.len {
+        if s[off + i] != suf[i] {
+            << false
+        }
+    }
+    << true
+}
+
+fn is_panic_call(f &mir.MFn, ins &mir.MInstr) bool {
+    << ins.kind == mir.MI_CALL && (str_has_suffix(mir.mfn_sval_ref(f, ins.sym), "_core_index_panic") || str_has_suffix(mir.mfn_sval_ref(f, ins.sym), "_core_rt_panic"))
+}
+
+fn add_instr(f $&mir.MFn, b int, ins mir.MInstr) {
+    idx := f.instrs.len
+    f.instrs.push(ins)
+    if f.blocks[b].head < 0 {
+        f.blocks[b].head = idx
+    } else {
+        f.instrs[f.blocks[b].tail].next = idx
+    }
+    f.blocks[b].tail = idx
+}
+
+fn new_instr(kind int, a int, b int, c int, d int, line int) mir.MInstr {
+    $ins := mir.minstr_new(kind)
+    ins.a = a
+    ins.b = b
+    ins.c = c
+    ins.d = d
+    ins.line = line
+    << ins
+}
+
+// With vec, whole loops that fill, copy or sum an array become calls to
+// the backend's vector routines (codegen vec_stubs.xu) on the fast path.
+pub fn opt_bce(f $&mir.MFn, vec bool) bool {
+    empty_gvn := gvn_work_new()
+    << opt_bce_with_calls(f, vec, &empty_gvn)
+}
+
+pub fn opt_bce_with_calls(f $&mir.MFn, vec bool, gvn_w &GvnWork) bool {
+    for ii in 0:f.instrs.len {
+        if !fold_known_kind(f.instrs[ii].kind) {
+            << false
+        }
+    }
+    if f.blocks.len < 2 {
+        << false
+    }
+    $addr_taken := []bool{}
+    for _ in 0:f.locals.len {
+        addr_taken.push(false)
+    }
+    for ii in 0:f.instrs.len {
+        if f.instrs[ii].kind == mir.MI_ADDR && f.instrs[ii].b >= 0 && f.instrs[ii].b < addr_taken.len {
+            addr_taken[f.instrs[ii].b] = true
+        }
+    }
+    loops := mir.find_inner_loops(f)
+    nb0 := f.blocks.len
+    // Per original block: the first new block (guard) placed before it and
+    // how many follow it.
+    $ins_at := []int{}
+    $ins_n := []int{}
+    for _ in 0:nb0 {
+        ins_at.push(-1)
+        ins_n.push(0)
+    }
+    $changed := false
+    for li in 0:loops.len {
+        first := f.blocks.len
+        if version_loop(f, &loops[li], &addr_taken, vec) ||
+           version_bracket_loop(f, &loops[li], &addr_taken) ||
+           version_inv_len_dom(f, &loops[li], &addr_taken, gvn_w) ||
+           version_push_loop(f, &loops[li], $&addr_taken, vec) ||
+           version_multi_push_loop(f, &loops[li], $&addr_taken, vec) {
+            changed = true
+            lo := loops[li].blocks[0]
+            ins_at[lo] = first
+            ins_n[lo] = f.blocks.len - first
+        }
+    }
+    if changed {
+        place_before_loops(f, nb0, &ins_at, &ins_n)
+    }
+    // Second pass: version outer natural loops (including call-containing
+    // loops whose callees are GVN-summarized as non-clobbering).
+    all_loops := mir.find_loops(f, false)
+    if all_loops.len > 0 {
+        while addr_taken.len < f.locals.len {
+            addr_taken.push(false)
+        }
+        for ii in 0:f.instrs.len {
+            if f.instrs[ii].kind == mir.MI_ADDR && f.instrs[ii].b >= 0 && f.instrs[ii].b < addr_taken.len {
+                addr_taken[f.instrs[ii].b] = true
+            }
+        }
+        nb1 := f.blocks.len
+        $is_hdr := []bool{}
+        for _ in 0:nb1 {
+            is_hdr.push(false)
+        }
+        for li in 0:all_loops.len {
+            is_hdr[all_loops[li].header] = true
+        }
+        $order := []int{}
+        for li in 0:all_loops.len {
+            lp := &all_loops[li]
+            $has_nested := false
+            for bi in 0:lp.blocks.len {
+                b := lp.blocks[bi]
+                if b != lp.header && is_hdr[b] {
+                    has_nested = true
+                    <-
+                }
+            }
+            if has_nested {
+                order.push(li)
+            }
+        }
+        for i in 0:order.len {
+            for j in i + 1:order.len {
+                if all_loops[order[j]].blocks.len > all_loops[order[i]].blocks.len {
+                    tmp := order[i]
+                    order[i] = order[j]
+                    order[j] = tmp
+                }
+            }
+        }
+        $ins_at2 := []int{}
+        $ins_n2 := []int{}
+        $touched := []bool{}
+        for _ in 0:nb1 {
+            ins_at2.push(-1)
+            ins_n2.push(0)
+            touched.push(false)
+        }
+        $changed2 := false
+        for oi in 0:order.len {
+            oli := order[oi]
+            lp := &all_loops[oli]
+            $overlap := false
+            for bi in 0:lp.blocks.len {
+                if touched[lp.blocks[bi]] {
+                    overlap = true
+                    <-
+                }
+            }
+            if overlap { -> }
+            first := f.blocks.len
+            if version_inv_len_dom(f, lp, &addr_taken, gvn_w) {
+                changed2 = true
+                changed = true
+                for bi in 0:lp.blocks.len {
+                    touched[lp.blocks[bi]] = true
+                }
+                lo := lp.blocks[0]
+                ins_at2[lo] = first
+                ins_n2[lo] = f.blocks.len - first
+            }
+        }
+        if changed2 {
+            place_before_loops(f, nb1, &ins_at2, &ins_n2)
+        }
+    }
+    << changed
+}
+
+// Lays out each guard and clone right before its original loop, so values
+// live across the loop keep short ranges and the fast path falls through.
+fn place_before_loops(f $&mir.MFn, nb0 int, ins_at &[]int, ins_n &[]int) {
+    $order := []int{}
+    for b in 0:nb0 {
+        if ins_at[b] >= 0 {
+            for k in 0:ins_n[b] {
+                order.push(ins_at[b] + k)
+            }
+        }
+        order.push(b)
+    }
+    $pos := []int{}
+    for _ in 0:f.blocks.len {
+        pos.push(-1)
+    }
+    for i in 0:order.len {
+        pos[order[i]] = i
+    }
+    $nbl := []mir.MBlock{}
+    for i in 0:order.len {
+        $blk := ~f.blocks[order[i]]
+        if blk.tkind == mir.TKIND_JUMP {
+            blk.ta = pos[blk.ta]
+        } else if blk.tkind == mir.TKIND_BRANCH {
+            blk.tb = pos[blk.tb]
+            blk.tc = pos[blk.tc]
+        }
+        nbl.push(~blk)
+    }
+    f.blocks = ~nbl
+}
+
+struct LoopDefLoc {
+    ii int
+    blk int
+}
+
+fn single_def_loc(f &mir.MFn, t int) LoopDefLoc {
+    if t < 0 {
+        << LoopDefLoc{ii: -1, blk: -1}
+    }
+    $cnt := 0
+    $dii := -1
+    $dblk := -1
+    for b in 0:f.blocks.len {
+        $ii := f.blocks[b].head
+        while ii >= 0 {
+            k := f.instrs[ii].kind
+            if mir.fold_defines(k) && f.instrs[ii].a == t {
+                cnt += 1
+                if cnt > 1 {
+                    << LoopDefLoc{ii: -1, blk: -1}
+                }
+                dii = ii
+                dblk = b
+            }
+            ii = f.instrs[ii].next
+        }
+    }
+    if cnt == 1 {
+        << LoopDefLoc{ii: dii, blk: dblk}
+    }
+    << LoopDefLoc{ii: -1, blk: -1}
+}
+
+fn block_dom(f &mir.MFn, d int, target int) bool {
+    if d == target || d == 0 {
+        << true
+    }
+    nb := f.blocks.len
+    if d < 0 || d >= nb || target < 0 || target >= nb {
+        << false
+    }
+    $vis := []bool{}
+    for _ in 0:nb {
+        vis.push(false)
+    }
+    vis[0] = true
+    $work := []int{}
+    work.push(0)
+    $wi := 0
+    while wi < work.len {
+        u := work[wi]
+        wi += 1
+        blk := ~f.blocks[u]
+        if blk.tkind == mir.TKIND_JUMP {
+            s := blk.ta
+            if s == target { << false }
+            if s >= 0 && s < nb && s != d && !vis[s] {
+                vis[s] = true
+                work.push(s)
+            }
+        } else if blk.tkind == mir.TKIND_BRANCH {
+            s0 := blk.tb
+            if s0 == target { << false }
+            if s0 >= 0 && s0 < nb && s0 != d && !vis[s0] {
+                vis[s0] = true
+                work.push(s0)
+            }
+            s1 := blk.tc
+            if s1 == target { << false }
+            if s1 >= 0 && s1 < nb && s1 != d && !vis[s1] {
+                vis[s1] = true
+                work.push(s1)
+            }
+        }
+    }
+    << true
+}
+
+fn loop_has_escaping_temp(f &mir.MFn, lp &mir.LoopInfo) bool {
+    nt := f.temps.len
+    if nt <= 0 {
+        << false
+    }
+    $in_def := []bool{}
+    for _ in 0:nt {
+        in_def.push(false)
+    }
+    for bi in 0:lp.blocks.len {
+        $ii := f.blocks[lp.blocks[bi]].head
+        while ii >= 0 {
+            ins := ~f.instrs[ii]
+            if mir.fold_defines(ins.kind) && ins.a >= 0 && ins.a < nt {
+                in_def[ins.a] = true
+            }
+            ii = ins.next
+        }
+    }
+    for b in 0:f.blocks.len {
+        if in_loop(lp, b) { -> }
+        $ii := f.blocks[b].head
+        while ii >= 0 {
+            ins := ~f.instrs[ii]
+            k := ins.kind
+            if (k == mir.MI_COPY || k == mir.MI_STORE_LOCAL || k == mir.MI_LOAD_PTR || k == mir.MI_CALL_IND) && ins.b >= 0 && ins.b < nt && in_def[ins.b] { << true }
+            if k == mir.MI_STORE_PTR && ((ins.a >= 0 && ins.a < nt && in_def[ins.a]) || (ins.b >= 0 && ins.b < nt && in_def[ins.b])) { << true }
+            if k == mir.MI_UN && ins.c >= 0 && ins.c < nt && in_def[ins.c] { << true }
+            if k == mir.MI_BIN && ((ins.c >= 0 && ins.c < nt && in_def[ins.c]) || (ins.d >= 0 && ins.d < nt && in_def[ins.d])) { << true }
+            if k == mir.MI_SELECT && ((ins.b >= 0 && ins.b < nt && in_def[ins.b]) || (ins.c >= 0 && ins.c < nt && in_def[ins.c]) || (ins.d >= 0 && ins.d < nt && in_def[ins.d])) { << true }
+            if k == mir.MI_CALL || k == mir.MI_CALL_IND {
+                $a := ins.c
+                while a >= 0 {
+                    v := f.margs[a].v
+                    if v >= 0 && v < nt && in_def[v] { << true }
+                    a = f.margs[a].next
+                }
+            }
+            ii = ins.next
+        }
+        tk := f.blocks[b].tkind
+        if (tk == mir.TKIND_BRANCH || tk == mir.TKIND_RETURN) && f.blocks[b].ta >= 0 && f.blocks[b].ta < nt && in_def[f.blocks[b].ta] { << true }
+    }
+    << false
+}
+
+struct LoopDefInv {
+    ii int
+    blk int
+    in_lp bool
+}
+
+fn inv_or_loop_def_loc(f &mir.MFn, lp &mir.LoopInfo, b int, t int) LoopDefInv {
+    if t < 0 {
+        << LoopDefInv{ii: -1, blk: -1, in_lp: false}
+    }
+    dl := single_def_loc(f, t)
+    if dl.ii >= 0 {
+        if in_loop(lp, dl.blk) {
+            if dl.blk == b || block_dom(f, dl.blk, b) {
+                << LoopDefInv{ii: dl.ii, blk: dl.blk, in_lp: true}
+            }
+            << LoopDefInv{ii: -1, blk: -1, in_lp: false}
+        }
+        if block_dom(f, dl.blk, lp.header) {
+            << LoopDefInv{ii: dl.ii, blk: dl.blk, in_lp: false}
+        }
+        << LoopDefInv{ii: -1, blk: -1, in_lp: false}
+    }
+    lii := loop_def(f, lp, t)
+    if lii >= 0 {
+        << LoopDefInv{ii: lii, blk: -1, in_lp: true}
+    }
+    << LoopDefInv{ii: -1, blk: -1, in_lp: false}
+}
+
+fn inv_or_loop_def(f &mir.MFn, lp &mir.LoopInfo, h int, t int) int {
+    loc := inv_or_loop_def_loc(f, lp, h, t)
+    << loc.ii
+}
+
+fn iv_load_before_step(f &mir.MFn, lp &mir.LoopInfo, load_ii int, step_blk int, step_store_ii int) bool {
+    if load_ii < 0 {
+        << false
+    }
+    // Check if load_ii sits in step_blk after step_store_ii.
+    $ii := f.blocks[step_blk].head
+    $seen_store := false
+    while ii >= 0 {
+        if ii == load_ii {
+            << !seen_store
+        }
+        if ii == step_store_ii {
+            seen_store = true
+        }
+        ii = f.instrs[ii].next
+    }
+    // Otherwise load_ii is in another loop block (all loop paths reach step_blk before returning to h).
+    << true
+}
+
+fn bce_matches_hi_base(f &mir.MFn, lp &mir.LoopInfo, pb int, t int, hv int, hi_local int, hi_desc_local int, hi_desc_is_ptr bool) bool {
+    if t < 0 {
+        << false
+    }
+    if t == hv {
+        << true
+    }
+    dl := inv_or_loop_def_loc(f, lp, pb, t)
+    if dl.ii < 0 {
+        << false
+    }
+    ins := ~f.instrs[dl.ii]
+    if hi_local >= 0 && ins.kind == mir.MI_LOAD_LOCAL && ins.b == hi_local && ins.c <= 0 {
+        << true
+    }
+    if hi_desc_local >= 0 && ins.kind == mir.MI_LOAD_PTR && ins.c == 8 && ins.d == 8 {
+        pdl := inv_or_loop_def_loc(f, lp, pb, ins.b)
+        if pdl.ii >= 0 {
+            p_ii := pdl.ii
+            pins := &f.instrs[p_ii]
+            if pins.b == hi_desc_local && pins.c <= 0 &&
+               ((hi_desc_is_ptr && pins.kind == mir.MI_LOAD_LOCAL) || (!hi_desc_is_ptr && pins.kind == mir.MI_ADDR)) {
+                << true
+            }
+        }
+    }
+    << false
+}
+
+fn bce_clamp_dom_hi_off(f &mir.MFn, lp &mir.LoopInfo, pred_cnt &[]int, uniq_pred &[]int, b int, iv int, hv int, hi_local int, hi_desc_local int, hi_desc_is_ptr bool, inclusive bool, bottom_tested bool, step_blk int, step_store_ii int, idx_off int) int {
+    $hi_off := idx_off
+    if idx_off <= 0 {
+        << hi_off
+    }
+    nb := f.blocks.len
+    for bi in 0:lp.blocks.len {
+        pb := lp.blocks[bi]
+        if pb == step_blk { -> }
+        pblk := ~f.blocks[pb]
+        if pblk.tkind != mir.TKIND_BRANCH || pblk.tb == pblk.tc { -> }
+        cdef := block_def(f, pb, pblk.ta)
+        if cdef < 0 || f.instrs[cdef].kind != mir.MI_BIN { -> }
+        cins := ~f.instrs[cdef]
+        op := cins.b
+        if op != mir.BIN_LT && op != mir.BIN_LE && op != mir.BIN_GT && op != mir.BIN_GE { -> }
+        $iv_lhs := false
+        $rhs := -1
+        $c_op := push_unwrap_copy_in_blk(f, pb, cins.c)
+        $d_op := push_unwrap_copy_in_blk(f, pb, cins.d)
+        $c_loc := inv_or_loop_def_loc(f, lp, pb, c_op)
+        $c_is_iv := c_loc.in_lp && c_loc.ii >= 0 && f.instrs[c_loc.ii].kind == mir.MI_LOAD_LOCAL &&
+                    f.instrs[c_loc.ii].b == iv && f.instrs[c_loc.ii].c == 0 &&
+                    iv_load_before_step(f, lp, c_loc.ii, step_blk, step_store_ii)
+        if c_is_iv {
+            iv_lhs = true
+            rhs = d_op
+        } else {
+            $d_loc := inv_or_loop_def_loc(f, lp, pb, d_op)
+            $d_is_iv := d_loc.in_lp && d_loc.ii >= 0 && f.instrs[d_loc.ii].kind == mir.MI_LOAD_LOCAL &&
+                        f.instrs[d_loc.ii].b == iv && f.instrs[d_loc.ii].c == 0 &&
+                        iv_load_before_step(f, lp, d_loc.ii, step_blk, step_store_ii)
+            if !d_is_iv { -> }
+            iv_lhs = false
+            rhs = c_op
+        }
+        for side in 0:2 {
+            edge_true := side == 0
+            $eb := pblk.tb
+            if !edge_true { eb = pblk.tc }
+            if eb < 0 || eb >= nb || eb == lp.header || eb == pb { -> }
+            if pred_cnt[eb] != 1 || uniq_pred[eb] != pb { -> }
+            if !(eb == b || block_dom(f, eb, b)) { -> }
+            // Normalize edge condition to `iv < rhs` (!is_le) or `iv <= rhs` (is_le).
+            $edge_ok := false
+            $is_le := false
+            if iv_lhs {
+                if edge_true {
+                    if op == mir.BIN_LT { edge_ok = true }
+                    else if op == mir.BIN_LE { edge_ok = true  is_le = true }
+                } else {
+                    if op == mir.BIN_GE { edge_ok = true }
+                    else if op == mir.BIN_GT { edge_ok = true  is_le = true }
+                }
+            } else {
+                if edge_true {
+                    if op == mir.BIN_GT { edge_ok = true }
+                    else if op == mir.BIN_GE { edge_ok = true  is_le = true }
+                } else {
+                    if op == mir.BIN_LE { edge_ok = true }
+                    else if op == mir.BIN_LT { edge_ok = true  is_le = true }
+                }
+            }
+            if !edge_ok { -> }
+            if rhs <= -2 && hv <= -2 {
+                ci := 0 - rhs - 2
+                hi_i := 0 - hv - 2
+                if ci >= 0 && ci < f.consts.len && hi_i >= 0 && hi_i < f.consts.len {
+                    k_val := f.consts[ci]
+                    c_hi := f.consts[hi_i]
+                    if k_val < 4611686018427387903 && c_hi < 4611686018427387903 {
+                        $k_ex := k_val
+                        if is_le { k_ex += 1 }
+                        $hv_ex := c_hi
+                        if inclusive { hv_ex += 1 }
+                        cand := (k_ex + idx_off) - hv_ex
+                        if cand < hi_off { hi_off = cand }
+                    }
+                }
+            } else if !bottom_tested && rhs >= 0 {
+                rdl := inv_or_loop_def_loc(f, lp, pb, rhs)
+                if rdl.ii >= 0 {
+                    r_ii := rdl.ii
+                    rins := &f.instrs[r_ii]
+                    if rins.kind == mir.MI_BIN && (rins.b == mir.BIN_SUB || rins.b == mir.BIN_ADD) {
+                        $base_t := -1
+                        $d_val := 0
+                        $have_d := false
+                        if rins.b == mir.BIN_SUB && rins.c >= 0 && rins.d <= -2 {
+                            di := 0 - rins.d - 2
+                            if di >= 0 && di < f.consts.len {
+                                base_t = rins.c
+                                d_val = f.consts[di]
+                                have_d = true
+                            }
+                        } else if rins.b == mir.BIN_ADD {
+                            if rins.c >= 0 && rins.d <= -2 {
+                                di := 0 - rins.d - 2
+                                if di >= 0 && di < f.consts.len {
+                                    base_t = rins.c
+                                    d_val = 0 - f.consts[di]
+                                    have_d = true
+                                }
+                            } else if rins.d >= 0 && rins.c <= -2 {
+                                ci2 := 0 - rins.c - 2
+                                if ci2 >= 0 && ci2 < f.consts.len {
+                                    base_t = rins.d
+                                    d_val = 0 - f.consts[ci2]
+                                    have_d = true
+                                }
+                            }
+                        }
+                        if have_d {
+                            $d_ex := d_val
+                            if is_le { d_ex -= 1 }
+                            if d_ex >= 0 && d_ex <= 64 && (d_ex > 0 || inclusive) &&
+                               bce_matches_hi_base(f, lp, pb, base_t, hv, hi_local, hi_desc_local, hi_desc_is_ptr) {
+                                $cand := idx_off - d_ex
+                                if inclusive { cand -= 1 }
+                                if cand < hi_off { hi_off = cand }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    << hi_off
+}
+
+fn ver_match_inv_leaf(f &mir.MFn, lp &mir.LoopInfo, h int, iv int, addr_taken &[]bool, t int, out_tmp $&int, out_loc $&int) bool {
+    *out_tmp = -1
+    *out_loc = -1
+    if t < 0 { << false }
+    bdl := single_def_loc(f, t)
+    if bdl.ii >= 0 && !in_loop(lp, bdl.blk) && block_dom(f, bdl.blk, h) {
+        *out_tmp = t
+        << true
+    }
+    bii := loop_def(f, lp, t)
+    if bii < 0 { << false }
+    bins := &f.instrs[bii]
+    if bins.kind == mir.MI_LOAD_LOCAL && bins.c <= 0 && bins.b >= 0 && bins.b != iv && !addr_taken[bins.b] && loop_stores_local(f, lp, bins.b) == 0 {
+        *out_loc = bins.b
+        << true
+    }
+    << false
+}
+
+fn ver_is_iv_load_before_step(f &mir.MFn, lp &mir.LoopInfo, t int, iv int, step_blk int, step_store_ii int) bool {
+    ii := loop_def(f, lp, t)
+    if ii < 0 { << false }
+    ins := &f.instrs[ii]
+    << ins.kind == mir.MI_LOAD_LOCAL && ins.b == iv && ins.c == 0 && iv_load_before_step(f, lp, ii, step_blk, step_store_ii)
+}
+
+fn ver_match_scaled_iv_expr(
+    f &mir.MFn,
+    lp &mir.LoopInfo,
+    h int,
+    iv int,
+    step_blk int,
+    step_store_ii int,
+    addr_taken &[]bool,
+    idx_t int,
+    out_sh $&int,
+    out_off $&int,
+    out_inv1_t $&int,
+    out_inv1_l $&int,
+    out_inv2_t $&int
+) bool {
+    *out_sh = 0
+    *out_off = 0
+    *out_inv1_t = -1
+    *out_inv1_l = -1
+    *out_inv2_t = -1
+    xdef := loop_def(f, lp, idx_t)
+    if xdef < 0 { << false }
+    $sh_t := idx_t
+    $c_off := 0
+    xins := &f.instrs[xdef]
+    if xins.kind == mir.MI_BIN && (xins.b == mir.BIN_ADD || xins.b == mir.BIN_SUB) {
+        if xins.c >= 0 && xins.d <= -2 {
+            $cv := f.consts[0 - xins.d - 2]
+            if xins.b == mir.BIN_SUB { cv = 0 - cv }
+            if cv < -64 || cv > 64 { << false }
+            c_off = cv
+            sh_t = xins.c
+        } else if xins.b == mir.BIN_ADD && xins.d >= 0 && xins.c <= -2 {
+            $cv := f.consts[0 - xins.c - 2]
+            if cv < -64 || cv > 64 { << false }
+            c_off = cv
+            sh_t = xins.d
+        } else {
+            << false
+        }
+    }
+    sdef := loop_def(f, lp, sh_t)
+    if sdef < 0 { << false }
+    sins := &f.instrs[sdef]
+    if sins.kind != mir.MI_BIN || sins.b != mir.BIN_SHL || sins.c < 0 || sins.d > -2 { << false }
+    sh := f.consts[0 - sins.d - 2]
+    if sh < 1 || sh > 3 { << false }
+    inner := sins.c
+    if ver_is_iv_load_before_step(f, lp, inner, iv, step_blk, step_store_ii) {
+        *out_sh = sh
+        *out_off = c_off
+        << true
+    }
+    idef := loop_def(f, lp, inner)
+    if idef < 0 { << false }
+    iins := &f.instrs[idef]
+    if iins.kind != mir.MI_BIN || iins.b != mir.BIN_ADD || iins.c < 0 || iins.d < 0 { << false }
+    for side in 0:2 {
+        $iv_c := iins.c
+        $o1 := iins.d
+        if side == 1 {
+            iv_c = iins.d
+            o1 = iins.c
+        }
+        $t1 := -1
+        $l1 := -1
+        if !ver_match_inv_leaf(f, lp, h, iv, addr_taken, o1, $&t1, $&l1) { -> }
+        if ver_is_iv_load_before_step(f, lp, iv_c, iv, step_blk, step_store_ii) {
+            *out_sh = sh
+            *out_off = c_off
+            *out_inv1_t = t1
+            *out_inv1_l = l1
+            << true
+        }
+        // Try second invariant level `(iv + o2) + o1` (with o1, o2 dominating pre-loop temps).
+        if t1 >= 0 {
+            d2 := loop_def(f, lp, iv_c)
+            if d2 >= 0 && f.instrs[d2].kind == mir.MI_BIN && f.instrs[d2].b == mir.BIN_ADD &&
+               f.instrs[d2].c >= 0 && f.instrs[d2].d >= 0 {
+                d2ins := &f.instrs[d2]
+                for s2 in 0:2 {
+                    $iv2 := d2ins.c
+                    $o2 := d2ins.d
+                    if s2 == 1 {
+                        iv2 = d2ins.d
+                        o2 = d2ins.c
+                    }
+                    $t2 := -1
+                    $l2 := -1
+                    if ver_is_iv_load_before_step(f, lp, iv2, iv, step_blk, step_store_ii) &&
+                       ver_match_inv_leaf(f, lp, h, iv, addr_taken, o2, $&t2, $&l2) && t2 >= 0 {
+                        *out_sh = sh
+                        *out_off = c_off
+                        *out_inv1_t = t1
+                        *out_inv2_t = t2
+                        << true
+                    }
+                }
+            }
+        }
+    }
+    << false
+}

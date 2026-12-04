@@ -1,0 +1,825 @@
+@xu/opt
+// Proof-driven guarded recurrence folding (CODEGEN_EVOLUTION_PLAN P0).
+//
+// Recognizes three pure scalar recursive families behind three verification gates
+// (hygiene, instruction purity whitelist, closed-form/fast-doubling solver) and
+// wraps the function entry in a safe-domain guard:
+//   - R1: Linear/affine accumulator tail recurrence
+//         f(n, acc) = (n <= 0) ? acc : f(n - 1, acc + a*n + b)
+//         -> O(1) closed form acc + a*(n*(n+1)/2) + b*n  for 0 <= n <= 1_000_000_000
+//   - R2: Modular multiply / power tail recurrence
+//         f(n, acc[, p2]) = (n <= 0) ? acc : f(n - 1, (acc * base) % mod[, p2])
+//         -> O(log n) binary exponentiation               for 0 <= n, 1 <= mod <= 3_000_000_000, base >= 0, acc >= 0
+//   - B1: Binary-branch Fibonacci recurrence
+//         f(n) = (n <= 1) ? n : f(n - 1) + f(n - 2)
+//         -> O(log n) 7-step fast doubling                for 0 <= n <= 91
+//
+// Outside the proven overflow-free safe domain, control falls back untouched to
+// the original CFG (which continues through opt_tre / opt_unroll).
+
+#xu/mir
+
+const REC_R1_MAX_N = 1000000000
+const REC_R1_MAX_A = 8
+const REC_R1_MAX_B = 1000000000
+const REC_R2_MAX_MOD = 3000000000
+const REC_B1_MAX_N = 91
+
+fn rec_alloc_local(f $&mir.MFn, name string) int {
+    lid := f.locals.len
+    f.locals.push(1)
+    f.locals_nslots.push(1)
+    f.locals_owning.push(false)
+    f.local_names.push(name)
+    << lid
+}
+
+fn rec_emit_load_local(f $&mir.MFn, bi int, lid int, line int) int {
+    t := mir.alloc_temp(f)
+    add_instr(f, bi, new_instr(mir.MI_LOAD_LOCAL, t, lid, 0, 0, line))
+    << t
+}
+
+fn rec_emit_store_local(f $&mir.MFn, bi int, lid int, val int, line int) {
+    add_instr(f, bi, new_instr(mir.MI_STORE_LOCAL, lid, val, 0, 0, line))
+}
+
+fn rec_emit_bin(f $&mir.MFn, bi int, op int, lhs int, rhs int, line int) int {
+    t := mir.alloc_temp(f)
+    add_instr(f, bi, new_instr(mir.MI_BIN, t, op, lhs, rhs, line))
+    << t
+}
+
+fn rec_is_pure_bin(op int) bool {
+    << (op >= mir.BIN_ADD && op <= mir.BIN_MOD) ||
+       (op >= mir.BIN_XOR && op <= mir.BIN_SHR)
+}
+
+fn rec_peel_copy(f &mir.MFn, ndef &[]int, def_ii &[]int, v0 int) int {
+    $v := v0
+    for _ in 0:8 {
+        if v < 0 || v >= ndef.len || ndef[v] != 1 { <- }
+        ii := def_ii[v]
+        if ii < 0 || f.instrs[ii].kind != mir.MI_COPY { <- }
+        v = f.instrs[ii].b
+    }
+    << v
+}
+
+fn rec_const_of(f &mir.MFn, ndef &[]int, def_ii &[]int, v0 int, out $&int) bool {
+    v := rec_peel_copy(f, ndef, def_ii, v0)
+    if v > -2 { << false }
+    ci := 0 - v - 2
+    if ci < 0 || ci >= f.consts.len { << false }
+    *out = f.consts[ci]
+    << true
+}
+
+fn rec_param_of(f &mir.MFn, ndef &[]int, def_ii &[]int, v0 int) int {
+    v := rec_peel_copy(f, ndef, def_ii, v0)
+    if v < 0 || v >= ndef.len || ndef[v] != 1 { << -1 }
+    ii := def_ii[v]
+    if ii < 0 { << -1 }
+    ins := &f.instrs[ii]
+    if ins.kind == mir.MI_LOAD_LOCAL && ins.c == 0 && ins.b >= 0 && ins.b < f.nparams {
+        << ins.b
+    }
+    << -1
+}
+
+// Follow <= 4 empty (NOP-only) jump blocks.
+fn rec_skip_empty_jumps(f &mir.MFn, b0 int) int {
+    nb := f.blocks.len
+    $b := b0
+    for _ in 0:4 {
+        if b < 0 || b >= nb { << -1 }
+        if f.blocks[b].tkind != mir.TKIND_JUMP { << b }
+        if tre_last_nonnop(f, b) >= 0 { << b }
+        b = f.blocks[b].ta
+    }
+    << b
+}
+
+// Match `param[0] - k` (or `param[0] + (-k)`) for positive constant k.
+fn rec_match_n_minus(f &mir.MFn, ndef &[]int, def_ii &[]int, v0 int, want_k int) bool {
+    v := rec_peel_copy(f, ndef, def_ii, v0)
+    if v < 0 || v >= ndef.len || ndef[v] != 1 { << false }
+    ii := def_ii[v]
+    if ii < 0 { << false }
+    ins := &f.instrs[ii]
+    if ins.kind != mir.MI_BIN { << false }
+    $cv := 0
+    if ins.b == mir.BIN_SUB {
+        if rec_param_of(f, ndef, def_ii, ins.c) == 0 && rec_const_of(f, ndef, def_ii, ins.d, $&cv) && cv == want_k {
+            << true
+        }
+    } else if ins.b == mir.BIN_ADD {
+        if rec_param_of(f, ndef, def_ii, ins.c) == 0 && rec_const_of(f, ndef, def_ii, ins.d, $&cv) && cv == 0 - want_k {
+            << true
+        }
+        if rec_param_of(f, ndef, def_ii, ins.d) == 0 && rec_const_of(f, ndef, def_ii, ins.c, $&cv) && cv == 0 - want_k {
+            << true
+        }
+    }
+    << false
+}
+
+// Decompose `expr` as `c_acc * param[1] + c_n * param[0] + c_const` (exact affine form).
+fn rec_match_affine(f &mir.MFn, ndef &[]int, def_ii &[]int, v0 int, depth int, out_acc $&int, out_n $&int, out_c $&int) bool {
+    if depth > 6 { << false }
+    v := rec_peel_copy(f, ndef, def_ii, v0)
+    $cv := 0
+    if rec_const_of(f, ndef, def_ii, v, $&cv) {
+        *out_acc = 0
+        *out_n = 0
+        *out_c = cv
+        << true
+    }
+    pid := rec_param_of(f, ndef, def_ii, v)
+    if pid == 0 {
+        *out_acc = 0
+        *out_n = 1
+        *out_c = 0
+        << true
+    }
+    if pid == 1 {
+        *out_acc = 1
+        *out_n = 0
+        *out_c = 0
+        << true
+    }
+    if v < 0 || v >= ndef.len || ndef[v] != 1 { << false }
+    ii := def_ii[v]
+    if ii < 0 { << false }
+    ins := &f.instrs[ii]
+    if ins.kind != mir.MI_BIN { << false }
+    if ins.b == mir.BIN_ADD || ins.b == mir.BIN_SUB {
+        $la := 0
+        $ln := 0
+        $lc := 0
+        $ra := 0
+        $rn := 0
+        $rc := 0
+        if !rec_match_affine(f, ndef, def_ii, ins.c, depth + 1, $&la, $&ln, $&lc) { << false }
+        if !rec_match_affine(f, ndef, def_ii, ins.d, depth + 1, $&ra, $&rn, $&rc) { << false }
+        if ins.b == mir.BIN_ADD {
+            *out_acc = la + ra
+            *out_n = ln + rn
+            *out_c = lc + rc
+        } else {
+            *out_acc = la - ra
+            *out_n = ln - rn
+            *out_c = lc - rc
+        }
+        << true
+    }
+    if ins.b == mir.BIN_MUL {
+        $k := 0
+        $other := -1
+        if rec_const_of(f, ndef, def_ii, ins.c, $&k) {
+            other = ins.d
+        } else if rec_const_of(f, ndef, def_ii, ins.d, $&k) {
+            other = ins.c
+        } else {
+            << false
+        }
+        if k < -1000 || k > 1000 { << false }
+        $oa := 0
+        $on := 0
+        $oc := 0
+        if !rec_match_affine(f, ndef, def_ii, other, depth + 1, $&oa, $&on, $&oc) { << false }
+        if oa != 0 { << false }
+        *out_acc = 0
+        *out_n = on * k
+        *out_c = oc * k
+        << true
+    }
+    if ins.b == mir.BIN_SHL {
+        $sh := 0
+        if !rec_const_of(f, ndef, def_ii, ins.d, $&sh) || sh < 0 || sh > 3 { << false }
+        k := 1 << sh
+        $oa := 0
+        $on := 0
+        $oc := 0
+        if !rec_match_affine(f, ndef, def_ii, ins.c, depth + 1, $&oa, $&on, $&oc) { << false }
+        if oa != 0 { << false }
+        *out_acc = 0
+        *out_n = on * k
+        *out_c = oc * k
+        << true
+    }
+    << false
+}
+
+// Match `(acc * base) % mod` where base/mod are each either a positive constant or param[2].
+// Returns kind: is_const_base/base_val, is_const_mod/mod_val.
+fn rec_match_mul_mod(
+    f &mir.MFn,
+    ndef &[]int,
+    def_ii &[]int,
+    v0 int,
+    out_base_is_const $&bool,
+    out_base_val $&int,
+    out_mod_is_const $&bool,
+    out_mod_val $&int
+) bool {
+    v := rec_peel_copy(f, ndef, def_ii, v0)
+    if v < 0 || v >= ndef.len || ndef[v] != 1 { << false }
+    ii := def_ii[v]
+    if ii < 0 { << false }
+    ins := &f.instrs[ii]
+    if ins.kind != mir.MI_BIN || ins.b != mir.BIN_MOD { << false }
+
+    // Match mod operand (ins.d)
+    $mv := 0
+    if rec_const_of(f, ndef, def_ii, ins.d, $&mv) {
+        if mv < 1 || mv > REC_R2_MAX_MOD { << false }
+        *out_mod_is_const = true
+        *out_mod_val = mv
+    } else if f.nparams == 3 && rec_param_of(f, ndef, def_ii, ins.d) == 2 {
+        *out_mod_is_const = false
+        *out_mod_val = 2
+    } else {
+        << false
+    }
+
+    // Match product operand (ins.c) as `acc * base` or `base * acc`
+    pv := rec_peel_copy(f, ndef, def_ii, ins.c)
+    if pv < 0 || pv >= ndef.len || ndef[pv] != 1 { << false }
+    pii := def_ii[pv]
+    if pii < 0 { << false }
+    pins := &f.instrs[pii]
+    if pins.kind != mir.MI_BIN || pins.b != mir.BIN_MUL { << false }
+
+    $other := -1
+    if rec_param_of(f, ndef, def_ii, pins.c) == 1 {
+        other = pins.d
+    } else if rec_param_of(f, ndef, def_ii, pins.d) == 1 {
+        other = pins.c
+    } else {
+        << false
+    }
+
+    $bv := 0
+    if rec_const_of(f, ndef, def_ii, other, $&bv) {
+        if bv < 0 { << false }
+        *out_base_is_const = true
+        *out_base_val = bv
+        << true
+    }
+    if f.nparams == 3 && rec_param_of(f, ndef, def_ii, other) == 2 {
+        *out_base_is_const = false
+        *out_base_val = 2
+        << true
+    }
+    << false
+}
+
+// Guarded CFG helper: clones f.blocks[0] into a new fallback_bb, resets f.blocks[0]
+// as guard_bb, and returns fallback_bb.
+fn rec_split_entry_for_guard(f $&mir.MFn) int {
+    fallback_bb := f.blocks.len
+    f.blocks.push(~f.blocks[0])
+    f.blocks[0] = mir.mblock_new()
+    f.blocks[0].line = f.blocks[fallback_bb].line
+    << fallback_bb
+}
+
+// Emit B1 fast-doubling Fibonacci for 0 <= n <= 91.
+fn rec_emit_fib_fast(f $&mir.MFn) {
+    line := f.src_line
+    fallback_bb := rec_split_entry_for_guard(f)
+    fast_init := f.blocks.len
+    f.blocks.push(mir.mblock_new())
+    fast_hdr := f.blocks.len
+    f.blocks.push(mir.mblock_new())
+    fast_body := f.blocks.len
+    f.blocks.push(mir.mblock_new())
+    fast_odd := f.blocks.len
+    f.blocks.push(mir.mblock_new())
+    fast_even := f.blocks.len
+    f.blocks.push(mir.mblock_new())
+    fast_step := f.blocks.len
+    f.blocks.push(mir.mblock_new())
+    fast_ret := f.blocks.len
+    f.blocks.push(mir.mblock_new())
+
+    c0 := mir.alloc_const(f, 0)
+    c1 := mir.alloc_const(f, 1)
+    c2 := mir.alloc_const(f, 2)
+    c64 := mir.alloc_const(f, 64)
+    c91 := mir.alloc_const(f, REC_B1_MAX_N)
+
+    // guard_bb (block 0): 0 <= n && n <= 91
+    n0 := rec_emit_load_local(f, 0, 0, line)
+    ge0 := rec_emit_bin(f, 0, mir.BIN_GE, n0, c0, line)
+    le91 := rec_emit_bin(f, 0, mir.BIN_LE, n0, c91, line)
+    ok := rec_emit_bin(f, 0, mir.BIN_AND, ge0, le91, line)
+    f.blocks[0].tkind = mir.TKIND_BRANCH
+    f.blocks[0].ta = ok
+    f.blocks[0].tb = fast_init
+    f.blocks[0].tc = fallback_bb
+
+    loc_a := rec_alloc_local(f, ".rec_a")
+    loc_b := rec_alloc_local(f, ".rec_b")
+    loc_m := rec_alloc_local(f, ".rec_m")
+    loc_c := rec_alloc_local(f, ".rec_c")
+    loc_d := rec_alloc_local(f, ".rec_d")
+
+    // fast_init: a = 0; b = 1; m = 64
+    rec_emit_store_local(f, fast_init, loc_a, c0, line)
+    rec_emit_store_local(f, fast_init, loc_b, c1, line)
+    rec_emit_store_local(f, fast_init, loc_m, c64, line)
+    f.blocks[fast_init].tkind = mir.TKIND_JUMP
+    f.blocks[fast_init].ta = fast_hdr
+
+    // fast_hdr: while m > 0
+    m_cur := rec_emit_load_local(f, fast_hdr, loc_m, line)
+    m_pos := rec_emit_bin(f, fast_hdr, mir.BIN_GT, m_cur, c0, line)
+    f.blocks[fast_hdr].tkind = mir.TKIND_BRANCH
+    f.blocks[fast_hdr].ta = m_pos
+    f.blocks[fast_hdr].tb = fast_body
+    f.blocks[fast_hdr].tc = fast_ret
+
+    // fast_body: c = a * (2*b - a); d = a*a + b*b; branch (n & m) != 0
+    a_v := rec_emit_load_local(f, fast_body, loc_a, line)
+    b_v := rec_emit_load_local(f, fast_body, loc_b, line)
+    two_b := rec_emit_bin(f, fast_body, mir.BIN_MUL, b_v, c2, line)
+    diff := rec_emit_bin(f, fast_body, mir.BIN_SUB, two_b, a_v, line)
+    cv := rec_emit_bin(f, fast_body, mir.BIN_MUL, a_v, diff, line)
+    aa := rec_emit_bin(f, fast_body, mir.BIN_MUL, a_v, a_v, line)
+    bb := rec_emit_bin(f, fast_body, mir.BIN_MUL, b_v, b_v, line)
+    dv := rec_emit_bin(f, fast_body, mir.BIN_ADD, aa, bb, line)
+    rec_emit_store_local(f, fast_body, loc_c, cv, line)
+    rec_emit_store_local(f, fast_body, loc_d, dv, line)
+    n_v := rec_emit_load_local(f, fast_body, 0, line)
+    m_v := rec_emit_load_local(f, fast_body, loc_m, line)
+    bit := rec_emit_bin(f, fast_body, mir.BIN_AND, n_v, m_v, line)
+    is_odd := rec_emit_bin(f, fast_body, mir.BIN_NE, bit, c0, line)
+    f.blocks[fast_body].tkind = mir.TKIND_BRANCH
+    f.blocks[fast_body].ta = is_odd
+    f.blocks[fast_body].tb = fast_odd
+    f.blocks[fast_body].tc = fast_even
+
+    // fast_odd: a = d; b = c + d
+    c_o := rec_emit_load_local(f, fast_odd, loc_c, line)
+    d_o := rec_emit_load_local(f, fast_odd, loc_d, line)
+    cd_o := rec_emit_bin(f, fast_odd, mir.BIN_ADD, c_o, d_o, line)
+    rec_emit_store_local(f, fast_odd, loc_a, d_o, line)
+    rec_emit_store_local(f, fast_odd, loc_b, cd_o, line)
+    f.blocks[fast_odd].tkind = mir.TKIND_JUMP
+    f.blocks[fast_odd].ta = fast_step
+
+    // fast_even: a = c; b = d
+    c_e := rec_emit_load_local(f, fast_even, loc_c, line)
+    d_e := rec_emit_load_local(f, fast_even, loc_d, line)
+    rec_emit_store_local(f, fast_even, loc_a, c_e, line)
+    rec_emit_store_local(f, fast_even, loc_b, d_e, line)
+    f.blocks[fast_even].tkind = mir.TKIND_JUMP
+    f.blocks[fast_even].ta = fast_step
+
+    // fast_step: m = m >> 1
+    m_s := rec_emit_load_local(f, fast_step, loc_m, line)
+    m_nx := rec_emit_bin(f, fast_step, mir.BIN_SHR, m_s, c1, line)
+    rec_emit_store_local(f, fast_step, loc_m, m_nx, line)
+    f.blocks[fast_step].tkind = mir.TKIND_JUMP
+    f.blocks[fast_step].ta = fast_hdr
+
+    // fast_ret: return a
+    a_fin := rec_emit_load_local(f, fast_ret, loc_a, line)
+    f.blocks[fast_ret].tkind = mir.TKIND_RETURN
+    f.blocks[fast_ret].ta = a_fin
+}
+
+// Emit R1 closed-form affine accumulator: acc + a*(n*(n+1)/2) + b*n for 0 <= n <= 1e9.
+fn rec_emit_affine_fast(f $&mir.MFn, coeff_a int, coeff_b int) {
+    line := f.src_line
+    fallback_bb := rec_split_entry_for_guard(f)
+    fast_bb := f.blocks.len
+    f.blocks.push(mir.mblock_new())
+
+    c0 := mir.alloc_const(f, 0)
+    c1 := mir.alloc_const(f, 1)
+    cmax := mir.alloc_const(f, REC_R1_MAX_N)
+
+    // guard_bb (block 0): 0 <= n && n <= REC_R1_MAX_N
+    n0 := rec_emit_load_local(f, 0, 0, line)
+    ge0 := rec_emit_bin(f, 0, mir.BIN_GE, n0, c0, line)
+    le_max := rec_emit_bin(f, 0, mir.BIN_LE, n0, cmax, line)
+    ok := rec_emit_bin(f, 0, mir.BIN_AND, ge0, le_max, line)
+    f.blocks[0].tkind = mir.TKIND_BRANCH
+    f.blocks[0].ta = ok
+    f.blocks[0].tb = fast_bb
+    f.blocks[0].tc = fallback_bb
+
+    // fast_bb: res = acc + a * ((n * (n + 1)) >> 1) + b * n
+    n_v := rec_emit_load_local(f, fast_bb, 0, line)
+    $res := rec_emit_load_local(f, fast_bb, 1, line)
+    if coeff_a != 0 {
+        np1 := rec_emit_bin(f, fast_bb, mir.BIN_ADD, n_v, c1, line)
+        prod := rec_emit_bin(f, fast_bb, mir.BIN_MUL, n_v, np1, line)
+        tri := rec_emit_bin(f, fast_bb, mir.BIN_SHR, prod, c1, line)
+        $term_a := tri
+        if coeff_a != 1 {
+            ca := mir.alloc_const(f, coeff_a)
+            term_a = rec_emit_bin(f, fast_bb, mir.BIN_MUL, tri, ca, line)
+        }
+        res = rec_emit_bin(f, fast_bb, mir.BIN_ADD, res, term_a, line)
+    }
+    if coeff_b != 0 {
+        $term_b := n_v
+        if coeff_b != 1 {
+            cb := mir.alloc_const(f, coeff_b)
+            term_b = rec_emit_bin(f, fast_bb, mir.BIN_MUL, n_v, cb, line)
+        }
+        res = rec_emit_bin(f, fast_bb, mir.BIN_ADD, res, term_b, line)
+    }
+    f.blocks[fast_bb].tkind = mir.TKIND_RETURN
+    f.blocks[fast_bb].ta = res
+}
+
+// Emit R2 O(log n) modular binary exponentiation for 0 <= n, 1 <= mod <= 3e9, base >= 0, acc >= 0.
+fn rec_emit_powmod_fast(f $&mir.MFn, base_is_const bool, base_val int, mod_is_const bool, mod_val int) {
+    line := f.src_line
+    fallback_bb := rec_split_entry_for_guard(f)
+    fast_zero := f.blocks.len
+    f.blocks.push(mir.mblock_new())
+    fast_init := f.blocks.len
+    f.blocks.push(mir.mblock_new())
+    fast_hdr := f.blocks.len
+    f.blocks.push(mir.mblock_new())
+    fast_body := f.blocks.len
+    f.blocks.push(mir.mblock_new())
+    fast_mul := f.blocks.len
+    f.blocks.push(mir.mblock_new())
+    fast_step := f.blocks.len
+    f.blocks.push(mir.mblock_new())
+    fast_ret := f.blocks.len
+    f.blocks.push(mir.mblock_new())
+    fast_ret0 := f.blocks.len
+    f.blocks.push(mir.mblock_new())
+
+    c0 := mir.alloc_const(f, 0)
+    c1 := mir.alloc_const(f, 1)
+    cmax_m := mir.alloc_const(f, REC_R2_MAX_MOD)
+
+    // guard_bb (block 0)
+    n0 := rec_emit_load_local(f, 0, 0, line)
+    acc0 := rec_emit_load_local(f, 0, 1, line)
+    $ok := rec_emit_bin(f, 0, mir.BIN_GE, n0, c0, line)
+    acc_ge0 := rec_emit_bin(f, 0, mir.BIN_GE, acc0, c0, line)
+    ok = rec_emit_bin(f, 0, mir.BIN_AND, ok, acc_ge0, line)
+    if !base_is_const {
+        b0 := rec_emit_load_local(f, 0, base_val, line)
+        b_ge0 := rec_emit_bin(f, 0, mir.BIN_GE, b0, c0, line)
+        ok = rec_emit_bin(f, 0, mir.BIN_AND, ok, b_ge0, line)
+    }
+    if !mod_is_const {
+        m0 := rec_emit_load_local(f, 0, mod_val, line)
+        m_ge1 := rec_emit_bin(f, 0, mir.BIN_GE, m0, c1, line)
+        m_le := rec_emit_bin(f, 0, mir.BIN_LE, m0, cmax_m, line)
+        m_ok := rec_emit_bin(f, 0, mir.BIN_AND, m_ge1, m_le, line)
+        ok = rec_emit_bin(f, 0, mir.BIN_AND, ok, m_ok, line)
+    }
+    f.blocks[0].tkind = mir.TKIND_BRANCH
+    f.blocks[0].ta = ok
+    f.blocks[0].tb = fast_zero
+    f.blocks[0].tc = fallback_bb
+
+    // fast_zero: if n == 0 return acc directly (preserving acc >= mod semantics)
+    nz := rec_emit_load_local(f, fast_zero, 0, line)
+    is_z := rec_emit_bin(f, fast_zero, mir.BIN_EQ, nz, c0, line)
+    f.blocks[fast_zero].tkind = mir.TKIND_BRANCH
+    f.blocks[fast_zero].ta = is_z
+    f.blocks[fast_zero].tb = fast_ret0
+    f.blocks[fast_zero].tc = fast_init
+
+    acc_ret0 := rec_emit_load_local(f, fast_ret0, 1, line)
+    f.blocks[fast_ret0].tkind = mir.TKIND_RETURN
+    f.blocks[fast_ret0].ta = acc_ret0
+
+    loc_res := rec_alloc_local(f, ".rec_res")
+    loc_cur := rec_alloc_local(f, ".rec_cur")
+    loc_exp := rec_alloc_local(f, ".rec_exp")
+
+    // fast_init: res = acc % mod; cur = base % mod; exp = n
+    $m_init := -1
+    if mod_is_const {
+        m_init = mir.alloc_const(f, mod_val)
+    } else {
+        m_init = rec_emit_load_local(f, fast_init, mod_val, line)
+    }
+    $b_init := -1
+    if base_is_const {
+        b_init = mir.alloc_const(f, base_val)
+    } else {
+        b_init = rec_emit_load_local(f, fast_init, base_val, line)
+    }
+    acc_i := rec_emit_load_local(f, fast_init, 1, line)
+    n_i := rec_emit_load_local(f, fast_init, 0, line)
+    res0 := rec_emit_bin(f, fast_init, mir.BIN_MOD, acc_i, m_init, line)
+    cur0 := rec_emit_bin(f, fast_init, mir.BIN_MOD, b_init, m_init, line)
+    rec_emit_store_local(f, fast_init, loc_res, res0, line)
+    rec_emit_store_local(f, fast_init, loc_cur, cur0, line)
+    rec_emit_store_local(f, fast_init, loc_exp, n_i, line)
+    f.blocks[fast_init].tkind = mir.TKIND_JUMP
+    f.blocks[fast_init].ta = fast_hdr
+
+    // fast_hdr: while exp > 0
+    e_h := rec_emit_load_local(f, fast_hdr, loc_exp, line)
+    e_pos := rec_emit_bin(f, fast_hdr, mir.BIN_GT, e_h, c0, line)
+    f.blocks[fast_hdr].tkind = mir.TKIND_BRANCH
+    f.blocks[fast_hdr].ta = e_pos
+    f.blocks[fast_hdr].tb = fast_body
+    f.blocks[fast_hdr].tc = fast_ret
+
+    // fast_body: if (exp & 1) != 0 -> fast_mul else fast_step
+    e_b := rec_emit_load_local(f, fast_body, loc_exp, line)
+    ebit := rec_emit_bin(f, fast_body, mir.BIN_AND, e_b, c1, line)
+    e_odd := rec_emit_bin(f, fast_body, mir.BIN_NE, ebit, c0, line)
+    f.blocks[fast_body].tkind = mir.TKIND_BRANCH
+    f.blocks[fast_body].ta = e_odd
+    f.blocks[fast_body].tb = fast_mul
+    f.blocks[fast_body].tc = fast_step
+
+    // fast_mul: res = (res * cur) % mod
+    $m_mul := -1
+    if mod_is_const {
+        m_mul = mir.alloc_const(f, mod_val)
+    } else {
+        m_mul = rec_emit_load_local(f, fast_mul, mod_val, line)
+    }
+    r_m := rec_emit_load_local(f, fast_mul, loc_res, line)
+    c_m := rec_emit_load_local(f, fast_mul, loc_cur, line)
+    rc_m := rec_emit_bin(f, fast_mul, mir.BIN_MUL, r_m, c_m, line)
+    r_nx := rec_emit_bin(f, fast_mul, mir.BIN_MOD, rc_m, m_mul, line)
+    rec_emit_store_local(f, fast_mul, loc_res, r_nx, line)
+    f.blocks[fast_mul].tkind = mir.TKIND_JUMP
+    f.blocks[fast_mul].ta = fast_step
+
+    // fast_step: cur = (cur * cur) % mod; exp = exp >> 1
+    $m_st := -1
+    if mod_is_const {
+        m_st = mir.alloc_const(f, mod_val)
+    } else {
+        m_st = rec_emit_load_local(f, fast_step, mod_val, line)
+    }
+    c_s := rec_emit_load_local(f, fast_step, loc_cur, line)
+    cc_s := rec_emit_bin(f, fast_step, mir.BIN_MUL, c_s, c_s, line)
+    c_nx := rec_emit_bin(f, fast_step, mir.BIN_MOD, cc_s, m_st, line)
+    rec_emit_store_local(f, fast_step, loc_cur, c_nx, line)
+    e_s := rec_emit_load_local(f, fast_step, loc_exp, line)
+    e_nx := rec_emit_bin(f, fast_step, mir.BIN_SHR, e_s, c1, line)
+    rec_emit_store_local(f, fast_step, loc_exp, e_nx, line)
+    f.blocks[fast_step].tkind = mir.TKIND_JUMP
+    f.blocks[fast_step].ta = fast_hdr
+
+    // fast_ret: return res
+    r_fin := rec_emit_load_local(f, fast_ret, loc_res, line)
+    f.blocks[fast_ret].tkind = mir.TKIND_RETURN
+    f.blocks[fast_ret].ta = r_fin
+}
+
+pub fn opt_recurrence(f $&mir.MFn, gvn_w &GvnWork) bool {
+    _ := gvn_w
+    // Gate 1: Hygiene check
+    if f.is_extern || f.is_naked || f.is_interrupt || !f.scalar_params {
+        << false
+    }
+    if f.nparams < 1 || f.nparams > 3 || f.param_locals.len != f.nparams {
+        << false
+    }
+    if f.ret_nslots != 1 || f.blocks.len < 3 || f.blocks.len > 16 {
+        << false
+    }
+    if f.local_names.len < f.nparams || f.locals_nslots.len < f.nparams {
+        << false
+    }
+    for i in 0:f.nparams {
+        if f.param_locals[i] != i || f.locals_nslots[i] != 1 { << false }
+        if f.local_names[i] == ".okp" || f.local_names[i] == ".sret" { << false }
+        if i < f.locals_owning.len && f.locals_owning[i] { << false }
+    }
+    for i in 0:f.local_names.len {
+        if f.local_names[i] == ".rec_a" || f.local_names[i] == ".rec_res" { << false }
+    }
+    if f.blocks[0].tkind != mir.TKIND_BRANCH {
+        << false
+    }
+
+    // Gate 2: Reachability + purity whitelist + no backedge to block 0 + single-def table
+    nb := f.blocks.len
+    nt := f.temps.len
+    $reach := []bool{}
+    for _ in 0:nb { reach.push(false) }
+    $q := []int{}
+    reach[0] = true
+    q.push(0)
+    $qh := 0
+    while qh < q.len {
+        b := q[qh]
+        qh += 1
+        tk := f.blocks[b].tkind
+        if tk == mir.TKIND_JUMP {
+            s := f.blocks[b].ta
+            if s == 0 { << false }
+            if s >= 0 && s < nb && !reach[s] {
+                reach[s] = true
+                q.push(s)
+            }
+        } else if tk == mir.TKIND_BRANCH {
+            sb := f.blocks[b].tb
+            sc := f.blocks[b].tc
+            if sb == 0 || sc == 0 { << false }
+            if sb >= 0 && sb < nb && !reach[sb] {
+                reach[sb] = true
+                q.push(sb)
+            }
+            if sc >= 0 && sc < nb && !reach[sc] {
+                reach[sc] = true
+                q.push(sc)
+            }
+        }
+    }
+
+    $ndef := []int{}
+    $def_ii := []int{}
+    for _ in 0:nt {
+        ndef.push(0)
+        def_ii.push(-1)
+    }
+    $self_calls := []int{}
+    $self_call_blks := []int{}
+    for bi in 0:nb {
+        if !reach[bi] { -> }
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_NOP {
+                ii = ins.next
+                ->
+            }
+            if k == mir.MI_LOAD_LOCAL {
+                if ins.c != 0 { << false }
+            } else if k == mir.MI_STORE_LOCAL {
+                if ins.c != 0 || (ins.a >= 0 && ins.a < f.nparams) { << false }
+            } else if k == mir.MI_COPY || k == mir.MI_SELECT {
+                // allowed
+            } else if k == mir.MI_BIN {
+                if !rec_is_pure_bin(ins.b) { << false }
+            } else if k == mir.MI_CALL {
+                if !mir.mfn_sval_eq(f, ins.sym, f.label) { << false }
+                self_calls.push(ii)
+                self_call_blks.push(bi)
+            } else {
+                << false
+            }
+            if mir.fold_defines(k) && ins.a >= 0 && ins.a < nt {
+                ndef[ins.a] = ndef[ins.a] + 1
+                def_ii[ins.a] = ii
+            }
+            ii = ins.next
+        }
+    }
+    if self_calls.len == 0 || self_calls.len > 2 {
+        << false
+    }
+
+    // Gate 3: Normalize entry branch condition on param[0] (`n <= thresh`)
+    cond := rec_peel_copy(f, &ndef, &def_ii, f.blocks[0].ta)
+    if cond < 0 || cond >= nt || ndef[cond] != 1 { << false }
+    cii := def_ii[cond]
+    if cii < 0 || f.instrs[cii].kind != mir.MI_BIN { << false }
+    $op := f.instrs[cii].b
+    $lhs := f.instrs[cii].c
+    $rhs := f.instrs[cii].d
+    $cv := 0
+    if rec_const_of(f, &ndef, &def_ii, lhs, $&cv) && rec_param_of(f, &ndef, &def_ii, rhs) == 0 {
+        // Flip `const op n` -> `n flipped_op const`
+        if op == mir.BIN_LT { op = mir.BIN_GT }
+        else if op == mir.BIN_LE { op = mir.BIN_GE }
+        else if op == mir.BIN_GT { op = mir.BIN_LT }
+        else if op == mir.BIN_GE { op = mir.BIN_LE }
+        tmp := lhs
+        lhs = rhs
+        rhs = tmp
+    }
+    if rec_param_of(f, &ndef, &def_ii, lhs) != 0 || !rec_const_of(f, &ndef, &def_ii, rhs, $&cv) {
+        << false
+    }
+
+    $base_bb := -1
+    $rec_bb := -1
+    $thresh := -1
+    if op == mir.BIN_LE && (cv == 0 || cv == 1) {
+        base_bb = f.blocks[0].tb
+        rec_bb = f.blocks[0].tc
+        thresh = cv
+    } else if op == mir.BIN_LT && (cv == 1 || cv == 2) {
+        base_bb = f.blocks[0].tb
+        rec_bb = f.blocks[0].tc
+        thresh = cv - 1
+    } else if op == mir.BIN_EQ && cv == 0 {
+        base_bb = f.blocks[0].tb
+        rec_bb = f.blocks[0].tc
+        thresh = 0
+    } else if op == mir.BIN_GT && (cv == 0 || cv == 1) {
+        base_bb = f.blocks[0].tc
+        rec_bb = f.blocks[0].tb
+        thresh = cv
+    } else if op == mir.BIN_GE && (cv == 1 || cv == 2) {
+        base_bb = f.blocks[0].tc
+        rec_bb = f.blocks[0].tb
+        thresh = cv - 1
+    } else if op == mir.BIN_NE && cv == 0 {
+        base_bb = f.blocks[0].tc
+        rec_bb = f.blocks[0].tb
+        thresh = 0
+    } else {
+        << false
+    }
+
+    base_end := rec_skip_empty_jumps(f, base_bb)
+    rec_end := rec_skip_empty_jumps(f, rec_bb)
+    if base_end < 0 || rec_end < 0 { << false }
+    if f.blocks[base_end].tkind != mir.TKIND_RETURN || f.blocks[rec_end].tkind != mir.TKIND_RETURN {
+        << false
+    }
+
+    // --- Family B1: Fibonacci f(n) = (n <= 1) ? n : f(n - 1) + f(n - 2) ---
+    if f.nparams == 1 && thresh == 1 && self_calls.len == 2 {
+        if rec_param_of(f, &ndef, &def_ii, f.blocks[base_end].ta) != 0 { << false }
+        if self_call_blks[0] != rec_end || self_call_blks[1] != rec_end { << false }
+        c1_ii := self_calls[0]
+        c2_ii := self_calls[1]
+        a1 := f.instrs[c1_ii].c
+        a2 := f.instrs[c2_ii].c
+        if a1 < 0 || a2 < 0 || f.margs[a1].next >= 0 || f.margs[a2].next >= 0 { << false }
+        v1 := f.margs[a1].v
+        v2 := f.margs[a2].v
+        ok_args := (rec_match_n_minus(f, &ndef, &def_ii, v1, 1) && rec_match_n_minus(f, &ndef, &def_ii, v2, 2)) ||
+                   (rec_match_n_minus(f, &ndef, &def_ii, v1, 2) && rec_match_n_minus(f, &ndef, &def_ii, v2, 1))
+        if !ok_args { << false }
+        rta := rec_peel_copy(f, &ndef, &def_ii, f.blocks[rec_end].ta)
+        if rta < 0 || rta >= nt || ndef[rta] != 1 { << false }
+        rii := def_ii[rta]
+        if rii < 0 || f.instrs[rii].kind != mir.MI_BIN || f.instrs[rii].b != mir.BIN_ADD { << false }
+        rc := rec_peel_copy(f, &ndef, &def_ii, f.instrs[rii].c)
+        rd := rec_peel_copy(f, &ndef, &def_ii, f.instrs[rii].d)
+        r1 := f.instrs[c1_ii].a
+        r2 := f.instrs[c2_ii].a
+        if (rc == r1 && rd == r2) || (rc == r2 && rd == r1) {
+            rec_emit_fib_fast(f)
+            << true
+        }
+        << false
+    }
+
+    // --- Tail-call families R1 & R2: nparams in {2, 3}, thresh == 0, 1 self-call ---
+    if (f.nparams == 2 || f.nparams == 3) && thresh == 0 && self_calls.len == 1 {
+        if rec_param_of(f, &ndef, &def_ii, f.blocks[base_end].ta) != 1 { << false }
+        if self_call_blks[0] != rec_end { << false }
+        call_ii := self_calls[0]
+        rta := rec_peel_copy(f, &ndef, &def_ii, f.blocks[rec_end].ta)
+        if rta != f.instrs[call_ii].a { << false }
+
+        // Extract call args
+        $args := []int{}
+        $ap := f.instrs[call_ii].c
+        while ap >= 0 {
+            args.push(f.margs[ap].v)
+            ap = f.margs[ap].next
+        }
+        if args.len != f.nparams { << false }
+        if !rec_match_n_minus(f, &ndef, &def_ii, args[0], 1) { << false }
+        if f.nparams == 3 && rec_param_of(f, &ndef, &def_ii, args[2]) != 2 { << false }
+
+        // Family R1: f(n, acc) = (n <= 0) ? acc : f(n - 1, acc + a*n + b)
+        if f.nparams == 2 {
+            $c_acc := 0
+            $c_n := 0
+            $c_b := 0
+            if rec_match_affine(f, &ndef, &def_ii, args[1], 0, $&c_acc, $&c_n, $&c_b) && c_acc == 1 {
+                if c_n >= 0 - REC_R1_MAX_A && c_n <= REC_R1_MAX_A &&
+                   c_b >= 0 - REC_R1_MAX_B && c_b <= REC_R1_MAX_B &&
+                   (c_n != 0 || c_b != 0) {
+                    rec_emit_affine_fast(f, c_n, c_b)
+                    << true
+                }
+            }
+        }
+
+        // Family R2: f(n, acc[, p2]) = (n <= 0) ? acc : f(n - 1, (acc * base) % mod[, p2])
+        $b_const := false
+        $b_val := 0
+        $m_const := false
+        $m_val := 0
+        if rec_match_mul_mod(f, &ndef, &def_ii, args[1], $&b_const, $&b_val, $&m_const, $&m_val) {
+            rec_emit_powmod_fast(f, b_const, b_val, m_const, m_val)
+            << true
+        }
+    }
+
+    << false
+}

@@ -1,0 +1,1769 @@
+@xu/codegen
+
+#xu/mir
+#xu/mc
+#xu/target
+
+pub fn isel_fn_x64_base_v3_fp(f &mir.MFn, out_cb $&mc.CodeBuffer, syms $&mc.SymbolTable, out_relocs $&[]mc.Reloc, lines $&[]int, opt bool, pgo_map bool, no_sse bool, unwinds $&[]WinUnwindEntry, collect_unwind bool, emit_cfi bool, win_abi bool, tgt_os int, has_popcnt bool, has_avx bool, has_fma bool, has_bmi2 bool, no_omit_fp bool, defer_strs bool, out_strs $&[]PendingStr) {
+    use_avx := has_avx && !no_sse
+    use_fma := has_fma && opt && !no_sse
+    use_bmi2 := has_bmi2 && opt
+    freestanding := tgt_os == target.OS_NONE || tgt_os == target.OS_UEFI
+    if f.align_bytes > 1 && (f.align_bytes & (f.align_bytes - 1)) == 0 {
+        xal_mask := f.align_bytes - 1
+        while (out_cb.len() & xal_mask) != 0 {
+            xb(out_cb, 0x90)
+        }
+    }
+    if f.is_naked {
+        syms.define_label(f.label, out_cb.len())
+        if f.src_line > 0 {
+            lines.push(out_cb.len())
+            lines.push(f.src_line)
+        }
+        for bi in 0:f.blocks.len {
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                if ins.kind == mir.MI_ASM {
+                    if ins.line > 0 {
+                        lines.push(out_cb.len())
+                        lines.push(ins.line)
+                    }
+                    x64_emit_asm_insn(out_cb, asm_strip_ops(mir.mfn_sval_ref(f, ins.sym)))
+                }
+                ii = ins.next
+            }
+        }
+        <<
+    }
+    inline_bits := has_popcnt || !x64_fn_calls_ones_count(f)
+    ra := x64_ra_ex(f, opt, no_sse, win_abi, inline_bits)
+    $fr := x64_frame_ra(f, &ra, opt)
+    leaf_noframe := !f.is_interrupt && !no_omit_fp && can_elide_frame_ex(f, &ra, opt, inline_bits, false)
+    $fp_plan := FastPlan{nodes: []FastNode{}, exits: []FastExit{}, slow_blk: -1, init_locals: []int{}, init_vals: []int{}}
+    if opt && !leaf_noframe && !f.is_interrupt {
+        fp_plan = analyze_fast_entry(f, &ra)
+    }
+    // Saved callee registers sit above the locals and temps; cold-call caller-save area sits above those.
+    save_off := fr.size
+    if ra.used_callee.len > 0 {
+        fr.size = (fr.size + ra.used_callee.len * 8 + 15) / 16 * 16
+    }
+    call_save_off := fr.size
+    if ra.max_call_saves > 0 {
+        fr.size = (fr.size + ra.max_call_saves * 8 + 15) / 16 * 16
+    }
+    $body_label := f.label + ""
+    if f.is_interrupt {
+        syms.define_label(f.label, out_cb.len())
+        if f.src_line > 0 {
+            lines.push(out_cb.len())
+            lines.push(f.src_line)
+        }
+        for pi in 0:15 {
+            x64_push_gpr(out_cb, X64_PUSH_ORDER[pi])
+        }
+        if f.nparams == 1 {
+            x64_lea(out_cb, X_RDI, X_RSP, 120)
+        } else if f.nparams >= 2 {
+            x64_ldr(out_cb, X_RSI, X_RSP, 120)
+            x64_lea(out_cb, X_RDI, X_RSP, 128)
+        }
+        xb(out_cb, 0xFC) // cld
+        x64_mov(out_cb, X_RBP, X_RSP)
+        // and rsp, -16
+        xb(out_cb, 0x48)
+        xb(out_cb, 0x83)
+        xb(out_cb, 0xE4)
+        xb(out_cb, 0xF0)
+        body_label = f.label + ".__isr_body"
+        x64_call(out_cb, out_relocs, body_label)
+        x64_mov(out_cb, X_RSP, X_RBP)
+        $pi := 14
+        while pi >= 0 {
+            x64_pop_gpr(out_cb, X64_PUSH_ORDER[pi])
+            pi -= 1
+        }
+        if f.nparams >= 2 {
+            x64_add_rsp(out_cb, 8)
+        }
+        xb(out_cb, 0x48)
+        xb(out_cb, 0xCF) // iretq
+    }
+    fn_base := out_cb.len()
+    $local_cb := mc.code_buffer_new()
+    cb := $&local_cb
+    $local_relocs := []mc.Reloc{}
+    relocs := $&local_relocs
+    fn_start := cb.len()
+    fn_sym_start := syms.labels.len
+    fn_line_start := lines.len
+    $rx_op_off := []int{}
+    $rx_rel_idx := []int{}
+    $rx_cc := []int{}
+    syms.define_label(body_label, fn_start)
+    if emit_cfi { x64_endbr64(cb) }
+    $last_line := f.src_line
+    if last_line > 0 {
+        lines.push(cb.len())
+        lines.push(last_line)
+    }
+    inline_fast_exit := fp_plan.exits.len > 0 && fp_plan.slow_blk > 0
+    if inline_fast_exit {
+        prologue_lbl := f.label + ".prologue"
+        if fp_plan.exits.len == 1 {
+            $inv_ex := FastExit{cond_node: fp_plan.exits[0].cond_node, want_true: !fp_plan.exits[0].want_true, ret_node: fp_plan.exits[0].ret_node}
+            x64_emit_fast_guard(cb, relocs, $&rx_op_off, $&rx_rel_idx, $&rx_cc, &fp_plan.nodes, &inv_ex, prologue_lbl + "")
+            rn := fp_plan.exits[0].ret_node
+            if fp_plan.nodes[rn].kind == FV_CONST {
+                x64_mov_imm(cb, X_RAX, fp_plan.nodes[rn].val)
+            } else {
+                rr := x64_eval_fast_node_dst(cb, &fp_plan.nodes, rn, 0, X_RAX)
+                if rr != X_RAX {
+                    x64_mov(cb, X_RAX, rr)
+                }
+            }
+            x64_ret(cb)
+        } else {
+            last_ei := fp_plan.exits.len - 1
+            for ei in 0:last_ei {
+                x64_emit_fast_guard(cb, relocs, $&rx_op_off, $&rx_rel_idx, $&rx_cc, &fp_plan.nodes, &fp_plan.exits[ei], f.label + ".fp" + str(ei))
+            }
+            $inv_last := FastExit{cond_node: fp_plan.exits[last_ei].cond_node, want_true: !fp_plan.exits[last_ei].want_true, ret_node: fp_plan.exits[last_ei].ret_node}
+            x64_emit_fast_guard(cb, relocs, $&rx_op_off, $&rx_rel_idx, $&rx_cc, &fp_plan.nodes, &inv_last, prologue_lbl + "")
+            rn_last := fp_plan.exits[last_ei].ret_node
+            if fp_plan.nodes[rn_last].kind == FV_CONST {
+                x64_mov_imm(cb, X_RAX, fp_plan.nodes[rn_last].val)
+            } else {
+                rr := x64_eval_fast_node_dst(cb, &fp_plan.nodes, rn_last, 0, X_RAX)
+                if rr != X_RAX {
+                    x64_mov(cb, X_RAX, rr)
+                }
+            }
+            x64_ret(cb)
+            for ei in 0:last_ei {
+                syms.define_label(f.label + ".fp" + str(ei), cb.len())
+                rn := fp_plan.exits[ei].ret_node
+                if fp_plan.nodes[rn].kind == FV_CONST {
+                    x64_mov_imm(cb, X_RAX, fp_plan.nodes[rn].val)
+                } else {
+                    rr := x64_eval_fast_node_dst(cb, &fp_plan.nodes, rn, 0, X_RAX)
+                    if rr != X_RAX {
+                        x64_mov(cb, X_RAX, rr)
+                    }
+                }
+                x64_ret(cb)
+            }
+        }
+        syms.define_label(prologue_lbl, cb.len())
+    } else {
+        for ei in 0:fp_plan.exits.len {
+            x64_emit_fast_guard(cb, relocs, $&rx_op_off, $&rx_rel_idx, $&rx_cc, &fp_plan.nodes, &fp_plan.exits[ei], f.label + ".fp" + str(ei))
+        }
+    }
+    prolog_start := cb.len()
+    $alloc_end_off := 0
+    $save_offs := []int{}
+    $prolog_end_off := 0
+    if !leaf_noframe {
+        // push rbp ; mov rbp, rsp
+        xb(cb, 0x55)
+        x64_mov(cb, X_RBP, X_RSP)
+        if fr.size > 0 {
+            x64_add_rsp(cb, 0 - fr.size)
+            alloc_end_off = cb.len() - prolog_start
+        }
+        for ci in 0:ra.used_callee.len {
+            r := ra.used_callee[ci]
+            if r >= 32 {
+                x64_emit_movsd_st(cb, r - 32, X_RSP, save_off + ci * 8, use_avx)
+            } else {
+                x64_str(cb, r, X_RSP, save_off + ci * 8)
+            }
+            if collect_unwind {
+                save_offs.push(cb.len() - prolog_start)
+            }
+        }
+        prolog_end_off = cb.len() - prolog_start
+    }
+    // Parameters kept in registers may land in another parameter's
+    // incoming register: spill first, then move in parallel, then load the
+    // stack-passed ones.
+    $pdst := []int{}
+    $psrc := []int{}
+    for i in 0:f.nparams {
+        lr := ra.local_reg[i]
+        if i < 8 {
+            if lr >= 32 {
+                x64_emit_movq_to_xmm(cb, lr - 32, x64_arg_reg(i), use_avx)
+            } else if lr >= 0 {
+                pdst.push(lr)
+                psrc.push(x64_arg_reg(i))
+            } else {
+                x64_str(cb, x64_arg_reg(i), X_RSP, fr.local_off[i])
+            }
+        } else if lr < 0 {
+            x64_ldr(cb, X_RAX, X_RBP, 16 + (i - 8) * 8)
+            x64_str(cb, X_RAX, X_RSP, fr.local_off[i])
+        }
+    }
+    x64_par_move(cb, &pdst, &psrc)
+    for i in 8:f.nparams {
+        lr := ra.local_reg[i]
+        if lr >= 32 {
+            x64_emit_movsd_ld(cb, lr - 32, X_RBP, 16 + (i - 8) * 8, use_avx)
+        } else if lr >= 0 {
+            x64_ldr(cb, lr, X_RBP, 16 + (i - 8) * 8)
+        }
+    }
+    if fp_plan.slow_blk > 0 {
+        for ii in 0:fp_plan.init_locals.len {
+            l := fp_plan.init_locals[ii]
+            v := fp_plan.init_vals[ii]
+            lr := ra.local_reg[l]
+            if lr >= 0 && lr < 32 {
+                x64_mov_imm(cb, lr, v)
+            } else {
+                x64_mov_imm(cb, X_RAX, v)
+                x64_str(cb, X_RAX, X_RSP, fr.local_off[l])
+            }
+        }
+        if !inline_fast_exit {
+            x64_jmp_local(cb, relocs, $&rx_op_off, $&rx_rel_idx, $&rx_cc, f.label + ".bb" + str(fp_plan.slow_blk))
+        }
+    }
+    $strs := []StrFix{}
+    $str_aligns := []int{}
+    $uses := []int{}
+    $idx_mode := []int{}
+    $idx_base := []int{}
+    $idx_off := []int{}
+    $idx_shift := []int{}
+    $fp_fold_ld := []int{}
+    $fp_ld_skip := []bool{}
+    $cmp_fold_ld := []int{}
+    $cmp_ld_skip := []bool{}
+    nb_fn := f.blocks.len
+    $pred_cnt := []int{}
+    $pred_blk := []int{}
+    $blk_cmp_kind := []int{}
+    $blk_cmp_c := []int{}
+    $blk_cmp_d := []int{}
+    for _ in 0:nb_fn {
+        pred_cnt.push(0)
+        pred_blk.push(-1)
+        blk_cmp_kind.push(0)
+        blk_cmp_c.push(0)
+        blk_cmp_d.push(0)
+    }
+    if opt {
+        for pbi in 0:nb_fn {
+            ptk := f.blocks[pbi].tkind
+            if ptk == mir.TKIND_JUMP {
+                s := f.blocks[pbi].ta
+                if s >= 0 && s < nb_fn {
+                    pred_cnt[s] = pred_cnt[s] + 1
+                    pred_blk[s] = pbi
+                }
+            } else if ptk == mir.TKIND_BRANCH {
+                sb := f.blocks[pbi].tb
+                if sb >= 0 && sb < nb_fn {
+                    pred_cnt[sb] = pred_cnt[sb] + 1
+                    pred_blk[sb] = pbi
+                }
+                sc := f.blocks[pbi].tc
+                if sc >= 0 && sc < nb_fn {
+                    pred_cnt[sc] = pred_cnt[sc] + 1
+                    pred_blk[sc] = pbi
+                }
+            }
+        }
+        uses = temp_use_counts(f)
+        x64_prepare_idx(f, &fr, &ra, &uses, $&idx_mode, $&idx_base, $&idx_off, $&idx_shift)
+        if !no_sse {
+            x64_prepare_fp_loads(f, &fr, &ra, &uses, &idx_mode, &idx_base, &idx_off, $&fp_fold_ld, $&fp_ld_skip)
+        }
+    }
+    $cold := []bool{}
+    $is_ret := []bool{}
+    $depth := []int{}
+    $blk_pos := []int{}
+    $order := []int{}
+    if opt {
+        depth = mir.block_loop_depth(f)
+        $slow := -1
+        $skip_b0 := false
+        if inline_fast_exit {
+            slow = fp_plan.slow_blk
+            if slow > 0 && slow < f.blocks.len {
+                order.push(slow)
+                $b0_used := false
+                for bi in 1:nb_fn {
+                    tk := f.blocks[bi].tkind
+                    if (tk == mir.TKIND_JUMP && f.blocks[bi].ta == 0) ||
+                       (tk == mir.TKIND_BRANCH && (f.blocks[bi].tb == 0 || f.blocks[bi].tc == 0)) {
+                        b0_used = true
+                        <-
+                    }
+                }
+                if !b0_used {
+                    skip_b0 = true
+                }
+            }
+        }
+        for obi in 0:nb_fn {
+            $c := false
+            if obi > 0 && obi != slow {
+                $cii := f.blocks[obi].head
+                while cii >= 0 {
+                    cins := &f.instrs[cii]
+                    if cins.kind == mir.MI_CALL && is_noreturn_call(mir.mfn_sval_ref(f, f.instrs[cii].sym)) {
+                        c = true
+                        <-
+                    }
+                    cii = cins.next
+                }
+            }
+            cold.push(c)
+            is_ret.push(obi > 0 && obi != slow && !c && f.blocks[obi].tkind == mir.TKIND_RETURN)
+        }
+        $ret_list := []int{}
+        $cold_list := []int{}
+        for obi in 0:nb_fn {
+            if obi == slow || (skip_b0 && obi == 0) { -> }
+            if cold[obi] {
+                cold_list.push(obi)
+            } else if !pgo_map && is_ret[obi] && depth.len == nb_fn && depth[obi] == 0 {
+                ret_list.push(obi)
+            } else {
+                order.push(obi)
+            }
+        }
+        for ri in 0:ret_list.len {
+            order.push(ret_list[ri])
+        }
+        for ci in 0:cold_list.len {
+            order.push(cold_list[ci])
+        }
+        for _ in 0:nb_fn { blk_pos.push(-1) }
+        for oi2 in 0:order.len {
+            blk_pos[order[oi2]] = oi2
+        }
+        x64_prepare_cmp_loads(f, &fr, &ra, &uses, &idx_mode, &idx_base, &idx_off, &pred_cnt, &pred_blk, &blk_pos, $&cmp_fold_ld, $&cmp_ld_skip)
+    } else {
+        for obi in 0:f.blocks.len {
+            order.push(obi)
+        }
+    }
+    $fn_has_addr := false
+    $loc_addr := []bool{}
+    for _ in 0:f.locals.len { loc_addr.push(false) }
+    for abi in 0:f.blocks.len {
+        $aii := f.blocks[abi].head
+        while aii >= 0 {
+            if f.instrs[aii].kind == mir.MI_ADDR {
+                fn_has_addr = true
+                lb := f.instrs[aii].b
+                if lb >= 0 && lb < loc_addr.len { loc_addr[lb] = true }
+            }
+            aii = f.instrs[aii].next
+        }
+    }
+    // Local labels use "." so they cannot collide with any function label.
+    epilogue := f.label + ".ret"
+    for oi in 0:order.len {
+        bi := order[oi]
+        $next_bi := -1
+        if oi + 1 < order.len { next_bi = order[oi + 1] }
+        syms.define_label(f.label + ".bb" + str(bi), cb.len())
+        cb_blk_start := cb.len()
+        // A compare feeding only this block's branch becomes cmp + jcc;
+        // a compare feeding only nearby MI_SELECTs becomes deferred cmp + cmovcc.
+        $fused := -1
+        $last_cmp_kind := 0
+        $last_cmp_c := 0
+        $last_cmp_d := 0
+        $sel_cmp_ii := -1
+        $sel_cc := -1
+        $sel_rem := 0
+        $sel_flags_live := false
+        $tail_done := false
+        $ret_t := -1
+        $ret_done := false
+        if opt && f.blocks[bi].tkind == mir.TKIND_RETURN && f.blocks[bi].ta >= 0 && f.blocks[bi].ta < uses.len && uses[f.blocks[bi].ta] == 1 {
+            ret_t = f.blocks[bi].ta
+        }
+        $rax_t := -1
+        $zf_reg := -1
+        $loc_cache_l := -1
+        $loc_cache_r := -1
+        $fma_paired := -1
+        bounds := a64_bounds_check(f, bi, &uses, opt)
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            if ii == fma_paired {
+                fma_paired = -1
+                ii = f.instrs[ii].next
+                ->
+            }
+            if (bounds.len > 0 && (ii == bounds[0] || ii == bounds[1] || ii == bounds[2])) ||
+               (opt && (idx_mode[ii] == 1 || (!no_sse && fp_ld_skip[ii]) || cmp_ld_skip[ii])) {
+                ii = f.instrs[ii].next
+                ->
+            }
+            ins := ~f.instrs[ii]
+            k := ins.kind
+            if !opt || (k != mir.MI_NOP && k != mir.MI_LOAD_LOCAL && k != mir.MI_STORE_LOCAL) {
+                loc_cache_l = -1
+                loc_cache_r = -1
+            }
+            if ins.line > 0 && ins.line != last_line {
+                last_line = ins.line
+                lines.push(cb.len())
+                lines.push(last_line)
+            }
+            if opt && idx_mode[ii] == 3 {
+                zf_reg = -1
+                rb := x64_src_rax(cb, f, &fr, &ra, idx_base[ii], X_RCX, $&rax_t)
+                ri := x64_src_rax(cb, f, &fr, &ra, idx_off[ii], X_RDX, $&rax_t)
+                $rd := x64_vreg(&fr, &ra, ins.a)
+                if rd < 0 { rd = X_RAX }
+                if rd == X_RAX { rax_t = -1 }
+                x64_lea_sib(cb, rd, rb, ri, idx_shift[ii], 0)
+                x64_set_temp_rax(cb, &fr, &ra, ins.a, rd, $&rax_t)
+            } else if opt && idx_mode[ii] == 4 {
+                zf_reg = -1
+                rs := x64_src_rax(cb, f, &fr, &ra, idx_base[ii], X_RAX, $&rax_t)
+                $rd := x64_vreg(&fr, &ra, ins.a)
+                if rd < 0 { rd = X_RAX }
+                if rd == X_RAX { rax_t = -1 }
+                x64_lea_sib(cb, rd, rs, rs, idx_shift[ii], idx_off[ii])
+                x64_set_temp_rax(cb, &fr, &ra, ins.a, rd, $&rax_t)
+            } else if opt && idx_mode[ii] == 6 {
+                zf_reg = -1
+                bii := idx_base[ii]
+                x64_bin32_direct_rax(cb, f, &fr, &ra, &f.instrs[bii], ins.a, $&rax_t)
+            } else if opt && k == mir.MI_BIN && ins.next < 0 && a64_is_icmp(ins.b) && f.blocks[bi].tkind == mir.TKIND_BRANCH && f.blocks[bi].ta == ins.a && ins.a >= 0 && uses[ins.a] == 1 {
+                $pair_dir := 0
+                if idx_mode[ii] == 5 {
+                    x64_test_imm32(cb, idx_base[ii], idx_off[ii], idx_shift[ii] != 0)
+                } else {
+                    same_pred := cb.len() == cb_blk_start && bi > 0 && pred_cnt[bi] == 1 && pred_blk[bi] >= 0 && pred_blk[bi] != bi
+                    pb := pred_blk[bi]
+                    if same_pred && blk_cmp_kind[pb] == 1 {
+                        pair_dir = x64_same_icmp_pair(blk_cmp_c[pb], blk_cmp_d[pb], ins.c, ins.d)
+                    }
+                    $zf_hit := pair_dir != 0
+                    if !zf_hit && zf_reg >= 0 && (ins.b == mir.BIN_EQ || ins.b == mir.BIN_NE) {
+                        if ins.d <= -2 && f.consts[0 - ins.d - 2] == 0 && ins.c >= 0 && x64_vreg(&fr, &ra, ins.c) == zf_reg {
+                            zf_hit = true
+                        } else if ins.c <= -2 && f.consts[0 - ins.c - 2] == 0 && ins.d >= 0 && x64_vreg(&fr, &ra, ins.d) == zf_reg {
+                            zf_hit = true
+                        }
+                    }
+                    if !zf_hit {
+                        if cmp_fold_ld[ii] >= 0 {
+                            x64_emit_cmp_folded(cb, f, &fr, &ra, &idx_mode, &idx_base, &idx_off, &idx_shift, &ins, cmp_fold_ld[ii])
+                            last_cmp_kind = 1
+                            last_cmp_c = ins.c
+                            last_cmp_d = ins.d
+                        } else {
+                            x64_cmp_vals_rax(cb, f, &fr, &ra, ins.c, ins.d, $&rax_t)
+                            last_cmp_kind = 1
+                            last_cmp_c = ins.c
+                            last_cmp_d = ins.d
+                        }
+                    } else if pair_dir != 0 {
+                        last_cmp_kind = 1
+                        last_cmp_c = blk_cmp_c[pb]
+                        last_cmp_d = blk_cmp_d[pb]
+                    }
+                }
+                zf_reg = -1
+                if idx_mode[ii] != 5 && pair_dir == -1 {
+                    fused = x64_cc_of(a64_swap_cmp_op(ins.b))
+                } else {
+                    fused = x64_cc_of(ins.b)
+                }
+                rax_t = -1
+            } else if opt && !no_sse && k == mir.MI_BIN && ins.next < 0 &&
+                      ins.b >= mir.BIN_FLT && ins.b <= mir.BIN_FGE &&
+                      f.blocks[bi].tkind == mir.TKIND_BRANCH && f.blocks[bi].ta == ins.a &&
+                      ins.a >= 0 && uses[ins.a] == 1 {
+                zf_reg = -1
+                xa := x64_fsrc_ex(cb, f, &fr, &ra, ins.c, 0, use_avx)
+                xb2 := x64_fsrc_ex(cb, f, &fr, &ra, ins.d, 1, use_avx)
+                if ins.b == mir.BIN_FLT || ins.b == mir.BIN_FLE {
+                    x64_emit_ucomisd(cb, xb2, xa, use_avx)
+                } else {
+                    x64_emit_ucomisd(cb, xa, xb2, use_avx)
+                }
+                if ins.b == mir.BIN_FLT || ins.b == mir.BIN_FGT {
+                    fused = CC_A
+                } else {
+                    fused = CC_AE
+                }
+                rax_t = -1
+            } else if opt && k == mir.MI_BIN && a64_is_icmp(ins.b) && ins.a >= 0 && uses[ins.a] >= 1 &&
+                      x64_feeds_select(f, &fr, &ra, &idx_mode, ii, &ins, uses[ins.a]) {
+                same_pred := cb.len() == cb_blk_start && bi > 0 && pred_cnt[bi] == 1 && pred_blk[bi] >= 0 && pred_blk[bi] != bi
+                pb := pred_blk[bi]
+                $pair_dir := 0
+                if same_pred && blk_cmp_kind[pb] == 1 && x64_feeds_select_flags_ok(f, &idx_mode, ii, ins.a) {
+                    pair_dir = x64_same_icmp_pair(blk_cmp_c[pb], blk_cmp_d[pb], ins.c, ins.d)
+                }
+                zf_reg = -1
+                sel_cmp_ii = ii
+                if pair_dir == -1 {
+                    sel_cc = x64_cc_of(a64_swap_cmp_op(ins.b))
+                    sel_flags_live = true
+                } else if pair_dir == 1 {
+                    sel_cc = x64_cc_of(ins.b)
+                    sel_flags_live = true
+                } else {
+                    sel_cc = x64_cc_of(ins.b)
+                    sel_flags_live = false
+                }
+                sel_rem = uses[ins.a]
+                rax_t = -1
+            } else if opt && k == mir.MI_BIN && ret_t >= 0 && ins.a == ret_t &&
+                      (ins.b == mir.BIN_ADD || ins.b == mir.BIN_SUB) &&
+                      a64_is_last_real(f, &idx_mode, ii) &&
+                      x64_vreg(&fr, &ra, ret_t) < 32 &&
+                      x64_bin_ret_direct_rax(cb, f, &fr, &ra, &ins, $&rax_t) {
+                zf_reg = -1
+                ret_done = true
+            } else if opt && k == mir.MI_BIN && x64_bin_direct_rax_v3(cb, f, &fr, &ra, &ins, $&rax_t, $&zf_reg, use_avx, use_bmi2) {
+            } else if k == mir.MI_NOP {
+            } else if k == mir.MI_LOAD_LOCAL {
+                $keep_zf := false
+                lr := ra.local_reg[ins.b]
+                if lr >= 32 {
+                    x64_set_ftemp_ex(cb, &fr, &ra, ins.a, lr - 32, use_avx)
+                    if ins.a >= 0 && ins.a == rax_t { rax_t = -1 }
+                } else if lr >= 0 {
+                    dr := x64_vreg(&fr, &ra, ins.a)
+                    if zf_reg >= 0 && dr >= 0 && dr != zf_reg { keep_zf = true }
+                    if dr >= 0 && dr == loc_cache_r && dr != lr {
+                        loc_cache_l = -1
+                        loc_cache_r = -1
+                    }
+                    x64_set_temp_rax_ex(cb, &fr, &ra, ins.a, lr, $&rax_t, use_avx)
+                } else {
+                    $w := ins.c
+                    if w < 0 { w = 0 }
+                    fd := x64_freg(&fr, &ra, ins.a)
+                    if fd >= 0 {
+                        x64_emit_movsd_ld(cb, fd, X_RSP, fr.local_off[ins.b] + w * 8, use_avx)
+                        if ins.a >= 0 && ins.a == rax_t { rax_t = -1 }
+                    } else {
+                        $rd := x64_vreg(&fr, &ra, ins.a)
+                        if rd < 0 { rd = X_RAX }
+                        if rd == X_RAX { rax_t = -1 }
+                        loc_ok := opt && w == 0 && ins.b >= 0 && ins.b < loc_addr.len && !loc_addr[ins.b] &&
+                                  (ins.b >= f.locals_nslots.len || f.locals_nslots[ins.b] <= 1)
+                        if loc_ok && ins.b == loc_cache_l && loc_cache_r >= 0 {
+                            if rd != loc_cache_r {
+                                x64_mov(cb, rd, loc_cache_r)
+                            }
+                        } else {
+                            x64_ldr(cb, rd, X_RSP, fr.local_off[ins.b] + w * 8)
+                        }
+                        x64_set_temp_rax_ex(cb, &fr, &ra, ins.a, rd, $&rax_t, use_avx)
+                        if loc_ok {
+                            loc_cache_l = ins.b
+                            loc_cache_r = rd
+                        } else if rd == loc_cache_r {
+                            loc_cache_l = -1
+                            loc_cache_r = -1
+                        }
+                    }
+                }
+                if !keep_zf { zf_reg = -1 }
+            } else if k == mir.MI_STORE_LOCAL {
+                $keep_zf := false
+                if zf_reg >= 0 {
+                    b_vreg := x64_vreg(&fr, &ra, ins.b)
+                    b_remat := ins.b >= 0 && ins.b < ra.remat_const.len && ra.remat_const[ins.b] >= 0
+                    b_nonzero := (ins.b >= 0 && b_vreg >= 0 && !b_remat) || (ins.b <= -2 && f.consts[0 - ins.b - 2] != 0)
+                    lr0 := ra.local_reg[ins.a]
+                    if lr0 >= 0 && lr0 < 32 {
+                        if lr0 == zf_reg {
+                            if ins.b >= 0 && b_vreg == zf_reg && !b_remat { keep_zf = true }
+                        } else if zf_reg != X_RAX && b_nonzero {
+                            keep_zf = true
+                        }
+                    } else if zf_reg != X_RAX && b_nonzero {
+                        keep_zf = true
+                    }
+                }
+                lr := ra.local_reg[ins.a]
+                if lr >= 32 {
+                    x64_foperand_ex(cb, f, &fr, &ra, lr - 32, ins.b, use_avx)
+                    rax_t = -1
+                    loc_cache_l = -1
+                    loc_cache_r = -1
+                } else if lr >= 0 {
+                    x64_operand_rax_ex(cb, f, &fr, &ra, lr, ins.b, $&rax_t, use_avx)
+                    if lr == X_RAX { rax_t = -1 }
+                    if lr == loc_cache_r {
+                        loc_cache_l = -1
+                        loc_cache_r = -1
+                    }
+                } else {
+                    $w := ins.c
+                    if w < 0 { w = 0 }
+                    fs := x64_freg(&fr, &ra, ins.b)
+                    if fs >= 0 {
+                        x64_emit_movsd_st(cb, fs, X_RSP, fr.local_off[ins.a] + w * 8, use_avx)
+                        if ins.a == loc_cache_l {
+                            loc_cache_l = -1
+                            loc_cache_r = -1
+                        }
+                    } else {
+                        cb_pre := cb.len()
+                        rs := x64_src_rax_ex(cb, f, &fr, &ra, ins.b, X_RAX, $&rax_t, use_avx)
+                        if cb.len() != cb_pre && loc_cache_r == X_RAX {
+                            loc_cache_l = -1
+                            loc_cache_r = -1
+                        }
+                        loc_ok := opt && w == 0 && ins.a >= 0 && ins.a < loc_addr.len && !loc_addr[ins.a] &&
+                                  (ins.a >= f.locals_nslots.len || f.locals_nslots[ins.a] <= 1)
+                        if !(loc_ok && ins.a == loc_cache_l && rs == loc_cache_r) {
+                            x64_str(cb, rs, X_RSP, fr.local_off[ins.a] + w * 8)
+                        }
+                        if loc_ok {
+                            loc_cache_l = ins.a
+                            loc_cache_r = rs
+                        } else if ins.a == loc_cache_l {
+                            loc_cache_l = -1
+                            loc_cache_r = -1
+                        }
+                    }
+                }
+                if !keep_zf { zf_reg = -1 }
+            } else if k == mir.MI_ADDR {
+                zf_reg = -1
+                if opt && ins.a >= 0 && ins.a < ra.remat_addr.len && ra.remat_addr[ins.a] >= 0 {
+                    if ins.a == rax_t { rax_t = -1 }
+                } else {
+                    $rd := x64_vreg(&fr, &ra, ins.a)
+                    if rd < 0 { rd = X_RAX }
+                    if rd == X_RAX { rax_t = -1 }
+                    x64_lea(cb, rd, X_RSP, fr.local_off[ins.b])
+                    x64_set_temp_rax_ex(cb, &fr, &ra, ins.a, rd, $&rax_t, use_avx)
+                }
+            } else if k == mir.MI_LOAD_PTR || k == mir.MI_VOLATILE_LOAD {
+                zf_reg = -1
+                $w := ins.d
+                if w != 1 && w != 2 && w != 4 && w != -4 { w = 8 }
+                fd := x64_freg(&fr, &ra, ins.a)
+                $rl := -1
+                if opt && !(opt && idx_mode[ii] == 2) && ins.b >= 0 && ins.b < ra.remat_addr.len {
+                    rl = ra.remat_addr[ins.b]
+                }
+                if opt && idx_mode[ii] == 2 {
+                    rb := x64_src_rax(cb, f, &fr, &ra, idx_base[ii], X_RCX, $&rax_t)
+                    ri := x64_src_rax(cb, f, &fr, &ra, idx_off[ii], X_RDX, $&rax_t)
+                    if w == 8 && fd >= 0 {
+                        if use_avx {
+                            x64_vmovsd_ld_sib(cb, fd, rb, ri, idx_shift[ii], ins.c)
+                        } else {
+                            x64_movsd_ld_sib(cb, fd, rb, ri, idx_shift[ii], ins.c)
+                        }
+                        if ins.a >= 0 && ins.a == rax_t { rax_t = -1 }
+                    } else {
+                        $rd := x64_vreg(&fr, &ra, ins.a)
+                        if rd < 0 { rd = X_RAX }
+                        if rd == X_RAX { rax_t = -1 }
+                        x64_load_sib(cb, w, rd, rb, ri, idx_shift[ii], ins.c)
+                        x64_set_temp_rax_ex(cb, &fr, &ra, ins.a, rd, $&rax_t, use_avx)
+                    }
+                } else if rl >= 0 && fr.local_off[rl] + ins.c >= 0 {
+                    if w == 8 && fd >= 0 {
+                        x64_emit_movsd_ld(cb, fd, X_RSP, fr.local_off[rl] + ins.c, use_avx)
+                        if ins.a >= 0 && ins.a == rax_t { rax_t = -1 }
+                    } else {
+                        $rd := x64_vreg(&fr, &ra, ins.a)
+                        if rd < 0 { rd = X_RAX }
+                        if rd == X_RAX { rax_t = -1 }
+                        x64_load(cb, w, rd, X_RSP, fr.local_off[rl] + ins.c)
+                        x64_set_temp_rax_ex(cb, &fr, &ra, ins.a, rd, $&rax_t, use_avx)
+                    }
+                } else if w == 8 && fd >= 0 {
+                    rb := x64_src_rax(cb, f, &fr, &ra, ins.b, X_RCX, $&rax_t)
+                    x64_emit_movsd_ld(cb, fd, rb, ins.c, use_avx)
+                    if ins.a >= 0 && ins.a == rax_t { rax_t = -1 }
+                } else {
+                    rb := x64_src_rax(cb, f, &fr, &ra, ins.b, X_RCX, $&rax_t)
+                    $rd := x64_vreg(&fr, &ra, ins.a)
+                    if rd < 0 { rd = X_RAX }
+                    if rd == X_RAX { rax_t = -1 }
+                    x64_load(cb, w, rd, rb, ins.c)
+                    x64_set_temp_rax_ex(cb, &fr, &ra, ins.a, rd, $&rax_t, use_avx)
+                }
+            } else if k == mir.MI_STORE_PTR || k == mir.MI_VOLATILE_STORE {
+                zf_reg = -1
+                $w := ins.d
+                if w != 1 && w != 2 && w != 4 && w != -4 { w = 8 }
+                fs := x64_freg(&fr, &ra, ins.b)
+                $rl := -1
+                if opt && !(opt && idx_mode[ii] == 2) && ins.a >= 0 && ins.a < ra.remat_addr.len {
+                    rl = ra.remat_addr[ins.a]
+                }
+                if opt && idx_mode[ii] == 2 {
+                    rb := x64_src_rax(cb, f, &fr, &ra, idx_base[ii], X_RCX, $&rax_t)
+                    ri := x64_src_rax(cb, f, &fr, &ra, idx_off[ii], X_RDX, $&rax_t)
+                    if w == 8 && fs >= 0 {
+                        if use_avx {
+                            x64_vmovsd_st_sib(cb, fs, rb, ri, idx_shift[ii], ins.c)
+                        } else {
+                            x64_movsd_st_sib(cb, fs, rb, ri, idx_shift[ii], ins.c)
+                        }
+                    } else {
+                        rs := x64_src_rax_ex(cb, f, &fr, &ra, ins.b, X_RAX, $&rax_t, use_avx)
+                        x64_store_sib(cb, w, rs, rb, ri, idx_shift[ii], ins.c)
+                    }
+                } else if rl >= 0 && fr.local_off[rl] + ins.c >= 0 {
+                    if w == 8 && fs >= 0 {
+                        x64_emit_movsd_st(cb, fs, X_RSP, fr.local_off[rl] + ins.c, use_avx)
+                    } else {
+                        rs := x64_src_rax_ex(cb, f, &fr, &ra, ins.b, X_RAX, $&rax_t, use_avx)
+                        x64_store(cb, w, rs, X_RSP, fr.local_off[rl] + ins.c)
+                    }
+                } else if w == 8 && fs >= 0 {
+                    rb := x64_src_rax(cb, f, &fr, &ra, ins.a, X_RCX, $&rax_t)
+                    x64_emit_movsd_st(cb, fs, rb, ins.c, use_avx)
+                } else {
+                    rb := x64_src_rax(cb, f, &fr, &ra, ins.a, X_RCX, $&rax_t)
+                    rs := x64_src_rax_ex(cb, f, &fr, &ra, ins.b, X_RAX, $&rax_t, use_avx)
+                    x64_store(cb, w, rs, rb, ins.c)
+                }
+            } else if k == mir.MI_BIN {
+                zf_reg = -1
+                $fk := 0
+                $fma_nx := -1
+                if use_fma {
+                    fk = x64_fma_kind(f, &ins, &ra, &uses, &idx_mode, &fp_fold_ld, $&fma_nx)
+                }
+                if (fk == 1 || fk == 2) && fma_nx >= 0 {
+                    nx := ~f.instrs[fma_nx]
+                    if nx.a >= 0 && nx.a < uses.len && uses[nx.a] == 0 {
+                        fma_paired = fma_nx
+                        rax_t = -1
+                    } else if fp_fold_ld[ii] >= 0 {
+                        lii := fp_fold_ld[ii]
+                        lins := ~f.instrs[lii]
+                        $acc_v := nx.c
+                        if nx.c == ins.a { acc_v = nx.d }
+                        $other_f := ins.c
+                        if ins.c == lins.a { other_f = ins.d }
+                        xf := x64_fsrc_ex(cb, f, &fr, &ra, other_f, 1, true)
+                        $xd := x64_freg(&fr, &ra, nx.a)
+                        if xd < 0 || xd == xf { xd = 0 }
+                        x64_foperand_ex(cb, f, &fr, &ra, xd, acc_v, true)
+                        rax_t = -1
+                        $opc := 0xB9
+                        if fk == 2 { opc = 0xBD }
+                        $rl := -1
+                        if idx_mode[lii] != 2 && lins.b >= 0 && lins.b < ra.remat_addr.len {
+                            rl = ra.remat_addr[lins.b]
+                        }
+                        if idx_mode[lii] == 2 {
+                            rb := x64_src_rax(cb, f, &fr, &ra, idx_base[lii], X_RCX, $&rax_t)
+                            ri := x64_src_rax(cb, f, &fr, &ra, idx_off[lii], X_RDX, $&rax_t)
+                            x64_vfma_rrm_sib(cb, opc, xd, xf, rb, ri, idx_shift[lii], lins.c)
+                        } else if rl >= 0 && fr.local_off[rl] + lins.c >= 0 {
+                            x64_vfma_rrm(cb, opc, xd, xf, X_RSP, fr.local_off[rl] + lins.c)
+                        } else {
+                            rb := x64_src_rax(cb, f, &fr, &ra, lins.b, X_RCX, $&rax_t)
+                            x64_vfma_rrm(cb, opc, xd, xf, rb, lins.c)
+                        }
+                        x64_set_ftemp_ex(cb, &fr, &ra, nx.a, xd, true)
+                        rax_t = -1
+                        fma_paired = fma_nx
+                    } else if x64_emit_fma_rr(cb, f, &fr, &ra, &ins, &nx, fk) {
+                        rax_t = -1
+                        fma_paired = fma_nx
+                    } else {
+                        x64_fbin_direct_ex(cb, f, &fr, &ra, &ins, use_avx)
+                        rax_t = -1
+                    }
+                } else if opt && !no_sse && ins.b >= mir.BIN_FADD && ins.b <= mir.BIN_FDIV && fp_fold_ld[ii] >= 0 {
+                    lii := fp_fold_ld[ii]
+                    lins := ~f.instrs[lii]
+                    $other := ins.c
+                    if ins.c == lins.a { other = ins.d }
+                    $opc := 0x58
+                    if ins.b == mir.BIN_FSUB { opc = 0x5C }
+                    else if ins.b == mir.BIN_FMUL { opc = 0x59 }
+                    else if ins.b == mir.BIN_FDIV { opc = 0x5E }
+                    $xd := x64_freg(&fr, &ra, ins.a)
+                    if xd < 0 { xd = 0 }
+                    $xn := xd
+                    if use_avx {
+                        xn = x64_fsrc_ex(cb, f, &fr, &ra, other, 0, true)
+                    } else {
+                        x64_foperand(cb, f, &fr, &ra, xd, other)
+                    }
+                    rax_t = -1
+                    $rl := -1
+                    if idx_mode[lii] != 2 && lins.b >= 0 && lins.b < ra.remat_addr.len {
+                        rl = ra.remat_addr[lins.b]
+                    }
+                    if idx_mode[lii] == 2 {
+                        rb := x64_src_rax(cb, f, &fr, &ra, idx_base[lii], X_RCX, $&rax_t)
+                        ri := x64_src_rax(cb, f, &fr, &ra, idx_off[lii], X_RDX, $&rax_t)
+                        if use_avx {
+                            x64_vsd_rrm_sib(cb, opc, xd, xn, rb, ri, idx_shift[lii], lins.c)
+                        } else {
+                            x64_sd_rm_sib(cb, opc, xd, rb, ri, idx_shift[lii], lins.c)
+                        }
+                    } else if rl >= 0 && fr.local_off[rl] + lins.c >= 0 {
+                        if use_avx {
+                            x64_vsd_rrm(cb, opc, xd, xn, X_RSP, fr.local_off[rl] + lins.c)
+                        } else {
+                            x64_sd_rm(cb, opc, xd, X_RSP, fr.local_off[rl] + lins.c)
+                        }
+                    } else {
+                        rb := x64_src_rax(cb, f, &fr, &ra, lins.b, X_RCX, $&rax_t)
+                        if use_avx {
+                            x64_vsd_rrm(cb, opc, xd, xn, rb, lins.c)
+                        } else {
+                            x64_sd_rm(cb, opc, xd, rb, lins.c)
+                        }
+                    }
+                    x64_set_ftemp_ex(cb, &fr, &ra, ins.a, xd, use_avx)
+                    rax_t = -1
+                } else if opt && ins.b >= mir.BIN_FADD && ins.b <= mir.BIN_FGE {
+                    x64_fbin_direct_ex(cb, f, &fr, &ra, &ins, use_avx)
+                    rax_t = -1
+                    if !no_sse && ins.next < 0 && ins.b >= mir.BIN_FLT && ins.b <= mir.BIN_FGE &&
+                       f.blocks[bi].tkind == mir.TKIND_BRANCH && f.blocks[bi].ta == ins.a {
+                        if ins.b == mir.BIN_FLT || ins.b == mir.BIN_FGT {
+                            fused = CC_A
+                        } else {
+                            fused = CC_AE
+                        }
+                    }
+                } else if opt && (ins.b == mir.BIN_MULH || ins.b == mir.BIN_MULH_U) {
+                    if ins.b == mir.BIN_MULH_U && use_bmi2 {
+                        $op_rdx := ins.c
+                        $op_rm := ins.d
+                        $rm := x64_src_rax(cb, f, &fr, &ra, op_rm, X_RCX, $&rax_t)
+                        if rm == X_RDX && op_rdx != op_rm {
+                            x64_mov(cb, X_RCX, X_RDX)
+                            rm = X_RCX
+                        }
+                        x64_operand_rax(cb, f, &fr, &ra, X_RDX, op_rdx, $&rax_t)
+                        rax_t = -1
+                        $rd := x64_vreg(&fr, &ra, ins.a)
+                        if rd < 0 { rd = X_RAX }
+                        $rlo := X_RAX
+                        if rd == X_RAX { rlo = X_RCX }
+                        x64_mulx(cb, rd, rlo, rm)
+                        x64_set_temp_rax_ex(cb, &fr, &ra, ins.a, rd, $&rax_t, use_avx)
+                        rax_t = -1
+                    } else {
+                        $op_rax := ins.c
+                        $op_rm := ins.d
+                        if ins.d >= 0 && ins.d == rax_t {
+                            op_rax = ins.d
+                            op_rm = ins.c
+                        } else if ins.c >= 0 && ins.c == rax_t {
+                            op_rax = ins.c
+                            op_rm = ins.d
+                        } else if x64_vreg(&fr, &ra, ins.c) < 0 && x64_vreg(&fr, &ra, ins.d) >= 0 {
+                            op_rax = ins.c
+                            op_rm = ins.d
+                        }
+                        $rm := x64_src_rax(cb, f, &fr, &ra, op_rm, X_RCX, $&rax_t)
+                        if rm == X_RAX {
+                            x64_mov(cb, X_RCX, X_RAX)
+                            rm = X_RCX
+                        }
+                        x64_operand_rax(cb, f, &fr, &ra, X_RAX, op_rax, $&rax_t)
+                        rax_t = -1
+                        x64_rex(cb, true, 0, rm, false)
+                        xb(cb, 0xF7)
+                        if ins.b == mir.BIN_MULH {
+                            x64_modrm_rr(cb, 5, rm)
+                        } else {
+                            x64_modrm_rr(cb, 4, rm)
+                        }
+                        x64_set_temp_rax_ex(cb, &fr, &ra, ins.a, X_RDX, $&rax_t, use_avx)
+                        rax_t = -1
+                    }
+                } else if opt && (ins.b == mir.BIN_DIV || ins.b == mir.BIN_MOD) && mir.mfn_sval_eq(f, ins.sym, "u") {
+                    is_mod := ins.b == mir.BIN_MOD
+                    $rm := x64_src_rax_ex(cb, f, &fr, &ra, ins.d, X_RCX, $&rax_t, use_avx)
+                    if rm == X_RAX || rm == X_RDX {
+                        x64_mov(cb, X_RCX, rm)
+                        rm = X_RCX
+                    }
+                    x64_operand_rax_ex(cb, f, &fr, &ra, X_RAX, ins.c, $&rax_t, use_avx)
+                    rax_t = -1
+                    x64_test(cb, rm)
+                    zero := x64_jshort(cb, CC_E)
+                    // xor edx, edx ; div rm
+                    xb(cb, 0x31)
+                    x64_modrm_rr(cb, X_RDX, X_RDX)
+                    x64_rex(cb, true, 0, rm, false)
+                    xb(cb, 0xF7)
+                    x64_modrm_rr(cb, 6, rm)
+                    done := x64_jshort(cb, -1)
+                    x64_land(cb, zero)
+                    if is_mod {
+                        x64_mov(cb, X_RDX, X_RAX)
+                    } else {
+                        x64_mov_imm(cb, X_RAX, 0)
+                    }
+                    x64_land(cb, done)
+                    $res_r := X_RAX
+                    if is_mod { res_r = X_RDX }
+                    x64_set_temp_rax_ex(cb, &fr, &ra, ins.a, res_r, $&rax_t, use_avx)
+                    if is_mod { rax_t = -1 }
+                } else {
+                    x64_operand_rax_ex(cb, f, &fr, &ra, X_RCX, ins.d, $&rax_t, use_avx)
+                    x64_operand_rax_ex(cb, f, &fr, &ra, X_RAX, ins.c, $&rax_t, use_avx)
+                    rax_t = -1
+                    x64_bin(cb, ins.b)
+                    x64_set_temp_rax_ex(cb, &fr, &ra, ins.a, X_RAX, $&rax_t, use_avx)
+                    if opt && ins.next < 0 && a64_is_icmp(ins.b) &&
+                       f.blocks[bi].tkind == mir.TKIND_BRANCH && f.blocks[bi].ta == ins.a {
+                        fused = x64_cc_of(ins.b)
+                    }
+                }
+            } else if k == mir.MI_UN {
+                zf_reg = -1
+                rax_t = -1
+                if !opt || !x64_un_direct_ex(cb, f, &fr, &ra, &ins, use_avx) {
+                    x64_operand_ex(cb, f, &fr, &ra, X_RAX, ins.c, use_avx)
+                    x64_un(cb, ins.b)
+                    x64_set_temp_ex(cb, &fr, &ra, ins.a, X_RAX, use_avx)
+                }
+            } else if k == mir.MI_VLOAD128 {
+                zf_reg = -1
+                rax_t = -1
+                rb := x64_src(cb, f, &fr, &ra, ins.b, X_RCX)
+                $disp := ins.c
+                $base_r := rb
+                if disp < -2147483648 || disp > 2147483647 {
+                    x64_mov_imm(cb, X_RDX, disp)
+                    x64_rex(cb, true, rb, X_RDX, false)
+                    xb(cb, 0x01)
+                    x64_modrm_rr(cb, rb, X_RDX)
+                    base_r = X_RDX
+                    disp = 0
+                }
+                $xd := x64_freg(&fr, &ra, ins.a)
+                if xd < 0 { xd = 0 }
+                if use_avx {
+                    x64_vmovupd_ld(cb, xd, base_r, disp)
+                } else {
+                    x64_movupd_ld(cb, xd, base_r, disp)
+                }
+                x64_vput_ex(cb, &fr, &ra, ins.a, xd, use_avx)
+            } else if k == mir.MI_VSTORE128 {
+                zf_reg = -1
+                rax_t = -1
+                rb := x64_src(cb, f, &fr, &ra, ins.a, X_RCX)
+                xs := x64_vsrc_ex(cb, &fr, &ra, ins.b, 0, use_avx)
+                $disp := ins.c
+                $base_r := rb
+                if disp < -2147483648 || disp > 2147483647 {
+                    x64_mov_imm(cb, X_RDX, disp)
+                    x64_rex(cb, true, rb, X_RDX, false)
+                    xb(cb, 0x01)
+                    x64_modrm_rr(cb, rb, X_RDX)
+                    base_r = X_RDX
+                    disp = 0
+                }
+                if use_avx {
+                    x64_vmovupd_st(cb, xs, base_r, disp)
+                } else {
+                    x64_movupd_st(cb, xs, base_r, disp)
+                }
+            } else if k == mir.MI_VBIN128 {
+                zf_reg = -1
+                rax_t = -1
+                $fk := 0
+                $fma_nx := -1
+                if use_fma {
+                    fk = x64_fma_kind(f, &ins, &ra, &uses, &idx_mode, &fp_fold_ld, $&fma_nx)
+                }
+                $did_fma := false
+                if (fk == 3 || fk == 4) && fma_nx >= 0 {
+                    nx := ~f.instrs[fma_nx]
+                    if nx.a >= 0 && nx.a < uses.len && uses[nx.a] == 0 {
+                        fma_paired = fma_nx
+                        did_fma = true
+                    } else if x64_emit_fma_rr(cb, f, &fr, &ra, &ins, &nx, fk) {
+                        fma_paired = fma_nx
+                        did_fma = true
+                    }
+                }
+                if !did_fma {
+                    vl := x64_vsrc_ex(cb, &fr, &ra, ins.c, 0, use_avx)
+                    vr := x64_vsrc_ex(cb, &fr, &ra, ins.d, 1, use_avx)
+                    dx := x64_freg(&fr, &ra, ins.a)
+                    opc := x64_vec_opc(ins.b)
+                    if use_avx {
+                        $xd := dx
+                        if xd < 0 { xd = 0 }
+                        x64_vvec_rrr(cb, opc, xd, vl, vr)
+                        x64_vput_ex(cb, &fr, &ra, ins.a, xd, true)
+                    } else if dx >= 0 {
+                        if dx == vl {
+                            x64_vec_rr(cb, opc, dx, vr)
+                        } else if dx != vr {
+                            x64_movapd(cb, dx, vl)
+                            x64_vec_rr(cb, opc, dx, vr)
+                        } else {
+                            if vl != 0 { x64_movapd(cb, 0, vl) }
+                            x64_vec_rr(cb, opc, 0, vr)
+                            x64_movapd(cb, dx, 0)
+                        }
+                    } else {
+                        if vl != 0 { x64_movapd(cb, 0, vl) }
+                        x64_vec_rr(cb, opc, 0, vr)
+                        x64_vput(cb, &fr, &ra, ins.a, 0)
+                    }
+                }
+            } else if k == mir.MI_VPACK128 {
+                zf_reg = -1
+                rax_t = -1
+                if use_avx {
+                    $xd := x64_freg(&fr, &ra, ins.a)
+                    if xd < 0 { xd = 0 }
+                    if ins.d == 0 {
+                        xs := x64_fsrc_ex(cb, f, &fr, &ra, ins.b, 0, true)
+                        x64_vvec_rrr(cb, 0x6C, xd, xs, xs)
+                    } else {
+                        x0 := x64_fsrc_ex(cb, f, &fr, &ra, ins.b, 0, true)
+                        x1 := x64_fsrc_ex(cb, f, &fr, &ra, ins.c, 1, true)
+                        x64_vvec_rrr(cb, 0x6C, xd, x0, x1)
+                    }
+                    x64_vput_ex(cb, &fr, &ra, ins.a, xd, true)
+                } else if ins.d == 0 {
+                    $xd := x64_freg(&fr, &ra, ins.a)
+                    if xd < 0 { xd = 0 }
+                    x64_foperand(cb, f, &fr, &ra, xd, ins.b)
+                    x64_vec_rr(cb, 0x6C, xd, xd)
+                    x64_vput(cb, &fr, &ra, ins.a, xd)
+                } else {
+                    x64_foperand(cb, f, &fr, &ra, 0, ins.b)
+                    x64_foperand(cb, f, &fr, &ra, 1, ins.c)
+                    x64_vec_rr(cb, 0x6C, 0, 1)
+                    x64_vput(cb, &fr, &ra, ins.a, 0)
+                }
+            } else if k == mir.MI_VEXTRACT {
+                zf_reg = -1
+                rax_t = -1
+                xs := x64_vsrc_ex(cb, &fr, &ra, ins.b, 0, use_avx)
+                if ins.d == 0 {
+                    if use_avx {
+                        x64_vvec_rrr(cb, 0x6D, 1, xs, xs)
+                        x64_vvec_rrr(cb, x64_vec_opc(ins.c), 0, xs, 1)
+                        x64_vmovq_from_xmm(cb, X_RAX, 0)
+                    } else {
+                        if xs != 0 { x64_movapd(cb, 0, xs) }
+                        x64_movapd(cb, 1, 0)
+                        x64_vec_rr(cb, 0x6D, 1, 1)
+                        x64_vec_rr(cb, x64_vec_opc(ins.c), 0, 1)
+                        x64_movq_from_xmm(cb, X_RAX, 0)
+                    }
+                    x64_set_temp_ex(cb, &fr, &ra, ins.a, X_RAX, use_avx)
+                } else {
+                    fr_x := x64_freg(&fr, &ra, ins.a)
+                    if fr_x >= 0 {
+                        if use_avx && ins.d == 2 {
+                            x64_vvec_rrr(cb, 0x6D, fr_x, xs, xs)
+                        } else {
+                            if fr_x != xs { x64_emit_movapd(cb, fr_x, xs, use_avx) }
+                            if ins.d == 2 {
+                                x64_vec_rr(cb, 0x6D, fr_x, fr_x)
+                            }
+                        }
+                    } else {
+                        $src_x := xs
+                        if ins.d == 2 {
+                            if use_avx {
+                                x64_vvec_rrr(cb, 0x6D, 1, xs, xs)
+                            } else {
+                                if xs != 1 { x64_movapd(cb, 1, xs) }
+                                x64_vec_rr(cb, 0x6D, 1, 1)
+                            }
+                            src_x = 1
+                        }
+                        dr := x64_vreg(&fr, &ra, ins.a)
+                        if dr >= 0 {
+                            x64_emit_movq_from_xmm(cb, dr, src_x, use_avx)
+                        } else {
+                            x64_emit_movq_from_xmm(cb, X_RAX, src_x, use_avx)
+                            x64_set_temp_ex(cb, &fr, &ra, ins.a, X_RAX, use_avx)
+                        }
+                    }
+                }
+            } else if k == mir.MI_SELECT {
+                zf_reg = -1
+                rax_t = -1
+                rd := x64_vreg(&fr, &ra, ins.a)
+                rt_v := x64_vreg(&fr, &ra, ins.c)
+                rf_v := x64_vreg(&fr, &ra, ins.d)
+                $handled_single := false
+                if sel_rem == 0 || (sel_rem == 1 && !sel_flags_live) {
+                    $cc := CC_NE
+                    $cmp_r1 := -1
+                    $cmp_r2 := -1
+                    $cmp_r3 := -1
+                    $sci := sel_cmp_ii
+                    if sel_rem == 1 {
+                        cc = sel_cc
+                        if opt && idx_mode[sci] == 5 {
+                            cmp_r1 = idx_base[sci]
+                        } else if opt && cmp_fold_ld[sci] >= 0 {
+                            cins := &f.instrs[sci]
+                            lii := cmp_fold_ld[sci]
+                            lins := &f.instrs[lii]
+                            $other := cins.d
+                            if cins.d == lins.a { other = cins.c }
+                            cmp_r1 = x64_vreg(&fr, &ra, other)
+                            if idx_mode[lii] == 2 {
+                                cmp_r2 = x64_vreg(&fr, &ra, idx_base[lii])
+                                cmp_r3 = x64_vreg(&fr, &ra, idx_off[lii])
+                            } else {
+                                $rl := -1
+                                if lins.b >= 0 && lins.b < ra.remat_addr.len { rl = ra.remat_addr[lins.b] }
+                                if rl >= 0 && fr.local_off[rl] + lins.c >= 0 {
+                                    cmp_r2 = X_RSP
+                                } else {
+                                    cmp_r2 = x64_vreg(&fr, &ra, lins.b)
+                                }
+                            }
+                        } else {
+                            cins := &f.instrs[sci]
+                            cmp_r1 = x64_vreg(&fr, &ra, cins.c)
+                            cmp_r2 = x64_vreg(&fr, &ra, cins.d)
+                        }
+                    } else {
+                        cmp_r1 = x64_vreg(&fr, &ra, ins.b)
+                    }
+                    rdx_busy := sel_rem == 0 && cmp_r1 < 0
+                    if rd >= 0 && rd == rf_v && rd == rt_v {
+                        handled_single = true
+                    } else if rd >= 0 && rd == rf_v {
+                        $rt_sc := X_RCX
+                        if rt_v < 0 {
+                            rt_sc = -1
+                            if X_RCX != cmp_r1 && X_RCX != cmp_r2 && X_RCX != cmp_r3 && X_RCX != rd { rt_sc = X_RCX }
+                            else if X_RAX != cmp_r1 && X_RAX != cmp_r2 && X_RAX != cmp_r3 && X_RAX != rd { rt_sc = X_RAX }
+                            else if !rdx_busy && X_RDX != cmp_r1 && X_RDX != cmp_r2 && X_RDX != cmp_r3 && X_RDX != rd { rt_sc = X_RDX }
+                        }
+                        if rt_v >= 0 || rt_sc >= 0 {
+                            rt := x64_src_ex(cb, f, &fr, &ra, ins.c, rt_sc, use_avx)
+                            if sel_rem == 1 {
+                                if opt && idx_mode[sci] == 5 {
+                                    x64_test_imm32(cb, idx_base[sci], idx_off[sci], idx_shift[sci] != 0)
+                                } else if opt && cmp_fold_ld[sci] >= 0 {
+                                    cins := &f.instrs[sci]
+                                    x64_emit_cmp_folded(cb, f, &fr, &ra, &idx_mode, &idx_base, &idx_off, &idx_shift, cins, cmp_fold_ld[sci])
+                                } else {
+                                    cins := &f.instrs[sci]
+                                    x64_cmp_vals(cb, f, &fr, &ra, cins.c, cins.d)
+                                }
+                            } else {
+                                rb := x64_src_ex(cb, f, &fr, &ra, ins.b, X_RDX, use_avx)
+                                x64_test(cb, rb)
+                            }
+                            x64_cmov_rr(cb, cc, rd, rt)
+                            handled_single = true
+                        }
+                    } else if rd >= 0 && rd == rt_v {
+                        $rf_sc := X_RCX
+                        if rf_v < 0 {
+                            rf_sc = -1
+                            if X_RCX != cmp_r1 && X_RCX != cmp_r2 && X_RCX != cmp_r3 && X_RCX != rd { rf_sc = X_RCX }
+                            else if X_RAX != cmp_r1 && X_RAX != cmp_r2 && X_RAX != cmp_r3 && X_RAX != rd { rf_sc = X_RAX }
+                            else if !rdx_busy && X_RDX != cmp_r1 && X_RDX != cmp_r2 && X_RDX != cmp_r3 && X_RDX != rd { rf_sc = X_RDX }
+                        }
+                        if rf_v >= 0 || rf_sc >= 0 {
+                            rf := x64_src_ex(cb, f, &fr, &ra, ins.d, rf_sc, use_avx)
+                            if sel_rem == 1 {
+                                if opt && idx_mode[sci] == 5 {
+                                    x64_test_imm32(cb, idx_base[sci], idx_off[sci], idx_shift[sci] != 0)
+                                } else if opt && cmp_fold_ld[sci] >= 0 {
+                                    cins := &f.instrs[sci]
+                                    x64_emit_cmp_folded(cb, f, &fr, &ra, &idx_mode, &idx_base, &idx_off, &idx_shift, cins, cmp_fold_ld[sci])
+                                } else {
+                                    cins := &f.instrs[sci]
+                                    x64_cmp_vals(cb, f, &fr, &ra, cins.c, cins.d)
+                                }
+                            } else {
+                                rb := x64_src_ex(cb, f, &fr, &ra, ins.b, X_RDX, use_avx)
+                                x64_test(cb, rb)
+                            }
+                            x64_cmov_rr(cb, cc ^ 1, rd, rf)
+                            handled_single = true
+                        }
+                    } else {
+                        $dst := -1
+                        if rd >= 0 && rd != rt_v && rd != cmp_r1 && rd != cmp_r2 && rd != cmp_r3 && (!rdx_busy || rd != X_RDX) {
+                            dst = rd
+                        } else if !(rd >= 0 && rd != rt_v && (rd == cmp_r1 || rd == cmp_r2 || rd == cmp_r3)) {
+                            if X_RAX != rt_v && X_RAX != cmp_r1 && X_RAX != cmp_r2 && X_RAX != cmp_r3 {
+                                dst = X_RAX
+                            } else if !rdx_busy && X_RDX != rt_v && X_RDX != cmp_r1 && X_RDX != cmp_r2 && X_RDX != cmp_r3 {
+                                dst = X_RDX
+                            } else if X_RCX != rt_v && X_RCX != cmp_r1 && X_RCX != cmp_r2 && X_RCX != cmp_r3 {
+                                dst = X_RCX
+                            }
+                        }
+                        $rt_sc := X_RCX
+                        if rt_v < 0 {
+                            rt_sc = -1
+                            if X_RCX != dst && X_RCX != cmp_r1 && X_RCX != cmp_r2 && X_RCX != cmp_r3 { rt_sc = X_RCX }
+                            else if X_RAX != dst && X_RAX != cmp_r1 && X_RAX != cmp_r2 && X_RAX != cmp_r3 { rt_sc = X_RAX }
+                            else if !rdx_busy && X_RDX != dst && X_RDX != cmp_r1 && X_RDX != cmp_r2 && X_RDX != cmp_r3 { rt_sc = X_RDX }
+                        }
+                        if dst >= 0 && (rt_v >= 0 || rt_sc >= 0) {
+                            x64_operand_ex(cb, f, &fr, &ra, dst, ins.d, use_avx)
+                            rt := x64_src_ex(cb, f, &fr, &ra, ins.c, rt_sc, use_avx)
+                            if sel_rem == 1 {
+                                if opt && idx_mode[sci] == 5 {
+                                    x64_test_imm32(cb, idx_base[sci], idx_off[sci], idx_shift[sci] != 0)
+                                } else if opt && cmp_fold_ld[sci] >= 0 {
+                                    cins := &f.instrs[sci]
+                                    x64_emit_cmp_folded(cb, f, &fr, &ra, &idx_mode, &idx_base, &idx_off, &idx_shift, cins, cmp_fold_ld[sci])
+                                } else {
+                                    cins := &f.instrs[sci]
+                                    x64_cmp_vals(cb, f, &fr, &ra, cins.c, cins.d)
+                                }
+                            } else {
+                                rb := x64_src_ex(cb, f, &fr, &ra, ins.b, X_RDX, use_avx)
+                                x64_test(cb, rb)
+                            }
+                            x64_cmov_rr(cb, cc, dst, rt)
+                            x64_set_temp_ex(cb, &fr, &ra, ins.a, dst, use_avx)
+                            handled_single = true
+                        }
+                    }
+                    if handled_single {
+                        sel_rem = 0
+                        sel_cmp_ii = -1
+                        sel_flags_live = false
+                    }
+                }
+                if !handled_single {
+                    $cc := CC_NE
+                    if sel_rem > 0 {
+                        cc = sel_cc
+                        if !sel_flags_live {
+                            sci := sel_cmp_ii
+                            cins := ~f.instrs[sci]
+                            if opt && idx_mode[sci] == 5 {
+                                x64_test_imm32(cb, idx_base[sci], idx_off[sci], idx_shift[sci] != 0)
+                            } else if opt && cmp_fold_ld[sci] >= 0 {
+                                x64_emit_cmp_folded(cb, f, &fr, &ra, &idx_mode, &idx_base, &idx_off, &idx_shift, &cins, cmp_fold_ld[sci])
+                            } else {
+                                x64_cmp_vals(cb, f, &fr, &ra, cins.c, cins.d)
+                            }
+                            sel_flags_live = true
+                        }
+                        sel_rem -= 1
+                        if sel_rem == 0 {
+                            sel_cmp_ii = -1
+                            sel_flags_live = false
+                        }
+                    } else {
+                        rb := x64_src_ex(cb, f, &fr, &ra, ins.b, X_RDX, use_avx)
+                        x64_test(cb, rb)
+                    }
+                    if rd >= 0 && rd == rf_v && rd == rt_v {
+                    } else if rd >= 0 && rd == rf_v {
+                        rt := x64_src_keep_flags_ex(cb, f, &fr, &ra, ins.c, X_RCX, use_avx)
+                        x64_cmov_rr(cb, cc, rd, rt)
+                    } else if rd >= 0 && rd == rt_v {
+                        rf := x64_src_keep_flags_ex(cb, f, &fr, &ra, ins.d, X_RCX, use_avx)
+                        x64_cmov_rr(cb, cc ^ 1, rd, rf)
+                    } else {
+                        $dst := rd
+                        if dst < 0 || dst == rt_v {
+                            dst = X_RAX
+                        }
+                        x64_operand_keep_flags_ex(cb, f, &fr, &ra, dst, ins.d, use_avx)
+                        rt := x64_src_keep_flags_ex(cb, f, &fr, &ra, ins.c, X_RCX, use_avx)
+                        x64_cmov_rr(cb, cc, dst, rt)
+                        x64_set_temp_ex(cb, &fr, &ra, ins.a, dst, use_avx)
+                    }
+                }
+            } else if k == mir.MI_MADD {
+                zf_reg = -1
+                rax_t = -1
+                x64_operand(cb, f, &fr, &ra, X_RAX, ins.b)
+                rc := x64_src(cb, f, &fr, &ra, ins.c, X_RCX)
+                rd_s := x64_src(cb, f, &fr, &ra, ins.d, X_RDX)
+                x64_rex(cb, true, X_RAX, rc, false)
+                xb(cb, 0x0F)
+                xb(cb, 0xAF)
+                x64_modrm_rr(cb, X_RAX, rc)
+                x64_op_rr(cb, 0x01, rd_s, X_RAX)
+                x64_set_temp(cb, &fr, &ra, ins.a, X_RAX)
+            } else if k == mir.MI_MSUB {
+                zf_reg = -1
+                rax_t = -1
+                x64_operand(cb, f, &fr, &ra, X_RCX, ins.b)
+                rm := x64_src(cb, f, &fr, &ra, ins.c, X_RDX)
+                x64_rex(cb, true, X_RCX, rm, false)
+                xb(cb, 0x0F)
+                xb(cb, 0xAF)
+                x64_modrm_rr(cb, X_RCX, rm)
+                $rd := x64_vreg(&fr, &ra, ins.a)
+                if rd < 0 { rd = X_RAX }
+                x64_operand(cb, f, &fr, &ra, rd, ins.d)
+                x64_op_rr(cb, 0x29, X_RCX, rd)
+                x64_set_temp(cb, &fr, &ra, ins.a, rd)
+            } else if k == mir.MI_COPY {
+                zf_reg = -1
+                rax_t = -1
+                if opt && ins.a >= 0 && ins.a < ra.remat_const.len && ra.remat_const[ins.a] >= 0 {
+                } else {
+                    fd := x64_freg(&fr, &ra, ins.a)
+                    if fd >= 0 {
+                        x64_foperand_ex(cb, f, &fr, &ra, fd, ins.b, use_avx)
+                    } else {
+                        rd := x64_vreg(&fr, &ra, ins.a)
+                        if rd >= 0 {
+                            x64_operand_ex(cb, f, &fr, &ra, rd, ins.b, use_avx)
+                        } else {
+                            rs := x64_src_ex(cb, f, &fr, &ra, ins.b, X_RAX, use_avx)
+                            x64_set_temp_ex(cb, &fr, &ra, ins.a, rs, use_avx)
+                        }
+                    }
+                }
+            } else if k == mir.MI_CALL || k == mir.MI_CALL_IND {
+                zf_reg = -1
+                rax_t = -1
+                $bits_arity := 0
+                if opt && k == mir.MI_CALL {
+                    bits_arity = x64_bits_arity_ex(mir.mfn_sval_ref(f, ins.sym), has_popcnt)
+                }
+                if bits_arity > 0 {
+                    $bargs := []int{}
+                    $ba := ins.c
+                    while ba >= 0 {
+                        bargs.push(f.margs[ba].v)
+                        ba = f.margs[ba].next
+                    }
+                    if !(ins.a >= 0 && ins.a < uses.len && uses[ins.a] == 0) && bargs.len == bits_arity {
+                        rn := x64_src(cb, f, &fr, &ra, bargs[0], X_RAX)
+                        $rm := 0
+                        $has_imm := false
+                        $imm_val := 0
+                        if bits_arity == 2 {
+                            if bargs[1] <= -2 {
+                                has_imm = true
+                                imm_val = f.consts[0 - bargs[1] - 2]
+                            } else if bargs[1] >= 0 && bargs[1] < ra.remat_const.len && ra.remat_const[bargs[1]] >= 0 {
+                                has_imm = true
+                                imm_val = f.consts[ra.remat_const[bargs[1]]]
+                            } else {
+                                rm = x64_src(cb, f, &fr, &ra, bargs[1], X_RDX)
+                            }
+                        }
+                        $rd := x64_vreg(&fr, &ra, ins.a)
+                        if rd < 0 { rd = X_RAX }
+                        x64_bits_call_regs_v3(cb, mir.mfn_sval_ref(f, ins.sym), rd, rn, rm, has_imm, imm_val, has_popcnt, use_bmi2)
+                        x64_set_temp_ex(cb, &fr, &ra, ins.a, rd, use_avx)
+                    }
+                } else if opt && k == mir.MI_CALL && inline_atomic_call(f, &ins, false) {
+                    if mir.mfn_sval_eq(f, ins.sym, "__xu_globals") {
+                        if ins.a >= 0 && !(ins.a < uses.len && uses[ins.a] == 0) {
+                            $rd := x64_vreg(&fr, &ra, ins.a)
+                            if rd < 0 { rd = X_RAX }
+                            if freestanding {
+                                x64_mov_imm(cb, rd, 0)
+                            } else {
+                                x64_mov(cb, rd, X_R15)
+                            }
+                            x64_set_temp(cb, &fr, &ra, ins.a, rd)
+                        }
+                    } else if mir.mfn_sval_eq(f, ins.sym, "__xu_atomic_load_i64") {
+                        a0 := f.margs[ins.c].v
+                        rn := x64_src(cb, f, &fr, &ra, a0, X_RAX)
+                        $rd := x64_vreg(&fr, &ra, ins.a)
+                        if rd < 0 { rd = X_RAX }
+                        x64_rex(cb, true, rd, rn, false)
+                        xb(cb, 0x8B)
+                        b := rn & 7
+                        if b == 5 {
+                            xb(cb, 0x40 | ((rd & 7) << 3) | 5)
+                            xb(cb, 0)
+                        } else {
+                            xb(cb, ((rd & 7) << 3) | b)
+                            if b == 4 { xb(cb, 0x24) }
+                        }
+                        if !(ins.a >= 0 && ins.a < uses.len && uses[ins.a] == 0) {
+                            x64_set_temp(cb, &fr, &ra, ins.a, rd)
+                        }
+                    } else {
+                        sys_nr := f.consts[0 - f.margs[ins.c].v - 2]
+                        if sys_nr == -10 {
+                            if ins.a >= 0 && !(ins.a < uses.len && uses[ins.a] == 0) {
+                                $rd := x64_vreg(&fr, &ra, ins.a)
+                                if rd < 0 { rd = X_RAX }
+                                if freestanding {
+                                    x64_mov_imm(cb, rd, 0)
+                                } else if tgt_os == target.OS_LINUX {
+                                    xb(cb, 0x64) // fs:
+                                    x64_rex(cb, true, rd, 0, false)
+                                    xb(cb, 0x8B)
+                                    xb(cb, 0x04 | ((rd & 7) << 3))
+                                    xb(cb, 0x25)
+                                    cb.emit_u32_le(0)
+                                } else if tgt_os == target.OS_WINDOWS {
+                                    xb(cb, 0x65) // gs:
+                                    x64_rex(cb, true, rd, 0, false)
+                                    xb(cb, 0x8B)
+                                    xb(cb, 0x04 | ((rd & 7) << 3))
+                                    xb(cb, 0x25)
+                                    cb.emit_u32_le(0x30)
+                                } else {
+                                    xb(cb, 0x65) // gs: (macOS x86-64 pthread_self TSD slot 0)
+                                    x64_rex(cb, true, rd, 0, false)
+                                    xb(cb, 0x8B)
+                                    xb(cb, 0x04 | ((rd & 7) << 3))
+                                    xb(cb, 0x25)
+                                    cb.emit_u32_le(0)
+                                }
+                                x64_set_temp(cb, &fr, &ra, ins.a, rd)
+                            }
+                        } else {
+                            xb(cb, 0xF3)
+                            xb(cb, 0x90) // pause
+                            if ins.a >= 0 && !(ins.a < uses.len && uses[ins.a] == 0) {
+                                $rd := x64_vreg(&fr, &ra, ins.a)
+                                if rd < 0 { rd = X_RAX }
+                                x64_mov_imm(cb, rd, 0)
+                                x64_set_temp(cb, &fr, &ra, ins.a, rd)
+                            }
+                        }
+                    }
+                } else {
+                    $a := ins.c
+                    $i := 0
+                    $regs := []int{}
+                    $stack_args := []int{}
+                    while a >= 0 {
+                        if i < 8 {
+                            if opt {
+                                regs.push(f.margs[a].v)
+                            } else {
+                                stack_args.push(f.margs[a].v)
+                            }
+                        } else {
+                            stack_args.push(f.margs[a].v)
+                        }
+                        i += 1
+                        a = f.margs[a].next
+                    }
+                    can_tail := opt && k == mir.MI_CALL && !fn_has_addr && !is_noreturn_call(mir.mfn_sval_ref(f, ins.sym)) &&
+                                !bits_hw_entry_ex(mir.mfn_sval_ref(f, ins.sym), false, has_popcnt) && !inline_atomic_call(f, &ins, false) && i <= 8 && f.nparams <= 8 &&
+                                !f.is_interrupt && !f.is_naked && f.name != "_start" && f.label != "_start" &&
+                                !(f.name.len >= 6 && f.name[0:6] == "naked_") &&
+                                f.blocks[bi].tkind == mir.TKIND_RETURN && ins.a >= 0 && ins.a < uses.len &&
+                                uses[ins.a] == 1 && f.blocks[bi].ta == ins.a && a64_is_last_real(f, &idx_mode, ii)
+                    if can_tail {
+                        if regs.len > 0 {
+                            x64_load_args_ex(cb, f, &fr, &ra, &regs, use_avx)
+                        }
+                        if !leaf_noframe {
+                            for ci in 0:ra.used_callee.len {
+                                r := ra.used_callee[ci]
+                                if r >= 32 {
+                                    x64_emit_movsd_ld(cb, r - 32, X_RSP, save_off + ci * 8, use_avx)
+                                } else {
+                                    x64_ldr(cb, r, X_RSP, save_off + ci * 8)
+                                }
+                            }
+                            xb(cb, 0xC9) // leave
+                        }
+                        x64_jmp(cb, relocs, mir.mfn_sval(f, ins.sym))
+                        tail_done = true
+                    } else {
+                        $cs_len := 0
+                        $cs_off := 0
+                        if opt && ii < ra.call_save_len.len && ra.call_save_len[ii] > 0 {
+                            cs_len = ra.call_save_len[ii]
+                            cs_off = ra.call_save_off[ii]
+                            for ci2 in 0:cs_len {
+                                r := ra.call_save_regs[cs_off + ci2]
+                                if r >= 32 {
+                                    x64_emit_movsd_st(cb, r - 32, X_RSP, call_save_off + ci2 * 8, use_avx)
+                                } else {
+                                    x64_str(cb, r, X_RSP, call_save_off + ci2 * 8)
+                                }
+                            }
+                        }
+                        if !opt {
+                            for si in 0:stack_args.len {
+                                if si < 8 {
+                                    x64_operand_ex(cb, f, &fr, &ra, x64_arg_reg(si), stack_args[si], use_avx)
+                                } else {
+                                    x64_operand_ex(cb, f, &fr, &ra, X_RAX, stack_args[si], use_avx)
+                                    x64_str(cb, X_RAX, X_RSP, (si - 8) * 8)
+                                }
+                            }
+                        } else {
+                            for si in 0:stack_args.len {
+                                x64_operand_ex(cb, f, &fr, &ra, X_RAX, stack_args[si], use_avx)
+                                x64_str(cb, X_RAX, X_RSP, si * 8)
+                            }
+                        }
+                        if k == mir.MI_CALL_IND && opt {
+                            x64_operand_ex(cb, f, &fr, &ra, X_RAX, ins.b, use_avx)
+                        }
+                        if regs.len > 0 {
+                            x64_load_args_ex(cb, f, &fr, &ra, &regs, use_avx)
+                        }
+                        if k == mir.MI_CALL_IND {
+                            if !opt {
+                                x64_operand_ex(cb, f, &fr, &ra, X_RAX, ins.b, use_avx)
+                            }
+                            x64_call_reg(cb, X_RAX)
+                        } else if !opt || !x64_bits_call_v3(cb, mir.mfn_sval_ref(f, ins.sym), has_popcnt, use_bmi2) {
+                            x64_call(cb, relocs, mir.mfn_sval(f, ins.sym))
+                        }
+                        x64_set_temp_ex(cb, &fr, &ra, ins.a, X_RAX, use_avx)
+                        for ci2 in 0:cs_len {
+                            r := ra.call_save_regs[cs_off + ci2]
+                            if r >= 32 {
+                                x64_emit_movsd_ld(cb, r - 32, X_RSP, call_save_off + ci2 * 8, use_avx)
+                            } else {
+                                x64_ldr(cb, r, X_RSP, call_save_off + ci2 * 8)
+                            }
+                        }
+                    }
+                }
+            } else if k == mir.MI_STR_CONST {
+                zf_reg = -1
+                rax_t = -1
+                $rd := x64_vreg(&fr, &ra, ins.a)
+                if rd < 0 { rd = X_RAX }
+                x64_rex(cb, true, rd, 0, false)
+                xb(cb, 0x8D)
+                xb(cb, ((rd & 7) << 3) | 5)
+                strs.push(StrFix{adr_off: cb.len(), bytes: mir.mfn_sval(f, ins.sym)})
+                str_aligns.push(ins.d)
+                cb.emit_u32_le(0)
+                x64_set_temp(cb, &fr, &ra, ins.a, rd)
+            } else if k == mir.MI_LOAD_FN_ADDR {
+                zf_reg = -1
+                rax_t = -1
+                $rd := x64_vreg(&fr, &ra, ins.a)
+                if rd < 0 { rd = X_RAX }
+                if ins.d == 1 {
+                    x64_lea_data_label(cb, relocs, rd, mir.mfn_sval(f, ins.sym))
+                } else {
+                    x64_lea_label(cb, relocs, rd, mir.mfn_sval(f, ins.sym))
+                }
+                x64_set_temp(cb, &fr, &ra, ins.a, rd)
+            } else if k == mir.MI_ASM {
+                zf_reg = -1
+                rax_t = -1
+                if asm_starts_with(mir.mfn_sval_ref(f, ins.sym), "@ops:") {
+                    x64_emit_asm_with_ops(cb, f, &fr, &ra, &ins)
+                } else {
+                    x64_emit_asm_insn(cb, mir.mfn_sval(f, ins.sym))
+                }
+            } else {
+                // Unknown kinds are a lowering bug; trap loudly at run time.
+                x64_ud2(cb)
+            }
+            ii = ins.next
+        }
+        blk := ~f.blocks[bi]
+        $invert_br := false
+        if blk.tkind == mir.TKIND_BRANCH {
+            invert_br = blk.tb == next_bi
+            if !invert_br && opt && !pgo_map && blk.tc != next_bi && blk_pos.len == nb_fn {
+                $cur_d := 0
+                if depth.len == nb_fn { cur_d = depth[bi] }
+                tb_back := blk.tb >= 0 && blk.tb < nb_fn && blk_pos[blk.tb] >= 0 && blk_pos[blk.tb] <= oi
+                tc_back := blk.tc >= 0 && blk.tc < nb_fn && blk_pos[blk.tc] >= 0 && blk_pos[blk.tc] <= oi
+                tb_cold := blk.tb >= 0 && blk.tb < nb_fn && (cold[blk.tb] || is_ret[blk.tb] || (depth.len == nb_fn && depth[blk.tb] < cur_d))
+                tc_cold := blk.tc >= 0 && blk.tc < nb_fn && (cold[blk.tc] || is_ret[blk.tc] || (depth.len == nb_fn && depth[blk.tc] < cur_d))
+                if (tc_back && !tb_back) || (tb_cold && !tc_cold && !tb_back) {
+                    invert_br = true
+                }
+            }
+        }
+        if blk.tkind == mir.TKIND_RETURN {
+            if !tail_done {
+                if !ret_done {
+                    x64_operand_ex(cb, f, &fr, &ra, X_RAX, blk.ta, use_avx)
+                }
+                if leaf_noframe {
+                    x64_ret(cb)
+                } else if oi + 1 < order.len {
+                    x64_jmp_local(cb, relocs, $&rx_op_off, $&rx_rel_idx, $&rx_cc, epilogue)
+                }
+            }
+        } else if blk.tkind == mir.TKIND_JUMP {
+            if blk.ta != next_bi {
+                x64_jmp_local(cb, relocs, $&rx_op_off, $&rx_rel_idx, $&rx_cc, f.label + ".bb" + str(blk.ta))
+            }
+        } else if blk.tkind == mir.TKIND_BRANCH && (bounds.len > 0 || fused >= 0) {
+            $cc := fused
+            if bounds.len > 0 {
+                x64_cmp_vals(cb, f, &fr, &ra, bounds[3], bounds[4])
+                cc = CC_AE
+            } else if last_cmp_kind > 0 {
+                blk_cmp_kind[bi] = last_cmp_kind
+                blk_cmp_c[bi] = last_cmp_c
+                blk_cmp_d[bi] = last_cmp_d
+            }
+            if pgo_map { syms.define_label(f.label + ".pgo" + str(bi), cb.len()) }
+            if invert_br {
+                x64_jcc_local(cb, relocs, $&rx_op_off, $&rx_rel_idx, $&rx_cc, cc ^ 1, f.label + ".bb" + str(blk.tc))
+                if blk.tb != next_bi {
+                    x64_jmp_local(cb, relocs, $&rx_op_off, $&rx_rel_idx, $&rx_cc, f.label + ".bb" + str(blk.tb))
+                }
+            } else {
+                x64_jcc_local(cb, relocs, $&rx_op_off, $&rx_rel_idx, $&rx_cc, cc, f.label + ".bb" + str(blk.tb))
+                if blk.tc != next_bi {
+                    x64_jmp_local(cb, relocs, $&rx_op_off, $&rx_rel_idx, $&rx_cc, f.label + ".bb" + str(blk.tc))
+                }
+            }
+        } else if blk.tkind == mir.TKIND_BRANCH {
+            $cr := x64_vreg(&fr, &ra, blk.ta)
+            if cr < 0 {
+                x64_operand_ex(cb, f, &fr, &ra, X_RAX, blk.ta, use_avx)
+                cr = X_RAX
+            }
+            x64_test(cb, cr)
+            if pgo_map { syms.define_label(f.label + ".pgo" + str(bi), cb.len()) }
+            if invert_br {
+                x64_jcc_local(cb, relocs, $&rx_op_off, $&rx_rel_idx, $&rx_cc, CC_E, f.label + ".bb" + str(blk.tc))
+                if blk.tb != next_bi {
+                    x64_jmp_local(cb, relocs, $&rx_op_off, $&rx_rel_idx, $&rx_cc, f.label + ".bb" + str(blk.tb))
+                }
+            } else {
+                x64_jcc_local(cb, relocs, $&rx_op_off, $&rx_rel_idx, $&rx_cc, CC_NE, f.label + ".bb" + str(blk.tb))
+                if blk.tc != next_bi {
+                    x64_jmp_local(cb, relocs, $&rx_op_off, $&rx_rel_idx, $&rx_cc, f.label + ".bb" + str(blk.tc))
+                }
+            }
+        } else {
+            // Open block at function end: return 0.
+            x64_mov_imm(cb, X_RAX, 0)
+            if leaf_noframe {
+                x64_ret(cb)
+            } else if oi + 1 < order.len {
+                x64_jmp_local(cb, relocs, $&rx_op_off, $&rx_rel_idx, $&rx_cc, epilogue)
+            }
+        }
+    }
+    syms.define_label(epilogue, cb.len())
+    if !leaf_noframe {
+        for ci in 0:ra.used_callee.len {
+            r := ra.used_callee[ci]
+            if r >= 32 {
+                x64_emit_movsd_ld(cb, r - 32, X_RSP, save_off + ci * 8, use_avx)
+            } else {
+                x64_ldr(cb, r, X_RSP, save_off + ci * 8)
+            }
+        }
+        // leave ; ret
+        xb(cb, 0xC9)
+    }
+    x64_ret(cb)
+    body_end := cb.len()
+    if !inline_fast_exit {
+        for ei in 0:fp_plan.exits.len {
+            syms.define_label(f.label + ".fp" + str(ei), cb.len())
+            rn := fp_plan.exits[ei].ret_node
+            if fp_plan.nodes[rn].kind == FV_CONST {
+                x64_mov_imm(cb, X_RAX, fp_plan.nodes[rn].val)
+            } else {
+                rr := x64_eval_fast_node(cb, &fp_plan.nodes, rn, 0)
+                if rr != X_RAX {
+                    x64_mov(cb, X_RAX, rr)
+                }
+            }
+            x64_ret(cb)
+        }
+    }
+    if opt && !pgo_map && !collect_unwind && rx_op_off.len > 0 {
+        x64_relax_fn_jumps(cb, syms, relocs, lines, $&strs, 0, fn_sym_start, 0, fn_line_start, &rx_op_off, &rx_rel_idx, &rx_cc)
+    }
+    code_end := cb.len()
+    for bi2 in 0:cb.bytes.len {
+        out_cb.emit_u8(cb.bytes[bi2])
+    }
+    for ri in 0:relocs.len {
+        if relocs[ri].kind != mc.RELOC_NONE {
+            out_relocs.push(mc.reloc_new(relocs[ri].offset + fn_base, relocs[ri].symbol_name + "", relocs[ri].kind, relocs[ri].addend))
+        }
+    }
+    if fn_base > 0 {
+        for si in fn_sym_start:syms.labels.len {
+            if syms.labels[si].is_defined {
+                syms.labels[si].offset = syms.labels[si].offset + fn_base
+            }
+        }
+        $li := fn_line_start
+        while li < lines.len {
+            lines[li] = lines[li] + fn_base
+            li += 2
+        }
+        for si in 0:strs.len {
+            strs[si].adr_off = strs[si].adr_off + fn_base
+        }
+    }
+    if collect_unwind {
+        if leaf_noframe {
+            unwinds.push(win_unwind_leaf(fn_base + fn_start, fn_base + code_end))
+        } else {
+            if fn_start < prolog_start {
+                unwinds.push(win_unwind_leaf(fn_base + fn_start, fn_base + prolog_start))
+            }
+            $cregs := []int{}
+            for ci in 0:ra.used_callee.len {
+                cregs.push(ra.used_callee[ci])
+            }
+            unwinds.push(WinUnwindEntry{
+                beg: fn_base + prolog_start,
+                end: fn_base + body_end,
+                kind: UNW_X64_FRAME,
+                prolog_len: prolog_end_off,
+                frame_size: fr.size,
+                compact: false,
+                sub_sp_insns: 0,
+                save_insns: 0,
+                save_off: save_off,
+                epilog_off: alloc_end_off,
+                callee_regs: ~cregs,
+                save_end_offs: ~save_offs
+            })
+            if body_end < code_end {
+                unwinds.push(win_unwind_leaf(fn_base + body_end, fn_base + code_end))
+            }
+        }
+    }
+    // String literal pool, deduplicated across out_cb and patched into lea above.
+    for si in 0:strs.len {
+        $al := 4
+        if si < str_aligns.len && str_aligns[si] == 8 {
+            al = 8
+        }
+        at := strs[si].adr_off
+        if defer_strs {
+            out_strs.push(PendingStr{adr_off: at, bytes: strs[si].bytes + "", align: al, rd: 0})
+        } else {
+            pos := out_cb.intern_cstr(&strs[si].bytes, al, 0, at)
+            out_cb.patch_u32_le(at, pos - (at + 4))
+        }
+    }
+}

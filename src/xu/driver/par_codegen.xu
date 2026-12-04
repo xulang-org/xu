@@ -1,0 +1,318 @@
+@xu/driver
+// Deterministic function-level parallel codegen (-j <N>) for arm64 and x64 (E2).
+//
+// Each worker compiles a strided partition of MIR functions into isolated
+// per-function buffers with deferred cross-function string-pool interning.
+// The main thread splices all results strictly in `emit_order` and performs
+// string-pool deduplication sequentially, guaranteeing 100% byte-for-byte
+// identity between `-j 1` and `-j N`.
+
+#xu/codegen
+#xu/mc
+#xu/mir
+#xu/opt
+#xu/target
+
+const PAR_CODEGEN_MIN_FNS = 8
+
+struct ParCodegenJob {
+    slot int
+    opt_i int
+    is_x64 bool
+    cacheable bool
+    mf mir.MFn
+    cfg codegen.EmitConfig
+}
+
+struct ParCodegenOut {
+    slot int
+    opt_i int
+    cacheable bool
+    align_bytes int
+    entry_off int
+    code_bytes []int
+    relocs []mc.Reloc
+    lines []int
+    wins []codegen.WinUnwindEntry
+    strs []codegen.PendingStr
+}
+
+struct ParJobBatch {
+    items []ParCodegenJob
+}
+
+struct ParOutBatch {
+    items []ParCodegenOut
+}
+
+fn par_empty_out() ParCodegenOut {
+    << ParCodegenOut{
+        slot: -1,
+        opt_i: -1,
+        cacheable: false,
+        align_bytes: 0,
+        entry_off: 0,
+        code_bytes: []int{},
+        relocs: []mc.Reloc{},
+        lines: []int{},
+        wins: []codegen.WinUnwindEntry{},
+        strs: []codegen.PendingStr{}
+    }
+}
+
+fn par_codegen_worker(batch ParJobBatch, out_ch chan ParOutBatch) {
+    $res := []ParCodegenOut{}
+    for ji in 0:batch.items.len {
+        job := &batch.items[ji]
+        $fn_cb := mc.code_buffer_new()
+        $fn_syms := mc.symbol_table_new()
+        $fn_relocs := []mc.Reloc{}
+        $fn_lines := []int{}
+        $fn_wins := []codegen.WinUnwindEntry{}
+        $fn_strs := []codegen.PendingStr{}
+        if job.is_x64 {
+            if job.cacheable {
+                codegen.isel_fn_x64(&job.mf, $&fn_cb, $&fn_syms, $&fn_relocs, $&fn_lines, $&fn_wins, &job.cfg)
+            } else {
+                codegen.isel_fn_x64_deferred(&job.mf, $&fn_cb, $&fn_syms, $&fn_relocs, $&fn_lines, $&fn_wins, &job.cfg, $&fn_strs)
+            }
+        } else {
+            if job.cacheable {
+                codegen.isel_fn_arm64(&job.mf, $&fn_cb, $&fn_syms, $&fn_relocs, $&fn_lines, $&fn_wins, &job.cfg)
+            } else {
+                codegen.isel_fn_arm64_deferred(&job.mf, $&fn_cb, $&fn_syms, $&fn_relocs, $&fn_lines, $&fn_wins, &job.cfg, $&fn_strs)
+            }
+        }
+        entry_off := fn_syms.lookup_offset(job.mf.label + "")
+        $eoff := entry_off
+        if eoff < 0 { eoff = 0 }
+        $ext_relocs := []mc.Reloc{}
+        for ri in 0:fn_relocs.len {
+            r := &fn_relocs[ri]
+            if r.kind == mc.RELOC_NONE { -> }
+            tgt_off := fn_syms.lookup_offset(r.symbol_name + "")
+            if tgt_off >= 0 {
+                mc.apply_reloc($&fn_cb, r, tgt_off)
+            } else {
+                ext_relocs.push(mc.reloc_new(r.offset, r.symbol_name + "", r.kind, r.addend))
+            }
+        }
+        $bytes := []int{}
+        for bi in 0:fn_cb.bytes.len {
+            bytes.push(fn_cb.bytes[bi] & 255)
+        }
+        res.push(ParCodegenOut{
+            slot: job.slot,
+            opt_i: job.opt_i,
+            cacheable: job.cacheable,
+            align_bytes: job.mf.align_bytes,
+            entry_off: eoff,
+            code_bytes: ~bytes,
+            relocs: ~ext_relocs,
+            lines: ~fn_lines,
+            wins: ~fn_wins,
+            strs: ~fn_strs
+        })
+    }
+    out_ch <- ParOutBatch{items: ~res}
+}
+
+fn par_fn_has_load_fn_addr(mf &mir.MFn) bool {
+    for ii in 0:mf.instrs.len {
+        if mf.instrs[ii].kind == mir.MI_LOAD_FN_ADDR {
+            << true
+        }
+    }
+    << false
+}
+
+fn par_codegen_run(
+    jobs int,
+    is_x64 bool,
+    baremetal_obj bool,
+    emit_object bool,
+    use_fn_cache bool,
+    fn_cache_enabled bool,
+    mir_unit &mir.Mir,
+    emit_order &[]int,
+    native_entries &[]bool,
+    fn_hit &[]bool,
+    fn_cacheable &[]bool,
+    emit_cfg &codegen.EmitConfig,
+    out_ready $&[]bool,
+    out_items $&[]ParCodegenOut
+) {
+    n_order := emit_order.len
+    for _ in 0:n_order {
+        out_ready.push(false)
+        out_items.push(par_empty_out())
+    }
+    if jobs <= 1 || emit_cfg.pgo_map || n_order < PAR_CODEGEN_MIN_FNS {
+        <<
+    }
+    $eligible_slots := []int{}
+    $eligible_cache := []bool{}
+    for idx in 0:n_order {
+        opt_i := emit_order[idx]
+        fsec := &mir_unit.fns[opt_i].section_name
+        if baremetal_obj && emit_object && fsec.len > 0 && *fsec != ".text" {
+            ->
+        }
+        if native_entries[opt_i] { -> }
+        if opt_i < fn_hit.len && fn_hit[opt_i] { -> }
+        if mir_unit.fns[opt_i].is_naked { -> }
+        // In unoptimized ARM64 builds (-g / --no-opt), functions are 4-byte aligned,
+        // so a64_fn_addr's 8-byte literal alignment depends on the function's entry % 8 parity.
+        if !is_x64 && !emit_cfg.opt && par_fn_has_load_fn_addr(&mir_unit.fns[opt_i]) { -> }
+        is_c := use_fn_cache && fn_cache_enabled && opt_i < fn_cacheable.len && fn_cacheable[opt_i]
+        eligible_slots.push(idx)
+        eligible_cache.push(is_c)
+    }
+    if eligible_slots.len < PAR_CODEGEN_MIN_FNS {
+        <<
+    }
+    $nworkers := jobs
+    if nworkers > eligible_slots.len {
+        nworkers = eligible_slots.len
+    }
+    if nworkers > 64 {
+        nworkers = 64
+    }
+    $batches := []ParJobBatch{}
+    for _ in 0:nworkers {
+        batches.push(ParJobBatch{items: []ParCodegenJob{}})
+    }
+    for ei in 0:eligible_slots.len {
+        slot := eligible_slots[ei]
+        opt_i := emit_order[slot]
+        wid := ei % nworkers
+        batches[wid].items.push(ParCodegenJob{
+            slot: slot,
+            opt_i: opt_i,
+            is_x64: is_x64,
+            cacheable: eligible_cache[ei],
+            mf: ~mir_unit.fns[opt_i],
+            cfg: ~emit_cfg
+        })
+    }
+    out_ch := chan ParOutBatch{cap: nworkers}
+    for wid in 0:nworkers {
+        b := ~batches[wid]
+        xu par_codegen_worker(b, out_ch)
+    }
+    for _ in 0:nworkers {
+        done := <-out_ch
+        for di in 0:done.items.len {
+            s := done.items[di].slot
+            if s >= 0 && s < n_order {
+                out_ready[s] = true
+                out_items[s] = ~done.items[di]
+            }
+        }
+    }
+}
+
+fn par_codegen_splice(
+    out &ParCodegenOut,
+    label &string,
+    is_x64 bool,
+    use_opt bool,
+    cb $&mc.CodeBuffer,
+    syms $&mc.SymbolTable,
+    relocs $&[]mc.Reloc,
+    line_rows $&[]int,
+    win_unwinds $&[]codegen.WinUnwindEntry
+) {
+    if is_x64 {
+        if out.align_bytes > 1 && (out.align_bytes & (out.align_bytes - 1)) == 0 {
+            xal_mask := out.align_bytes - 1
+            while (cb.len() & xal_mask) != 0 {
+                cb.emit_u8(0x90)
+            }
+        }
+    } else {
+        if out.align_bytes > 4 && (out.align_bytes & (out.align_bytes - 1)) == 0 {
+            aal_mask := out.align_bytes - 1
+            while (cb.len() & aal_mask) != 0 {
+                cb.emit_u32_le(0xD503201F)
+            }
+        }
+        $fn_al := 16
+        if out.align_bytes > fn_al {
+            fn_al = out.align_bytes
+        }
+        if use_opt || (out.align_bytes > 16 && (out.align_bytes & (out.align_bytes - 1)) == 0) {
+            fn_al_mask := fn_al - 1
+            while (cb.len() & fn_al_mask) != 0 {
+                cb.emit_u32_le(0xD503201F)
+            }
+        }
+    }
+    fn_base := cb.len()
+    syms.define_label(*label + "", fn_base + out.entry_off)
+    cb.emit_bytes(&out.code_bytes)
+    for ri in 0:out.relocs.len {
+        r := &out.relocs[ri]
+        $addend := r.addend
+        if !is_x64 && r.kind == mc.RELOC_ABS64 {
+            addend = addend - fn_base
+        }
+        relocs.push(mc.reloc_new(r.offset + fn_base, r.symbol_name + "", r.kind, addend))
+    }
+    $li := 0
+    while li + 1 < out.lines.len {
+        line_rows.push(out.lines[li] + fn_base)
+        line_rows.push(out.lines[li + 1])
+        li += 2
+    }
+    for wi in 0:out.wins.len {
+        $w := ~out.wins[wi]
+        w.beg = w.beg + fn_base
+        w.end = w.end + fn_base
+        if w.epilog_off >= 0 {
+            w.epilog_off = w.epilog_off + fn_base
+        }
+        win_unwinds.push(w)
+    }
+    if is_x64 {
+        codegen.patch_pending_strs_x64(cb, fn_base, &out.strs)
+    } else {
+        codegen.patch_pending_strs_arm64(cb, fn_base, &out.strs)
+    }
+}
+
+fn par_codegen_to_cached_fn(
+    out &ParCodegenOut,
+    label string,
+    hash_hi int,
+    hash_lo int,
+    gvn_s0 &opt.GvnFnSummary,
+    gvn_s1 &opt.GvnFnSummary,
+    gvn_s2 &opt.GvnFnSummary
+) CachedFn {
+    $al := 16
+    if out.align_bytes > al {
+        al = out.align_bytes
+    }
+    $bytes := []int{}
+    for bi in 0:out.code_bytes.len {
+        bytes.push(out.code_bytes[bi])
+    }
+    $relocs := []mc.Reloc{}
+    for ri in 0:out.relocs.len {
+        r := &out.relocs[ri]
+        relocs.push(mc.reloc_new(r.offset, r.symbol_name + "", r.kind, r.addend))
+    }
+    << CachedFn{
+        label: ~label,
+        hash_hi: hash_hi,
+        hash_lo: hash_lo,
+        align_bytes: al,
+        entry_off: out.entry_off,
+        code_bytes: ~bytes,
+        relocs: ~relocs,
+        gvn_s0: opt.gvn_clone_fn_summary(gvn_s0),
+        gvn_s1: opt.gvn_clone_fn_summary(gvn_s1),
+        gvn_s2: opt.gvn_clone_fn_summary(gvn_s2)
+    }
+}
