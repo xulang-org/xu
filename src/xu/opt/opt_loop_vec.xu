@@ -1,0 +1,786 @@
+@xu/opt
+
+#xu/mir
+
+// Counted 128-bit Loop Auto-Vectorizer (VF = 4 or VF = 8: 2x/4x 128-bit lanes).
+//
+// Targets counted unit-step upward inner loops matched by `unroll_match_loop`
+// + `unroll_find_fwd_red`:
+//   - Shape A: 1-2 associative integer reductions (ADD/AND/OR/XOR) with no
+//     pointer stores, arbitrary pure integer vector ops (ADD/SUB/AND/OR/XOR),
+//     affine value-used IVs (e.g. `prod += i`), and/or stride-8 unit-stride
+//     8-byte loads (`MI_LOAD_PTR`).
+//   - Shape B: 0 reductions, 0 pointer loads, and 1 unit-stride 8-byte pointer
+//     store (`MI_STORE_PTR`) to a stride-8 pointer IV (e.g. `a[j] = expr(j)`).
+//
+// Loop-carried 128-bit vector accumulators and vector IVs are kept in multi-def
+// 2-slot temps (`temps_nslots = 2`, initialized in `vinit` via `MI_VPACK128`,
+// updated in-place in `ub` via `MI_VBIN128`, horizontally reduced/extracted
+// once in `u_exit` via `MI_VEXTRACT`), keeping the inner loop 100% vector
+// register-resident with zero per-iteration pack/extract overhead.
+
+struct LvPlan {
+    ok bool
+    nvec int // 2 (VF=4) or 4 (VF=8)
+    is_store_shape bool
+    store_si int
+    store_fi int
+    store_off int
+    seq_ii []int
+    seq_role []int // 0=normal, 1=skip, 2=fwd_load, 3=red_load
+    seq_idx []int
+    fwd_kind []int // 0=unused (only allowed for fi==0), 1=ptr8, 2=val
+    inv_locals []int
+    inv_temps []int
+    inv_consts []int
+}
+
+fn lv_bad_plan() LvPlan {
+    << LvPlan{
+        ok: false,
+        nvec: 0,
+        is_store_shape: false,
+        store_si: -1,
+        store_fi: -1,
+        store_off: 0,
+        seq_ii: []int{},
+        seq_role: []int{},
+        seq_idx: []int{},
+        fwd_kind: []int{},
+        inv_locals: []int{},
+        inv_temps: []int{},
+        inv_consts: []int{}
+    }
+}
+
+fn lv_is_int_vec_op(op int) bool {
+    << op == mir.BIN_ADD || op == mir.BIN_SUB || op == mir.BIN_AND || op == mir.BIN_OR || op == mir.BIN_XOR
+}
+
+fn lv_is_red_op(op int) bool {
+    << op == mir.BIN_ADD || op == mir.BIN_AND || op == mir.BIN_OR || op == mir.BIN_XOR
+}
+
+fn lv_add_unique(arr $&[]int, val int) int {
+    for i in 0:arr.len {
+        if arr[i] == val { << i }
+    }
+    arr.push(val)
+    << arr.len - 1
+}
+
+fn lv_check_val_op(f &mir.MFn, lp &mir.LoopInfo, def_cnt &[]int, def_blk &[]int, nt0 int, t_in_seq &[]bool, t_role &[]int, t_ridx &[]int, fwd_kind $&[]int, inv_temps $&[]int, inv_consts $&[]int, v int) bool {
+    if v <= -2 {
+        lv_add_unique(inv_consts, lp_cval(f, v))
+        << true
+    }
+    if v < 0 || v >= nt0 { << false }
+    if t_in_seq[v] {
+        r := t_role[v]
+        if r == 3 { << false } // reduction accumulator read outside its own add_ii
+        if r == 2 {
+            fi := t_ridx[v]
+            if fwd_kind[fi] == 1 { << false } // cannot be both ptr and value
+            fwd_kind[fi] = 2
+        }
+        << true
+    }
+    if def_cnt[v] == 1 && !in_loop(lp, def_blk[v]) {
+        lv_add_unique(inv_temps, v)
+        << true
+    }
+    << false
+}
+
+fn lv_match_loop(f &mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, addr_taken &[]bool, def_cnt &[]int, def_blk &[]int, def_ii &[]int, fwds &[]UnrollFwd, reds &[]UnrollRed) LvPlan {
+    if !spec.ok || spec.is_down || spec.is_ne || spec.neg_sub { << lv_bad_plan() }
+    if !(spec.step.kind == 0 && lp_is_const(f, spec.step.v1) && lp_cval(f, spec.step.v1) == 1) {
+        << lv_bad_plan()
+    }
+    if fwds.len == 0 || fwds.len > 4 || reds.len > 2 { << lv_bad_plan() }
+    for ri in 0:reds.len {
+        if reds[ri].sel_ii >= 0 || !lv_is_red_op(reds[ri].op) {
+            << lv_bad_plan()
+        }
+    }
+
+    h := spec.h
+    body := spec.body
+    nt0 := f.temps.len
+
+    $seq_ii := []int{}
+    $seq_role := []int{}
+    $seq_idx := []int{}
+    if !spec.is_one_blk {
+        $h_i := f.blocks[h].head
+        while h_i >= 0 {
+            hins := &f.instrs[h_i]
+            if hins.kind == mir.MI_LOAD_LOCAL && hins.a >= 0 {
+                $used_b := false
+                $bi4 := f.blocks[body].head
+                while bi4 >= 0 {
+                    if unroll_reads_temp_inv(f, &f.instrs[bi4], hins.a) {
+                        used_b = true
+                        <-
+                    }
+                    bi4 = f.instrs[bi4].next
+                }
+                if used_b {
+                    $r := 0
+                    $ridx := -1
+                    for fi in 0:fwds.len {
+                        if fwds[fi].loc == hins.b {
+                            r = 2
+                            ridx = fi
+                            <-
+                        }
+                    }
+                    seq_ii.push(h_i)
+                    seq_role.push(r)
+                    seq_idx.push(ridx)
+                }
+            }
+            h_i = hins.next
+        }
+    }
+    $b_i := f.blocks[body].head
+    while b_i >= 0 {
+        $r := 0
+        $ridx := -1
+        if spec.is_one_blk && (b_i == spec.cdef || b_i == spec.post_iv_ld_ii) {
+            r = 1
+        }
+        if r == 0 {
+            for fi in 0:fwds.len {
+                if b_i == fwds[fi].st_ii || (fwds[fi].skip_st_val && b_i == fwds[fi].st_val_ii) {
+                    r = 1
+                    <-
+                }
+            }
+        }
+        if r == 0 && f.instrs[b_i].kind == mir.MI_LOAD_LOCAL {
+            loc := f.instrs[b_i].b
+            for fi in 0:fwds.len {
+                if fwds[fi].loc == loc {
+                    r = 2
+                    ridx = fi
+                    <-
+                }
+            }
+            if r == 0 {
+                for ri in 0:reds.len {
+                    if reds[ri].ld_ii == b_i {
+                        r = 3
+                        ridx = ri
+                        <-
+                    }
+                }
+            }
+        }
+        if r == 0 {
+            for ri in 0:reds.len {
+                if b_i == reds[ri].st_ii || b_i == reds[ri].add_ii {
+                    r = 1
+                    <-
+                }
+            }
+        }
+        seq_ii.push(b_i)
+        seq_role.push(r)
+        seq_idx.push(ridx)
+        b_i = f.instrs[b_i].next
+    }
+
+    $is_ptr8 := []bool{}
+    $fwd_kind := []int{}
+    for fi in 0:fwds.len {
+        df := &fwds[fi]
+        is_ptr8.push(!df.neg_sub && df.delta.kind == 0 && lp_is_const(f, df.delta.v1) && lp_cval(f, df.delta.v1) == 8)
+        fwd_kind.push(0)
+    }
+
+    $t_in_seq := []bool{}
+    $t_role := []int{}
+    $t_ridx := []int{}
+    for _ in 0:nt0 {
+        t_in_seq.push(false)
+        t_role.push(-1)
+        t_ridx.push(-1)
+    }
+
+    $inv_locals := []int{}
+    $inv_temps := []int{}
+    $inv_consts := []int{}
+    $n_loads := 0
+    $n_stores := 0
+    $store_si := -1
+    $store_fi := -1
+    $store_off := 0
+    $n_vec_ops := 0
+    $max_off := -256
+
+    for si in 0:seq_ii.len {
+        ii := seq_ii[si]
+        role := seq_role[si]
+        ins := &f.instrs[ii]
+        if role == 1 {
+            for ri in 0:reds.len {
+                if reds[ri].add_ii == ii {
+                    if !lv_check_val_op(f, lp, def_cnt, def_blk, nt0, &t_in_seq, &t_role, &t_ridx, $&fwd_kind, $&inv_temps, $&inv_consts, reds[ri].term_t) {
+                        << lv_bad_plan()
+                    }
+                    n_vec_ops += 1
+                }
+            }
+            ->
+        }
+        if role == 2 || role == 3 {
+            if ins.a >= 0 && ins.a < nt0 {
+                t_in_seq[ins.a] = true
+                t_role[ins.a] = role
+                t_ridx[ins.a] = seq_idx[si]
+            }
+            ->
+        }
+        k := ins.kind
+        if k == mir.MI_NOP { -> }
+        if k == mir.MI_LOAD_LOCAL {
+            loc := ins.b
+            if ins.c != 0 || loc < 0 || loc >= addr_taken.len || !lp_local_word_ok(f, addr_taken, loc) || loop_stores_local(f, lp, loc) != 0 {
+                << lv_bad_plan()
+            }
+            lv_add_unique($&inv_locals, loc)
+        } else if k == mir.MI_COPY {
+            if !lv_check_val_op(f, lp, def_cnt, def_blk, nt0, &t_in_seq, &t_role, &t_ridx, $&fwd_kind, $&inv_temps, $&inv_consts, ins.b) {
+                << lv_bad_plan()
+            }
+        } else if k == mir.MI_LOAD_PTR {
+            if reds.len == 0 { << lv_bad_plan() }
+            if !slp_is_w8(ins.d) || ins.b < 0 || ins.b >= nt0 || !t_in_seq[ins.b] || t_role[ins.b] != 2 {
+                << lv_bad_plan()
+            }
+            fi := t_ridx[ins.b]
+            if !is_ptr8[fi] || fwd_kind[fi] == 2 { << lv_bad_plan() }
+            if ins.c < -256 || ins.c > 239 { << lv_bad_plan() }
+            if ins.c > max_off { max_off = ins.c }
+            fwd_kind[fi] = 1
+            n_loads += 1
+            n_vec_ops += 1
+        } else if k == mir.MI_STORE_PTR {
+            if reds.len != 0 || n_stores > 0 { << lv_bad_plan() }
+            if !slp_is_w8(ins.d) || ins.a < 0 || ins.a >= nt0 || !t_in_seq[ins.a] || t_role[ins.a] != 2 {
+                << lv_bad_plan()
+            }
+            fi := t_ridx[ins.a]
+            if !is_ptr8[fi] || fwd_kind[fi] == 2 { << lv_bad_plan() }
+            if ins.c < -256 || ins.c > 239 { << lv_bad_plan() }
+            if ins.c > max_off { max_off = ins.c }
+            if !lv_check_val_op(f, lp, def_cnt, def_blk, nt0, &t_in_seq, &t_role, &t_ridx, $&fwd_kind, $&inv_temps, $&inv_consts, ins.b) {
+                << lv_bad_plan()
+            }
+            fwd_kind[fi] = 1
+            n_stores += 1
+            store_si = si
+            store_fi = fi
+            store_off = ins.c
+            n_vec_ops += 1
+        } else if k == mir.MI_BIN {
+            if !lv_is_int_vec_op(ins.b) { << lv_bad_plan() }
+            if !lv_check_val_op(f, lp, def_cnt, def_blk, nt0, &t_in_seq, &t_role, &t_ridx, $&fwd_kind, $&inv_temps, $&inv_consts, ins.c) ||
+               !lv_check_val_op(f, lp, def_cnt, def_blk, nt0, &t_in_seq, &t_role, &t_ridx, $&fwd_kind, $&inv_temps, $&inv_consts, ins.d) {
+                << lv_bad_plan()
+            }
+            n_vec_ops += 1
+        } else {
+            << lv_bad_plan()
+        }
+        if mir.fold_defines(k) && ins.a >= 0 && ins.a < nt0 {
+            t_in_seq[ins.a] = true
+            t_role[ins.a] = 0
+            t_ridx[ins.a] = si
+        }
+    }
+
+    if reds.len == 0 && n_stores != 1 { << lv_bad_plan() }
+    if reds.len > 0 && n_stores != 0 { << lv_bad_plan() }
+    if n_vec_ops == 0 { << lv_bad_plan() }
+
+    $n_val_fwds := 0
+    $n_ptr_fwds := 0
+    for fi in 0:fwds.len {
+        if fwd_kind[fi] == 0 && fi > 0 {
+            // Do not leave secondary forwarded locals out of sync.
+            << lv_bad_plan()
+        }
+        if fwd_kind[fi] == 1 { n_ptr_fwds += 1 }
+        if fwd_kind[fi] == 2 { n_val_fwds += 1 }
+    }
+    if n_val_fwds == 0 && n_ptr_fwds == 0 { << lv_bad_plan() }
+
+    // Choose nvec=4 (VF=8, 4x 128-bit chains) when live vector regs fit cleanly within x64's 14 XMM regs,
+    // breaking 2-cycle SIMD ALU latency on Apple Silicon and maximizing ILP on x64.
+    n_splats := inv_locals.len + inv_temps.len + inv_consts.len
+    live_v4 := 4 * reds.len + 5 * n_val_fwds + n_splats
+    live_v2 := 2 * reds.len + 3 * n_val_fwds + n_splats
+    $nvec := 2
+    if live_v4 <= 11 && max_off <= 207 && n_vec_ops <= 6 {
+        nvec = 4
+    } else if live_v2 > 10 {
+        << lv_bad_plan()
+    }
+
+    << LvPlan{
+        ok: true,
+        nvec: nvec,
+        is_store_shape: reds.len == 0,
+        store_si: store_si,
+        store_fi: store_fi,
+        store_off: store_off,
+        seq_ii: ~seq_ii,
+        seq_role: ~seq_role,
+        seq_idx: ~seq_idx,
+        fwd_kind: ~fwd_kind,
+        inv_locals: ~inv_locals,
+        inv_temps: ~inv_temps,
+        inv_consts: ~inv_consts
+    }
+}
+
+fn lv_find_in(arr &[]int, val int) int {
+    for i in 0:arr.len {
+        if arr[i] == val { << i }
+    }
+    << -1
+}
+
+fn lv_resolve_vec(f &mir.MFn, v int, lane int, nt0 int, vmap &[]int, inv_temps &[]int, splat_temps &[]int, inv_consts &[]int, splat_consts &[]int) int {
+    if v <= -2 {
+        ci := lv_find_in(inv_consts, lp_cval(f, v))
+        << splat_consts[ci]
+    }
+    if v >= 0 && v < nt0 {
+        mv := vmap[lane * nt0 + v]
+        if mv >= 0 { << mv }
+    }
+    ti := lv_find_in(inv_temps, v)
+    << splat_temps[ti]
+}
+
+fn lv_emit_loop(f $&mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, fwds &[]UnrollFwd, reds &[]UnrollRed, plan &LvPlan) bool {
+    h := spec.h
+    line := f.blocks[h].line
+    $ext_preds := []int{}
+    for b in 0:f.blocks.len {
+        if in_loop(lp, b) { -> }
+        tk := f.blocks[b].tkind
+        if (tk == mir.TKIND_JUMP && f.blocks[b].ta == h) || (tk == mir.TKIND_BRANCH && (f.blocks[b].tb == h || f.blocks[b].tc == h)) {
+            ext_preds.push(b)
+        }
+    }
+    if ext_preds.len == 0 { << false }
+
+    nt0 := f.temps.len
+    nvec := plan.nvec
+    vf := nvec * 2
+    $vf_sh := 2
+    if nvec == 4 { vf_sh = 3 }
+    ptr_stride := vf * 8
+    iv_starts_zero := mb_iv_const_zero(f, &ext_preds, spec.iv)
+    static_hi := spec.hi.kind == 0 && lp_is_const(f, spec.hi.v1)
+
+    g := f.blocks.len
+    vinit := g + 1
+    ub := g + 2
+    u_exit := g + 3
+    f.blocks.push(mir.mblock_new())
+    f.blocks.push(mir.mblock_new())
+    f.blocks.push(mir.mblock_new())
+    f.blocks.push(mir.mblock_new())
+    f.blocks[g].line = line
+    f.blocks[vinit].line = line
+    f.blocks[ub].line = line
+    f.blocks[u_exit].line = line
+
+    for ei in 0:ext_preds.len {
+        lp_redirect_exit(f, ext_preds[ei], h, g)
+    }
+
+    // Block g: guard bounds + trips >= vf -> vinit, else -> h.
+    iv0 := mir.alloc_temp(f)
+    add_instr(f, g, new_instr(mir.MI_LOAD_LOCAL, iv0, spec.iv, 0, 0, line))
+    $h_val := -1
+    if static_hi {
+        h_val = spec.hi.v1
+    } else {
+        h_val = lp_emit_inv(f, g, &spec.hi, line)
+    }
+    $bad := -1
+    bound_lo := mir.alloc_const(f, -4611686018427387904)
+    bound_hi := mir.alloc_const(f, 4611686018427387904)
+    if !iv_starts_zero {
+        ilo := mir.alloc_temp(f)
+        add_instr(f, g, new_instr(mir.MI_BIN, ilo, mir.BIN_LT, iv0, bound_lo, line))
+        ihi := mir.alloc_temp(f)
+        add_instr(f, g, new_instr(mir.MI_BIN, ihi, mir.BIN_GT, iv0, bound_hi, line))
+        bad = mir.alloc_temp(f)
+        add_instr(f, g, new_instr(mir.MI_BIN, bad, mir.BIN_OR, ilo, ihi, line))
+    }
+    if !static_hi {
+        hlo := mir.alloc_temp(f)
+        add_instr(f, g, new_instr(mir.MI_BIN, hlo, mir.BIN_LT, h_val, bound_lo, line))
+        hhi := mir.alloc_temp(f)
+        add_instr(f, g, new_instr(mir.MI_BIN, hhi, mir.BIN_GT, h_val, bound_hi, line))
+        hb2 := mir.alloc_temp(f)
+        add_instr(f, g, new_instr(mir.MI_BIN, hb2, mir.BIN_OR, hlo, hhi, line))
+        if bad < 0 {
+            bad = hb2
+        } else {
+            nb := mir.alloc_temp(f)
+            add_instr(f, g, new_instr(mir.MI_BIN, nb, mir.BIN_OR, bad, hb2, line))
+            bad = nb
+        }
+    }
+    $trips := mir.alloc_temp(f)
+    add_instr(f, g, new_instr(mir.MI_BIN, trips, mir.BIN_SUB, h_val, iv0, line))
+    if spec.inclusive {
+        tr1 := mir.alloc_temp(f)
+        add_instr(f, g, new_instr(mir.MI_BIN, tr1, mir.BIN_ADD, trips, mir.alloc_const(f, 1), line))
+        trips = tr1
+    }
+    t_small := mir.alloc_temp(f)
+    add_instr(f, g, new_instr(mir.MI_BIN, t_small, mir.BIN_LT, trips, mir.alloc_const(f, vf), line))
+    if bad < 0 {
+        bad = t_small
+    } else {
+        nb := mir.alloc_temp(f)
+        add_instr(f, g, new_instr(mir.MI_BIN, nb, mir.BIN_OR, bad, t_small, line))
+        bad = nb
+    }
+    f.blocks[g].tkind = mir.TKIND_BRANCH
+    f.blocks[g].ta = bad
+    f.blocks[g].tb = h
+    f.blocks[g].tc = vinit
+
+    // Block vinit: compute v_iters = trips >> vf_sh, v_elems = v_iters << vf_sh, init cnt_loc, vector IVs, accumulators, splats.
+    v_iters := mir.alloc_temp(f)
+    add_instr(f, vinit, new_instr(mir.MI_BIN, v_iters, mir.BIN_SHR, trips, mir.alloc_const(f, vf_sh), line))
+    v_elems := mir.alloc_temp(f)
+    add_instr(f, vinit, new_instr(mir.MI_BIN, v_elems, mir.BIN_SHL, v_iters, mir.alloc_const(f, vf_sh), line))
+    cnt_loc := lc_new_local(f, 1, ".vcnt")
+    add_instr(f, vinit, new_instr(mir.MI_STORE_LOCAL, cnt_loc, v_iters, 0, 0, line))
+
+    // Initialize value-used forwarded IVs as nvec 128-bit vector temps + splat(vf * d1).
+    // fwd_vs[fi * 4 + lane] holds lane `lane` (0..nvec-1).
+    $fwd_vs := []int{}
+    $fwd_vstep := []int{}
+    for _ in 0:(fwds.len * 4) { fwd_vs.push(-1) }
+    for fi in 0:fwds.len {
+        fwd_vstep.push(-1)
+        if plan.fwd_kind[fi] != 2 { -> }
+        df := &fwds[fi]
+        $b0 := iv0
+        if fi != 0 {
+            b0 = mir.alloc_temp(f)
+            add_instr(f, vinit, new_instr(mir.MI_LOAD_LOCAL, b0, df.loc, 0, 0, line))
+        }
+        $d1 := -1
+        $dvf := -1
+        $lanes := []int{}
+        lanes.push(b0)
+        if df.delta.kind == 0 && lp_is_const(f, df.delta.v1) {
+            $cv := lp_cval(f, df.delta.v1)
+            if df.neg_sub { cv = 0 - cv }
+            for k in 1:vf {
+                bk := mir.alloc_temp(f)
+                add_instr(f, vinit, new_instr(mir.MI_BIN, bk, mir.BIN_ADD, b0, mir.alloc_const(f, cv * k), line))
+                lanes.push(bk)
+            }
+            dvf = mir.alloc_const(f, cv * vf)
+        } else {
+            dv := lp_emit_inv(f, vinit, &df.delta, line)
+            d1 = dv
+            if df.neg_sub {
+                d1 = mir.alloc_temp(f)
+                add_instr(f, vinit, new_instr(mir.MI_BIN, d1, mir.BIN_SUB, mir.alloc_const(f, 0), dv, line))
+            }
+            $prev_b := b0
+            for k in 1:vf {
+                bk := mir.alloc_temp(f)
+                add_instr(f, vinit, new_instr(mir.MI_BIN, bk, mir.BIN_ADD, prev_b, d1, line))
+                lanes.push(bk)
+                prev_b = bk
+            }
+            dvf = mir.alloc_temp(f)
+            add_instr(f, vinit, new_instr(mir.MI_BIN, dvf, mir.BIN_SHL, d1, mir.alloc_const(f, vf_sh), line))
+        }
+        for l in 0:nvec {
+            vl := slp_alloc_vtemp(f)
+            add_instr(f, vinit, new_instr(mir.MI_VPACK128, vl, lanes[l * 2], lanes[l * 2 + 1], 1, line))
+            fwd_vs[fi * 4 + l] = vl
+        }
+        vst := slp_alloc_vtemp(f)
+        add_instr(f, vinit, new_instr(mir.MI_VPACK128, vst, dvf, -1, 0, line))
+        fwd_vstep[fi] = vst
+    }
+
+    // Initialize vector accumulators for each reduction to its identity element.
+    $red_vs := []int{}
+    for _ in 0:(reds.len * 4) { red_vs.push(-1) }
+    for ri in 0:reds.len {
+        $id_v := 0
+        if reds[ri].op == mir.BIN_AND { id_v = -1 }
+        id_c := mir.alloc_const(f, id_v)
+        for l in 0:nvec {
+            al := slp_alloc_vtemp(f)
+            add_instr(f, vinit, new_instr(mir.MI_VPACK128, al, id_c, -1, 0, line))
+            red_vs[ri * 4 + l] = al
+        }
+    }
+
+    // Splat loop-invariant locals, external temps, and constants once in vinit.
+    $splat_locals := []int{}
+    for li in 0:plan.inv_locals.len {
+        lv := mir.alloc_temp(f)
+        add_instr(f, vinit, new_instr(mir.MI_LOAD_LOCAL, lv, plan.inv_locals[li], 0, 0, line))
+        vs := slp_alloc_vtemp(f)
+        add_instr(f, vinit, new_instr(mir.MI_VPACK128, vs, lv, -1, 0, line))
+        splat_locals.push(vs)
+    }
+    $splat_temps := []int{}
+    for ti in 0:plan.inv_temps.len {
+        vs := slp_alloc_vtemp(f)
+        add_instr(f, vinit, new_instr(mir.MI_VPACK128, vs, plan.inv_temps[ti], -1, 0, line))
+        splat_temps.push(vs)
+    }
+    $splat_consts := []int{}
+    for ci in 0:plan.inv_consts.len {
+        vs := slp_alloc_vtemp(f)
+        add_instr(f, vinit, new_instr(mir.MI_VPACK128, vs, mir.alloc_const(f, plan.inv_consts[ci]), -1, 0, line))
+        splat_consts.push(vs)
+    }
+    f.blocks[vinit].tkind = mir.TKIND_JUMP
+    f.blocks[vinit].ta = ub
+
+    // Block ub: vectorized 1-block loop body (nvec x 128-bit lanes).
+    $ptr_cur := []int{}
+    for fi in 0:fwds.len {
+        if plan.fwd_kind[fi] == 1 {
+            pt := mir.alloc_temp(f)
+            add_instr(f, ub, new_instr(mir.MI_LOAD_LOCAL, pt, fwds[fi].loc, 0, 0, line))
+            ptr_cur.push(pt)
+        } else {
+            ptr_cur.push(-1)
+        }
+    }
+
+    $vmap := []int{}
+    for _ in 0:(nvec * nt0) { vmap.push(-1) }
+    $t_ptr_fi := []int{}
+    for _ in 0:nt0 { t_ptr_fi.push(-1) }
+    $red_terms := []int{}
+    for _ in 0:(reds.len * 4) { red_terms.push(-1) }
+
+    for si in 0:plan.seq_ii.len {
+        ii := plan.seq_ii[si]
+        role := plan.seq_role[si]
+        ins := ~f.instrs[ii]
+        if role == 1 {
+            for ri in 0:reds.len {
+                if reds[ri].add_ii == ii {
+                    for l in 0:nvec {
+                        red_terms[ri * 4 + l] = lv_resolve_vec(f, reds[ri].term_t, l, nt0, &vmap, &plan.inv_temps, &splat_temps, &plan.inv_consts, &splat_consts)
+                    }
+                }
+            }
+            ->
+        }
+        if role == 2 {
+            fi := plan.seq_idx[si]
+            if ins.a >= 0 && ins.a < nt0 {
+                if plan.fwd_kind[fi] == 1 {
+                    t_ptr_fi[ins.a] = fi
+                } else if plan.fwd_kind[fi] == 2 {
+                    for l in 0:nvec {
+                        vmap[l * nt0 + ins.a] = fwd_vs[fi * 4 + l]
+                    }
+                }
+            }
+            ->
+        }
+        if role == 3 { -> }
+        k := ins.kind
+        if k == mir.MI_NOP { -> }
+        if k == mir.MI_LOAD_LOCAL {
+            li := lv_find_in(&plan.inv_locals, ins.b)
+            if ins.a >= 0 && ins.a < nt0 {
+                for l in 0:nvec {
+                    vmap[l * nt0 + ins.a] = splat_locals[li]
+                }
+            }
+        } else if k == mir.MI_COPY {
+            if ins.a >= 0 && ins.a < nt0 {
+                for l in 0:nvec {
+                    vmap[l * nt0 + ins.a] = lv_resolve_vec(f, ins.b, l, nt0, &vmap, &plan.inv_temps, &splat_temps, &plan.inv_consts, &splat_consts)
+                }
+            }
+        } else if k == mir.MI_LOAD_PTR {
+            fi := t_ptr_fi[ins.b]
+            for l in 0:nvec {
+                tl := slp_alloc_vtemp(f)
+                add_instr(f, ub, new_instr(mir.MI_VLOAD128, tl, ptr_cur[fi], ins.c + l * 16, 0, ins.line))
+                if ins.a >= 0 && ins.a < nt0 {
+                    vmap[l * nt0 + ins.a] = tl
+                }
+            }
+        } else if k == mir.MI_STORE_PTR {
+            fi := t_ptr_fi[ins.a]
+            for l in 0:nvec {
+                vl := lv_resolve_vec(f, ins.b, l, nt0, &vmap, &plan.inv_temps, &splat_temps, &plan.inv_consts, &splat_consts)
+                add_instr(f, ub, new_instr(mir.MI_VSTORE128, ptr_cur[fi], vl, ins.c + l * 16, 0, ins.line))
+            }
+        } else if k == mir.MI_BIN {
+            for l in 0:nvec {
+                cl := lv_resolve_vec(f, ins.c, l, nt0, &vmap, &plan.inv_temps, &splat_temps, &plan.inv_consts, &splat_consts)
+                dl := lv_resolve_vec(f, ins.d, l, nt0, &vmap, &plan.inv_temps, &splat_temps, &plan.inv_consts, &splat_consts)
+                tl := slp_alloc_vtemp(f)
+                add_instr(f, ub, new_instr(mir.MI_VBIN128, tl, ins.b, cl, dl, ins.line))
+                if ins.a >= 0 && ins.a < nt0 {
+                    vmap[l * nt0 + ins.a] = tl
+                }
+            }
+        }
+    }
+
+    // In-place vector accumulator updates.
+    for ri in 0:reds.len {
+        op := reds[ri].op
+        for l in 0:nvec {
+            acc := red_vs[ri * 4 + l]
+            add_instr(f, ub, new_instr(mir.MI_VBIN128, acc, op, acc, red_terms[ri * 4 + l], line))
+        }
+    }
+
+    // In-place vector IV updates and pointer IV updates.
+    for fi in 0:fwds.len {
+        if plan.fwd_kind[fi] == 2 {
+            vst := fwd_vstep[fi]
+            for l in 0:nvec {
+                vfv := fwd_vs[fi * 4 + l]
+                add_instr(f, ub, new_instr(mir.MI_VBIN128, vfv, mir.BIN_ADD, vfv, vst, line))
+            }
+        } else if plan.fwd_kind[fi] == 1 {
+            pn := mir.alloc_temp(f)
+            add_instr(f, ub, new_instr(mir.MI_BIN, pn, mir.BIN_ADD, ptr_cur[fi], mir.alloc_const(f, ptr_stride), line))
+            add_instr(f, ub, new_instr(mir.MI_STORE_LOCAL, fwds[fi].loc, pn, 0, 0, line))
+        }
+    }
+
+    // Decrement vector trip counter and loop.
+    c0 := mir.alloc_temp(f)
+    add_instr(f, ub, new_instr(mir.MI_LOAD_LOCAL, c0, cnt_loc, 0, 0, line))
+    c1 := mir.alloc_temp(f)
+    add_instr(f, ub, new_instr(mir.MI_BIN, c1, mir.BIN_SUB, c0, mir.alloc_const(f, 1), line))
+    add_instr(f, ub, new_instr(mir.MI_STORE_LOCAL, cnt_loc, c1, 0, 0, line))
+    cont := mir.alloc_temp(f)
+    add_instr(f, ub, new_instr(mir.MI_BIN, cont, mir.BIN_NE, c1, mir.alloc_const(f, 0), line))
+    f.blocks[ub].tkind = mir.TKIND_BRANCH
+    f.blocks[ub].ta = cont
+    f.blocks[ub].tb = ub
+    f.blocks[ub].tc = u_exit
+
+    // Block u_exit: horizontal reduction + scalar writebacks, then jump to scalar tail.
+    for ri in 0:reds.len {
+        op := reds[ri].op
+        $vtot := -1
+        if nvec == 2 {
+            vtot = slp_alloc_vtemp(f)
+            add_instr(f, u_exit, new_instr(mir.MI_VBIN128, vtot, op, red_vs[ri * 4 + 0], red_vs[ri * 4 + 1], line))
+        } else {
+            v01 := slp_alloc_vtemp(f)
+            add_instr(f, u_exit, new_instr(mir.MI_VBIN128, v01, op, red_vs[ri * 4 + 0], red_vs[ri * 4 + 1], line))
+            v23 := slp_alloc_vtemp(f)
+            add_instr(f, u_exit, new_instr(mir.MI_VBIN128, v23, op, red_vs[ri * 4 + 2], red_vs[ri * 4 + 3], line))
+            vtot = slp_alloc_vtemp(f)
+            add_instr(f, u_exit, new_instr(mir.MI_VBIN128, vtot, op, v01, v23, line))
+        }
+        hval := mir.alloc_temp(f)
+        add_instr(f, u_exit, new_instr(mir.MI_VEXTRACT, hval, vtot, op, 0, line))
+        a0 := mir.alloc_temp(f)
+        add_instr(f, u_exit, new_instr(mir.MI_LOAD_LOCAL, a0, reds[ri].loc, 0, 0, line))
+        a1 := mir.alloc_temp(f)
+        add_instr(f, u_exit, new_instr(mir.MI_BIN, a1, op, a0, hval, line))
+        add_instr(f, u_exit, new_instr(mir.MI_STORE_LOCAL, reds[ri].loc, a1, 0, 0, line))
+    }
+    for fi in 1:fwds.len {
+        if plan.fwd_kind[fi] == 2 {
+            fin := mir.alloc_temp(f)
+            add_instr(f, u_exit, new_instr(mir.MI_VEXTRACT, fin, fwd_vs[fi * 4 + 0], -1, 1, line))
+            add_instr(f, u_exit, new_instr(mir.MI_STORE_LOCAL, fwds[fi].loc, fin, 0, 0, line))
+        }
+    }
+    iv_fin := mir.alloc_temp(f)
+    add_instr(f, u_exit, new_instr(mir.MI_BIN, iv_fin, mir.BIN_ADD, iv0, v_elems, line))
+    add_instr(f, u_exit, new_instr(mir.MI_STORE_LOCAL, spec.iv, iv_fin, 0, 0, line))
+
+    $tail_tgt := h
+    if spec.is_one_blk {
+        tail_hdr := f.blocks.len
+        f.blocks.push(mir.mblock_new())
+        f.blocks[tail_hdr].line = line
+        cop := f.instrs[spec.cdef].b
+        th_iv := mir.alloc_temp(f)
+        add_instr(f, tail_hdr, new_instr(mir.MI_LOAD_LOCAL, th_iv, spec.iv, 0, 0, line))
+        th_cmp := mir.alloc_temp(f)
+        if spec.hv_side_is_c {
+            add_instr(f, tail_hdr, new_instr(mir.MI_BIN, th_cmp, cop, h_val, th_iv, line))
+        } else {
+            add_instr(f, tail_hdr, new_instr(mir.MI_BIN, th_cmp, cop, th_iv, h_val, line))
+        }
+        f.blocks[tail_hdr].tkind = mir.TKIND_BRANCH
+        f.blocks[tail_hdr].ta = th_cmp
+        if !spec.flip_cond {
+            f.blocks[tail_hdr].tb = h
+            f.blocks[tail_hdr].tc = spec.exit_b
+        } else {
+            f.blocks[tail_hdr].tb = spec.exit_b
+            f.blocks[tail_hdr].tc = h
+        }
+        tail_tgt = tail_hdr
+    }
+    f.blocks[u_exit].tkind = mir.TKIND_JUMP
+    f.blocks[u_exit].ta = tail_tgt
+    << true
+}
+
+fn loop_vec_eligible(f &mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, addr_taken &[]bool, def_cnt &[]int, def_blk &[]int, def_ii &[]int, fwds &[]UnrollFwd, reds &[]UnrollRed) bool {
+    plan := lv_match_loop(f, lp, spec, addr_taken, def_cnt, def_blk, def_ii, fwds, reds)
+    << plan.ok
+}
+
+pub fn opt_loop_vec(f $&mir.MFn) bool {
+    if f.blocks.len == 0 || f.blocks.len > 1500 || f.instrs.len > 20000 {
+        << false
+    }
+    loops := mir.find_inner_loops(f)
+    if loops.len == 0 { << false }
+    addr_taken := lp_find_addr_taken(f)
+    $changed := false
+    $vec_cnt := 0
+    for li in 0:loops.len {
+        if vec_cnt >= 16 || f.instrs.len > 16000 { <- }
+        lp := &loops[li]
+        ts := lp_count_temp_stats(f)
+        spec := unroll_match_loop(f, lp, &addr_taken, &ts.def_cnt, &ts.def_blk, &ts.def_ii, &ts.use_cnt, 0, 0)
+        if !spec.ok { -> }
+        $fwds := []UnrollFwd{}
+        $reds := []UnrollRed{}
+        unroll_find_fwd_red(f, lp, &spec, &addr_taken, &ts.def_cnt, &ts.def_blk, &ts.def_ii, &ts.use_cnt, $&fwds, $&reds)
+        plan := lv_match_loop(f, lp, &spec, &addr_taken, &ts.def_cnt, &ts.def_blk, &ts.def_ii, &fwds, &reds)
+        if !plan.ok { -> }
+        if lv_emit_loop(f, lp, &spec, &fwds, &reds, &plan) {
+            changed = true
+            vec_cnt += 1
+        }
+    }
+    << changed
+}
