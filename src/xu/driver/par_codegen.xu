@@ -30,7 +30,7 @@ struct ParCodegenOut {
     cacheable bool
     align_bytes int
     entry_off int
-    code_bytes []int
+    code_bytes []u8
     relocs []mc.Reloc
     lines []int
     wins []codegen.WinUnwindEntry
@@ -45,45 +45,45 @@ struct ParOutBatch {
     items []ParCodegenOut
 }
 
-fn par_empty_out() ParCodegenOut {
-    << ParCodegenOut{
-        slot: -1,
-        opt_i: -1,
-        cacheable: false,
-        align_bytes: 0,
-        entry_off: 0,
-        code_bytes: []int{},
-        relocs: []mc.Reloc{},
-        lines: []int{},
-        wins: []codegen.WinUnwindEntry{},
-        strs: []codegen.PendingStr{}
-    }
+fn par_release_out(out $&ParCodegenOut) {
+    out.code_bytes = []u8{}
+    out.relocs = []mc.Reloc{}
+    out.lines = []int{}
+    out.wins = []codegen.WinUnwindEntry{}
+    out.strs = []codegen.PendingStr{}
 }
 
-fn par_codegen_worker(batch ParJobBatch, out_ch chan ParOutBatch) {
+fn par_codegen_worker(batch_in ParJobBatch, out_ch chan ParOutBatch) {
+    $batch := batch_in
     $res := []ParCodegenOut{}
     for ji in 0:batch.items.len {
-        job := &batch.items[ji]
         $fn_cb := mc.code_buffer_new()
         $fn_syms := mc.symbol_table_new()
         $fn_relocs := []mc.Reloc{}
         $fn_lines := []int{}
         $fn_wins := []codegen.WinUnwindEntry{}
         $fn_strs := []codegen.PendingStr{}
+        job := &batch.items[ji]
+        slot := job.slot
+        opt_i := job.opt_i
+        cacheable := job.cacheable
+        align_b := job.mf.align_bytes
+        lbl := job.mf.label + ""
         if job.is_x64 {
-            if job.cacheable {
+            if cacheable {
                 codegen.isel_fn_x64(&job.mf, $&fn_cb, $&fn_syms, $&fn_relocs, $&fn_lines, $&fn_wins, &job.cfg)
             } else {
                 codegen.isel_fn_x64_deferred(&job.mf, $&fn_cb, $&fn_syms, $&fn_relocs, $&fn_lines, $&fn_wins, &job.cfg, $&fn_strs)
             }
         } else {
-            if job.cacheable {
+            if cacheable {
                 codegen.isel_fn_arm64(&job.mf, $&fn_cb, $&fn_syms, $&fn_relocs, $&fn_lines, $&fn_wins, &job.cfg)
             } else {
                 codegen.isel_fn_arm64_deferred(&job.mf, $&fn_cb, $&fn_syms, $&fn_relocs, $&fn_lines, $&fn_wins, &job.cfg, $&fn_strs)
             }
         }
-        entry_off := fn_syms.lookup_offset(job.mf.label + "")
+        mir.mfn_release_body($&batch.items[ji].mf)
+        entry_off := fn_syms.lookup_offset(lbl)
         $eoff := entry_off
         if eoff < 0 { eoff = 0 }
         $ext_relocs := []mc.Reloc{}
@@ -97,24 +97,20 @@ fn par_codegen_worker(batch ParJobBatch, out_ch chan ParOutBatch) {
                 ext_relocs.push(mc.reloc_new(r.offset, r.symbol_name + "", r.kind, r.addend))
             }
         }
-        $bytes := []int{}
-        for bi in 0:fn_cb.bytes.len {
-            bytes.push(fn_cb.bytes[bi] & 255)
-        }
         res.push(ParCodegenOut{
-            slot: job.slot,
-            opt_i: job.opt_i,
-            cacheable: job.cacheable,
-            align_bytes: job.mf.align_bytes,
+            slot: slot,
+            opt_i: opt_i,
+            cacheable: cacheable,
+            align_bytes: align_b,
             entry_off: eoff,
-            code_bytes: ~bytes,
-            relocs: ~ext_relocs,
-            lines: ~fn_lines,
-            wins: ~fn_wins,
-            strs: ~fn_strs
+            code_bytes: ~fn_cb.bytes,
+            relocs: ext_relocs,
+            lines: fn_lines,
+            wins: fn_wins,
+            strs: fn_strs
         })
     }
-    out_ch <- ParOutBatch{items: ~res}
+    out_ch <- ParOutBatch{items: res}
 }
 
 fn par_fn_has_load_fn_addr(mf &mir.MFn) bool {
@@ -133,19 +129,22 @@ fn par_codegen_run(
     emit_object bool,
     use_fn_cache bool,
     fn_cache_enabled bool,
-    mir_unit &mir.Mir,
+    can_release_mir bool,
+    keep_local_names bool,
+    mir_unit $&mir.Mir,
     emit_order &[]int,
     native_entries &[]bool,
     fn_hit &[]bool,
     fn_cacheable &[]bool,
     emit_cfg &codegen.EmitConfig,
-    out_ready $&[]bool,
-    out_items $&[]ParCodegenOut
+    out_batches $&[]ParOutBatch,
+    out_slot_batch $&[]int,
+    out_slot_idx $&[]int
 ) {
     n_order := emit_order.len
     for _ in 0:n_order {
-        out_ready.push(false)
-        out_items.push(par_empty_out())
+        out_slot_batch.push(-1)
+        out_slot_idx.push(-1)
     }
     if jobs <= 1 || emit_cfg.pgo_map || n_order < PAR_CODEGEN_MIN_FNS {
         <<
@@ -178,37 +177,40 @@ fn par_codegen_run(
     if nworkers > 64 {
         nworkers = 64
     }
-    $batches := []ParJobBatch{}
-    for _ in 0:nworkers {
-        batches.push(ParJobBatch{items: []ParCodegenJob{}})
-    }
-    for ei in 0:eligible_slots.len {
-        slot := eligible_slots[ei]
-        opt_i := emit_order[slot]
-        wid := ei % nworkers
-        batches[wid].items.push(ParCodegenJob{
-            slot: slot,
-            opt_i: opt_i,
-            is_x64: is_x64,
-            cacheable: eligible_cache[ei],
-            mf: ~mir_unit.fns[opt_i],
-            cfg: ~emit_cfg
-        })
-    }
     out_ch := chan ParOutBatch{cap: nworkers}
     for wid in 0:nworkers {
-        b := ~batches[wid]
-        xu par_codegen_worker(b, out_ch)
+        $items := []ParCodegenJob{}
+        $ei := wid
+        while ei < eligible_slots.len {
+            slot := eligible_slots[ei]
+            opt_i := emit_order[slot]
+            mir.mfn_release_pools($&mir_unit.fns[opt_i], !keep_local_names)
+            items.push(ParCodegenJob{
+                slot: slot,
+                opt_i: opt_i,
+                is_x64: is_x64,
+                cacheable: eligible_cache[ei],
+                mf: ~mir_unit.fns[opt_i],
+                cfg: ~emit_cfg
+            })
+            if can_release_mir {
+                mir.mfn_release_body($&mir_unit.fns[opt_i])
+            }
+            ei += nworkers
+        }
+        xu par_codegen_worker(ParJobBatch{items: items}, out_ch)
     }
     for _ in 0:nworkers {
         done := <-out_ch
+        bi := out_batches.len
         for di in 0:done.items.len {
             s := done.items[di].slot
             if s >= 0 && s < n_order {
-                out_ready[s] = true
-                out_items[s] = ~done.items[di]
+                out_slot_batch[s] = bi
+                out_slot_idx[s] = di
             }
         }
+        out_batches.push(done)
     }
 }
 
@@ -269,7 +271,9 @@ fn par_codegen_splice(
         $w := ~out.wins[wi]
         w.beg = w.beg + fn_base
         w.end = w.end + fn_base
-        if w.epilog_off >= 0 {
+        // Only ARM64 UNW_A64_FRAME stores a function-relative code offset in epilog_off;
+        // x64 UNW_X64_FRAME stores prolog-relative alloc_end_off (<= 255).
+        if !is_x64 && w.kind == codegen.UNW_A64_FRAME && w.epilog_off >= 0 {
             w.epilog_off = w.epilog_off + fn_base
         }
         win_unwinds.push(w)
@@ -294,10 +298,7 @@ fn par_codegen_to_cached_fn(
     if out.align_bytes > al {
         al = out.align_bytes
     }
-    $bytes := []int{}
-    for bi in 0:out.code_bytes.len {
-        bytes.push(out.code_bytes[bi])
-    }
+    $bytes := out.code_bytes[0:out.code_bytes.len]
     $relocs := []mc.Reloc{}
     for ri in 0:out.relocs.len {
         r := &out.relocs[ri]
