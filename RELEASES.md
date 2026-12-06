@@ -6,6 +6,20 @@
 
 ---
 
+## Xu 0.17.2
+
+- **MIR Optimization, SIMD Auto-Vectorization & Backend Codegen**:
+  - **Jump-Table Dispatch & Frequency-Weighted Regalloc**: added bounded loop jump-table dispatch lowering with ARM64/x64 table codegen, loop-frequency-weighted register allocation, and cold-path split placement (`src/xu/opt/`, `src/xu/codegen/`).
+  - **4x32 SIMD, `f64x2` SLP FMA Chains & Paired 128-Bit Loads/Stores**: added predicated 4x32 SIMD loop vectorization, small vector helper inlining, 4x byte gather combine, ARM64 paired 128-bit `LDP`/`STP` vector memory ops, and `f64x2` SLP vectorization for parallel narrow-int-to-`f64` FMA chains on ARM64 NEON (`fmla.2d`) and x64 SSE2/FMA3 (`src/xu/opt/opt_loop_vec.xu`, `src/xu/opt/opt_slp.xu`, `src/xu/codegen/{arm64,x64}_vec32.xu`).
+  - **Loop Unswitching, Narrowing, GVN/LICM & Runtime Fast Paths**: added monotonic loop guard unswitching (`src/xu/opt/opt_loop_full.xu`), multi-stage push-loop versioning, `divc` magic/slice and relational/interval narrowing, same-block constant len tracking in `gvn_compute_counted_push_lens` (`src/xu/opt/opt_gvn_extra.xu`), GVN/LICM/if-conversion refinements, cached per-map hash seeds (`M_SEED`) and SWAR empty-slot checks in SwissTable (`src/runtime/core/map.xu`), and HTTP readiness/dispatch fast paths (`src/net/http/`).
+- **XuOS Runtime, Codegen & 32-Bit Softfloat Support**:
+  - Added `XexStartInfo` fast monotonic/wall clocks and kernel RNG, direct XuOS syscalls (`src/runtime/core/host_xuos.xu`, `core.xu`, `host_fs.xu`, `host_proc.xu`, `sched.xu`), and ARM64/x64/ARM32 Thumb/RV32 XuOS runtime stubs (`src/xu/codegen/`).
+  - Seeded `softfloat.xu` for 32-bit softfloat architectures across non-freestanding targets (`src/xu/checker/checker.xu`).
+- **Standard Library & Graphics/Audio Expansions**:
+  - Added `audio/stream` with SDL audio stream backend (`src/audio/stream/mod.xu`, `src/internal/sdl/audio.xu`), GPU texture arrays and extended sampler/render bindings (`src/gpu/`, `src/internal/sdl/render_ext.xu`), bulk byte helpers in `encoding/binary`, `ffi`, and `os/mmap` (`src/encoding/binary/bytes.xu`, `src/ffi/mod.xu`, `src/os/mmap/mod.xu`), expanded `html` named entity support (`src/html/mod.xu`), and expanded `regexp` Unicode property and execution support (`src/regexp/`).
+- **Release & Constant-Time Audit Verification**:
+  - Recognized constant-time x64 `0xF7 /2` (`NOT`) and `0xF7 /3` (`NEG`) in `scripts/check_crypto_constant_time_codegen.py` while continuing to reject variable-time `DIV`/`IDIV` (`0xF7 /6`, `/7`).
+
 ## Xu 0.17.1
 
 - **Compiler Throughput, Memory Layout & Standard Library (`P0`–`P2`)**:

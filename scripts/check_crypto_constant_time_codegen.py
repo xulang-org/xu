@@ -321,6 +321,17 @@ def decode_x64(chunk: bytes) -> tuple[list[tuple[int, int, str]], set[str], int]
                 elif reg_field == 4: prims.add("and")
                 elif reg_field == 5: prims.add("sub")
                 elif reg_field == 6: prims.add("xor")
+        elif op == 0xF7:
+            reg_field = (chunk[pos] >> 3) & 7
+            if reg_field == 2:  # NOT r/m (constant-time bitwise invert)
+                pos = _skip_modrm(chunk, pos)
+                prims.add("xor")
+            elif reg_field == 3:  # NEG r/m (constant-time two's complement)
+                pos = _skip_modrm(chunk, pos)
+                prims.add("sub")
+            else:
+                # Fail closed on DIV/IDIV (/6, /7) and other Group 3 ops in CT code.
+                fail(f"disallowed x64 0xF7 /{reg_field} opcode at offset {start:#x} (bytes={chunk[start:start+8].hex()})")
         else:
             fail(f"unrecognized x64 opcode {op:#04x} at offset {start:#x} (bytes={chunk[start:start+8].hex()})")
 
