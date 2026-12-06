@@ -6,6 +6,20 @@
 
 ---
 
+## Xu 0.17.1
+
+- **编译器吞吐、内存布局与标准库升级（`P0`–`P2`）**：
+  - **紧凑 IR 与自适应并行代码生成**：将 `CodeBuffer` / `mc` / `obj` / `driver` 构建器迁移至 `[]u8`，将 `MInstr` 从 `88B` 压缩至 `72B`；在自适应并行代码生成（`-j <= 4`）中消除深拷贝并按流释放指令池，修复 Windows-x64 栈展开信息；非 `@repr("C")` 结构体按对齐度降序重排字段；惰性初始化 `MFn` 哈希/FFI 索引；优化 `SymTable` / `CoreLut` / `file_of` / `sval` 查询并新增双寄存器 error-union 返回 ABI（`opt_err_reg2`）。
+  - **运行时、容器、字符串、`simd` 与硬件目标**：运行时分配器新增 `O(1)` `size_class_of`、将 `MEDIUM_LIMIT` 从 `8` 扩至 `32` 并支持批量 `free_owned_descs` 释放、Linux `try_mremap_big` 与默认 `TCP_NODELAY`；新增 `container/arena` 与 `container/soa`（含编译期结构体字段反射查询）；零分配 `strings` 迭代器/视图/缓冲与 SWAR 字节操作；向量化 `simd` 内核；新增 ESP32-P4 目标（`src/xu/target/chips/esp32_p4/`）及 `@arith` 降级支持。
+- **后端寄存器分配、自动向量化与 FMA 调度**：
+  - **优先级贪心寄存器分配**：新增带 ARM64 变址访存融合保持的优先级贪心寄存器分配器（`src/xu/codegen/regalloc*.xu`）。
+  - **SIMD 自动向量化与 FMA 调度**：新增 ARM64 NEON `fmla.2d`/`fmls.2d` 与 `VF=4`/`VF=8` 128 位计数循环自动向量化（`src/xu/opt/opt_loop_vec.xu`）；在 `opt_slp.xu` 中启用 `MI_VSTORE128` 融合并禁止将单次使用的整型乘积打包进向量通道；实现基于关键路径深度的 FMA/MADD 选择（`opt_sink_mul_add`）。
+- **MIR 循环、边界检查消除、窄化、除法与内联优化（Phases 1–8）**：
+  - **外层 Unroll-and-Jam 与小循环展开**：新增 4 路外层循环 Unroll-and-Jam（`src/xu/opt/opt_loop_jam.xu`）、带内层循环与除法守卫的查表小循环完全展开（`src/xu/opt/opt_loop_p11.xu`）以及多 Push 循环预扩容（`src/xu/opt/opt_loop_push_slice.xu`、`src/xu/opt/opt_loop_full.xu`）。
+  - **BCE、窄化、常量除法与常量折叠**：扩展二叉堆下沉/上浮 BCE（`src/xu/opt/opt_loop_heap_bce.xu`）、两级非缩放及前瞻 BCE（`src/xu/opt/opt_loop_bce.xu`）；扩展有符号/非负 `divc` 魔数乘法与 `< 2*d` 无分支 `MI_SELECT` 快路径（`src/xu/opt/opt_divc.xu`、`opt_divc_magic.xu`、`opt_divc_slice.xu`）；扩展跨过程 `[]u8` 窄化与只读常量切片折叠（`src/xu/opt/opt_local*.xu`）；放开有界小循环/panic 叶函数内联（`src/xu/opt/opt_inl*.xu`）与切片基址克隆消除（`src/xu/opt/opt_clone_elide.xu`）。
+- **发布合规与验证修复**：
+  - 按同包拆分超过 2000 行的编译器模块（`rv32_base*.xu`、`opt_divc*.xu`、`opt_local*.xu`）以通过 `scripts/check_compiler_layers.py`；在 `scripts/check_crypto_constant_time_codegen.py` 中补充识别 x64 `xchg`（`0x87`）指令；为 `scripts/test_debug_and_backtrace.py` 的探针函数补充 `@noinline`。
+
 ## Xu 0.17.0
 
 - **编译器分层架构、代码生成演进（P0–P3）与并行代码生成**：
