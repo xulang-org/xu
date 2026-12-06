@@ -26,6 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 BACKTRACE_SOURCE = r"""@main
 #errors
 
+@noinline
 fn boom(xs &[]int, idx int) int {
     $guard := idx
     ptr := &guard
@@ -33,6 +34,7 @@ fn boom(xs &[]int, idx int) int {
     << xs[*ptr]
 }
 
+@noinline
 fn beta(xs &[]int, idx int) int {
     $local := idx + 1
     ptr := &local
@@ -40,6 +42,7 @@ fn beta(xs &[]int, idx int) int {
     << val + *ptr
 }
 
+@noinline
 fn alpha(xs &[]int, idx int, depth int) int {
     $local := idx + depth
     ptr := &local

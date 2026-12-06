@@ -116,7 +116,7 @@ const DEBUG_FREE_REUSE = 3
 const POISON_QUARANTINE = -2604246222170760229
 const POISON_REUSE = 6510615555426900570
 const MEDIUM_MAX = 1048576
-const MEDIUM_LIMIT = 8
+const MEDIUM_LIMIT = 32
 // Per-M thread-local small-object cache (mcache) constants; layout lives inside
 // each M slot in chan.xu (offsets MT_M_MCACHE_*). Zero locks on hot path.
 const MCACHE_SLAB = 65536
@@ -553,6 +553,28 @@ fn mcache_flush_all(mc int) {
     spin_unlock(G_HEAP_LOCK)
 }
 
+fn size_class_of(n int) int {
+    if n <= 64 {
+        $c := (n - 1) >> 4
+        if c > 2 { c = 2 }
+        << c
+    }
+    if n <= 1024 {
+        if n <= 256 {
+            if n <= 128 { << 3 }
+            << 4
+        }
+        if n <= 512 { << 5 }
+        << 6
+    }
+    if n <= 4096 {
+        if n <= 2048 { << 7 }
+        << 8
+    }
+    if n <= 8192 { << 9 }
+    << 10
+}
+
 // Zeroed, 16-byte aligned block of at least size bytes.
 pub fn alloc(size int) int {
     $n := size
@@ -565,17 +587,7 @@ pub fn alloc(size int) int {
     if n > (16 << (NCLASS - 1)) {
         << alloc_big(n, true)
     }
-    $c := 0
-    if n <= 64 {
-        // The first three classes are 16, 32 and 64 bytes.
-        c = (n - 1) >> 4
-        if c > 2 { c = 2 }
-    } else {
-        c = 3
-        while (16 << c) < n {
-            c += 1
-        }
-    }
+    c := size_class_of(n)
     mt := rt_mt_active()
     if mt {
         mc := rt_mcache_current()
@@ -684,16 +696,7 @@ fn alloc_unzeroed(size int) int {
     if n > (16 << (NCLASS - 1)) {
         << alloc_big(n, false)
     }
-    $c := 0
-    if n <= 64 {
-        c = (n - 1) >> 4
-        if c > 2 { c = 2 }
-    } else {
-        c = 3
-        while (16 << c) < n {
-            c += 1
-        }
-    }
+    c := size_class_of(n)
     mt := rt_mt_active()
     if mt {
         mc := rt_mcache_current()
@@ -1030,6 +1033,39 @@ fn set_desc(d int, ptr int, n int, cap int) {
     rt_store(d + 16, 8, cap)
 }
 
+// Linux zero-copy mremap(MREMAP_MAYMOVE) for growing independent mmap blocks (>16 KiB).
+fn try_mremap_big(old int, new_bytes int) int {
+    if xu_target_os() != OS_LINUX || old == 0 || new_bytes <= (16 << (NCLASS - 1)) {
+        << 0
+    }
+    if new_bytes > 9223372036854775807 - 16 - 16383 {
+        << 0
+    }
+    if rt_load(rt_globals() + G_DEBUG_FREE * 8, 8) != DEBUG_FREE_DISABLED {
+        << 0
+    }
+    if rt_load(old - 8, 8) != TAG_LIVE {
+        << 0
+    }
+    old_c := rt_load(old - 16, 8)
+    if old_c >= -16 {
+        << 0
+    }
+    old_total := 0 - old_c
+    new_total := (new_bytes + 16 + 16383) / 16384 * 16384
+    if new_total <= old_total {
+        << old
+    }
+    // Generic Linux SYS_mremap = 216 (translated to 25 on x86-64); MREMAP_MAYMOVE = 1.
+    r := rt_syscall(216, old - 16, old_total, new_total, 1, 0, 0)
+    if r == 0 || (r < 0 && r > -4096) {
+        << 0
+    }
+    rt_store(r, 8, 0 - new_total)
+    rt_store(r + 8, 8, TAG_LIVE)
+    << r + 16
+}
+
 // Grow descriptor d so it can hold need elements of esize bytes.
 pub fn desc_reserve(d int, need int, esize int) {
     if esize == 0 {
@@ -1058,9 +1094,16 @@ pub fn desc_reserve(d int, need int, esize int) {
     if ncap > (9223372036854775807 - 16399) / esize {
         fatal_no_memory()
     }
-    nbuf := alloc_unzeroed(ncap * esize)
     old := desc_ptr(d)
     n := desc_len(d)
+    if cap > 0 {
+        rm := try_mremap_big(old, ncap * esize)
+        if rm != 0 {
+            set_desc(d, rm, n, ncap)
+            <<
+        }
+    }
+    nbuf := alloc_unzeroed(ncap * esize)
     if n > 0 {
         mem_copy(nbuf, old, n * esize)
     }
@@ -1078,6 +1121,12 @@ pub fn slice_push(d int, elem int, esize int) {
     }
     if esize == 8 {
         rt_store(rt_load(d, 8) + n * 8, 8, rt_load(elem, 8))
+    } else if esize == 1 {
+        rt_store(rt_load(d, 8) + n, 1, rt_load(elem, 1))
+    } else if esize == 4 {
+        rt_store(rt_load(d, 8) + n * 4, 4, rt_load(elem, 4))
+    } else if esize == 2 {
+        rt_store(rt_load(d, 8) + n * 2, 2, rt_load(elem, 2))
     } else if esize == 16 {
         dst := rt_load(d, 8) + n * 16
         rt_store(dst, 8, rt_load(elem, 8))
@@ -1232,6 +1281,60 @@ pub fn string_repeat(s &string, count int) string {
     << out
 }
 
+// Copy raw bytes from []u8 into an owned NUL-terminated string in one mem_copy.
+pub fn string_from_u8(b &[]u8) string {
+    n := b.len
+    if n <= 0 { << "" }
+    $out := ""
+    bytes_new(rt_addr($&out), desc_ptr(rt_addr(b)), n)
+    << out
+}
+
+// Reset an owned string's length to 0 while keeping its heap buffer capacity.
+// Read-only literals (cap == 0) become the canonical empty descriptor.
+pub fn string_reset(s $&string) {
+    d := rt_addr(s)
+    ptr := desc_ptr(d)
+    cap := rt_load(d + 16, 8)
+    if cap > 0 && ptr != 0 && rt_load(ptr - 8, 8) == TAG_LIVE {
+        rt_store(ptr, 1, 0)
+        rt_store(d + 8, 8, 0)
+        <<
+    }
+    set_desc(d, 0, 0, 0)
+}
+
+// Append src[off:off+n] into dst in place with zero temporary allocations.
+pub fn string_append_range(dst $&string, src &string, off int, n int) {
+    if off < 0 || n < 0 || off > src.len || n > src.len - off {
+        slice_check(off, off + n, src.len)
+    }
+    if n == 0 { << }
+    d := rt_addr(dst)
+    length := desc_len(d)
+    if length < 0 || length > MAX_STRING_PAYLOAD || n > MAX_STRING_PAYLOAD - length {
+        fatal_no_memory()
+    }
+    total := length + n
+    $ptr := desc_ptr(d)
+    cap := rt_load(d + 16, 8)
+    $src_ptr := str_ptr(src)
+    same := ptr != 0 && ptr == src_ptr
+    if cap <= total || ptr == 0 || rt_load(ptr - 8, 8) != TAG_LIVE {
+        ptr = str_grow_for_append(d, ptr, length, cap, total + 1)
+        if same {
+            src_ptr = ptr
+        }
+    }
+    if n <= 63 && (xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64) {
+        copy_short_bytes(ptr + length, src_ptr + off, n)
+    } else {
+        mem_copy(ptr + length, src_ptr + off, n)
+    }
+    rt_store(ptr + total, 1, 0)
+    rt_store(d + 8, 8, total)
+}
+
 // Size requested from the allocator for an owned, terminated string. Strings
 // made from a slice record the payload length and allocate a spare byte.
 pub fn string_buffer_size(s &string) int {
@@ -1310,6 +1413,13 @@ fn str_grow_for_append(d int, ptr int, len int, cap int, size int) int {
     }
     if ncap < 16 { ncap = 16 }
     if ncap > MAX_STRING_PAYLOAD + 1 { ncap = MAX_STRING_PAYLOAD + 1 }
+    if cap > 0 {
+        rm := try_mremap_big(ptr, ncap)
+        if rm != 0 {
+            set_desc(d, rm, len, ncap)
+            << rm
+        }
+    }
     nbuf := alloc_unzeroed(ncap)
     if len > 0 {
         mem_copy(nbuf, ptr, len)
@@ -1434,6 +1544,45 @@ pub fn str_push_byte(d int, value int) {
 pub fn str_free(d int) {
     if rt_load(d + 16, 8) > 0 {
         free_owned(desc_ptr(d))
+    }
+}
+
+// Bulk-free the owned buffers of `count` contiguous 24-byte descriptors at `elems`
+// (used when dropping []string or [][]T with trivial inner elements).
+pub fn free_owned_descs(elems int, count int) {
+    if count <= 0 || elems == 0 { << }
+    g := rt_globals()
+    end := elems + count * 24
+    if rt_load(g + G_DEBUG_FREE * 8, 8) == DEBUG_FREE_DISABLED && !rt_mt_active() && !is_esp_bare() {
+        live := TAG_LIVE
+        freed := TAG_FREED
+        free_base := g + G_FREE * 8
+        $ep := elems
+        while ep < end {
+            if rt_load(ep + 16, 8) > 0 {
+                p := rt_load(ep, 8)
+                if p != 0 && rt_load(p - 8, 8) == live {
+                    c := rt_load(p - 16, 8)
+                    if c >= 0 && c < NCLASS {
+                        rt_store(p - 8, 8, freed)
+                        slot := free_base + c * 8
+                        rt_store(p, 8, rt_load(slot, 8))
+                        rt_store(slot, 8, p)
+                    } else {
+                        free_checked(p, false)
+                    }
+                }
+            }
+            ep += 24
+        }
+        <<
+    }
+    $ep := elems
+    while ep < end {
+        if rt_load(ep + 16, 8) > 0 {
+            free_owned(rt_load(ep, 8))
+        }
+        ep += 24
     }
 }
 
@@ -1681,7 +1830,8 @@ pub fn index_panic(i int, n int) {
 }
 
 // Runtime check failures: 1 index, 2 slice, 3 division by zero,
-// 4 division overflow, 5 invalid utf-8, 6 shared resource cast. Messages and exit code match the product compiler.
+// 4 division overflow, 5 invalid utf-8, 6 shared resource cast, 7 integer overflow.
+// Messages and exit code match the product compiler.
 pub fn rt_panic(kind int) {
     if kind == 1 {
         msg := "index out of bounds"
@@ -1697,6 +1847,9 @@ pub fn rt_panic(kind int) {
         print_desc(2, rt_addr(&msg), true)
     } else if kind == 6 {
         msg := "cannot move shared resource out of dynamic box"
+        print_desc(2, rt_addr(&msg), true)
+    } else if kind == 7 {
+        msg := "integer overflow"
         print_desc(2, rt_addr(&msg), true)
     } else {
         msg := "invalid utf-8"

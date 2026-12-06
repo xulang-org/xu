@@ -6,6 +6,20 @@
 
 ---
 
+## Xu 0.17.1
+
+- **Compiler Throughput, Memory Layout & Standard Library (`P0`–`P2`)**:
+  - **Dense Compiler Representation & Parallel Codegen**: migrated `CodeBuffer`/mc/obj/driver builders to `[]u8`, compacted `MInstr` (`88B -> 72B`), eliminated deep clones in adaptive parallel codegen (`-j <= 4`) with streaming pool release and Windows-x64 unwind fixes, packed non-`@repr("C")` struct fields by descending alignment, added lazy `MFn` hash/FFI pools, optimized `SymTable`/`CoreLut`/`file_of`/`sval` lookups, and added 2-register error-union return ABI (`opt_err_reg2`).
+  - **Runtime, Containers, Strings, SIMD & Target Support**: added `O(1)` allocator `size_class_of`, `MEDIUM_LIMIT` bump (`8 -> 32`), bulk `free_owned_descs` drops, Linux `try_mremap_big`, default `TCP_NODELAY`, hosted `container/arena` and `container/soa` with compile-time field reflection, zero-alloc `strings` iterators/views/buffers and SWAR byte ops, vectorized `simd` kernels, ESP32-P4 target support (`src/xu/target/chips/esp32_p4/`), and `@arith` lowering.
+- **Backend Register Allocation, Auto-Vectorization & FMA**:
+  - **Priority-Driven Greedy Register Allocation**: added priority-driven greedy register allocation with ARM64 indexed-load/store fusion preservation (`src/xu/codegen/regalloc*.xu`).
+  - **SIMD Auto-Vectorization & FMA Scheduling**: added ARM64 NEON `fmla.2d`/`fmls.2d` and `VF=4`/`VF=8` 128-bit counted-loop auto-vectorization (`src/xu/opt/opt_loop_vec.xu`), enabled `MI_VSTORE128` fusion while vetoing SLP packs of single-use integer products (`src/xu/opt/opt_slp.xu`), and added critical-path depth-aware FMA/MADD selection (`opt_sink_mul_add`).
+- **MIR Loop, BCE, Narrowing, Division & Inlining Optimizations (Phases 1–8)**:
+  - **Outer-Loop Unroll-and-Jam & Small-Loop Unrolling**: added 4-way outer-loop unroll-and-jam (`src/xu/opt/opt_loop_jam.xu`), table-driven inner-loop unrolling (`src/xu/opt/opt_loop_p11.xu`, guarded against outer/div loops), and multi-push loop pre-reservation (`src/xu/opt/opt_loop_push_slice.xu`, `src/xu/opt/opt_loop_full.xu`).
+  - **BCE, Narrowing, Division & Folding**: extended binary-heap sift-down/sift-up BCE (`src/xu/opt/opt_loop_heap_bce.xu`), 2-level unscaled and lookahead BCE (`src/xu/opt/opt_loop_bce.xu`), signed/non-negative `divc` magic multiplication and branchless `< 2*d` `MI_SELECT` fast paths (`src/xu/opt/opt_divc.xu`, `src/xu/opt/opt_divc_magic.xu`, `src/xu/opt/opt_divc_slice.xu`), interprocedural `[]u8` narrowing and read-only constant-slice folding (`src/xu/opt/opt_local*.xu`), bounded loop/panic-leaf inlining (`src/xu/opt/opt_inl*.xu`), and slice-base clone elision (`src/xu/opt/opt_clone_elide.xu`).
+- **Release Hygiene & Verification**:
+  - Split `>2000`-line compiler modules (`rv32_base*.xu`, `opt_divc*.xu`, `opt_local*.xu`) to pass `scripts/check_compiler_layers.py`, recognized x64 `xchg` (`0x87`) in `scripts/check_crypto_constant_time_codegen.py`, and marked `scripts/test_debug_and_backtrace.py` probe frames `@noinline`.
+
 ## Xu 0.17.0
 
 - **Compiler Layered Architecture, Codegen Evolution (P0–P3) & Parallel Codegen**:

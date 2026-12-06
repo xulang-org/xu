@@ -1,0 +1,333 @@
+@xu/lower
+
+#xu/mir
+#xu/ast
+
+// Scoped integer arithmetic lowering for `@arith(checked)` and `@arith(saturate)`.
+// Works across all 8 native backends without introducing new MIR opcodes, and
+// lets opt_gvn_effects / opt_ifconv eliminate proven-safe checks or lower clamps
+// to branchless MI_SELECT (csel/cmov).
+
+fn arith_narrow_bounds(ty int, out_lo $&int, out_hi $&int) bool {
+    if ty == 7 { // i8
+        *out_lo = -128
+        *out_hi = 127
+        << true
+    }
+    if ty == 10 { // u8
+        *out_lo = 0
+        *out_hi = 255
+        << true
+    }
+    if ty == 11 { // i16
+        *out_lo = -32768
+        *out_hi = 32767
+        << true
+    }
+    if ty == 12 { // u16
+        *out_lo = 0
+        *out_hi = 65535
+        << true
+    }
+    if ty == 8 { // i32
+        *out_lo = -2147483648
+        *out_hi = 2147483647
+        << true
+    }
+    if ty == 9 { // u32
+        *out_lo = 0
+        *out_hi = 4294967295
+        << true
+    }
+    << false
+}
+
+fn (w &Lw) arith_const_val(id int, out $&int) bool {
+    if id <= -2 {
+        ci := 0 - id - 2
+        if ci >= 0 && ci < w.f.consts.len {
+            *out = w.f.consts[ci]
+            << true
+        }
+    }
+    << false
+}
+
+// Sound identity short-circuits that can never overflow for any integer width.
+fn (w $&Lw) arith_identity_fast(code int, a int, b int) int {
+    $va := 0
+    $vb := 0
+    has_a := w.arith_const_val(a, $&va)
+    has_b := w.arith_const_val(b, $&vb)
+    if code == mir.BIN_ADD {
+        if has_b && vb == 0 { << a }
+        if has_a && va == 0 { << b }
+    } else if code == mir.BIN_SUB {
+        if has_b && vb == 0 { << a }
+    } else if code == mir.BIN_MUL {
+        if (has_a && va == 0) || (has_b && vb == 0) { << w.konst(0) }
+        if has_b && vb == 1 { << a }
+        if has_a && va == 1 { << b }
+    } else if code == mir.BIN_DIV {
+        if has_b && vb == 1 { << a }
+    }
+    << NOT_HANDLED
+}
+
+fn (w $&Lw) arith_clamp_i64(v int, lo int, hi int) int {
+    res := w.new_local(1, 1, "sat")
+    w.store_local(res, 0, v)
+    lo_b := w.new_block()
+    chk_hi_b := w.new_block()
+    hi_b := w.new_block()
+    done_b := w.new_block()
+    w.branch(w.bin(mir.BIN_LT, v, lo), lo_b, chk_hi_b)
+    w.f.active_bb = lo_b
+    w.store_local(res, 0, lo)
+    w.jump(done_b)
+    w.f.active_bb = chk_hi_b
+    w.branch(w.bin(mir.BIN_GT, v, hi), hi_b, done_b)
+    w.f.active_bb = hi_b
+    w.store_local(res, 0, hi)
+    w.jump(done_b)
+    w.f.active_bb = done_b
+    << w.load_local(res, 0)
+}
+
+fn (w $&Lw) arith_checked_bin(code int, a int, b int, ty int) int {
+    if code != mir.BIN_ADD && code != mir.BIN_SUB && code != mir.BIN_MUL && code != mir.BIN_DIV {
+        << NOT_HANDLED
+    }
+    fast := w.arith_identity_fast(code, a, b)
+    if fast != NOT_HANDLED {
+        << fast
+    }
+    $lo := 0
+    $hi := 0
+    if arith_narrow_bounds(ty, $&lo, $&hi) {
+        if code == mir.BIN_DIV {
+            w.panic_if(w.bin(mir.BIN_EQ, b, w.konst(0)), 3)
+            r := w.bin(mir.BIN_DIV, a, b)
+            if lo < 0 {
+                w.panic_if(w.bin(mir.BIN_GT, r, w.konst(hi)), 7)
+            }
+            << r
+        }
+        r := w.bin(code, a, b)
+        under := w.bin(mir.BIN_LT, r, w.konst(lo))
+        over := w.bin(mir.BIN_GT, r, w.konst(hi))
+        w.panic_if(w.bin(mir.BIN_OR, under, over), 7)
+        << r
+    }
+    if ty == 1 { // signed 64-bit int
+        if code == mir.BIN_DIV {
+            << NOT_HANDLED
+        }
+        r := w.bin(code, a, b)
+        if code == mir.BIN_ADD {
+            ov := w.bin(mir.BIN_LT, w.bin(mir.BIN_AND, w.bin(mir.BIN_XOR, r, a), w.bin(mir.BIN_XOR, r, b)), w.konst(0))
+            w.panic_if(ov, 7)
+            << r
+        }
+        if code == mir.BIN_SUB {
+            ov := w.bin(mir.BIN_LT, w.bin(mir.BIN_AND, w.bin(mir.BIN_XOR, a, b), w.bin(mir.BIN_XOR, r, a)), w.konst(0))
+            w.panic_if(ov, 7)
+            << r
+        }
+        // BIN_MUL: guard a == 0, then check (a == -1 && b == INT64_MIN) or (r / a != b).
+        nz_b := w.new_block()
+        done_b := w.new_block()
+        w.branch(w.bin(mir.BIN_NE, a, w.konst(0)), nz_b, done_b)
+        w.f.active_bb = nz_b
+        min_v := w.bin(mir.BIN_SHL, w.konst(1), w.konst(63))
+        neg1_min := w.bin(mir.BIN_AND, w.bin(mir.BIN_EQ, a, w.konst(-1)), w.bin(mir.BIN_EQ, b, min_v))
+        w.panic_if(neg1_min, 7)
+        q := w.bin(mir.BIN_DIV, r, a)
+        w.panic_if(w.bin(mir.BIN_NE, q, b), 7)
+        w.jump(done_b)
+        w.f.active_bb = done_b
+        << r
+    }
+    if ty == 13 { // unsigned 64-bit u64
+        if code == mir.BIN_ADD {
+            r := w.bin(mir.BIN_ADD, a, b)
+            ov := w.u64_bin(mir.BIN_LT, r, a)
+            w.panic_if(ov, 7)
+            << r
+        }
+        if code == mir.BIN_SUB {
+            ov := w.u64_bin(mir.BIN_LT, a, b)
+            w.panic_if(ov, 7)
+            << w.bin(mir.BIN_SUB, a, b)
+        }
+        if code == mir.BIN_MUL {
+            r := w.bin(mir.BIN_MUL, a, b)
+            nz_b := w.new_block()
+            done_b := w.new_block()
+            w.branch(w.bin(mir.BIN_NE, a, w.konst(0)), nz_b, done_b)
+            w.f.active_bb = nz_b
+            $args := []int{}
+            args.push(r)
+            args.push(a)
+            q := w.call_core("u64_div", &args)
+            w.panic_if(w.bin(mir.BIN_NE, q, b), 7)
+            w.jump(done_b)
+            w.f.active_bb = done_b
+            << r
+        }
+        << NOT_HANDLED
+    }
+    << NOT_HANDLED
+}
+
+fn (w $&Lw) arith_saturate_bin(code int, a int, b int, ty int) int {
+    if code != mir.BIN_ADD && code != mir.BIN_SUB && code != mir.BIN_MUL && code != mir.BIN_DIV {
+        << NOT_HANDLED
+    }
+    fast := w.arith_identity_fast(code, a, b)
+    if fast != NOT_HANDLED {
+        << fast
+    }
+    $lo := 0
+    $hi := 0
+    if arith_narrow_bounds(ty, $&lo, $&hi) {
+        if code == mir.BIN_DIV {
+            w.panic_if(w.bin(mir.BIN_EQ, b, w.konst(0)), 3)
+            r := w.bin(mir.BIN_DIV, a, b)
+            if lo < 0 {
+                << w.arith_clamp_i64(r, w.konst(lo), w.konst(hi))
+            }
+            << r
+        }
+        r := w.bin(code, a, b)
+        << w.arith_clamp_i64(r, w.konst(lo), w.konst(hi))
+    }
+    if ty == 1 { // signed 64-bit int
+        if code == mir.BIN_ADD || code == mir.BIN_SUB {
+            r := w.bin(code, a, b)
+            $ov := 0
+            if code == mir.BIN_ADD {
+                ov = w.bin(mir.BIN_LT, w.bin(mir.BIN_AND, w.bin(mir.BIN_XOR, r, a), w.bin(mir.BIN_XOR, r, b)), w.konst(0))
+            } else {
+                ov = w.bin(mir.BIN_LT, w.bin(mir.BIN_AND, w.bin(mir.BIN_XOR, a, b), w.bin(mir.BIN_XOR, r, a)), w.konst(0))
+            }
+            res := w.new_local(1, 1, "sat")
+            w.store_local(res, 0, r)
+            ov_b := w.new_block()
+            pos_b := w.new_block()
+            neg_b := w.new_block()
+            done_b := w.new_block()
+            w.branch(ov, ov_b, done_b)
+            w.f.active_bb = ov_b
+            w.branch(w.bin(mir.BIN_GE, a, w.konst(0)), pos_b, neg_b)
+            w.f.active_bb = pos_b
+            w.store_local(res, 0, w.konst(9223372036854775807))
+            w.jump(done_b)
+            w.f.active_bb = neg_b
+            w.store_local(res, 0, w.bin(mir.BIN_SHL, w.konst(1), w.konst(63)))
+            w.jump(done_b)
+            w.f.active_bb = done_b
+            << w.load_local(res, 0)
+        }
+        if code == mir.BIN_MUL {
+            r := w.bin(mir.BIN_MUL, a, b)
+            res := w.new_local(1, 1, "sat")
+            w.store_local(res, 0, r)
+            nz_b := w.new_block()
+            chk_q_b := w.new_block()
+            ov_b := w.new_block()
+            pos_b := w.new_block()
+            neg_b := w.new_block()
+            done_b := w.new_block()
+            w.branch(w.bin(mir.BIN_NE, a, w.konst(0)), nz_b, done_b)
+            w.f.active_bb = nz_b
+            min_v := w.bin(mir.BIN_SHL, w.konst(1), w.konst(63))
+            neg1_min := w.bin(mir.BIN_AND, w.bin(mir.BIN_EQ, a, w.konst(-1)), w.bin(mir.BIN_EQ, b, min_v))
+            w.branch(neg1_min, ov_b, chk_q_b)
+            w.f.active_bb = chk_q_b
+            q := w.bin(mir.BIN_DIV, r, a)
+            w.branch(w.bin(mir.BIN_NE, q, b), ov_b, done_b)
+            w.f.active_bb = ov_b
+            w.branch(w.bin(mir.BIN_GE, w.bin(mir.BIN_XOR, a, b), w.konst(0)), pos_b, neg_b)
+            w.f.active_bb = pos_b
+            w.store_local(res, 0, w.konst(9223372036854775807))
+            w.jump(done_b)
+            w.f.active_bb = neg_b
+            w.store_local(res, 0, w.bin(mir.BIN_SHL, w.konst(1), w.konst(63)))
+            w.jump(done_b)
+            w.f.active_bb = done_b
+            << w.load_local(res, 0)
+        }
+        if code == mir.BIN_DIV {
+            w.panic_if(w.bin(mir.BIN_EQ, b, w.konst(0)), 3)
+            min_v := w.bin(mir.BIN_SHL, w.konst(1), w.konst(63))
+            ov := w.bin(mir.BIN_AND, w.bin(mir.BIN_EQ, a, min_v), w.bin(mir.BIN_EQ, b, w.konst(-1)))
+            res := w.new_local(1, 1, "sat")
+            ov_b := w.new_block()
+            ok_b := w.new_block()
+            done_b := w.new_block()
+            w.branch(ov, ov_b, ok_b)
+            w.f.active_bb = ov_b
+            w.store_local(res, 0, w.konst(9223372036854775807))
+            w.jump(done_b)
+            w.f.active_bb = ok_b
+            w.store_local(res, 0, w.bin(mir.BIN_DIV, a, b))
+            w.jump(done_b)
+            w.f.active_bb = done_b
+            << w.load_local(res, 0)
+        }
+        << NOT_HANDLED
+    }
+    if ty == 13 { // unsigned 64-bit u64
+        if code == mir.BIN_ADD {
+            r := w.bin(mir.BIN_ADD, a, b)
+            ov := w.u64_bin(mir.BIN_LT, r, a)
+            res := w.new_local(1, 1, "sat")
+            w.store_local(res, 0, r)
+            ov_b := w.new_block()
+            done_b := w.new_block()
+            w.branch(ov, ov_b, done_b)
+            w.f.active_bb = ov_b
+            w.store_local(res, 0, w.konst(-1))
+            w.jump(done_b)
+            w.f.active_bb = done_b
+            << w.load_local(res, 0)
+        }
+        if code == mir.BIN_SUB {
+            ov := w.u64_bin(mir.BIN_LT, a, b)
+            r := w.bin(mir.BIN_SUB, a, b)
+            res := w.new_local(1, 1, "sat")
+            w.store_local(res, 0, r)
+            ov_b := w.new_block()
+            done_b := w.new_block()
+            w.branch(ov, ov_b, done_b)
+            w.f.active_bb = ov_b
+            w.store_local(res, 0, w.konst(0))
+            w.jump(done_b)
+            w.f.active_bb = done_b
+            << w.load_local(res, 0)
+        }
+        if code == mir.BIN_MUL {
+            r := w.bin(mir.BIN_MUL, a, b)
+            res := w.new_local(1, 1, "sat")
+            w.store_local(res, 0, r)
+            nz_b := w.new_block()
+            ov_b := w.new_block()
+            done_b := w.new_block()
+            w.branch(w.bin(mir.BIN_NE, a, w.konst(0)), nz_b, done_b)
+            w.f.active_bb = nz_b
+            $args := []int{}
+            args.push(r)
+            args.push(a)
+            q := w.call_core("u64_div", &args)
+            w.branch(w.bin(mir.BIN_NE, q, b), ov_b, done_b)
+            w.f.active_bb = ov_b
+            w.store_local(res, 0, w.konst(-1))
+            w.jump(done_b)
+            w.f.active_bb = done_b
+            << w.load_local(res, 0)
+        }
+        << NOT_HANDLED
+    }
+    << NOT_HANDLED
+}
