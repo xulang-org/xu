@@ -1,0 +1,947 @@
+@xu/opt
+
+#xu/mir
+#xu/rtabi
+
+// Late MIR live-range splitting for call-crossing values:
+//   Pass A (Call-Free Inner Loop Localization): copies dominating call-crossing
+//     temps at the single-entry preheader of call-free natural inner loops so
+//     the loop body holds them in caller-saved registers instead of spilling.
+//   Pass B (Pre-Call Hot-Cluster Localization): splits temps with dense
+//     call-free dominated use clusters immediately after definition when the
+//     original temp crosses clobbering calls under high register pressure.
+
+fn ras_is_clobber_call(f &mir.MFn, ins &mir.MInstr) bool {
+    if ins.kind == mir.MI_ASM {
+        if ins.c >= 0 { << true }
+        if mir.mfn_sval_len(f, ins.sym) >= 5 && (*mir.mfn_sval_ref(f, ins.sym))[0:5] == "@ops:" {
+            << true
+        }
+        << false
+    }
+    if ins.kind == mir.MI_CALL_IND { << true }
+    if ins.kind != mir.MI_CALL { << false }
+    s := mir.mfn_sval_ref(f, ins.sym)
+    if *s == rtabi.RT_RT_PANIC ||
+       *s == rtabi.RT_INDEX_PANIC ||
+       *s == rtabi.RT_EXIT_PROCESS ||
+       *s == rtabi.RT_INTRIN_ASSERT_FAIL ||
+       *s == rtabi.RT_INTRIN_FATAL ||
+       *s == rtabi.RT_FATAL_NO_MEMORY ||
+       *s == rtabi.RT_IFACE_TAG_PANIC {
+        << false
+    }
+    if *s == "__xu_atomic_load" || *s == "__xu_atomic_store" ||
+       *s == "__xu_atomic_add" || *s == "__xu_atomic_cas" ||
+       *s == "__xu_atomic_cas_bool" || *s == "__xu_atomic_cas_i64" ||
+       *s == "__xu_atomic_xchg" ||
+       *s == "__xu_clz64" || *s == "__xu_ctz64" ||
+       *s == "__xu_popcnt64" || *s == "__xu_bswap64" ||
+       *s == "__xu_sqrt_f64" || *s == "__xu_sqrt_f32" {
+        << false
+    }
+    << true
+}
+
+fn ras_is_noreturn_call(f &mir.MFn, ins &mir.MInstr) bool {
+    if ins.kind != mir.MI_CALL { << false }
+    << mir.mfn_sval_eq(f, ins.sym, rtabi.RT_RT_PANIC) ||
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_INDEX_PANIC) ||
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_EXIT_PROCESS) ||
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_INTRIN_ASSERT_FAIL) ||
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_INTRIN_FATAL) ||
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_FATAL_NO_MEMORY) ||
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_IFACE_TAG_PANIC)
+}
+
+fn ras_is_cold_rt_call(f &mir.MFn, ins &mir.MInstr) bool {
+    if ins.kind != mir.MI_CALL { << false }
+    << mir.mfn_sval_eq(f, ins.sym, rtabi.RT_SLICE_PUSH) ||
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_DESC_RESERVE) ||
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_STR_PUSH_SLOW) ||
+       mir.mfn_sval_eq(f, ins.sym, rtabi.RT_STR_PUSH_BYTE_SLOW)
+}
+
+fn ras_is_hot_clobber_call(f &mir.MFn, ins &mir.MInstr) bool {
+    << ras_is_clobber_call(f, ins) && !ras_is_cold_rt_call(f, ins)
+}
+
+fn ras_bit_set(bits $&[]int, base int, i int) {
+    idx := base + (i >> 6)
+    bits[idx] = bits[idx] | (1 << (i & 63))
+}
+
+fn ras_bit_clear(bits $&[]int, base int, i int) {
+    idx := base + (i >> 6)
+    bits[idx] = bits[idx] & (-1 ^ (1 << (i & 63)))
+}
+
+fn ras_bit_get(bits &[]int, base int, i int) bool {
+    << ((bits[base + (i >> 6)] >> (i & 63)) & 1) != 0
+}
+
+fn ras_mark_read_bit(u int, orig_nt int, gidx &[]int, bits $&[]int, base int, def_b &[]int, check_def bool) {
+    if u < 0 || u >= orig_nt { << }
+    g := gidx[u]
+    if g < 0 { << }
+    if check_def && ras_bit_get(def_b, base, g) { << }
+    ras_bit_set(bits, base, g)
+}
+
+fn ras_mark_read_bits(f &mir.MFn, ins &mir.MInstr, orig_nt int, gidx &[]int, bits $&[]int, base int, def_b &[]int, check_def bool) {
+    k := ins.kind
+    if k == mir.MI_COPY || k == mir.MI_STORE_LOCAL || k == mir.MI_LOAD_PTR ||
+       k == mir.MI_VOLATILE_LOAD || k == mir.MI_VLOAD128 || k == mir.MI_VEXTRACT {
+        ras_mark_read_bit(ins.b, orig_nt, gidx, bits, base, def_b, check_def)
+    } else if k == mir.MI_STORE_PTR || k == mir.MI_VOLATILE_STORE || k == mir.MI_VSTORE128 {
+        ras_mark_read_bit(ins.a, orig_nt, gidx, bits, base, def_b, check_def)
+        ras_mark_read_bit(ins.b, orig_nt, gidx, bits, base, def_b, check_def)
+    } else if k == mir.MI_BIN || k == mir.MI_VBIN128 {
+        ras_mark_read_bit(ins.c, orig_nt, gidx, bits, base, def_b, check_def)
+        ras_mark_read_bit(ins.d, orig_nt, gidx, bits, base, def_b, check_def)
+    } else if k == mir.MI_UN {
+        ras_mark_read_bit(ins.c, orig_nt, gidx, bits, base, def_b, check_def)
+    } else if k == mir.MI_SELECT || k == mir.MI_MADD || k == mir.MI_MSUB {
+        ras_mark_read_bit(ins.b, orig_nt, gidx, bits, base, def_b, check_def)
+        ras_mark_read_bit(ins.c, orig_nt, gidx, bits, base, def_b, check_def)
+        ras_mark_read_bit(ins.d, orig_nt, gidx, bits, base, def_b, check_def)
+    } else if k == mir.MI_VPACK128 {
+        ras_mark_read_bit(ins.b, orig_nt, gidx, bits, base, def_b, check_def)
+        if ins.d != 0 {
+            ras_mark_read_bit(ins.c, orig_nt, gidx, bits, base, def_b, check_def)
+        }
+    } else if k == mir.MI_CALL_IND {
+        ras_mark_read_bit(ins.b, orig_nt, gidx, bits, base, def_b, check_def)
+    }
+    if k == mir.MI_CALL || k == mir.MI_CALL_IND || k == mir.MI_CRYPTO_CRC32 || (k == mir.MI_ASM && ins.c >= 0) {
+        $a := ins.c
+        while a >= 0 && a < f.margs.len {
+            ras_mark_read_bit(f.margs[a].v, orig_nt, gidx, bits, base, def_b, check_def)
+            a = f.margs[a].next
+        }
+    }
+}
+
+fn ras_instr_reads(f &mir.MFn, ins &mir.MInstr, t int) int {
+    $cnt := 0
+    k := ins.kind
+    if k == mir.MI_COPY || k == mir.MI_STORE_LOCAL || k == mir.MI_LOAD_PTR ||
+       k == mir.MI_VOLATILE_LOAD || k == mir.MI_VLOAD128 || k == mir.MI_VEXTRACT {
+        if ins.b == t { cnt += 1 }
+    } else if k == mir.MI_STORE_PTR || k == mir.MI_VOLATILE_STORE || k == mir.MI_VSTORE128 {
+        if ins.a == t { cnt += 1 }
+        if ins.b == t { cnt += 1 }
+    } else if k == mir.MI_BIN || k == mir.MI_VBIN128 {
+        if ins.c == t { cnt += 1 }
+        if ins.d == t { cnt += 1 }
+    } else if k == mir.MI_UN {
+        if ins.c == t { cnt += 1 }
+    } else if k == mir.MI_SELECT || k == mir.MI_MADD || k == mir.MI_MSUB {
+        if ins.b == t { cnt += 1 }
+        if ins.c == t { cnt += 1 }
+        if ins.d == t { cnt += 1 }
+    } else if k == mir.MI_VPACK128 {
+        if ins.b == t { cnt += 1 }
+        if ins.d != 0 && ins.c == t { cnt += 1 }
+    } else if k == mir.MI_CALL_IND {
+        if ins.b == t { cnt += 1 }
+    }
+    if k == mir.MI_CALL || k == mir.MI_CALL_IND || k == mir.MI_CRYPTO_CRC32 || (k == mir.MI_ASM && ins.c >= 0) {
+        $a := ins.c
+        while a >= 0 && a < f.margs.len {
+            if f.margs[a].v == t { cnt += 1 }
+            a = f.margs[a].next
+        }
+    }
+    << cnt
+}
+
+fn ras_replace_in_block(f $&mir.MFn, bi int, start_after_ii int, stop_at_call bool, old_t int, new_t int) {
+    $ii := f.blocks[bi].head
+    $seen_start := start_after_ii < 0
+    while ii >= 0 && ii < f.instrs.len {
+        if !seen_start {
+            if ii == start_after_ii {
+                seen_start = true
+            }
+            ii = f.instrs[ii].next
+            ->
+        }
+        if stop_at_call && ras_is_clobber_call(f, &f.instrs[ii]) {
+            <<
+        }
+        k := f.instrs[ii].kind
+        if k == mir.MI_COPY || k == mir.MI_STORE_LOCAL || k == mir.MI_LOAD_PTR ||
+           k == mir.MI_VOLATILE_LOAD || k == mir.MI_VLOAD128 || k == mir.MI_VEXTRACT {
+            if f.instrs[ii].b == old_t { f.instrs[ii].b = new_t }
+        } else if k == mir.MI_STORE_PTR || k == mir.MI_VOLATILE_STORE || k == mir.MI_VSTORE128 {
+            if f.instrs[ii].a == old_t { f.instrs[ii].a = new_t }
+            if f.instrs[ii].b == old_t { f.instrs[ii].b = new_t }
+        } else if k == mir.MI_BIN || k == mir.MI_VBIN128 {
+            if f.instrs[ii].c == old_t { f.instrs[ii].c = new_t }
+            if f.instrs[ii].d == old_t { f.instrs[ii].d = new_t }
+        } else if k == mir.MI_UN {
+            if f.instrs[ii].c == old_t { f.instrs[ii].c = new_t }
+        } else if k == mir.MI_SELECT || k == mir.MI_MADD || k == mir.MI_MSUB {
+            if f.instrs[ii].b == old_t { f.instrs[ii].b = new_t }
+            if f.instrs[ii].c == old_t { f.instrs[ii].c = new_t }
+            if f.instrs[ii].d == old_t { f.instrs[ii].d = new_t }
+        } else if k == mir.MI_VPACK128 {
+            if f.instrs[ii].b == old_t { f.instrs[ii].b = new_t }
+            if f.instrs[ii].d != 0 && f.instrs[ii].c == old_t { f.instrs[ii].c = new_t }
+        } else if k == mir.MI_CALL_IND {
+            if f.instrs[ii].b == old_t { f.instrs[ii].b = new_t }
+        }
+        if k == mir.MI_CALL || k == mir.MI_CALL_IND || k == mir.MI_CRYPTO_CRC32 || (k == mir.MI_ASM && f.instrs[ii].c >= 0) {
+            $a := f.instrs[ii].c
+            while a >= 0 && a < f.margs.len {
+                if f.margs[a].v == old_t { f.margs[a].v = new_t }
+                a = f.margs[a].next
+            }
+        }
+        ii = f.instrs[ii].next
+    }
+    tk := f.blocks[bi].tkind
+    if (tk == mir.TKIND_BRANCH || tk == mir.TKIND_RETURN) && f.blocks[bi].ta == old_t {
+        f.blocks[bi].ta = new_t
+    }
+    if tk == mir.TKIND_RETURN && f.blocks[bi].tb == old_t {
+        f.blocks[bi].tb = new_t
+    }
+}
+
+fn ras_dominates(f &mir.MFn, dom int, target int, reach &[]bool) bool {
+    if dom == target { << true }
+    if dom < 0 || target < 0 || !reach[dom] || !reach[target] { << false }
+    if target == 0 { << dom == 0 }
+    nb := f.blocks.len
+    $seen := []bool{}
+    for _ in 0:nb { seen.push(false) }
+    $q := []int{}
+    seen[0] = true
+    q.push(0)
+    $qi := 0
+    while qi < q.len {
+        b := q[qi]
+        qi += 1
+        tk := f.blocks[b].tkind
+        if tk == mir.TKIND_JUMP {
+            s := f.blocks[b].ta
+            if s >= 0 && s < nb && s != dom && !seen[s] {
+                if s == target { << false }
+                seen[s] = true
+                q.push(s)
+            }
+        } else if tk == mir.TKIND_BRANCH {
+            tb := f.blocks[b].tb
+            if tb >= 0 && tb < nb && tb != dom && !seen[tb] {
+                if tb == target { << false }
+                seen[tb] = true
+                q.push(tb)
+            }
+            tc := f.blocks[b].tc
+            if tc >= 0 && tc < nb && tc != dom && !seen[tc] {
+                if tc == target { << false }
+                seen[tc] = true
+                q.push(tc)
+            }
+        }
+    }
+    << true
+}
+
+pub fn opt_ra_split(f $&mir.MFn, is_arm64 bool) bool {
+    nb := f.blocks.len
+    orig_nt := f.temps.len
+    if nb < 2 || orig_nt < 8 || nb > 2048 || orig_nt > 16384 {
+        << false
+    }
+    $reach := []bool{}
+    $blk_has_call := []bool{}
+    $blk_has_hot_call := []bool{}
+    $blk_noreturn := []bool{}
+    $pred_cnt := []int{}
+    $pred_head := []int{}
+    $pred_val := []int{}
+    $pred_next := []int{}
+    for _ in 0:nb {
+        reach.push(false)
+        blk_has_call.push(false)
+        blk_has_hot_call.push(false)
+        blk_noreturn.push(false)
+        pred_cnt.push(0)
+        pred_head.push(-1)
+    }
+    $rq := []int{}
+    reach[0] = true
+    rq.push(0)
+    $rqi := 0
+    $any_hot_call := false
+    while rqi < rq.len {
+        b := rq[rqi]
+        rqi += 1
+        $ii := f.blocks[b].head
+        while ii >= 0 && ii < f.instrs.len {
+            ins := &f.instrs[ii]
+            if ras_is_clobber_call(f, ins) {
+                blk_has_call[b] = true
+                if ras_is_hot_clobber_call(f, ins) {
+                    blk_has_hot_call[b] = true
+                    any_hot_call = true
+                }
+            } else if ras_is_noreturn_call(f, ins) {
+                blk_noreturn[b] = true
+            }
+            ii = ins.next
+        }
+        tk := f.blocks[b].tkind
+        if tk == mir.TKIND_JUMP {
+            s := f.blocks[b].ta
+            if s >= 0 && s < nb {
+                eid := pred_val.len
+                pred_val.push(b)
+                pred_next.push(pred_head[s])
+                pred_head[s] = eid
+                pred_cnt[s] = pred_cnt[s] + 1
+                if !reach[s] {
+                    reach[s] = true
+                    rq.push(s)
+                }
+            }
+        } else if tk == mir.TKIND_BRANCH {
+            tb := f.blocks[b].tb
+            if tb >= 0 && tb < nb {
+                eid := pred_val.len
+                pred_val.push(b)
+                pred_next.push(pred_head[tb])
+                pred_head[tb] = eid
+                pred_cnt[tb] = pred_cnt[tb] + 1
+                if !reach[tb] {
+                    reach[tb] = true
+                    rq.push(tb)
+                }
+            }
+            tc := f.blocks[b].tc
+            if tc >= 0 && tc < nb {
+                if tc != tb {
+                    eid := pred_val.len
+                    pred_val.push(b)
+                    pred_next.push(pred_head[tc])
+                    pred_head[tc] = eid
+                    pred_cnt[tc] = pred_cnt[tc] + 1
+                }
+                if !reach[tc] {
+                    reach[tc] = true
+                    rq.push(tc)
+                }
+            }
+        }
+    }
+    if !any_hot_call { << false }
+
+    $ndef := []int{}
+    $def_blk := []int{}
+    $def_ii := []int{}
+    $inelig := []bool{}
+    $is_remat := []bool{}
+    $total_uses := []int{}
+    $use_blk := []int{}
+    for t in 0:orig_nt {
+        ndef.push(0)
+        def_blk.push(-1)
+        def_ii.push(-1)
+        ns_bad := t >= f.temps_nslots.len || f.temps_nslots[t] != 1
+        inelig.push(ns_bad)
+        is_remat.push(false)
+        total_uses.push(0)
+        use_blk.push(-1)
+    }
+    for bi in 0:nb {
+        if !reach[bi] { -> }
+        $ii := f.blocks[bi].head
+        while ii >= 0 && ii < f.instrs.len {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if k != mir.MI_NOP && k != mir.MI_STORE_LOCAL && k != mir.MI_STORE_PTR &&
+               k != mir.MI_VOLATILE_STORE && k != mir.MI_VSTORE128 {
+                d := ins.a
+                if d >= 0 && d < orig_nt {
+                    ndef[d] = ndef[d] + 1
+                    def_blk[d] = bi
+                    def_ii[d] = ii
+                    if k == mir.MI_ADDR {
+                        inelig[d] = true
+                        is_remat[d] = true
+                    } else if k == mir.MI_COPY && ins.b <= -2 {
+                        ci := 0 - ins.b - 2
+                        if ci >= 0 && ci < f.consts.len && f.consts[ci] >= -65536 && f.consts[ci] <= 65535 {
+                            inelig[d] = true
+                            is_remat[d] = true
+                        }
+                    } else if k == mir.MI_VLOAD128 || k == mir.MI_VBIN128 || k == mir.MI_VPACK128 {
+                        inelig[d] = true
+                    }
+                }
+            }
+            if k == mir.MI_CALL && ins.b >= 0 && ins.b < orig_nt {
+                ndef[ins.b] = ndef[ins.b] + 1
+                def_blk[ins.b] = bi
+                def_ii[ins.b] = ii
+            }
+            if k == mir.MI_ASM || k == mir.MI_CRYPTO_AES {
+                if ins.c >= 0 {
+                    $a := ins.c
+                    while a >= 0 && a < f.margs.len {
+                        mv := f.margs[a].v
+                        if mv >= 0 && mv < orig_nt { inelig[mv] = true }
+                        a = f.margs[a].next
+                    }
+                }
+            }
+            if k == mir.MI_COPY || k == mir.MI_STORE_LOCAL || k == mir.MI_LOAD_PTR ||
+               k == mir.MI_VOLATILE_LOAD || k == mir.MI_VLOAD128 || k == mir.MI_VEXTRACT {
+                u := ins.b
+                if u >= 0 && u < orig_nt {
+                    total_uses[u] += 1
+                    if use_blk[u] == -1 { use_blk[u] = bi } else if use_blk[u] >= 0 && use_blk[u] != bi { use_blk[u] = -2 }
+                }
+            } else if k == mir.MI_STORE_PTR || k == mir.MI_VOLATILE_STORE || k == mir.MI_VSTORE128 {
+                u1 := ins.a
+                if u1 >= 0 && u1 < orig_nt {
+                    total_uses[u1] += 1
+                    if use_blk[u1] == -1 { use_blk[u1] = bi } else if use_blk[u1] >= 0 && use_blk[u1] != bi { use_blk[u1] = -2 }
+                }
+                u2 := ins.b
+                if u2 >= 0 && u2 < orig_nt {
+                    total_uses[u2] += 1
+                    if use_blk[u2] == -1 { use_blk[u2] = bi } else if use_blk[u2] >= 0 && use_blk[u2] != bi { use_blk[u2] = -2 }
+                }
+            } else if k == mir.MI_BIN || k == mir.MI_VBIN128 {
+                u1 := ins.c
+                if u1 >= 0 && u1 < orig_nt {
+                    total_uses[u1] += 1
+                    if use_blk[u1] == -1 { use_blk[u1] = bi } else if use_blk[u1] >= 0 && use_blk[u1] != bi { use_blk[u1] = -2 }
+                }
+                u2 := ins.d
+                if u2 >= 0 && u2 < orig_nt {
+                    total_uses[u2] += 1
+                    if use_blk[u2] == -1 { use_blk[u2] = bi } else if use_blk[u2] >= 0 && use_blk[u2] != bi { use_blk[u2] = -2 }
+                }
+            } else if k == mir.MI_UN {
+                u := ins.c
+                if u >= 0 && u < orig_nt {
+                    total_uses[u] += 1
+                    if use_blk[u] == -1 { use_blk[u] = bi } else if use_blk[u] >= 0 && use_blk[u] != bi { use_blk[u] = -2 }
+                }
+            } else if k == mir.MI_SELECT || k == mir.MI_MADD || k == mir.MI_MSUB {
+                u1 := ins.b
+                if u1 >= 0 && u1 < orig_nt {
+                    total_uses[u1] += 1
+                    if use_blk[u1] == -1 { use_blk[u1] = bi } else if use_blk[u1] >= 0 && use_blk[u1] != bi { use_blk[u1] = -2 }
+                }
+                u2 := ins.c
+                if u2 >= 0 && u2 < orig_nt {
+                    total_uses[u2] += 1
+                    if use_blk[u2] == -1 { use_blk[u2] = bi } else if use_blk[u2] >= 0 && use_blk[u2] != bi { use_blk[u2] = -2 }
+                }
+                u3 := ins.d
+                if u3 >= 0 && u3 < orig_nt {
+                    total_uses[u3] += 1
+                    if use_blk[u3] == -1 { use_blk[u3] = bi } else if use_blk[u3] >= 0 && use_blk[u3] != bi { use_blk[u3] = -2 }
+                }
+            } else if k == mir.MI_VPACK128 {
+                u1 := ins.b
+                if u1 >= 0 && u1 < orig_nt {
+                    total_uses[u1] += 1
+                    if use_blk[u1] == -1 { use_blk[u1] = bi } else if use_blk[u1] >= 0 && use_blk[u1] != bi { use_blk[u1] = -2 }
+                }
+                if ins.d != 0 {
+                    u2 := ins.c
+                    if u2 >= 0 && u2 < orig_nt {
+                        total_uses[u2] += 1
+                        if use_blk[u2] == -1 { use_blk[u2] = bi } else if use_blk[u2] >= 0 && use_blk[u2] != bi { use_blk[u2] = -2 }
+                    }
+                }
+            } else if k == mir.MI_CALL_IND {
+                u := ins.b
+                if u >= 0 && u < orig_nt {
+                    total_uses[u] += 1
+                    if use_blk[u] == -1 { use_blk[u] = bi } else if use_blk[u] >= 0 && use_blk[u] != bi { use_blk[u] = -2 }
+                }
+            }
+            if k == mir.MI_CALL || k == mir.MI_CALL_IND || k == mir.MI_CRYPTO_CRC32 || (k == mir.MI_ASM && ins.c >= 0) {
+                $a := ins.c
+                while a >= 0 && a < f.margs.len {
+                    mv := f.margs[a].v
+                    if mv >= 0 && mv < orig_nt {
+                        total_uses[mv] += 1
+                        if use_blk[mv] == -1 { use_blk[mv] = bi } else if use_blk[mv] >= 0 && use_blk[mv] != bi { use_blk[mv] = -2 }
+                    }
+                    a = f.margs[a].next
+                }
+            }
+            ii = ins.next
+        }
+        tk := f.blocks[bi].tkind
+        if tk == mir.TKIND_BRANCH || tk == mir.TKIND_RETURN {
+            u := f.blocks[bi].ta
+            if u >= 0 && u < orig_nt {
+                total_uses[u] += 1
+                if use_blk[u] == -1 { use_blk[u] = bi } else if use_blk[u] >= 0 && use_blk[u] != bi { use_blk[u] = -2 }
+            }
+        }
+        if tk == mir.TKIND_RETURN {
+            u := f.blocks[bi].tb
+            if u >= 0 && u < orig_nt {
+                total_uses[u] += 1
+                if use_blk[u] == -1 { use_blk[u] = bi } else if use_blk[u] >= 0 && use_blk[u] != bi { use_blk[u] = -2 }
+            }
+        }
+    }
+
+    // Build exact bitset backward liveness over non-remat single-def temps
+    // used outside their defining block or defined in a block with a hot call.
+    $gidx := []int{}
+    $glist := []int{}
+    for t in 0:orig_nt {
+        if ndef[t] != 1 || total_uses[t] < 2 {
+            inelig[t] = true
+        }
+        used_out := (use_blk[t] == -2) || (use_blk[t] >= 0 && use_blk[t] != def_blk[t])
+        in_call_blk := def_blk[t] >= 0 && blk_has_hot_call[def_blk[t]]
+        if ndef[t] == 1 && !is_remat[t] && total_uses[t] >= 1 && (used_out || in_call_blk) {
+            gidx.push(glist.len)
+            glist.push(t)
+        } else {
+            gidx.push(-1)
+        }
+    }
+    ng := glist.len
+    if ng == 0 { << false }
+    words := (ng + 63) / 64
+    $use_b := []int{}
+    $def_b := []int{}
+    $live_in := []int{}
+    $live_out := []int{}
+    for _ in 0:nb * words {
+        use_b.push(0)
+        def_b.push(0)
+        live_in.push(0)
+        live_out.push(0)
+    }
+    for bi in 0:nb {
+        if !reach[bi] { -> }
+        base := bi * words
+        $ii := f.blocks[bi].head
+        while ii >= 0 && ii < f.instrs.len {
+            ins := &f.instrs[ii]
+            ras_mark_read_bits(f, ins, orig_nt, &gidx, $&use_b, base, &def_b, true)
+            k := ins.kind
+            if k != mir.MI_NOP && k != mir.MI_STORE_LOCAL && k != mir.MI_STORE_PTR &&
+               k != mir.MI_VOLATILE_STORE && k != mir.MI_VSTORE128 {
+                if ins.a >= 0 && ins.a < orig_nt && gidx[ins.a] >= 0 {
+                    ras_bit_set($&def_b, base, gidx[ins.a])
+                }
+            }
+            if k == mir.MI_CALL && ins.b >= 0 && ins.b < orig_nt && gidx[ins.b] >= 0 {
+                ras_bit_set($&def_b, base, gidx[ins.b])
+            }
+            ii = ins.next
+        }
+        if !blk_noreturn[bi] {
+            tk := f.blocks[bi].tkind
+            if tk == mir.TKIND_BRANCH || tk == mir.TKIND_RETURN {
+                ras_mark_read_bit(f.blocks[bi].ta, orig_nt, &gidx, $&use_b, base, &def_b, true)
+                if tk == mir.TKIND_RETURN {
+                    ras_mark_read_bit(f.blocks[bi].tb, orig_nt, &gidx, $&use_b, base, &def_b, true)
+                }
+            }
+        }
+    }
+    for _ in 0:64 {
+        $liveness_changed := false
+        $bi := nb - 1
+        while bi >= 0 {
+            if reach[bi] && !blk_noreturn[bi] {
+                base := bi * words
+                tk := f.blocks[bi].tkind
+                if tk == mir.TKIND_JUMP {
+                    s := f.blocks[bi].ta
+                    if s >= 0 && s < nb && reach[s] {
+                        sbase := s * words
+                        for j in 0:words {
+                            ov := live_in[sbase + j]
+                            inv := use_b[base + j] | (ov & (-1 ^ def_b[base + j]))
+                            if ov != live_out[base + j] || inv != live_in[base + j] {
+                                live_out[base + j] = ov
+                                live_in[base + j] = inv
+                                liveness_changed = true
+                            }
+                        }
+                    }
+                } else if tk == mir.TKIND_BRANCH {
+                    tb := f.blocks[bi].tb
+                    tc := f.blocks[bi].tc
+                    has_b := tb >= 0 && tb < nb && reach[tb]
+                    has_c := tc >= 0 && tc < nb && reach[tc]
+                    if has_b || has_c {
+                        tbbase := tb * words
+                        tcbase := tc * words
+                        for j in 0:words {
+                            $ov := 0
+                            if has_b && has_c {
+                                ov = live_in[tbbase + j] | live_in[tcbase + j]
+                            } else if has_b {
+                                ov = live_in[tbbase + j]
+                            } else {
+                                ov = live_in[tcbase + j]
+                            }
+                            inv := use_b[base + j] | (ov & (-1 ^ def_b[base + j]))
+                            if ov != live_out[base + j] || inv != live_in[base + j] {
+                                live_out[base + j] = ov
+                                live_in[base + j] = inv
+                                liveness_changed = true
+                            }
+                        }
+                    }
+                }
+            }
+            bi -= 1
+        }
+        if !liveness_changed { <- }
+    }
+
+    $true_cross_call := []bool{}
+    for _ in 0:orig_nt { true_cross_call.push(false) }
+    $max_call_live := 0
+    $cur := []int{}
+    for _ in 0:words { cur.push(0) }
+    $empty_def := []int{}
+
+    for bi in 0:nb {
+        if !reach[bi] || !blk_has_hot_call[bi] { -> }
+        base := bi * words
+        for j in 0:words {
+            cur[j] = live_out[base + j]
+        }
+        if !blk_noreturn[bi] {
+            tk := f.blocks[bi].tkind
+            if tk == mir.TKIND_BRANCH || tk == mir.TKIND_RETURN {
+                ras_mark_read_bit(f.blocks[bi].ta, orig_nt, &gidx, $&cur, 0, &empty_def, false)
+                if tk == mir.TKIND_RETURN {
+                    ras_mark_read_bit(f.blocks[bi].tb, orig_nt, &gidx, $&cur, 0, &empty_def, false)
+                }
+            }
+        }
+        $b_insns := []int{}
+        $ii := f.blocks[bi].head
+        while ii >= 0 && ii < f.instrs.len {
+            b_insns.push(ii)
+            ii = f.instrs[ii].next
+        }
+        $idx := b_insns.len - 1
+        while idx >= 0 {
+            bii := b_insns[idx]
+            ins := &f.instrs[bii]
+            k := ins.kind
+            if k != mir.MI_NOP && k != mir.MI_STORE_LOCAL && k != mir.MI_STORE_PTR &&
+               k != mir.MI_VOLATILE_STORE && k != mir.MI_VSTORE128 {
+                if ins.a >= 0 && ins.a < orig_nt && gidx[ins.a] >= 0 {
+                    ras_bit_clear($&cur, 0, gidx[ins.a])
+                }
+            }
+            if k == mir.MI_CALL && ins.b >= 0 && ins.b < orig_nt && gidx[ins.b] >= 0 {
+                ras_bit_clear($&cur, 0, gidx[ins.b])
+            }
+            if ras_is_hot_clobber_call(f, ins) {
+                $live_cnt := 0
+                for j in 0:words {
+                    w := cur[j]
+                    if w != 0 {
+                        for bit in 0:64 {
+                            g := (j << 6) + bit
+                            if g >= ng { <- }
+                            if ((w >> bit) & 1) != 0 {
+                                live_cnt += 1
+                                true_cross_call[glist[g]] = true
+                            }
+                        }
+                    }
+                }
+                if live_cnt > max_call_live {
+                    max_call_live = live_cnt
+                }
+            }
+            ras_mark_read_bits(f, ins, orig_nt, &gidx, $&cur, 0, &empty_def, false)
+            idx -= 1
+        }
+    }
+
+    $min_pressure := 5
+    if is_arm64 { min_pressure = 8 }
+    if max_call_live < min_pressure { << false }
+
+    $changed := false
+    loops := mir.find_loops(f, false)
+
+    // Pass A: Call-Free Inner Loop Localization (process tight inner loops smallest-first).
+    $loop_ord := []int{}
+    for li in 0:loops.len { loop_ord.push(li) }
+    for i in 0:loop_ord.len {
+        for j in (i + 1):loop_ord.len {
+            if loops[loop_ord[j]].blocks.len < loops[loop_ord[i]].blocks.len {
+                tmp := loop_ord[i]
+                loop_ord[i] = loop_ord[j]
+                loop_ord[j] = tmp
+            }
+        }
+    }
+    $in_uses := []int{}
+    $is_ptr_base := []bool{}
+    for _ in 0:orig_nt {
+        in_uses.push(0)
+        is_ptr_base.push(false)
+    }
+
+    for oi in 0:loop_ord.len {
+        li := loop_ord[oi]
+        lp := &loops[li]
+        if lp.header <= 0 || !reach[lp.header] || lp.blocks.len > 48 { -> }
+        $has_call_in_loop := false
+        $lp_insns := 0
+        for bi in 0:lp.blocks.len {
+            b := lp.blocks[bi]
+            if blk_has_call[b] {
+                has_call_in_loop = true
+                <-
+            }
+            $lii := f.blocks[b].head
+            while lii >= 0 && lii < f.instrs.len {
+                if f.instrs[lii].kind != mir.MI_NOP {
+                    lp_insns += 1
+                    if lp_insns > 400 { <- }
+                }
+                lii = f.instrs[lii].next
+            }
+        }
+        if has_call_in_loop || lp_insns > 400 { -> }
+        $preheader := -1
+        $out_preds := 0
+        $pi := pred_head[lp.header]
+        while pi >= 0 {
+            p := pred_val[pi]
+            if reach[p] && !lp.body[p] {
+                preheader = p
+                out_preds += 1
+            }
+            pi = pred_next[pi]
+        }
+        if out_preds != 1 || preheader < 0 || f.blocks[preheader].tkind != mir.TKIND_JUMP || f.blocks[preheader].ta != lp.header {
+            ->
+        }
+
+        for t in 0:orig_nt {
+            in_uses[t] = 0
+            is_ptr_base[t] = false
+        }
+        $cands := []int{}
+        for bi in 0:lp.blocks.len {
+            b := lp.blocks[bi]
+            $ii := f.blocks[b].head
+            while ii >= 0 && ii < f.instrs.len {
+                ins := &f.instrs[ii]
+                k := ins.kind
+                if k == mir.MI_LOAD_PTR || k == mir.MI_VOLATILE_LOAD || k == mir.MI_VLOAD128 {
+                    if ins.b >= 0 && ins.b < orig_nt { is_ptr_base[ins.b] = true }
+                } else if k == mir.MI_STORE_PTR || k == mir.MI_VOLATILE_STORE || k == mir.MI_VSTORE128 {
+                    if ins.a >= 0 && ins.a < orig_nt { is_ptr_base[ins.a] = true }
+                }
+                if k == mir.MI_COPY || k == mir.MI_STORE_LOCAL || k == mir.MI_LOAD_PTR ||
+                   k == mir.MI_VOLATILE_LOAD || k == mir.MI_VLOAD128 || k == mir.MI_VEXTRACT {
+                    if ins.b >= 0 && ins.b < orig_nt { in_uses[ins.b] += 1 }
+                } else if k == mir.MI_STORE_PTR || k == mir.MI_VOLATILE_STORE || k == mir.MI_VSTORE128 {
+                    if ins.a >= 0 && ins.a < orig_nt { in_uses[ins.a] += 1 }
+                    if ins.b >= 0 && ins.b < orig_nt { in_uses[ins.b] += 1 }
+                } else if k == mir.MI_BIN || k == mir.MI_VBIN128 {
+                    if ins.c >= 0 && ins.c < orig_nt { in_uses[ins.c] += 1 }
+                    if ins.d >= 0 && ins.d < orig_nt { in_uses[ins.d] += 1 }
+                } else if k == mir.MI_UN {
+                    if ins.c >= 0 && ins.c < orig_nt { in_uses[ins.c] += 1 }
+                } else if k == mir.MI_SELECT || k == mir.MI_MADD || k == mir.MI_MSUB {
+                    if ins.b >= 0 && ins.b < orig_nt { in_uses[ins.b] += 1 }
+                    if ins.c >= 0 && ins.c < orig_nt { in_uses[ins.c] += 1 }
+                    if ins.d >= 0 && ins.d < orig_nt { in_uses[ins.d] += 1 }
+                } else if k == mir.MI_VPACK128 {
+                    if ins.b >= 0 && ins.b < orig_nt { in_uses[ins.b] += 1 }
+                    if ins.d != 0 && ins.c >= 0 && ins.c < orig_nt { in_uses[ins.c] += 1 }
+                }
+                if k == mir.MI_CALL || k == mir.MI_CRYPTO_CRC32 {
+                    $a := ins.c
+                    while a >= 0 && a < f.margs.len {
+                        mv := f.margs[a].v
+                        if mv >= 0 && mv < orig_nt { in_uses[mv] += 1 }
+                        a = f.margs[a].next
+                    }
+                }
+                ii = ins.next
+            }
+            tk := f.blocks[b].tkind
+            if (tk == mir.TKIND_BRANCH || tk == mir.TKIND_RETURN) && f.blocks[b].ta >= 0 && f.blocks[b].ta < orig_nt {
+                in_uses[f.blocks[b].ta] += 1
+            }
+            if tk == mir.TKIND_RETURN && f.blocks[b].tb >= 0 && f.blocks[b].tb < orig_nt {
+                in_uses[f.blocks[b].tb] += 1
+            }
+        }
+
+        for t in 0:orig_nt {
+            if !inelig[t] && true_cross_call[t] && in_uses[t] >= 2 && !lp.body[def_blk[t]] {
+                if ras_dominates(f, def_blk[t], preheader, &reach) {
+                    cands.push(t)
+                }
+            }
+        }
+        if cands.len == 0 { -> }
+        // Rank candidates by ptr-base priority + inner-loop use count.
+        for i in 0:cands.len {
+            for j in (i + 1):cands.len {
+                ti := cands[i]
+                tj := cands[j]
+                $si := in_uses[ti]
+                $sj := in_uses[tj]
+                if is_ptr_base[ti] { si += 4 }
+                if is_ptr_base[tj] { sj += 4 }
+                if sj > si {
+                    cands[i] = tj
+                    cands[j] = ti
+                }
+            }
+        }
+        $cap := 4
+        if is_arm64 { cap = 6 }
+        if cands.len < cap { cap = cands.len }
+        for ci in 0:cap {
+            t := cands[ci]
+            t_loc := mir.alloc_temp(f)
+            $ins := mir.minstr_new(mir.MI_COPY)
+            ins.a = t_loc
+            ins.b = t
+            ins.line = f.blocks[preheader].line
+            _ := mir.emit_to_bb(f, preheader, ins)
+            for bi in 0:lp.blocks.len {
+                ras_replace_in_block(f, lp.blocks[bi], -1, false, t, t_loc)
+            }
+            inelig[t] = true
+            changed = true
+        }
+    }
+
+    // Pass B: Pre-Call Hot-Cluster Localization under high call-crossing pressure.
+    $min_b := 8
+    if is_arm64 { min_b = 12 }
+    if max_call_live >= min_b {
+        $is_loop_hdr := []bool{}
+        for _ in 0:nb { is_loop_hdr.push(false) }
+        for li in 0:loops.len { is_loop_hdr[loops[li].header] = true }
+
+        $pass_b_splits := 0
+        for t in 0:orig_nt {
+            if pass_b_splits >= 8 { <- }
+            if inelig[t] || !true_cross_call[t] || total_uses[t] < 5 { -> }
+            db := def_blk[t]
+            dii := def_ii[t]
+            if db < 0 || dii < 0 || f.instrs[dii].kind == mir.MI_LOAD_LOCAL { -> }
+
+            // Collect call-free dominated prefix region R starting after dii in db.
+            $in_r := []bool{}
+            for _ in 0:nb { in_r.push(false) }
+            $r_blks := []int{}
+            $pre_uses := 0
+            $db_clean_to_end := true
+            $ii := f.instrs[dii].next
+            while ii >= 0 && ii < f.instrs.len {
+                if ras_is_clobber_call(f, &f.instrs[ii]) {
+                    db_clean_to_end = false
+                    <-
+                }
+                pre_uses += ras_instr_reads(f, &f.instrs[ii], t)
+                ii = f.instrs[ii].next
+            }
+            if db_clean_to_end {
+                tk0 := f.blocks[db].tkind
+                if (tk0 == mir.TKIND_BRANCH || tk0 == mir.TKIND_RETURN) && f.blocks[db].ta == t {
+                    pre_uses += 1
+                }
+                if tk0 == mir.TKIND_RETURN && f.blocks[db].tb == t {
+                    pre_uses += 1
+                }
+                in_r[db] = true
+                $rq2 := []int{}
+                rq2.push(db)
+                $rqi2 := 0
+                while rqi2 < rq2.len {
+                    cb := rq2[rqi2]
+                    rqi2 += 1
+                    tk := f.blocks[cb].tkind
+                    for ei in 0:2 {
+                        $s := -1
+                        if tk == mir.TKIND_JUMP {
+                            if ei == 0 { s = f.blocks[cb].ta }
+                        } else if tk == mir.TKIND_BRANCH {
+                            if ei == 0 { s = f.blocks[cb].tb } else { s = f.blocks[cb].tc }
+                        }
+                        if s > 0 && s < nb && reach[s] && !in_r[s] && !blk_has_call[s] && !is_loop_hdr[s] {
+                            $all_in := true
+                            $pi := pred_head[s]
+                            while pi >= 0 {
+                                if reach[pred_val[pi]] && !in_r[pred_val[pi]] {
+                                    all_in = false
+                                    <-
+                                }
+                                pi = pred_next[pi]
+                            }
+                            if all_in {
+                                in_r[s] = true
+                                rq2.push(s)
+                                r_blks.push(s)
+                                $sii := f.blocks[s].head
+                                while sii >= 0 && sii < f.instrs.len {
+                                    pre_uses += ras_instr_reads(f, &f.instrs[sii], t)
+                                    sii = f.instrs[sii].next
+                                }
+                                stk := f.blocks[s].tkind
+                                if (stk == mir.TKIND_BRANCH || stk == mir.TKIND_RETURN) && f.blocks[s].ta == t {
+                                    pre_uses += 1
+                                }
+                                if stk == mir.TKIND_RETURN && f.blocks[s].tb == t {
+                                    pre_uses += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if pre_uses >= 4 && total_uses[t] > pre_uses {
+                t_pre := mir.alloc_temp(f)
+                $ins := mir.minstr_new(mir.MI_COPY)
+                ins.a = t_pre
+                ins.b = t
+                ins.line = f.instrs[dii].line
+                ins.next = f.instrs[dii].next
+                copy_ii := f.instrs.len
+                f.instrs.push(ins)
+                f.instrs[dii].next = copy_ii
+                if f.blocks[db].tail == dii {
+                    f.blocks[db].tail = copy_ii
+                }
+                ras_replace_in_block(f, db, copy_ii, true, t, t_pre)
+                for ri in 0:r_blks.len {
+                    ras_replace_in_block(f, r_blks[ri], -1, false, t, t_pre)
+                }
+                pass_b_splits += 1
+                changed = true
+            }
+        }
+    }
+    << changed
+}

@@ -38,6 +38,8 @@ const G_WIN_IO = 9
 // Slot 10 belongs to the optional UI host (internal/uiabi.STATE_OFFSET).
 // Slot 11 holds cached CPU hardware capability flags (AT_HWCAP on Linux ARM64, cached feature bits on Windows ARM64 and hosted x64).
 const G_XACP_OUTPUT = 12
+// Total cached byte count in the G_MEDIUM_FREE freelist.
+const G_MEDIUM_BYTES = 13
 // Free-list heads, one word per size class.
 const G_FREE = 16
 // Words 27..47 are process_ptr slots for #ffi (slot 0 = internal/sdl).
@@ -74,6 +76,8 @@ const G_ENVP_OWNED = 125
 // Second Windows function cache. Its slots land on words 160 and 161, clear
 // of the WF slots (119..126), the WASI scratch (128..159) and the locks.
 const G_WIN_FN2 = 160
+// XUOS SplitMix64 RNG state slot (word 162, clear of G_WIN_FN2 160..161 and locks 256+).
+const G_XUOS_RNG = 162
 // Cache-line-separated spinlocks (words 256..296 = bytes 2048..2375),
 // clear of WASI scratch (128..159), --emit-obj FFI GOT (words 320..322 = bytes 2560..2583),
 // and FFI closure slots (words 384+ = bytes 3072+).
@@ -115,8 +119,9 @@ const DEBUG_FREE_ENABLED = 2
 const DEBUG_FREE_REUSE = 3
 const POISON_QUARANTINE = -2604246222170760229
 const POISON_REUSE = 6510615555426900570
-const MEDIUM_MAX = 1048576
+const MEDIUM_MAX = 4456448
 const MEDIUM_LIMIT = 32
+const MEDIUM_BYTES_MAX = 4718592
 // Per-M thread-local small-object cache (mcache) constants; layout lives inside
 // each M slot in chan.xu (offsets MT_M_MCACHE_*). Zero locks on hot path.
 const MCACHE_SLAB = 65536
@@ -758,28 +763,45 @@ fn alloc_big(n int, clear bool) int {
         total = (n + 16 + 15) / 16 * 16
     }
     if total <= MEDIUM_MAX {
-        want := 0 - total
+        max_reuse := total + (total >> 1)
         mt := rt_mt_active()
         if mt { spin_lock(G_HEAP_LOCK) }
         $prev := 0
         $cur := gword(G_MEDIUM_FREE)
+        $best := 0
+        $best_prev := 0
+        $best_sz := 0
         while cur != 0 {
             nxt := rt_load(cur, 8)
-            if rt_load(cur - 16, 8) == want {
-                if prev == 0 {
-                    set_gword(G_MEDIUM_FREE, nxt)
-                } else {
-                    rt_store(prev, 8, nxt)
-                }
-                set_gword(G_MEDIUM_COUNT, gword(G_MEDIUM_COUNT) - 1)
-                rt_store(cur - 8, 8, TAG_LIVE)
-                if mt { spin_unlock(G_HEAP_LOCK) }
-                if clear { mem_zero(cur, n) }
-                bare_heap_note(true, total)
-                << cur
+            bsz := 0 - rt_load(cur - 16, 8)
+            if bsz == total {
+                best = cur
+                best_prev = prev
+                best_sz = bsz
+                <-
+            }
+            if bsz > total && bsz <= max_reuse && (best == 0 || bsz < best_sz) {
+                best = cur
+                best_prev = prev
+                best_sz = bsz
             }
             prev = cur
             cur = nxt
+        }
+        if best != 0 {
+            bnxt := rt_load(best, 8)
+            if best_prev == 0 {
+                set_gword(G_MEDIUM_FREE, bnxt)
+            } else {
+                rt_store(best_prev, 8, bnxt)
+            }
+            set_gword(G_MEDIUM_COUNT, gword(G_MEDIUM_COUNT) - 1)
+            set_gword(G_MEDIUM_BYTES, gword(G_MEDIUM_BYTES) - best_sz)
+            rt_store(best - 8, 8, TAG_LIVE)
+            if mt { spin_unlock(G_HEAP_LOCK) }
+            if clear { mem_zero(best, n) }
+            bare_heap_note(true, best_sz)
+            << best
         }
         if mt { spin_unlock(G_HEAP_LOCK) }
     }
@@ -909,15 +931,17 @@ fn free_checked(p int, strict bool) {
         mem_poison_val(p, size, POISON_REUSE)
     }
     if c < 0 {
-        if (0 - c) <= MEDIUM_MAX && gword(G_MEDIUM_COUNT) < MEDIUM_LIMIT {
+        sz := 0 - c
+        if sz <= MEDIUM_MAX && gword(G_MEDIUM_COUNT) < MEDIUM_LIMIT && gword(G_MEDIUM_BYTES) + sz <= MEDIUM_BYTES_MAX {
             rt_store(p, 8, gword(G_MEDIUM_FREE))
             set_gword(G_MEDIUM_FREE, p)
             set_gword(G_MEDIUM_COUNT, gword(G_MEDIUM_COUNT) + 1)
+            set_gword(G_MEDIUM_BYTES, gword(G_MEDIUM_BYTES) + sz)
             if mt { spin_unlock(G_HEAP_LOCK) }
             <<
         }
         if mt { spin_unlock(G_HEAP_LOCK) }
-        unmap_pages(p - 16, 0 - c)
+        unmap_pages(p - 16, sz)
         <<
     }
     slot := g + (G_FREE + c) * 8
@@ -1033,9 +1057,10 @@ fn set_desc(d int, ptr int, n int, cap int) {
     rt_store(d + 16, 8, cap)
 }
 
-// Linux zero-copy mremap(MREMAP_MAYMOVE) for growing independent mmap blocks (>16 KiB).
+// Linux & XuOS zero-copy mremap(MREMAP_MAYMOVE) for growing independent mmap blocks (>16 KiB).
 fn try_mremap_big(old int, new_bytes int) int {
-    if xu_target_os() != OS_LINUX || old == 0 || new_bytes <= (16 << (NCLASS - 1)) {
+    os := xu_target_os()
+    if (os != OS_LINUX && os != OS_XUOS) || old == 0 || new_bytes <= (16 << (NCLASS - 1)) {
         << 0
     }
     if new_bytes > 9223372036854775807 - 16 - 16383 {

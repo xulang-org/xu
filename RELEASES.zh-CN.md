@@ -6,6 +6,20 @@
 
 ---
 
+## Xu 0.17.2
+
+- **MIR 优化、SIMD 自动向量化与后端代码生成**：
+  - **跳转表分发与频度加权寄存器分配**：新增有界循环跳转表分发降级及 ARM64/x64 跳转表代码生成、基于循环频度加权的寄存器分配与冷路径拆分放置（`src/xu/opt/`、`src/xu/codegen/`）。
+  - **4x32 SIMD、`f64x2` SLP FMA 链与 128 位成对访存**：新增谓词化 4x32 SIMD 循环自动向量化、小向量辅助函数内联、4 字节聚合合并（byte gather combine）、ARM64 成对 128 位 `LDP`/`STP` 向量访存，以及面向并行窄整数转 `f64` FMA 链的 ARM64 NEON（`fmla.2d`）与 x64 SSE2/FMA3 `f64x2` SLP 向量化（`src/xu/opt/opt_loop_vec.xu`、`src/xu/opt/opt_slp.xu`、`src/xu/codegen/{arm64,x64}_vec32.xu`）。
+  - **循环外提、窄化、GVN/LICM 与运行时快路径**：新增单调循环守卫外提（`src/xu/opt/opt_loop_full.xu`）、多阶段 Push 循环版本化、`divc` 魔数/切片与关系区间窄化、`gvn_compute_counted_push_lens` 同块常量长度跟踪（`src/xu/opt/opt_gvn_extra.xu`）、GVN/LICM/分支消除改进、SwissTable 每表缓存哈希种子（`M_SEED`）与 SWAR 空槽检测（`src/runtime/core/map.xu`），以及 HTTP 就绪态与分发快路径（`src/net/http/`）。
+- **XuOS 运行时、代码生成与 32 位软浮点支持**：
+  - 新增 `XexStartInfo` 快速单调/挂钟时钟与内核 RNG、直接 XuOS 系统调用（`src/runtime/core/host_xuos.xu`、`core.xu`、`host_fs.xu`、`host_proc.xu`、`sched.xu`），以及 ARM64/x64/ARM32 Thumb/RV32 XuOS 运行时桩（`src/xu/codegen/`）。
+  - 在非 freestanding 目标的 32 位软浮点架构下补全 `softfloat.xu` 种子加载（`src/xu/checker/checker.xu`）。
+- **标准库与图形/音频能力扩展**：
+  - 新增 `audio/stream` 及 SDL 音频流后端（`src/audio/stream/mod.xu`、`src/internal/sdl/audio.xu`）、GPU 纹理数组与扩展采样器/渲染绑定（`src/gpu/`、`src/internal/sdl/render_ext.xu`）、`encoding/binary`、`ffi` 与 `os/mmap` 批量字节辅助接口（`src/encoding/binary/bytes.xu`、`src/ffi/mod.xu`、`src/os/mmap/mod.xu`）、扩展 `html` 命名实体支持（`src/html/mod.xu`）以及 `regexp` Unicode 属性与执行支持（`src/regexp/`）。
+- **发布合规与常量时间审计验证**：
+  - 在 `scripts/check_crypto_constant_time_codegen.py` 中识别常量时间 x64 `0xF7 /2`（`NOT`）与 `0xF7 /3`（`NEG`）指令，同时继续拒绝可变时间 `DIV`/`IDIV`（`0xF7 /6`、`/7`）。
+
 ## Xu 0.17.1
 
 - **编译器吞吐、内存布局与标准库升级（`P0`–`P2`）**：
