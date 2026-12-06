@@ -1,0 +1,200 @@
+@xu/codegen
+
+#xu/mir
+#xu/mc
+
+// PC-relative jump-table emission and CFG helper utilities for `TKIND_SWITCH`
+// on ARM64 and x86-64.
+
+struct JtabFix {
+    fix_off int
+    sw_id int
+}
+
+fn jtab_count_preds(f &mir.MFn, pred_cnt $&[]int, pred_blk $&[]int) {
+    nb := f.blocks.len
+    for pbi in 0:nb {
+        ptk := f.blocks[pbi].tkind
+        if ptk == mir.TKIND_JUMP {
+            s := f.blocks[pbi].ta
+            if s >= 0 && s < nb {
+                pred_cnt[s] = pred_cnt[s] + 1
+                pred_blk[s] = pbi
+            }
+        } else if ptk == mir.TKIND_BRANCH {
+            sb := f.blocks[pbi].tb
+            if sb >= 0 && sb < nb {
+                pred_cnt[sb] = pred_cnt[sb] + 1
+                pred_blk[sb] = pbi
+            }
+            sc := f.blocks[pbi].tc
+            if sc >= 0 && sc < nb {
+                pred_cnt[sc] = pred_cnt[sc] + 1
+                pred_blk[sc] = pbi
+            }
+        } else if ptk == mir.TKIND_SWITCH {
+            sw_s := mir.switch_succs(f, pbi)
+            for si in 0:sw_s.len {
+                sv := sw_s[si]
+                if sv >= 0 && sv < nb {
+                    pred_cnt[sv] = pred_cnt[sv] + 1
+                    pred_blk[sv] = pbi
+                }
+            }
+        }
+    }
+}
+
+fn jtab_targets_blk0(f &mir.MFn) bool {
+    for bi in 1:f.blocks.len {
+        tk := f.blocks[bi].tkind
+        if tk == mir.TKIND_JUMP && f.blocks[bi].ta == 0 { << true }
+        if tk == mir.TKIND_BRANCH && (f.blocks[bi].tb == 0 || f.blocks[bi].tc == 0) { << true }
+        if tk == mir.TKIND_SWITCH {
+            sw_s := mir.switch_succs(f, bi)
+            for si in 0:sw_s.len {
+                if sw_s[si] == 0 { << true }
+            }
+        }
+    }
+    << false
+}
+
+fn jtab_build_tgt_mask(f &mir.MFn, emit_cfi bool) []bool {
+    if !emit_cfi || f.switch_len.len == 0 {
+        << []bool{}
+    }
+    nb := f.blocks.len
+    $mask := []bool{}
+    for _ in 0:nb { mask.push(false) }
+    for ti in 0:f.switch_tgts.len {
+        t := f.switch_tgts[ti]
+        if t >= 0 && t < nb {
+            mask[t] = true
+        }
+    }
+    for bi in 0:nb {
+        if f.blocks[bi].tkind == mir.TKIND_SWITCH {
+            dt := f.blocks[bi].tb
+            if dt >= 0 && dt < nb {
+                mask[dt] = true
+            }
+        }
+    }
+    << mask
+}
+
+fn a64_emit_switch(cb $&mc.CodeBuffer, f &mir.MFn, fr &A64Frame, ra &RaInfo, relocs $&[]mc.Reloc, jtabs $&[]JtabFix, blk &mir.MBlock) {
+    sw := blk.tc
+    min_v := f.switch_min[sw]
+    sw_len := f.switch_len[sw]
+    rs := a64_src(cb, f, fr, ra, blk.ta, 9)
+    $idx_r := rs
+    if min_v != 0 {
+        if min_v > 0 && min_v <= 4095 {
+            e32(cb, 0xD1000000 | (min_v << 10) | (rs << 5) | 9)
+        } else if min_v < 0 && (0 - min_v) <= 4095 {
+            e32(cb, 0x91000000 | ((0 - min_v) << 10) | (rs << 5) | 9)
+        } else {
+            a64_mov_imm(cb, 10, min_v)
+            e32(cb, 0xCB000000 | (10 << 16) | (rs << 5) | 9)
+        }
+        idx_r = 9
+    }
+    // Unsigned bounds check: cmp idx_r, #sw_len; b.hs default
+    e32(cb, 0xF100001F | (sw_len << 10) | (idx_r << 5))
+    a64_branch_reloc(cb, relocs, 0x54000002, f.label + ".bb" + str(blk.tb), mc.RELOC_ARM64_COND_BR19)
+
+    // adr x10, #table; ldrsw x11, [x10, idx_r, lsl #2]; add x10, x10, x11; br x10
+    jtabs.push(JtabFix{fix_off: cb.len(), sw_id: sw})
+    e32(cb, 0x10000000 | 10)
+    a64_mem_idx(cb, false, -4, 11, 10, idx_r, 2)
+    e32(cb, 0x8B000000 | (11 << 16) | (10 << 5) | 10)
+    e32(cb, 0xD61F0000 | (10 << 5))
+}
+
+fn a64_emit_jtabs(cb $&mc.CodeBuffer, f &mir.MFn, syms &mc.SymbolTable, jtabs &[]JtabFix) {
+    $sw_off_emitted := []int{}
+    for _ in 0:f.switch_len.len {
+        sw_off_emitted.push(-1)
+    }
+    for ji in 0:jtabs.len {
+        jt := &jtabs[ji]
+        sw := jt.sw_id
+        if sw_off_emitted[sw] < 0 {
+            while (cb.len() & 3) != 0 {
+                cb.emit_u8(0)
+            }
+            tab_off := cb.len()
+            sw_off_emitted[sw] = tab_off
+            off := f.switch_off[sw]
+            cnt := f.switch_len[sw]
+            for k in 0:cnt {
+                tgt_bi := f.switch_tgts[off + k]
+                tgt_off := syms.lookup_offset(f.label + ".bb" + str(tgt_bi))
+                cb.emit_u32_le((tgt_off - tab_off) & 0xffffffff)
+            }
+        }
+        tab_off := sw_off_emitted[sw]
+        disp := tab_off - jt.fix_off
+        word := 0x10000000 | ((disp & 3) << 29) | (((disp >> 2) & 0x7ffff) << 5) | 10
+        cb.patch_u32_le(jt.fix_off, word)
+    }
+}
+
+fn x64_emit_switch(cb $&mc.CodeBuffer, f &mir.MFn, fr &A64Frame, ra &RaInfo, relocs $&[]mc.Reloc, rx_op_off $&[]int, rx_rel_idx $&[]int, rx_cc $&[]int, jtabs $&[]JtabFix, blk &mir.MBlock, use_avx bool) {
+    sw := blk.tc
+    min_v := f.switch_min[sw]
+    sw_len := f.switch_len[sw]
+    x64_operand_ex(cb, f, fr, ra, X_RAX, blk.ta, use_avx)
+    if min_v != 0 {
+        if min_v < 0 && (0 - min_v) <= 127 {
+            x64_alu_imm(cb, 0, X_RAX, 0 - min_v)
+        } else {
+            x64_alu_imm(cb, 5, X_RAX, min_v)
+        }
+    }
+    x64_alu_imm(cb, 7, X_RAX, sw_len)
+    x64_jcc_local(cb, relocs, rx_op_off, rx_rel_idx, rx_cc, CC_AE, f.label + ".bb" + str(blk.tb))
+
+    // lea rcx, [rip + table]; movsxd rdx, dword ptr [rcx + rax*4]; add rcx, rdx; jmp rcx
+    jtabs.push(JtabFix{fix_off: relocs.len, sw_id: sw})
+    x64_lea_label(cb, relocs, X_RCX, f.label + ".jt" + str(sw))
+    xb(cb, 0x48)
+    xb(cb, 0x63)
+    xb(cb, 0x14)
+    xb(cb, 0x81)
+    x64_op_rr(cb, 0x01, X_RDX, X_RCX)
+    xb(cb, 0xFF)
+    xb(cb, 0xE1)
+}
+
+fn x64_emit_jtabs(cb $&mc.CodeBuffer, f &mir.MFn, syms &mc.SymbolTable, relocs $&[]mc.Reloc, jtabs &[]JtabFix) {
+    $sw_off_emitted := []int{}
+    for _ in 0:f.switch_len.len {
+        sw_off_emitted.push(-1)
+    }
+    for ji in 0:jtabs.len {
+        jt := &jtabs[ji]
+        sw := jt.sw_id
+        if sw_off_emitted[sw] < 0 {
+            while (cb.len() & 3) != 0 {
+                xb(cb, 0x90)
+            }
+            tab_off := cb.len()
+            sw_off_emitted[sw] = tab_off
+            off := f.switch_off[sw]
+            cnt := f.switch_len[sw]
+            for k in 0:cnt {
+                tgt_bi := f.switch_tgts[off + k]
+                tgt_off := syms.lookup_offset(f.label + ".bb" + str(tgt_bi))
+                cb.emit_u32_le((tgt_off - tab_off) & 0xffffffff)
+            }
+        }
+        tab_off := sw_off_emitted[sw]
+        ri := jt.fix_off
+        rel_off := relocs[ri].offset
+        cb.patch_u32_le(rel_off, (tab_off - (rel_off + 4)) & 0xffffffff)
+        relocs[ri].kind = mc.RELOC_NONE
+    }
+}
