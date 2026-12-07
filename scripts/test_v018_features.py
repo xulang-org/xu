@@ -73,9 +73,10 @@ def run_neg(xu: Path, tmpdir: Path, idx: int, case: NegCase) -> Optional[str]:
     if proc.returncode == 0:
         return f"expected compile error, but succeeded:\n{out}"
     low = out.lower()
-    for noise in SYNTAX_NOISE:
-        if noise in low:
-            return f"unexpected syntax/front-end error ({noise}):\n{out}"
+    if not case.allow_noise:
+        for noise in SYNTAX_NOISE:
+            if noise in low:
+                return f"unexpected syntax/front-end error ({noise}):\n{out}"
 
     if case.diag_code or case.check_timeline_json:
         payload = None

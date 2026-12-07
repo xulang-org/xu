@@ -11,6 +11,7 @@ class NegCase:
     expect_substrings: tuple[str, ...]
     diag_code: Optional[str] = None
     check_timeline_json: bool = False
+    allow_noise: bool = False
 
 
 NEG_CASES: list[NegCase] = [
@@ -937,5 +938,51 @@ fn main() int {
 }
 """,
         expect_substrings=("borrowed as mutable",),
+    ),
+    NegCase(
+        name="interp_brace_empty",
+        code="""@main
+fn main() {
+    s := "${}"
+    println(s)
+}
+""",
+        expect_substrings=("invalid string interpolation",),
+        allow_noise=True,
+    ),
+    NegCase(
+        name="interp_brace_unclosed",
+        code="""@main
+fn main() {
+    x := 1
+    s := "${x"
+    println(s)
+}
+""",
+        expect_substrings=("invalid string interpolation",),
+        allow_noise=True,
+    ),
+    NegCase(
+        name="interp_brace_expr",
+        code="""@main
+fn main() {
+    x := 1
+    s := "${x + 1}"
+    println(s)
+}
+""",
+        expect_substrings=("invalid string interpolation",),
+        allow_noise=True,
+    ),
+    NegCase(
+        name="interp_brace_ident_start_digit",
+        code="""@main
+fn main() {
+    s := "${1x}"
+    println(s)
+}
+""",
+        expect_substrings=("invalid string interpolation",),
+        allow_noise=True,
     ),
 ]

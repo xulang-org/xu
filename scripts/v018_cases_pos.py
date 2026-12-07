@@ -1346,4 +1346,25 @@ fn main() int {
 """,
         expect_trap=True,
     ),
+    PosCase(
+        name="interp_brace_and_literal_dollar",
+        code="""@main
+const RAW_CONST = "${not_interp}"
+static_assert(true, "msg ${not_interp}")
+fn main() int {
+    name := "Ada"
+    n := 42
+    println("hi ${name} #${n}")
+    println("esc \\${name} bare=$ $1 $$ $name $(cmd) CONOUT$")
+    raw := `${name}`
+    println(RAW_CONST + "|" + raw)
+    match raw {
+        "${name}" { println("match_literal") }
+        else { println("match_miss") }
+    }
+    << 0
+}
+""",
+        expect_stdout="hi Ada #42\nesc ${name} bare=$ $1 $$ $name $(cmd) CONOUT$\n${not_interp}|${name}\nmatch_literal\n",
+    ),
 ]
