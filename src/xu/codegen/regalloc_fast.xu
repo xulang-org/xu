@@ -1,0 +1,330 @@
+@xu/codegen
+
+#xu/rtabi
+#xu/mir
+
+// TPDE-inspired O(N) single-pass local register allocator for `--fast` dev builds.
+//
+// Design invariants (100% compatible with arm64_base and x64_base `opt=true` paths):
+//   - Always allocates full-sized RaInfo vectors (`temp_reg`, `local_reg`,
+//     `temp_alias`, `remat_addr`, `remat_const`, `call_save_off`, `call_save_len`).
+//   - Leaves `fp_mask` empty (`no_fp` style) and `call_save_regs` empty (`max_call_saves = 0`).
+//   - Promotes hottest single-slot, non-address-taken locals into callee-saved registers
+//     so they survive clobbering calls with zero caller-save spill code.
+//   - Marks single-def `MI_ADDR` and `MI_COPY <const>` temps for zero-register
+//     rematerialization (`remat_addr` / `remat_const`).
+//   - Allocates block-local, call-free, non-float temps in a single linear pass
+//     over each block's instruction order, enforcing `reg_end[r] < use_pos` so
+//     an instruction's output register never aliases any of its own inputs (safe
+//     on both 3-address ARM64 and 2-address x86-64).
+
+fn raf_is_float_bin(op int) bool {
+    << (op >= mir.BIN_FADD && op <= mir.BIN_F32_GE)
+}
+
+fn raf_mark_float(t_float $&[]bool, nt int, v int) {
+    if v >= 0 && v < nt {
+        t_float[v] = true
+    }
+}
+
+fn raf_touch_use(
+    v int, nt int, pos int, bi int,
+    def_blk &[]int, cross_blk $&[]bool, last_use $&[]int
+) {
+    if v < 0 || v >= nt { << }
+    if pos > last_use[v] {
+        last_use[v] = pos
+    }
+    if def_blk[v] != bi {
+        cross_blk[v] = true
+    }
+}
+
+fn raf_touch_def(
+    v int, nt int, pos int, bi int,
+    def_cnt $&[]int, def_blk $&[]int, def_pos $&[]int, cross_blk $&[]bool
+) {
+    if v < 0 || v >= nt { << }
+    def_cnt[v] = def_cnt[v] + 1
+    if def_cnt[v] == 1 {
+        def_blk[v] = bi
+        def_pos[v] = pos
+    } else {
+        cross_blk[v] = true
+    }
+}
+
+pub fn ra_alloc_fast(
+    f &mir.MFn,
+    callee &[]int,
+    caller &[]int,
+    inline_bits bool,
+    is_arm64 bool
+) RaInfo {
+    $info := ra_none(f)
+    nt := f.temps.len
+    nl := f.locals.len
+    ni := f.instrs.len
+    for _ in 0:nt {
+        info.temp_alias.push(-1)
+        info.remat_addr.push(-1)
+        info.remat_const.push(-1)
+    }
+    for _ in 0:ni {
+        info.call_save_off.push(0)
+        info.call_save_len.push(0)
+    }
+    if nt == 0 && nl == 0 {
+        << info
+    }
+
+    // Bail out conservatively to full frame slots if inline asm, SIMD 128-bit, or crypto ops exist.
+    for ii in 0:ni {
+        k := f.instrs[ii].kind
+        if k == mir.MI_ASM || k == mir.MI_CRYPTO_CRC32 || k == mir.MI_CRYPTO_AES ||
+           (k >= mir.MI_VLOAD128 && k <= mir.MI_VEXTRACT) {
+            << info
+        }
+    }
+
+    $def_cnt := []int{}
+    $def_blk := []int{}
+    $def_pos := []int{}
+    $last_use := []int{}
+    $cross_blk := []bool{}
+    $t_float := []bool{}
+    $t_addr_loc := []int{}
+    $t_const_ci := []int{}
+    for _ in 0:nt {
+        def_cnt.push(0)
+        def_blk.push(-1)
+        def_pos.push(-1)
+        last_use.push(-1)
+        cross_blk.push(false)
+        t_float.push(false)
+        t_addr_loc.push(-1)
+        t_const_ci.push(-1)
+    }
+
+    $local_bad := []bool{}
+    $local_uses := []int{}
+    for l in 0:nl {
+        $bad := l < f.locals_nslots.len && f.locals_nslots[l] > 1
+        if l < f.nparams && f.nparams > 8 {
+            bad = true
+        }
+        local_bad.push(bad)
+        $u := 0
+        if l < f.nparams { u = 1 }
+        local_uses.push(u)
+    }
+
+    // Pass 1: single linear scan in block order to gather defs, last uses,
+    // clobber-call prefix counts, local frequencies, and remat candidates.
+    $call_cnt := 0
+    $def_calls := []int{}
+    $use_calls := []int{}
+    for _ in 0:nt {
+        def_calls.push(0)
+        use_calls.push(0)
+    }
+
+    $pos := 0
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            use_pos := pos
+            def_pos_cur := pos + 1
+            if k == mir.MI_LOAD_LOCAL {
+                if ins.b >= 0 && ins.b < nl {
+                    if ins.c != 0 {
+                        local_bad[ins.b] = true
+                    } else {
+                        local_uses[ins.b] = local_uses[ins.b] + 1
+                    }
+                }
+                raf_touch_def(ins.a, nt, def_pos_cur, bi, $&def_cnt, $&def_blk, $&def_pos, $&cross_blk)
+                if ins.a >= 0 && ins.a < nt { def_calls[ins.a] = call_cnt }
+            } else if k == mir.MI_STORE_LOCAL {
+                raf_touch_use(ins.b, nt, use_pos, bi, &def_blk, $&cross_blk, $&last_use)
+                if ins.b >= 0 && ins.b < nt { use_calls[ins.b] = call_cnt }
+                if ins.a >= 0 && ins.a < nl {
+                    if ins.c != 0 {
+                        local_bad[ins.a] = true
+                    } else {
+                        local_uses[ins.a] = local_uses[ins.a] + 1
+                    }
+                }
+            } else if k == mir.MI_ADDR {
+                if ins.b >= 0 && ins.b < nl {
+                    local_bad[ins.b] = true
+                }
+                raf_touch_def(ins.a, nt, def_pos_cur, bi, $&def_cnt, $&def_blk, $&def_pos, $&cross_blk)
+                if ins.a >= 0 && ins.a < nt {
+                    if ins.b >= 0 && ins.b < nl {
+                        t_addr_loc[ins.a] = ins.b
+                    }
+                    def_calls[ins.a] = call_cnt
+                }
+            } else if k == mir.MI_STR_CONST || k == mir.MI_LOAD_FN_ADDR {
+                raf_touch_def(ins.a, nt, def_pos_cur, bi, $&def_cnt, $&def_blk, $&def_pos, $&cross_blk)
+                if ins.a >= 0 && ins.a < nt { def_calls[ins.a] = call_cnt }
+            } else if k == mir.MI_COPY {
+                raf_touch_use(ins.b, nt, use_pos, bi, &def_blk, $&cross_blk, $&last_use)
+                if ins.b >= 0 && ins.b < nt { use_calls[ins.b] = call_cnt }
+                raf_touch_def(ins.a, nt, def_pos_cur, bi, $&def_cnt, $&def_blk, $&def_pos, $&cross_blk)
+                if ins.a >= 0 && ins.a < nt {
+                    if ins.b <= -2 {
+                        ci := 0 - ins.b - 2
+                        if ci >= 0 && ci < f.consts.len {
+                            t_const_ci[ins.a] = ci
+                        }
+                    }
+                    def_calls[ins.a] = call_cnt
+                }
+            } else if k == mir.MI_LOAD_PTR || k == mir.MI_VOLATILE_LOAD {
+                raf_touch_use(ins.b, nt, use_pos, bi, &def_blk, $&cross_blk, $&last_use)
+                if ins.b >= 0 && ins.b < nt { use_calls[ins.b] = call_cnt }
+                raf_touch_def(ins.a, nt, def_pos_cur, bi, $&def_cnt, $&def_blk, $&def_pos, $&cross_blk)
+                if ins.a >= 0 && ins.a < nt { def_calls[ins.a] = call_cnt }
+            } else if k == mir.MI_STORE_PTR || k == mir.MI_VOLATILE_STORE {
+                raf_touch_use(ins.a, nt, use_pos, bi, &def_blk, $&cross_blk, $&last_use)
+                raf_touch_use(ins.b, nt, use_pos, bi, &def_blk, $&cross_blk, $&last_use)
+                if ins.a >= 0 && ins.a < nt { use_calls[ins.a] = call_cnt }
+                if ins.b >= 0 && ins.b < nt { use_calls[ins.b] = call_cnt }
+            } else if k == mir.MI_BIN {
+                raf_touch_use(ins.c, nt, use_pos, bi, &def_blk, $&cross_blk, $&last_use)
+                raf_touch_use(ins.d, nt, use_pos, bi, &def_blk, $&cross_blk, $&last_use)
+                if ins.c >= 0 && ins.c < nt { use_calls[ins.c] = call_cnt }
+                if ins.d >= 0 && ins.d < nt { use_calls[ins.d] = call_cnt }
+                raf_touch_def(ins.a, nt, def_pos_cur, bi, $&def_cnt, $&def_blk, $&def_pos, $&cross_blk)
+                if ins.a >= 0 && ins.a < nt { def_calls[ins.a] = call_cnt }
+                if raf_is_float_bin(ins.b) {
+                    raf_mark_float($&t_float, nt, ins.c)
+                    raf_mark_float($&t_float, nt, ins.d)
+                    if ins.b < mir.BIN_FEQ || (ins.b >= mir.BIN_F32_ADD && ins.b <= mir.BIN_F32_DIV) {
+                        raf_mark_float($&t_float, nt, ins.a)
+                    }
+                }
+            } else if k == mir.MI_UN {
+                raf_touch_use(ins.c, nt, use_pos, bi, &def_blk, $&cross_blk, $&last_use)
+                if ins.c >= 0 && ins.c < nt { use_calls[ins.c] = call_cnt }
+                raf_touch_def(ins.a, nt, def_pos_cur, bi, $&def_cnt, $&def_blk, $&def_pos, $&cross_blk)
+                if ins.a >= 0 && ins.a < nt { def_calls[ins.a] = call_cnt }
+                raf_mark_float($&t_float, nt, ins.a)
+                raf_mark_float($&t_float, nt, ins.c)
+            } else if k == mir.MI_SELECT || k == mir.MI_MADD || k == mir.MI_MSUB {
+                raf_touch_use(ins.b, nt, use_pos, bi, &def_blk, $&cross_blk, $&last_use)
+                raf_touch_use(ins.c, nt, use_pos, bi, &def_blk, $&cross_blk, $&last_use)
+                raf_touch_use(ins.d, nt, use_pos, bi, &def_blk, $&cross_blk, $&last_use)
+                if ins.b >= 0 && ins.b < nt { use_calls[ins.b] = call_cnt }
+                if ins.c >= 0 && ins.c < nt { use_calls[ins.c] = call_cnt }
+                if ins.d >= 0 && ins.d < nt { use_calls[ins.d] = call_cnt }
+                raf_touch_def(ins.a, nt, def_pos_cur, bi, $&def_cnt, $&def_blk, $&def_pos, $&cross_blk)
+                if ins.a >= 0 && ins.a < nt { def_calls[ins.a] = call_cnt }
+            } else if k == mir.MI_CALL || k == mir.MI_CALL_IND {
+                if k == mir.MI_CALL_IND {
+                    raf_touch_use(ins.b, nt, use_pos, bi, &def_blk, $&cross_blk, $&last_use)
+                    if ins.b >= 0 && ins.b < nt { use_calls[ins.b] = call_cnt }
+                }
+                $a := ins.c
+                while a >= 0 && a < f.margs.len {
+                    av := f.margs[a].v
+                    raf_touch_use(av, nt, use_pos, bi, &def_blk, $&cross_blk, $&last_use)
+                    if av >= 0 && av < nt { use_calls[av] = call_cnt }
+                    a = f.margs[a].next
+                }
+                if ra_is_clobber_call(f, ins, inline_bits, is_arm64) {
+                    call_cnt += 1
+                }
+                raf_touch_def(ins.a, nt, def_pos_cur, bi, $&def_cnt, $&def_blk, $&def_pos, $&cross_blk)
+                if ins.a >= 0 && ins.a < nt { def_calls[ins.a] = call_cnt }
+                if k == mir.MI_CALL && ins.b >= 0 {
+                    raf_touch_def(ins.b, nt, def_pos_cur, bi, $&def_cnt, $&def_blk, $&def_pos, $&cross_blk)
+                    if ins.b < nt { def_calls[ins.b] = call_cnt }
+                }
+            } else if k != mir.MI_NOP {
+                // Fail-safe: unrecognized instruction falls back to full frame slots.
+                << info
+            }
+            pos += 2
+            ii = ins.next
+        }
+        tk := f.blocks[bi].tkind
+        if tk == mir.TKIND_BRANCH || tk == mir.TKIND_RETURN || tk == mir.TKIND_SWITCH {
+            ta := f.blocks[bi].ta
+            raf_touch_use(ta, nt, pos, bi, &def_blk, $&cross_blk, $&last_use)
+            if ta >= 0 && ta < nt { use_calls[ta] = call_cnt }
+            if tk == mir.TKIND_RETURN && f.blocks[bi].tb >= 0 {
+                tb := f.blocks[bi].tb
+                raf_touch_use(tb, nt, pos, bi, &def_blk, $&cross_blk, $&last_use)
+                if tb < nt { use_calls[tb] = call_cnt }
+            }
+        }
+        pos += 2
+    }
+
+    // Pass 2: O(L * K) top-K promotion of eligible locals into callee-saved regs.
+    $l_used := []bool{}
+    for _ in 0:nl { l_used.push(false) }
+    for ci in 0:callee.len {
+        $best_l := -1
+        $best_u := 1
+        for l in 0:nl {
+            if !local_bad[l] && !l_used[l] && local_uses[l] > best_u {
+                best_u = local_uses[l]
+                best_l = l
+            }
+        }
+        if best_l < 0 { <- }
+        l_used[best_l] = true
+        r := callee[ci]
+        info.local_reg[best_l] = r
+        info.used_callee.push(r)
+    }
+
+    // Pass 3: Trivial rematerialization for single-def ADDR / const COPY.
+    for t in 0:nt {
+        if def_cnt[t] == 1 {
+            if t_addr_loc[t] >= 0 {
+                info.remat_addr[t] = t_addr_loc[t]
+            } else if t_const_ci[t] >= 0 {
+                info.remat_const[t] = t_const_ci[t]
+            }
+        }
+    }
+
+    // Pass 4: Single-pass per-block caller-saved linear scan for call-free temps.
+    if caller.len > 0 {
+        $reg_end := []int{}
+        for _ in 0:caller.len { reg_end.push(-1) }
+        for bi in 0:f.blocks.len {
+            for ci in 0:caller.len { reg_end[ci] = -1 }
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                t := ins.a
+                if mir.fold_defines(ins.kind) && t >= 0 && t < nt {
+                    if def_cnt[t] == 1 && !cross_blk[t] && !t_float[t] &&
+                       info.remat_addr[t] < 0 && info.remat_const[t] < 0 &&
+                       last_use[t] > def_pos[t] && use_calls[t] == def_calls[t] {
+                        use_boundary := def_pos[t] - 1
+                        for ci in 0:caller.len {
+                            if reg_end[ci] < use_boundary {
+                                info.temp_reg[t] = caller[ci]
+                                reg_end[ci] = last_use[t]
+                                <-
+                            }
+                        }
+                    }
+                }
+                ii = ins.next
+            }
+        }
+    }
+
+    << info
+}
