@@ -1367,4 +1367,103 @@ fn main() int {
 """,
         expect_stdout="hi Ada #42\nesc ${name} bare=$ $1 $$ $name $(cmd) CONOUT$\n${not_interp}|${name}\nmatch_literal\n",
     ),
+    PosCase(
+        name="divc_signed_overflow_and_parse_duration",
+        code="""@main
+
+#time
+
+fn limit(s &string) int {
+    c := (*s)[0] & 255
+    if c < 48 || c > 57 { << 0 }
+    << ((-9223372036854775807 - 1) + (c - 48)) / 10
+}
+
+fn mul_wrap_div(a int, b int) int {
+    if a < 0 || b < 0 { << 0 }
+    << (a * b) / 10
+}
+
+fn main() int {
+    println(str(limit(&"1")) + "|" + str(limit(&"0")) + "|" + str(limit(&"9")))
+    println(mul_wrap_div(1 << 40, 1 << 23))
+    specs := ["0", "1ns", "1us", "1ms", "1s", "1m", "1h30m", "-2s500ms"]
+    for i in 0:specs.len {
+        d := time.parse_duration(&specs[i]) >>> (err) {
+            eprintln("ERR " + specs[i] + ": " + err.msg())
+            << 1
+        }
+        println(specs[i] + "=" + str(d))
+    }
+    << 0
+}
+""",
+        expect_stdout=(
+            "-922337203685477580|-922337203685477580|-922337203685477579\n"
+            "-922337203685477580\n"
+            "0=0\n1ns=1\n1us=1000\n1ms=1000000\n1s=1000000000\n"
+            "1m=60000000000\n1h30m=5400000000000\n-2s500ms=-2500000000\n"
+        ),
+    ),
+    PosCase(
+        name="shared_temp_clone_drop",
+        code="""@main
+
+#sync
+
+struct Tracked {
+    id int
+}
+
+fn (t $&Tracked) drop() {
+    println("drop:" + str(t.id))
+}
+
+fn peek_shared(s &sync.Shared#Tracked) int {
+    << s.strong_count()
+}
+
+fn run_scope() int {
+    h := sync.shared(Tracked{id: 42})
+    if true {
+        c := h.clone()
+        println("named:" + str(c.strong_count()))
+    }
+    println("after_named:" + str(h.strong_count()))
+    println("temp_sc:" + str(h.clone().strong_count()))
+    println("after_temp_sc:" + str(h.strong_count()))
+    if true {
+        c2 := h.clone().clone()
+        println("chain:" + str(c2.strong_count()))
+    }
+    println("after_chain:" + str(h.strong_count()))
+    println("temp_get:" + str(h.clone().get().id))
+    println("after_temp_get:" + str(h.strong_count()))
+    println("borrow_temp:" + str(peek_shared(&h.clone())))
+    println("after_borrow:" + str(h.strong_count()))
+    h.clone()
+    println("after_discard:" + str(h.strong_count()))
+    println("oneshot_sc:" + str(sync.shared(Tracked{id: 7}).strong_count()))
+    println("oneshot_get:" + str(sync.shared(Tracked{id: 8}).get().id))
+    << h.strong_count()
+}
+
+fn main() int {
+    rem := run_scope()
+    println("done:" + str(rem))
+    << 0
+}
+""",
+        expect_stdout=(
+            "named:2\nafter_named:1\n"
+            "temp_sc:2\nafter_temp_sc:1\n"
+            "chain:2\nafter_chain:1\n"
+            "temp_get:42\nafter_temp_get:1\n"
+            "borrow_temp:2\nafter_borrow:1\n"
+            "after_discard:1\n"
+            "oneshot_sc:1\ndrop:7\n"
+            "oneshot_get:8\ndrop:8\n"
+            "drop:42\ndone:1\n"
+        ),
+    ),
 ]

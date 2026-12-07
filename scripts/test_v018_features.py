@@ -182,6 +182,144 @@ def run_pos_mode(
     return None
 
 
+def run_xu_test_cli_checks(xu: Path, tmpdir: Path, name_filter: str) -> list[tuple[str, Optional[str]]]:
+    """Regression suite for `xu test` discovery, harness execution, and rejection rules."""
+    tdir = tmpdir / "xu_test_cli"
+    tdir.mkdir(parents=True, exist_ok=True)
+    main_xu = tdir / "main.xu"
+    main_xu.write_text(
+        '@main\nfn helper() int { << 41 }\nfn main() int {\n    println("APP-MAIN")\n    << 0\n}\n',
+        encoding="utf-8",
+    )
+    delib_xu = tdir / "test.deliberate.xu"
+    delib_xu.write_text(
+        '@main\nfn test_deliberate() {\n    println("TEST-BODY")\n    <<< 17\n}\n',
+        encoding="utf-8",
+    )
+    solo_xu = tdir / "test.solo.xu"
+    solo_xu.write_text(
+        '@main\nfn test_solo() {\n    println("SOLO-OK")\n}\n',
+        encoding="utf-8",
+    )
+    add_xu = tdir / "test.add.xu"
+    add_xu.write_text(
+        '@main\nfn test_add() {\n    if helper() + 1 != 42 { <<< 9 }\n    println("ADD-OK")\n}\n',
+        encoding="utf-8",
+    )
+    a_xu = tdir / "test.a.xu"
+    a_xu.write_text('@main\nfn test_a() {\n    println("RUN-A")\n}\n', encoding="utf-8")
+    b_xu = tdir / "test.b.xu"
+    b_xu.write_text('@main\nfn test_b() {\n    println("RUN-B")\n}\n', encoding="utf-8")
+    bad_xu = tdir / "bad.xu"
+    bad_xu.write_text('@main\nfn test_bad() {\n    println("BAD")\n}\n', encoding="utf-8")
+    pkg_dir = tdir / "pkg_dir"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "main.xu").write_text(main_xu.read_text(encoding="utf-8"), encoding="utf-8")
+    (pkg_dir / "test.add.xu").write_text(add_xu.read_text(encoding="utf-8"), encoding="utf-8")
+
+    env = make_env(xu)
+    results: list[tuple[str, Optional[str]]] = []
+
+    def invoke(args_list: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(xu), *args_list],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=120,
+        )
+
+    def check_case(name: str, fn) -> None:
+        if name_filter and name_filter not in name:
+            return
+        results.append((name, fn()))
+
+    def check_list_standalone() -> Optional[str]:
+        p = invoke(["test", "-list", str(delib_xu)])
+        if p.returncode != 0 or "test_deliberate" not in p.stdout:
+            return f"rc={p.returncode} out={p.stdout!r} err={p.stderr!r}"
+        return None
+
+    check_case("xu_test_list_standalone", check_list_standalone)
+
+    for mode in ("", "--fast", "--no-opt"):
+        tag = mode.lstrip("-") or "default"
+        mflag = [mode] if mode else []
+
+        def check_standalone_fail(mf=mflag) -> Optional[str]:
+            p = invoke(["test", *mf, str(delib_xu)])
+            comb = p.stdout + "\n" + p.stderr
+            if p.returncode == 0 or "TEST-BODY" not in p.stdout or "no main function" in comb or "PASS:" in p.stdout:
+                return f"rc={p.returncode} out={p.stdout!r} err={p.stderr!r}"
+            return None
+
+        def check_with_main_fail(mf=mflag) -> Optional[str]:
+            p = invoke(["test", *mf, str(main_xu), str(delib_xu)])
+            comb = p.stdout + "\n" + p.stderr
+            if p.returncode == 0 or "TEST-BODY" not in p.stdout or "APP-MAIN" in comb or "PASS:" in p.stdout:
+                return f"rc={p.returncode} out={p.stdout!r} err={p.stderr!r}"
+            return None
+
+        def check_standalone_pass(mf=mflag) -> Optional[str]:
+            p = invoke(["test", *mf, str(solo_xu)])
+            if p.returncode != 0 or "SOLO-OK" not in p.stdout or "ok (all tests passed)" not in p.stdout:
+                return f"rc={p.returncode} out={p.stdout!r} err={p.stderr!r}"
+            return None
+
+        def check_with_main_pass(mf=mflag) -> Optional[str]:
+            p = invoke(["test", *mf, str(main_xu), str(add_xu)])
+            comb = p.stdout + "\n" + p.stderr
+            if p.returncode != 0 or "ADD-OK" not in p.stdout or "APP-MAIN" in comb:
+                return f"rc={p.returncode} out={p.stdout!r} err={p.stderr!r}"
+            return None
+
+        check_case(f"xu_test_standalone_fail/{tag}", check_standalone_fail)
+        check_case(f"xu_test_with_main_fail/{tag}", check_with_main_fail)
+        check_case(f"xu_test_standalone_pass/{tag}", check_standalone_pass)
+        check_case(f"xu_test_with_main_pass/{tag}", check_with_main_pass)
+
+    def check_multi_file_once() -> Optional[str]:
+        p = invoke(["test", "-v", str(a_xu), str(b_xu)])
+        if (
+            p.returncode != 0
+            or p.stdout.count("RUN-A") != 1
+            or p.stdout.count("RUN-B") != 1
+            or "=== RUN   test_a" not in p.stdout
+            or "--- PASS: test_a" not in p.stdout
+            or "=== RUN   test_b" not in p.stdout
+            or "--- PASS: test_b" not in p.stdout
+        ):
+            return f"rc={p.returncode} out={p.stdout!r} err={p.stderr!r}"
+        return None
+
+    def check_dir_mode() -> Optional[str]:
+        p = invoke(["test", str(pkg_dir)])
+        comb = p.stdout + "\n" + p.stderr
+        if p.returncode != 0 or "ADD-OK" not in p.stdout or "APP-MAIN" in comb:
+            return f"rc={p.returncode} out={p.stdout!r} err={p.stderr!r}"
+        return None
+
+    def check_no_tests_rejected() -> Optional[str]:
+        p = invoke(["test", str(main_xu)])
+        comb = p.stdout + "\n" + p.stderr
+        if p.returncode == 0 or "no test functions" not in comb or "PASS:" in p.stdout:
+            return f"rc={p.returncode} out={p.stdout!r} err={p.stderr!r}"
+        return None
+
+    def check_bad_filename_rejected() -> Optional[str]:
+        p = invoke(["test", str(bad_xu)])
+        comb = p.stdout + "\n" + p.stderr
+        if p.returncode == 0 or "only allowed in test.<name>.xu files" not in comb:
+            return f"rc={p.returncode} out={p.stdout!r} err={p.stderr!r}"
+        return None
+
+    check_case("xu_test_multi_file_once", check_multi_file_once)
+    check_case("xu_test_dir_mode", check_dir_mode)
+    check_case("xu_test_no_tests_rejected", check_no_tests_rejected)
+    check_case("xu_test_bad_filename_rejected", check_bad_filename_rejected)
+    return results
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Xu v0.18 language feature regression gate")
     parser.add_argument("--xu", type=Path, default=default_xu_path(), help="Path to xu compiler")
@@ -221,6 +359,15 @@ def main() -> int:
                     print(f"FAIL [POS/{tag}] {pc.name}")
                 else:
                     print(f"PASS [POS/{tag}] {pc.name}")
+
+        if not args.target:
+            for cname, err in run_xu_test_cli_checks(xu, tmpdir, args.filter):
+                ran += 1
+                if err:
+                    failures.append(f"FAIL [CLI] {cname}: {err}")
+                    print(f"FAIL [CLI] {cname}")
+                else:
+                    print(f"PASS [CLI] {cname}")
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
