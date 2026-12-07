@@ -320,6 +320,145 @@ def run_xu_test_cli_checks(xu: Path, tmpdir: Path, name_filter: str) -> list[tup
     return results
 
 
+def run_review_regression_cli_checks(xu: Path, tmpdir: Path, name_filter: str) -> list[tuple[str, Optional[str]]]:
+    """Regression checks for SMT trap, JSON parse diags, introspect --jsonl, Wasm, and scoped LSP rename."""
+    import json as _json
+    import shutil as _shutil
+
+    rdir = tmpdir / "review_cli"
+    rdir.mkdir(parents=True, exist_ok=True)
+    env = make_env(xu)
+    results: list[tuple[str, Optional[str]]] = []
+
+    def check_case(name: str, fn) -> None:
+        if name_filter and name_filter not in name:
+            return
+        results.append((name, fn()))
+
+    def check_json_diag_parse_error() -> Optional[str]:
+        bad = rdir / "parse_err.xu"
+        bad.write_text("@main\nfn main() {\n    x :=\n}\n", encoding="utf-8")
+        p = subprocess.run([str(xu), "check", "--diag-format=json", str(bad)], capture_output=True, text=True, env=env, timeout=60)
+        if p.returncode == 0:
+            return f"expected rc != 0, got 0 out={p.stdout!r}"
+        try:
+            obj = _json.loads(p.stdout)
+        except Exception as exc:
+            return f"invalid JSON on stdout: {exc}; stdout={p.stdout!r} stderr={p.stderr!r}"
+        if obj.get("ok") is not False or not obj.get("diagnostics"):
+            return f"unexpected diag json: {obj!r}"
+        return None
+
+    def check_introspect_jsonl_survives_parse_error() -> Optional[str]:
+        ok_p = rdir / "intr_ok.xu"
+        bad_p = rdir / "intr_bad.xu"
+        ok_p.write_text("@main\nfn main() int {\n    << 0\n}\n", encoding="utf-8")
+        bad_p.write_text("@main\nfn main() {\n    x :=\n}\n", encoding="utf-8")
+        reqs = "\n".join([
+            _json.dumps({"cmd": "check", "file": str(ok_p)}),
+            _json.dumps({"cmd": "check", "file": str(bad_p)}),
+            _json.dumps({"cmd": "check", "file": str(ok_p)}),
+            _json.dumps({"cmd": "quit"}),
+        ]) + "\n"
+        p = subprocess.run([str(xu), "introspect", "--jsonl"], input=reqs, capture_output=True, text=True, env=env, timeout=60)
+        lines = [ln for ln in p.stdout.splitlines() if ln.strip()]
+        if p.returncode != 0 or len(lines) != 4:
+            return f"rc={p.returncode} lines={len(lines)} out={p.stdout!r} err={p.stderr!r}"
+        try:
+            objs = [_json.loads(ln) for ln in lines]
+        except Exception as exc:
+            return f"invalid JSONL response: {exc}; out={p.stdout!r}"
+        if not objs[0].get("ok") or objs[1].get("ok") is not False or not objs[2].get("ok") or not objs[3].get("ok"):
+            return f"unexpected JSONL sequence: {objs!r}"
+        return None
+
+    def check_smt_trap_detection() -> Optional[str]:
+        smt_script = Path(__file__).resolve().parent / "tools" / "mir_smt_verify.py"
+        if not smt_script.is_file() or not _shutil.which("z3"):
+            return None
+        p = subprocess.run([sys.executable, str(smt_script), "--self-test"], capture_output=True, text=True, timeout=60)
+        if p.returncode != 0 or "trap=sat" not in p.stdout:
+            return f"rc={p.returncode} out={p.stdout!r} err={p.stderr!r}"
+        return None
+
+    def check_wasm_freestanding_and_f32() -> Optional[str]:
+        if not _shutil.which("node"):
+            return None
+        fs_src = rdir / "fs_zero.xu"
+        fs_wasm = rdir / "fs_zero.wasm"
+        fs_src.write_text("@main\nfn main() int {\n    << 0\n}\n", encoding="utf-8")
+        p1 = subprocess.run([str(xu), "build", "--target", "wasm32", "-o", str(fs_wasm), str(fs_src)], capture_output=True, text=True, env=env, timeout=60)
+        if p1.returncode != 0:
+            return f"wasm32 build failed: {p1.stdout}\n{p1.stderr}"
+        js_fs = "const fs=require('node:fs'),a=require('node:assert/strict');const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));a.equal(WebAssembly.Module.imports(m).length,0);const inst=new WebAssembly.Instance(m,{});inst.exports._start();"
+        r1 = subprocess.run(["node", "-e", js_fs, str(fs_wasm)], capture_output=True, text=True, timeout=30)
+        if r1.returncode != 0:
+            return f"wasm32 instantiate failed: {r1.stdout}\n{r1.stderr}"
+
+        f32_src = rdir / "wasi_f32.xu"
+        f32_src.write_text("@main\npub fn single(a int) int { << int(f32(a) + f32(a)) }\npub fn dbl(a int) int { << int(f64(a) + f64(a)) }\nfn main() int { << 0 }\n", encoding="utf-8")
+        js_wasi = "const fs=require('node:fs'),a=require('node:assert/strict'),{WASI}=require('node:wasi');const wasi=new WASI({version:'preview1'});const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));const inst=new WebAssembly.Instance(m,wasi.getImportObject());a.equal(inst.exports.single(3),6);a.equal(inst.exports.dbl(3),6);"
+        for mode in ("", "--no-opt"):
+            f32_wasm = rdir / f"wasi_f32_{mode.lstrip('-') or 'def'}.wasm"
+            cmd = [str(xu), "build", "--target", "wasm32-wasi", "--wasm-export", "single", "--wasm-export", "dbl", "-o", str(f32_wasm)] + ([mode] if mode else []) + [str(f32_src)]
+            pb = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)
+            if pb.returncode != 0:
+                return f"wasi build {mode} failed: {pb.stdout}\n{pb.stderr}"
+            rw = subprocess.run(["node", "--no-warnings", "-e", js_wasi, str(f32_wasm)], capture_output=True, text=True, timeout=30)
+            if rw.returncode != 0:
+                return f"wasi f32 {mode} node failed: {rw.stdout}\n{rw.stderr}"
+        return None
+
+    def check_lsp_scoped_rename() -> Optional[str]:
+        lsp_bin = xu.parent / ("xu-lsp.exe" if xu.name.endswith(".exe") else "xu-lsp")
+        if not lsp_bin.is_file():
+            return None
+        src_path = rdir / "lsp_scope.xu"
+        code = '@main\nfn first(count int) int {\n    << count + 1\n}\nfn second(count int) int {\n    label := "count"\n    _ := label\n    << count + 2\n}\nfn main() int {\n    << first(1) + second(2)\n}\n'
+        src_path.write_text(code, encoding="utf-8")
+        uri = src_path.as_uri()
+        def msg(obj) -> bytes:
+            b = _json.dumps(obj).encode("utf-8")
+            return f"Content-Length: {len(b)}\r\n\r\n".encode("utf-8") + b
+        wire = b"".join([
+            msg({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}}),
+            msg({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "xu", "version": 1, "text": code}}}),
+            msg({"jsonrpc": "2.0", "id": 2, "method": "textDocument/rename", "params": {"textDocument": {"uri": uri}, "position": {"line": 1, "character": 9}, "newName": "n_items"}}),
+            msg({"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": {}}),
+            msg({"jsonrpc": "2.0", "method": "exit"}),
+        ])
+        p = subprocess.run([str(xu), "lsp"], input=wire, capture_output=True, env=env, timeout=60)
+        buf = p.stdout
+        replies = []
+        idx = 0
+        while True:
+            hdr_end = buf.find(b"\r\n\r\n", idx)
+            if hdr_end < 0:
+                break
+            hdr = buf[idx:hdr_end].decode("utf-8", "replace")
+            cl = 0
+            for hl in hdr.splitlines():
+                if hl.lower().startswith("content-length:"):
+                    cl = int(hl.split(":", 1)[1].strip())
+            body_start = hdr_end + 4
+            replies.append(_json.loads(buf[body_start:body_start + cl].decode("utf-8")))
+            idx = body_start + cl
+        ren = [r for r in replies if r.get("id") == 2]
+        if not ren:
+            return f"missing rename reply; replies={replies!r}"
+        edits = ren[0].get("result", {}).get("changes", {}).get(uri, [])
+        if len(edits) != 2 or any(e["range"]["start"]["line"] not in (1, 2) for e in edits):
+            return f"expected 2 scoped edits on lines 1-2, got {edits!r}"
+        return None
+
+    check_case("json_diag_parse_error", check_json_diag_parse_error)
+    check_case("introspect_jsonl_parse_recovery", check_introspect_jsonl_survives_parse_error)
+    check_case("smt_verifier_introduced_trap", check_smt_trap_detection)
+    check_case("wasm_freestanding_and_f32", check_wasm_freestanding_and_f32)
+    check_case("lsp_scoped_rename", check_lsp_scoped_rename)
+    return results
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Xu v0.18 language feature regression gate")
     parser.add_argument("--xu", type=Path, default=default_xu_path(), help="Path to xu compiler")
@@ -362,6 +501,13 @@ def main() -> int:
 
         if not args.target:
             for cname, err in run_xu_test_cli_checks(xu, tmpdir, args.filter):
+                ran += 1
+                if err:
+                    failures.append(f"FAIL [CLI] {cname}: {err}")
+                    print(f"FAIL [CLI] {cname}")
+                else:
+                    print(f"PASS [CLI] {cname}")
+            for cname, err in run_review_regression_cli_checks(xu, tmpdir, args.filter):
                 ran += 1
                 if err:
                     failures.append(f"FAIL [CLI] {cname}: {err}")

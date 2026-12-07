@@ -985,4 +985,43 @@ fn main() {
         expect_substrings=("invalid string interpolation",),
         allow_noise=True,
     ),
+    NegCase(
+        name="narrow_int_const_type_mismatch",
+        code="""@main
+const BAD = u8(1) == i32(1)
+fn main() int {
+    _ := BAD
+    << 0
+}
+""",
+        expect_substrings=("type mismatch",),
+    ),
+    NegCase(
+        name="noreturn_may_return_fallthrough",
+        code="""@main
+@noreturn
+fn halt() {
+    println(1)
+}
+fn main() {
+    halt()
+}
+""",
+        expect_substrings=("may return normally",),
+    ),
+    NegCase(
+        name="noreturn_loop_with_break_may_return",
+        code="""@main
+@noreturn
+fn halt_bad() {
+    while true {
+        <-
+    }
+}
+fn main() {
+    halt_bad()
+}
+""",
+        expect_substrings=("may return normally",),
+    ),
 ]

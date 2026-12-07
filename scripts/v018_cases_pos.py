@@ -1466,4 +1466,178 @@ fn main() int {
             "drop:42\ndone:1\n"
         ),
     ),
+    PosCase(
+        name="narrow_int_const_and_saturate_u32_mul",
+        code="""@main
+
+#errors
+
+const D = int(u8(255) + u8(1))
+const I8_WRAP = int(i8(127) + i8(1))
+const U8_LIT = int(u8(255) + 1)
+const U16_WRAP = int(u16(65535) + u16(2))
+
+fn rt_u8_add(a u8, b u8) int {
+    << int(a + b)
+}
+
+@arith(saturate)
+fn sat_u32_mul(a u32, b u32) u32 {
+    << a * b
+}
+
+@noreturn
+fn halt_exit() {
+    <<< 0
+}
+
+@noreturn
+fn halt_spin() {
+    while true {}
+}
+
+fn may_read(fail bool) int {
+    if fail { >> errors.new("boom") }
+    << 9
+}
+
+fn catch_if_return(use_first bool) int {
+    n := may_read(true) >>> (e) {
+        _ := e.msg()
+        if use_first {
+            << 1
+        } else {
+            << 2
+        }
+    }
+    << n
+}
+
+fn catch_loop_ctrl(stop bool) int {
+    $acc := 0
+    $k := 0
+    while k < 3 {
+        k += 1
+        x := may_read(k == 2) >>> (e) {
+            _ := e.msg()
+            if stop {
+                <-
+            } else {
+                ->
+            }
+        }
+        acc += x
+    }
+    << acc
+}
+
+fn catch_match_return(sel int) int {
+    n := may_read(true) >>> (e) {
+        _ := e.msg()
+        match sel {
+            0 { << 30 }
+            else { << 40 }
+        }
+    }
+    << n
+}
+
+fn main() int {
+    _ := halt_exit
+    _ := halt_spin
+    println(str(D) + "|" + str(rt_u8_add(u8(255), u8(1))) + "|" + str(I8_WRAP) + "|" + str(U8_LIT) + "|" + str(U16_WRAP))
+    println(str(int(sat_u32_mul(u32(4000000000), u32(4000000000)))) + "|" + str(int(sat_u32_mul(u32(4000000000), u32(2)))) + "|" + str(int(sat_u32_mul(u32(3), u32(4)))))
+    println(str(catch_if_return(true)) + "|" + str(catch_if_return(false)) + "|" + str(catch_loop_ctrl(true)) + "|" + str(catch_loop_ctrl(false)) + "|" + str(catch_match_return(0)) + "|" + str(catch_match_return(1)))
+    << 0
+}
+""",
+        expect_stdout=(
+            "0|0|-128|0|1\n"
+            "4294967295|4294967295|12\n"
+            "1|2|9|18|30|40\n"
+        ),
+    ),
+    PosCase(
+        name="stdlib_csv_utf8_time9999_json_stream",
+        code="""@main
+
+#encoding/csv
+#encoding/json
+#time
+
+fn main() int {
+    // 1. CSV multi-byte UTF-8 delimiter U+FF0C (EF BC 8C)
+    $w := csv.new_writer()
+    w.set_comma(65292)
+    w.write(&["a", "b"])
+    w.write(&["x，1", "y"])
+    txt := w.text()
+    r0 := strings_index_ok(&txt)
+    $rd := csv.new_reader(txt)
+    rd.set_comma(65292)
+    rows := rd.read_all() >>> (err) {
+        println("CSV_ERR:" + err.msg())
+        << 1
+    }
+    if rows.len != 2 || rows[0].len != 2 || rows[0][0] != "a" || rows[0][1] != "b" || rows[1][0] != "x，1" || rows[1][1] != "y" {
+        println("CSV_MISMATCH")
+        << 1
+    }
+    println("CSV=" + r0 + "|" + str(rows.len) + "|" + rows[1][0])
+
+    // 2. Unix milli/micro year 9999 and negative boundary round-trip
+    t9999 := time.date(9999, 12, 31, 23, 59, 59, 123000000)
+    tm := time.unix_milli(t9999.unix_milli())
+    tu := time.unix_micro(t9999.unix_micro())
+    tneg := time.unix_milli(-1)
+    println("TIME=" + str(tm.year()) + "-" + str(tm.month()) + "-" + str(tm.day()) + "|" + str(tu.year()) + "-" + str(tu.month()) + "-" + str(tu.day()) + "|" + str(tneg.sec) + "." + str(tneg.nsec))
+
+    // 3. Streaming JSON token() + more() + decode_next()
+    $dec := json.new_decoder(&"[1, 2]")
+    t0 := dec.token() >>> (err) {
+        println("J0:" + err.msg())
+        << 1
+    }
+    $vals := []string{}
+    while dec.more() {
+        sub := dec.decode_next() >>> (err) {
+            println("JN:" + err.msg())
+            << 1
+        }
+        vals.push(sub.text(sub.root_idx))
+    }
+    t1 := dec.token() >>> (err) {
+        println("J1:" + err.msg())
+        << 1
+    }
+    $dec2 := json.new_decoder(&"{\\"a\\":[10,20],\\"b\\":30}")
+    _ := dec2.token() >>> (err) { << 1 }
+    $kvals := []string{}
+    while dec2.more() {
+        kt := dec2.token() >>> (err) { << 1 }
+        dv := dec2.decode_next() >>> (err) { << 1 }
+        if dv.kind(dv.root_idx) == 1 {
+            kvals.push(kt.text + ":" + dv.text(dv.at(dv.root_idx, 0)) + "+" + dv.text(dv.at(dv.root_idx, 1)))
+        } else {
+            kvals.push(kt.text + ":" + dv.text(dv.root_idx))
+        }
+    }
+    _ := dec2.token() >>> (err) { << 1 }
+    println("JSON=" + str(t0.kind) + "|" + vals[0] + "," + vals[1] + "|" + str(t1.kind) + "|" + kvals[0] + "," + kvals[1])
+    << 0
+}
+
+fn strings_index_ok(s &string) string {
+    if s.len >= 5 && ((*s)[1] & 255) == 0xEF && ((*s)[2] & 255) == 0xBC && ((*s)[3] & 255) == 0x8C {
+        << "EFBC8C"
+    }
+    << "BADBYTES"
+}
+""",
+        expect_stdout=(
+            "CSV=EFBC8C|2|x，1\n"
+            "TIME=9999-12-31|9999-12-31|-1.999000000\n"
+            "JSON=3|1,2|4|a:10+20,b:30\n"
+        ),
+    ),
 ]
