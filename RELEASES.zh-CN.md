@@ -8,6 +8,11 @@
 
 ## Xu 0.18.0
 
+- **破坏性变更 — `${name}` 字符串插值与纯 `$` 字面量**：
+  - 字符串插值语法由 `$name` / `$$` 调整为 `${identifier}`（`src/xu/parser/parser.xu`、`src/xu/parser/expressions.xu`）。
+  - 未紧跟 `{` 的 `$`（如 `$`、`$$`、`$1`、`$name`、`$(cmd)`、`CONOUT$`）现一律作为字面字符 `$` 保留；`\$` 仍可转义 `$`（`\${name}` 得到字面量 `${name}`），非法 `${...}` 将在解析期报错。
+  - 原始反引号字符串、`const` 初始化器（`src/xu/parser/statements.xu`）、`match` 字符串模式与 `static_assert` 消息保持不插值语义。
+
 - **借用检查精度、返回生命周期健全性与结构化诊断（`P0-1`、`P0-2`）**：
   - **路径敏感不相交字段借用与结构体引用字段重绑定**：在 `src/xu/borrow/path.xu` 新增 64 进制路径编码以支持同结构体不同字段的并发借用（`$&o.sub.x`、`$&o.sub.y`），在 `borrow_register_ref` 与 M162 字段重绑定路径按字段索引追踪结构体字面量引用借用（`src/xu/borrow/borrow.xu`、`src/xu/borrow/borrow_stmt.xu`），在 `borrow_hold_expr` 中按被调函数显式声明的 M156 返回生命周期过滤无关参数借用，并在 `src/xu/checker/scope_move.xu` 升级多引用参数 `expr_ref_origin` 溯源。
   - **引用载荷枚举与循环回边固定点借用分析（`P2-1`）**：支持 `Opt#&T` / `Opt#$&T` 引用载荷枚举返回与模式绑定（`src/xu/checker/`、`src/xu/parser/`），并在 `src/xu/borrow/loop.xu` 实现循环回边 Kleene 固定点与路径拓宽检查。

@@ -8,6 +8,11 @@
 
 ## Xu 0.18.0
 
+- **Breaking — `${name}` String Interpolation & Literal `$`**:
+  - Switched string interpolation from `$name` / `$$` to `${identifier}` (`src/xu/parser/parser.xu`, `src/xu/parser/expressions.xu`).
+  - Bare `$` not followed by `{` (`$`, `$$`, `$1`, `$name`, `$(cmd)`, `CONOUT$`) is now preserved as a literal `$`; `\$` escapes `$` so `\${name}` yields literal `${name}`, while malformed `${...}` raises a parse error.
+  - Raw backtick strings, `const` initializers (`src/xu/parser/statements.xu`), `match` string patterns, and `static_assert` messages remain non-interpolating (escape cooking only on normal strings).
+
 - **Borrow Checking Precision, Return-Lifetime Soundness & Structured Diagnostics (`P0-1`, `P0-2`)**:
   - **Path-Sensitive Disjoint Field Borrows & Struct Ref-Field Rebinding**: added 64-ary path encoding in `src/xu/borrow/path.xu` to permit disjoint mutable/shared borrows across distinct struct fields (`$&o.sub.x`, `$&o.sub.y`), tracked struct initializer reference fields by field index for M162 NLL rebinding (`src/xu/borrow/borrow.xu`, `src/xu/borrow/borrow_stmt.xu`), respected explicit callee return lifetimes when filtering M156 call result loans, and upgraded `expr_ref_origin` multi-parameter provenance in `src/xu/checker/scope_move.xu`.
   - **Ref-Payload Enums & Loop Back-Edge Fixed-Point Analysis (`P2-1`)**: allowed `Opt#&T` / `Opt#$&T` reference-bearing enum returns and pattern bindings (`src/xu/checker/`, `src/xu/parser/`), and added Kleene fixed-point loop back-edge borrow checking with path widening (`src/xu/borrow/loop.xu`).
