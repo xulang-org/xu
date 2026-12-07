@@ -40,6 +40,8 @@ pub struct ScreenControl {
     jobs chan ControlJob
     state chan ScreenRegistration
     rec chan ActiveRecord
+    wait chan ActiveWait
+    pub output OutputCapture
     pub done chan int
 }
 
@@ -47,11 +49,25 @@ fn new_screen_control() ScreenControl {
     jobs := chan ControlJob{cap: 1}
     state := chan ScreenRegistration{cap: 1}
     rec := chan ActiveRecord{cap: 1}
+    wait := chan ActiveWait{cap: 1}
     closed := chan int{cap: 1}
     done := chan int{cap: 1}
     state <- ScreenRegistration{window: 0,canvas: 0,screen_generation: 0,generation: 1,closed: closed}
     rec <- empty_active_record()
-    << ScreenControl{jobs: jobs,state: state,rec: rec,done: done}
+    wait <- empty_active_wait()
+    << ScreenControl{jobs: jobs,state: state,rec: rec,wait: wait,output: default_output_capture(),done: done}
+}
+
+pub fn (control &ScreenControl) enable_output_ring(capacity int) {
+    control.output.enable(capacity)
+}
+
+pub fn (control &ScreenControl) capture_stdout(data string) {
+    control.output.write_stdout(&data)
+}
+
+pub fn (control &ScreenControl) capture_stderr(data string) {
+    control.output.write_stderr(&data)
 }
 
 // Explicit attachment: business main continues; stdin/stdout carry XACP.
@@ -60,15 +76,15 @@ fn new_screen_control() ScreenControl {
 pub fn attach_stdio() ScreenControl {
     _ := output_control_fd()
     control := new_screen_control()
-    xu attach_stdio_loop(control.jobs,control.state,control.done)
+    xu attach_stdio_loop(control.jobs,control.state,control.done,control.output.ch)
     << control
 }
 
-fn attach_stdio_loop(jobs chan ControlJob,state chan ScreenRegistration,done chan int) {
+fn attach_stdio_loop(jobs chan ControlJob,state chan ScreenRegistration,done chan int,out_ch chan OutputCaptureState) {
     fd := output_control_fd()
     limits := control_limits()
     $nonces := new_nonce_registry(nonce_cache_from_env(), nonce_replay_from_env())
-    code := serve_control(0,fd,false,true,jobs,state,&limits,$&nonces) >>> (err) {
+    code := serve_control(0,fd,false,true,jobs,state,out_ch,&limits,$&nonces) >>> (err) {
         msg := err.msg()
         if has_prefix(&msg, "xacp: write timed out after ") { eprintln(msg) }
         done <- 1
@@ -83,12 +99,12 @@ pub fn attach_tcp(port int) ScreenControl {
     if port < 1 || port > 65535 { >> errors.new("xacp: invalid attach TCP port") }
     _ := output_control_fd()
     control := new_screen_control()
-    xu attach_tcp_loop(port,control.jobs,control.state,control.done)
+    xu attach_tcp_loop(port,control.jobs,control.state,control.done,control.output.ch)
     << control
 }
 
-fn attach_tcp_loop(port int,jobs chan ControlJob,state chan ScreenRegistration,done chan int) {
-    code := serve_tcp_control(port,true,jobs,state) >>> (err) { done <- 1
+fn attach_tcp_loop(port int,jobs chan ControlJob,state chan ScreenRegistration,done chan int,out_ch chan OutputCaptureState) {
+    code := serve_tcp_control(port,true,jobs,state,out_ch) >>> (err) { done <- 1
         << }
     done <- code
 }
@@ -123,6 +139,13 @@ pub fn unregister_screen(control $&ScreenControl) {
         ar = empty_active_record()
     }
     control.rec <- ar
+    $aw := <-control.wait
+    if aw.active {
+        cancel_request($&aw.session)
+        aw.job.reply <- screen_failure("stale_window","Screen unregistered")
+        aw = empty_active_wait()
+    }
+    control.wait <- aw
     select {
         job := <-control.jobs { job.reply <- screen_failure("stale_window","Screen unregistered") }
         else {}
@@ -162,6 +185,28 @@ pub fn poll(control $&ScreenControl,s $&widgets.Screen) bool {
             << false
         }
     }
+    $aw := <-control.wait
+    if aw.active {
+        state := <-control.state
+        valid := state.window == s.xacp_window_id() && state.canvas == s.xacp_canvas_id() &&
+            state.screen_generation == s.xacp_generation() && state.generation == aw.job.generation
+        control.state <- state
+        if !valid {
+            cancel_request($&aw.session)
+            aw.job.reply <- screen_failure("stale_window","registration changed")
+            control.rec <- ar
+            control.wait <- empty_active_wait()
+            << true
+        }
+        if step_active_wait($&aw, &*s) {
+            control.rec <- ar
+            control.wait <- empty_active_wait()
+            << true
+        }
+        control.rec <- ar
+        control.wait <- aw
+        << false
+    }
     select {
         job := <-control.jobs {
             state := <-control.state
@@ -171,6 +216,7 @@ pub fn poll(control $&ScreenControl,s $&widgets.Screen) bool {
             if !valid {
                 job.reply <- screen_failure("stale_window","registration changed")
                 control.rec <- ar
+                control.wait <- aw
                 << true
             }
             $limits := default_limits()
@@ -178,6 +224,7 @@ pub fn poll(control $&ScreenControl,s $&widgets.Screen) bool {
             doc := parse_frame(job.body) >>> (err) {
                 job.reply <- screen_failure("frame_error",err.msg())
                 control.rec <- ar
+                control.wait <- aw
                 << true
             }
             // The transport has already authorized and reserved this request.
@@ -190,6 +237,7 @@ pub fn poll(control $&ScreenControl,s $&widgets.Screen) bool {
             request := validate_request(&doc,&limits) >>> (err) {
                 job.reply <- screen_failure("schema_error",err.msg())
                 control.rec <- ar
+                control.wait <- aw
                 << true
             }
             if request.op == "ui.record" {
@@ -202,27 +250,57 @@ pub fn poll(control $&ScreenControl,s $&widgets.Screen) bool {
                         reply_ch <- screen_failure("adapter_error", msg)
                     }
                     control.rec <- ar
+                    control.wait <- aw
                     << true
                 }
                 if step_active_record($&rec_task, &*s) {
                     control.rec <- ar
+                    control.wait <- aw
                     << true
                 }
                 control.rec <- rec_task
+                control.wait <- aw
+                << false
+            }
+            if request.op == "ui.wait_for" {
+                reply_ch := job.reply
+                $wait_task := start_active_wait(&*s, session, &doc, &limits, &request, job) >>> (err) {
+                    msg := err.msg()
+                    if has_prefix(&msg, "stale_window: ") {
+                        reply_ch <- screen_failure("stale_window", msg[14:msg.len])
+                    } else if has_prefix(&msg, "permission_denied: ") {
+                        reply_ch <- screen_failure("permission_denied", msg[19:msg.len])
+                    } else {
+                        reply_ch <- screen_failure("adapter_error", msg)
+                    }
+                    control.rec <- ar
+                    control.wait <- aw
+                    << true
+                }
+                if step_active_wait($&wait_task, &*s) {
+                    control.rec <- ar
+                    control.wait <- aw
+                    << true
+                }
+                control.rec <- ar
+                control.wait <- wait_task
                 << false
             }
             result := dispatch_screen_request(&*s,$&session,&doc,&limits,&request,job.started) >>> (err) {
                 job.reply <- screen_failure("adapter_error",err.msg())
                 control.rec <- ar
+                control.wait <- aw
                 << true
             }
             job.reply <- result
             control.rec <- ar
+            control.wait <- aw
             << true
         }
         else {}
     }
     control.rec <- ar
+    control.wait <- aw
     << false
 }
 
