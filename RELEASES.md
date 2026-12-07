@@ -6,6 +6,26 @@
 
 ---
 
+## Xu 0.18.0
+
+- **Borrow Checking Precision, Return-Lifetime Soundness & Structured Diagnostics (`P0-1`, `P0-2`)**:
+  - **Path-Sensitive Disjoint Field Borrows & Struct Ref-Field Rebinding**: added 64-ary path encoding in `src/xu/borrow/path.xu` to permit disjoint mutable/shared borrows across distinct struct fields (`$&o.sub.x`, `$&o.sub.y`), tracked struct initializer reference fields by field index for M162 NLL rebinding (`src/xu/borrow/borrow.xu`, `src/xu/borrow/borrow_stmt.xu`), respected explicit callee return lifetimes when filtering M156 call result loans, and upgraded `expr_ref_origin` multi-parameter provenance in `src/xu/checker/scope_move.xu`.
+  - **Ref-Payload Enums & Loop Back-Edge Fixed-Point Analysis (`P2-1`)**: allowed `Opt#&T` / `Opt#$&T` reference-bearing enum returns and pattern bindings (`src/xu/checker/`, `src/xu/parser/`), and added Kleene fixed-point loop back-edge borrow checking with path widening (`src/xu/borrow/loop.xu`).
+  - **Structured JSON Diagnostics & Error Code Refinement**: added `summary`, `related_spans` (`borrow_start`, `borrow_last_use`), `notes`, and `help` arrays in `src/xu/typeenv/diag_json.xu`, borrow conflict timelines in `src/xu/borrow/borrow.xu`, and expanded ownership/error classification (`XU020` / `XU099`).
+
+- **Fast Dev Compilation, Drop-Guided Reuse & Affine Rematerialization (`P0-3`, `P1-3`)**:
+  - **`--fast` / `XU_FAST_DEV=1` Development Profile**: added single-pass linear register allocation (`src/xu/codegen/regalloc_fast.xu`), lightweight `opt.pm_run_fast` mid-end (`src/xu/opt/pipeline.xu`), and isolated `fn_cache` keying across `xu run`, `xu build`, and `xu test` (`src/xu/driver/`).
+  - **Slice Drop-Guided Reuse & Affine Rematerialization**: extended Perceus-inspired in-place buffer reuse to owned slices `[]T` (`src/xu/opt/opt_drop_reuse.xu`) and added affine `base + imm` rematerialization across pressure spans (`src/xu/codegen/regalloc_remat.xu`).
+
+- **Structured Concurrency, Non-Owning Slice Views, Comptime Reflection & FFI Obligations (`P1-1`, `P1-2`)**:
+  - **`split_mut` (`[$]T`), `xu.scope`, and `sync.Shared#T`**: added zero-copy disjoint slice splitting via non-owning `[$]T` views (`split_mut`), lexical `xu.scope { ... }` structured coroutine borrowing, and immutable atomic RC handles in `src/sync/shared.xu` (`src/xu/checker/concurrency.xu`, `src/xu/lower/lower_scope.xu`).
+  - **Compile-Time Field Reflection & FFI Resource Contracts**: added monomorphization-time `if const`, `for const`, `@fields(T)`, and field accessors (`field_get`, `field_get_mut`, `field_set`) with zero-loop MIR materialization (`src/xu/checker/comptime.xu`, `src/xu/borrow/comptime.xu`, `src/xu/lower/lower_comptime.xu`), plus `@acquire` / `@release` FFI annotations integrated with `@obligation` checking and C11 `xu cbind` headers (`src/xu/ffi/`, `src/xu/cbind/cbind.xu`).
+
+- **SMT Equivalence Verification, XACP Enhancements & CI Coverage (`P2-2`)**:
+  - **Offline Z3 MIR Verifier & Optimizer Fix**: added `scripts/tools/mir_smt_verify.py` (`QF_BV` equivalence checking between `--no-opt` and default/`--fast`) and fixed `opt_divc` dead-instruction unlinking that miscompiled signed modulo (`src/xu/opt/opt_divc_slice.xu`, `src/xu/opt/opt_divc.xu`).
+  - **XACP Control Protocol & Packaging**: added non-blocking `ui.wait_for` predicates (`src/xacp/wait.xu`), pure-Xu ring-buffered `proc.output` and `xu xacp record` fallbacks for Windows (`src/xacp/output.xu`, `src/cmd/xacp/main.xu`), and `--desktop --xacp [--xacp-port PORT]` bundle integration (`src/xu/driver/`, `src/cmd/desktop/`).
+  - **XuOS Substrate & Tracked v0.18 Feature Gate**: expanded XuOS runtime substrate bindings (`src/runtime/core/`), synced `VERSION` and module manifests to `0.18.0`, and added `scripts/test_v018_features.py` (`make v018-test` in `.github/workflows/ci.yml`).
+
 ## Xu 0.17.2
 
 - **MIR Optimization, SIMD Auto-Vectorization & Backend Codegen**:
