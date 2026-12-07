@@ -29,6 +29,9 @@ wasm-smoke: $(XU)
 wasm-ui-smoke: $(XU)
 	sh scripts/tests/wasm_ui_smoke.sh
 
+v018-test: xu
+	$(PYTHON) scripts/test_v018_features.py --xu $(CURDIR)/bin/xu
+
 fixtures: fixtures-gen3
 
 # Confirmed bin/xu behavior verification: run everything on the product
