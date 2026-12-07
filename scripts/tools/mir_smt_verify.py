@@ -547,13 +547,13 @@ def check_equivalence(
     b_u = SmtBuilder("u")
     u_term, u_ret, u_nt = encode_mir_func(fn_unopt, b_u, param_syms, unroll)
     b_o = SmtBuilder("o")
-    o_term, o_ret, _o_nt = encode_mir_func(fn_opt, b_o, param_syms, unroll)
+    o_term, o_ret, o_nt = encode_mir_func(fn_opt, b_o, param_syms, unroll)
 
     lines.extend(b_u.decls)
     lines.extend(b_o.decls)
     lines.append(f"(assert {u_nt})")
     lines.append(f"(assert {u_term})")
-    lines.append(f"(assert (not (and {o_term} (= {u_ret} {o_ret}))))")
+    lines.append(f"(assert (not (and {o_nt} {o_term} (= {u_ret} {o_ret}))))")
     lines.append("(check-sat)")
     lines.append("(get-model)")
     smt_script = "\n".join(lines) + "\n"
@@ -665,7 +665,25 @@ fn _xu_main_div8 params=1 scalar locals=1 temps=6
     if res_bug != "sat":
         print(f"FAIL self-test buggy div8 expected sat, got {res_bug}")
         return 1
-    print(f"mir_smt_verify self-test PASS (z3={z3_bin}; valid=unsat, buggy=sat)")
+    sample_ret7 = """
+fn _xu_main_ret7 params=1 scalar locals=1 temps=1
+  bb0:
+    ret 7
+"""
+    sample_trap7 = """
+fn _xu_main_ret7 params=1 scalar locals=1 temps=2
+  bb0:
+    t0 = load l0(x)+0
+    t1 = div 1, t0
+    ret 7
+"""
+    f_r7 = parse_mir_functions(sample_ret7)["_xu_main_ret7"]
+    f_t7 = parse_mir_functions(sample_trap7)["_xu_main_ret7"]
+    res_trap, _ = check_equivalence(f_r7, f_t7, unroll=8, z3_bin=z3_bin)
+    if res_trap != "sat":
+        print(f"FAIL self-test introduced trap expected sat, got {res_trap}")
+        return 1
+    print(f"mir_smt_verify self-test PASS (z3={z3_bin}; valid=unsat, buggy=sat, trap=sat)")
     return 0
 
 
