@@ -27,8 +27,9 @@
   - **编译期字段反射与 FFI 线性契约**：支持单态化期 `if const`、`for const`、`@fields(T)` 与类型安全字段访问原语（`field_get`、`field_get_mut`、`field_set`）及其无循环直线 MIR 展开（`src/xu/checker/comptime.xu`、`src/xu/borrow/comptime.xu`、`src/xu/lower/lower_comptime.xu`）；新增 `@acquire` / `@release` FFI 属性接入 `@obligation` 与 `xu cbind` C11 头属性生成（`src/xu/ffi/`、`src/xu/cbind/cbind.xu`）。
 
 - **SMT 等价验证、XACP 协议增强与 CI 回归覆盖（`P2-2`）**：
-  - **离线 Z3 MIR 验证器与优化器修复**：新增离线 `QF_BV` 等价验证器 `scripts/tools/mir_smt_verify.py`（核验 `--no-opt` 与默认 / `--fast` 等价性），修复 `opt_divc` 截断死指令链表及 `dc_propagate_temps` 中 `BIN_ADD`/`BIN_MUL` 未证明不溢出即标记非负导致的误编译（`src/xu/opt/opt_divc_slice.xu`、`src/xu/opt/opt_divc.xu`）。
-  - **`xu test` 测试套件发现与执行修复**：在 `xu test` 构建路径接入 `inject_test_runner_main` 与目录内 `test.<name>.xu` 收集，避免存在应用 `main` 时跳过测试函数而报告假通过（`src/xu/ast/program.xu`、`src/xu/driver/`）。
+  - **离线 Z3 MIR 验证器与优化器修复**：新增离线 `QF_BV` 等价验证器 `scripts/tools/mir_smt_verify.py`（核验 `--no-opt` 与默认 / `--fast` 等价性并校验候选程序无陷阱条件），修复 `opt_divc` 截断死指令链表及 `dc_propagate_temps` 中 `BIN_ADD`/`BIN_MUL` 未证明不溢出即标记非负导致的误编译（`src/xu/opt/opt_divc_slice.xu`、`src/xu/opt/opt_divc.xu`）。
+  - **语言语义、降级与 Wasm 后端修复**：修复窄整数常量类型保持与回绕/类型不匹配检查（`src/xu/checker/const_eval.xu`）、`@arith(saturate)` `u32` 乘法跨越有符号位时的无符号钳位（`src/xu/lower/lower_arith.xu`）、`@noreturn` 正常返回检查（`src/xu/checker/fn_check.xu`）、`>>>` 块内控制流递归分析（`src/xu/checker/throw.xu`）、freestanding `wasm32` 移除 WASI 导入（`src/xu/driver/driver.xu`）以及 Wasm `f32`/`fsqrt` 指令发射（`src/xu/codegen/wasm_base.xu`）。
+  - **标准库、LSP、结构化诊断与 `xu test` 修复**：补全 CSV 多字节 UTF-8 分隔符支持（`src/encoding/csv/mod.xu`）、修复 `unix_milli`/`unix_micro` 大年份乘法溢出（`src/time/mod.xu`）、同步流式 JSON `token()` 与 `decode_next()` 容器状态（`src/encoding/json/stream.xu`）、实现作用域敏感且跳过字符串/注释的 LSP 重命名（`src/cmd/lsp/main.xu`）、为 `--diag-format=json` 与常驻 `xu introspect --jsonl` 提供非致命词法/语法错误恢复（`src/xu/lexer/`、`src/xu/parser/`、`src/xu/driver/`），并接入 `xu test` 完整测试入口构建与执行（`src/xu/ast/program.xu`、`src/xu/driver/`）。
   - **XACP 控制协议与桌面打包**：新增非阻塞谓词等待 `ui.wait_for`（`src/xacp/wait.xu`）、面向 Windows 的纯 Xu 环形缓冲 `proc.output` / `xu xacp record` 回退（`src/xacp/output.xu`、`src/cmd/xacp/main.xu`）及 `--desktop --xacp [--xacp-port PORT]` 打包集成（`src/xu/driver/`、`src/cmd/desktop/`）。
   - **XuOS 运行时扩展与公开 v0.18 门禁**：扩展 XuOS 运行时原语（`src/runtime/core/`），同步 `VERSION` 与各模块清单至 `0.18.0`，并新增公开 CI 回归门禁 `scripts/test_v018_features.py`（`make v018-test`、`.github/workflows/ci.yml`）。
 
