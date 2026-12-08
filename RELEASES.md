@@ -6,6 +6,15 @@
 
 ---
 
+## Xu 0.18.1
+
+`Xu 0.18.1` supersedes the unpublished `0.18.0` cut and includes all `0.18.0` features listed below alongside a bounds-check soundness fix:
+
+- **Dominator Entry-Block Soundness & Bounds-Check Preservation**:
+  - Fixed `block_dom` (`src/xu/opt/opt_loop.xu`) and `licm_dom` (`src/xu/opt/opt_licm.xu`) to return `false` when `target == 0` for non-entry `d != 0`, check block bounds up front, and traverse `TKIND_SWITCH` successors via `mir.switch_succs`.
+  - Prevents `opt_post_ifconv_ver_bce` from falsely treating a nested-loop `ver_guard` fast-entry block as dominating entry block `bb0` and dropping outer `ver_guard` bounds checks (such as `XU_TASK_POLL=1` builds of nested slice kernels).
+  - Added cross-platform regression test `R14_nested_ver_guard_bb0_task_poll_oob` (`opt` + `no-opt`) to `scripts/test_memory_safety.py`.
+
 ## Xu 0.18.0
 
 - **Breaking — `${name}` String Interpolation & Literal `$`**:
