@@ -1539,6 +1539,42 @@ fn main() int {
         test_no_opt=True,
         build_env=(("XU_TASK_POLL", "1"), ("XU_TENSOR_FUSION", "0")),
     ),
+    PosCase(
+        name="R15_medium_freelist_ffi_slot_isolation",
+        code="""@main
+#ffi
+
+@noinline
+fn churn_medium_buf(n int) int {
+    buf := make_bytes(n)
+    << buf.len
+}
+
+fn main() int {
+    $acc := 0
+    unsafe {
+        p := ffi.malloc(64)
+        ffi.free(p)
+    }
+    for _ in 0:4 {
+        acc += churn_medium_buf(131072)
+        unsafe {
+            q := ffi.calloc(64)
+            ffi.free(q)
+            r := ffi.malloc(128)
+            ffi.free(r)
+        }
+    }
+    if acc == 524288 {
+        println("ok")
+    }
+    << 0
+}
+""",
+        expect_stdout="ok\n",
+        test_no_opt=True,
+        debug_free=False,
+    ),
 ]
 
 
