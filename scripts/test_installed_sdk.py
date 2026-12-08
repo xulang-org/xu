@@ -796,11 +796,12 @@ fn main() int {
     # Exercise optimized compilation and child execution in the installed CLI.
     # All input is created in the user's temporary project, independent of tests/.
     (project / "loop.xu").write_text('@main\nfn main() int {\n    $total := 0\n    $i := 0\n    while i < 32768 {\n        total = total + i\n        i = i + 1\n    }\n    println(total)\n    << 0\n}\n')
+    (project / "test.loop.xu").write_text('@main\nfn test_loop() {\n    $total := 0\n    $i := 0\n    while i < 32768 {\n        total = total + i\n        i = i + 1\n    }\n    println(total)\n}\n')
     for flags in ((), ("--no-opt",)):
         run([xu, "build", "loop.xu", *flags, "-o", str(program)], cwd=project, env=active)
         assert run([str(program)], cwd=project, env=active).strip() == "536854528"
         assert run([xu, "run", "loop.xu", *flags], cwd=project, env=active).strip() == "536854528"
-        tested = run([xu, "test", "loop.xu", *flags], cwd=project, env=active)
+        tested = run([xu, "test", "test.loop.xu", *flags], cwd=project, env=active)
         assert "536854528" in tested and "ok (all tests passed)" in tested, tested
     # Native map adapters must preserve the coroutine context when calling
     # ordinary Xu hashing and growth policy functions with entry stack guards.
