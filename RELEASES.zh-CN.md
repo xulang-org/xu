@@ -6,6 +6,15 @@
 
 ---
 
+## Xu 0.18.1
+
+`Xu 0.18.1` 替代未正式发布的 `0.18.0` 构建，包含下方列出的全部 `0.18.0` 特性及一项优化器边界检查健全性修复：
+
+- **支配关系入口块健全性与边界检查保留**：
+  - 修复 `block_dom`（`src/xu/opt/opt_loop.xu`）与 `licm_dom`（`src/xu/opt/opt_licm.xu`）在 `d != 0` 且 `target == 0` 时漏判入口块导致误返回 `true` 的缺陷，前置下标越界检查并补全 `TKIND_SWITCH` 后继遍历（`mir.switch_succs`）。
+  - 消除嵌套循环通过 `version_inv_len_dom` 版本化且外层 `ver_guard` 并入 `bb0` 后（如 `XU_TASK_POLL=1` 下编译嵌套切片内核），`opt_post_ifconv_ver_bce` 误判支配关系并删除外层 `ver_guard` 边界检查的风险。
+  - 在 `scripts/test_memory_safety.py` 新增跨平台回归用例 `R14_nested_ver_guard_bb0_task_poll_oob`（覆盖 `opt` 与 `--no-opt`）。
+
 ## Xu 0.18.0
 
 - **破坏性变更 — `${name}` 字符串插值与纯 `$` 字面量**：
