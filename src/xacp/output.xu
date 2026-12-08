@@ -21,6 +21,171 @@ fn output_control_fd() int {
     << fd
 }
 
+// Pure-Xu bounded drop-oldest ring buffer fallback used on targets without
+// runtime fd capture (such as Windows) or explicit host ring attachment.
+pub struct OutputRing {
+    buf []u8
+    capacity int
+    head int
+    count int
+    base int
+    total int
+}
+
+fn empty_output_ring() OutputRing {
+    << OutputRing{buf: []u8{}, capacity: 0, head: 0, count: 0, base: 0, total: 0}
+}
+
+pub fn new_output_ring(capacity int) OutputRing {
+    $cap := capacity
+    if cap <= 0 { cap = DEFAULT_OUTPUT_BUFFER }
+    if cap < MIN_OUTPUT_BUFFER { cap = MIN_OUTPUT_BUFFER }
+    if cap > MAX_OUTPUT_BUFFER { cap = MAX_OUTPUT_BUFFER }
+    $buf := []u8{}
+    for _ in 0:cap { buf.push(u8(0)) }
+    << OutputRing{buf: buf, capacity: cap, head: 0, count: 0, base: 0, total: 0}
+}
+
+fn output_ring_write(r $&OutputRing, data &string) {
+    if data.len == 0 || r.capacity <= 0 { << }
+    if data.len >= r.capacity {
+        start := data.len - r.capacity
+        for i in 0:r.capacity {
+            r.buf[i] = u8(data[start + i] & 255)
+        }
+        r.head = 0
+        r.count = r.capacity
+        r.total += data.len
+        r.base = r.total - r.count
+        <<
+    }
+    for i in 0:data.len {
+        b := u8(data[i] & 255)
+        if r.count < r.capacity {
+            $tail := r.head + r.count
+            if tail >= r.capacity { tail -= r.capacity }
+            r.buf[tail] = b
+            r.count += 1
+        } else {
+            r.buf[r.head] = b
+            r.head += 1
+            if r.head >= r.capacity { r.head = 0 }
+        }
+    }
+    r.total += data.len
+    r.base = r.total - r.count
+}
+
+pub fn (r $&OutputRing) write(data &string) {
+    output_ring_write(&*r, data)
+}
+
+fn append_le64(out $&strings.Builder, v int) {
+    for i in 0:8 {
+        out.write_byte((v >> (i * 8)) & 255)
+    }
+}
+
+pub fn (r &OutputRing) read_snapshot(requested int, max_bytes int) string {
+    $out := strings.builder()
+    append_le64($&out, r.base)
+    append_le64($&out, r.total)
+    $since := requested
+    if since < r.base { since = r.base }
+    if since < r.total && max_bytes > 0 && r.capacity > 0 {
+        $avail := r.total - since
+        if avail > max_bytes { avail = max_bytes }
+        off := since - r.base
+        for i in 0:avail {
+            $idx := r.head + off + i
+            if idx >= r.capacity { idx -= r.capacity }
+            out.write_byte(int(r.buf[idx]) & 255)
+        }
+    }
+    << out.text()
+}
+
+struct OutputCaptureState {
+    enabled bool
+    stdout_ring OutputRing
+    stderr_ring OutputRing
+}
+
+pub struct OutputCapture {
+    ch chan OutputCaptureState
+}
+
+pub fn new_output_capture(capacity int) OutputCapture {
+    ch := chan OutputCaptureState{cap: 1}
+    ch <- OutputCaptureState{
+        enabled: true,
+        stdout_ring: new_output_ring(capacity),
+        stderr_ring: new_output_ring(capacity)
+    }
+    << OutputCapture{ch: ch}
+}
+
+fn disabled_output_capture() OutputCapture {
+    ch := chan OutputCaptureState{cap: 1}
+    ch <- OutputCaptureState{
+        enabled: false,
+        stdout_ring: empty_output_ring(),
+        stderr_ring: empty_output_ring()
+    }
+    << OutputCapture{ch: ch}
+}
+
+fn default_output_capture() OutputCapture {
+    if xu_target_os() == 2 {
+        capacity := timeout_from_env("XU_XACP_OUTPUT_BUFFER",MIN_OUTPUT_BUFFER,MAX_OUTPUT_BUFFER,DEFAULT_OUTPUT_BUFFER,false)
+        << new_output_capture(capacity)
+    }
+    << disabled_output_capture()
+}
+
+pub fn (c &OutputCapture) is_enabled() bool {
+    st := <-c.ch
+    en := st.enabled
+    c.ch <- st
+    << en
+}
+
+pub fn (c &OutputCapture) enable(capacity int) {
+    $st := <-c.ch
+    if !st.enabled {
+        st.stdout_ring = new_output_ring(capacity)
+        st.stderr_ring = new_output_ring(capacity)
+        st.enabled = true
+    }
+    c.ch <- st
+}
+
+pub fn (c &OutputCapture) write_stdout(data &string) {
+    $st := <-c.ch
+    if st.enabled { output_ring_write($&st.stdout_ring, data) }
+    c.ch <- st
+}
+
+pub fn (c &OutputCapture) write_stderr(data &string) {
+    $st := <-c.ch
+    if st.enabled { output_ring_write($&st.stderr_ring, data) }
+    c.ch <- st
+}
+
+pub fn (c &OutputCapture) read_snapshot(fd int, requested int, max_bytes int) string {
+    st := <-c.ch
+    $snap := ""
+    if st.enabled {
+        if fd == 2 {
+            snap = st.stderr_ring.read_snapshot(requested, max_bytes)
+        } else {
+            snap = st.stdout_ring.read_snapshot(requested, max_bytes)
+        }
+    }
+    c.ch <- st
+    << snap
+}
+
 // The private runtime bridge prefixes snapshots with two LE64 counters. This
 // byte contract avoids exposing runtime pointers or borrowed ring storage.
 fn output_counter(snapshot &string,offset int) int {
@@ -45,6 +210,11 @@ fn dec_len(v int) int {
 // A single snapshot fixes base/total even if a writer wraps the ring while
 // XUN encoding (strict quoted UTF-8 or !b64) is fitted to the frame budget.
 fn process_output(d &xun.Doc,r &Request,l &Limits) ControlReply {
+    cap := disabled_output_capture()
+    << process_output_with_capture(d, r, l, &cap)
+}
+
+fn process_output_with_capture(d &xun.Doc,r &Request,l &Limits,cap &OutputCapture) ControlReply {
     stream := require_string(d,d.get(r.args,"stream"),"stream")
     $fd := 1
     if stream == "stderr" { fd = 2 }
@@ -53,7 +223,10 @@ fn process_output(d &xun.Doc,r &Request,l &Limits) ControlReply {
     $max_bytes := 4096
     if l.max_frame_bytes / 2 < max_bytes { max_bytes = l.max_frame_bytes / 2 }
     if has_field(d,r.args,"max_bytes") { max_bytes = require_int(d,d.get(r.args,"max_bytes"),"max_bytes") }
-    snapshot := sys_xacp_output_read(fd,requested,max_bytes)
+    $snapshot := sys_xacp_output_read(fd,requested,max_bytes)
+    if snapshot.len == 0 && cap.is_enabled() {
+        snapshot = cap.read_snapshot(fd,requested,max_bytes)
+    }
     if snapshot.len == 0 { << screen_failure("not_implemented","host has no output capture") }
     if snapshot.len < 16 { >> errors.new("invalid output snapshot") }
     base := output_counter(&snapshot,0)

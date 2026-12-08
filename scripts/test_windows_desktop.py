@@ -25,7 +25,7 @@ fn main() int {
         << 2 }
     if desktop_windows_find_loader_for(root,21) != x64 { eprintln("x64 loader discovery failed")
         << 3 }
-    expected := "spaces / 中文 / apostrophe ' / quote \" / slash \\ / $$HOME"
+    expected := "spaces / 中文 / apostrophe ' / quote \" / slash \\ / $HOME"
     output := root + "/shell result.txt"
     command := "printf '%s' " + desktop_shell_quote(&expected) + " > " + desktop_shell_quote(&output)
     if desktop_system(command) != 0 { eprintln("shell execution failed")

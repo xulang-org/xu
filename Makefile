@@ -22,7 +22,7 @@ XU         := $(BIN)/xu$(EXE_SUFFIX)
 	platform gen1-platform cli-platform bench bench-runtime bench-stdlib bench-opt-levels bench-nbody-residency bench-opt-full bench-crosslang bench-language eval bench-game \
 	stdlib-matrix stdlib-matrix-check \
 	verify-product-math-x64 verify-product-algorithm-x64 \
-	ci ci-fast doc-test packages-test xacp-test \
+	ci ci-fast doc-test packages-test xacp-test v018-test \
 	boundary compiler-layers equiv-oracle bench-compiler module-path-check release-version-prepare release-version-sync release-version-check \
 	clean
 
@@ -44,7 +44,7 @@ help:
 	@echo "  make verify-gen3     fixtures-gen3 + programs-gen3 + doc-test on confirmed $(XU)"
 	@echo "  make boundary / compiler-layers / equiv-oracle / bench-compiler / ncall / hardening-gate"
 	@echo "  make safety / memsafe / memsafe-gate / safety-cross / safety-embedded / safety-escape"
-	@echo "  make platform / cli-platform / wasm-smoke / wasm-ui-smoke / xacp-test / packages-test"
+	@echo "  make platform / cli-platform / wasm-smoke / wasm-ui-smoke / xacp-test / packages-test / v018-test"
 	@echo "  make ci-fast / ci    aggregate policy and regression gates"
 	@echo
 	@echo "Benchmarks (see mk/bench.mk)"

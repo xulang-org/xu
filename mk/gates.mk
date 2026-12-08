@@ -54,4 +54,4 @@ bench-compiler:
 # Run the executable policy gate on every CI bundle, even when
 # bin/xu is already up to date and the self-host recipe is not re-evaluated.
 ci-fast: boundary compiler-layers ncall fixtures
-ci: ci-fast safety memsafe-gate safety-cross safety-embedded verify-gen3
+ci: ci-fast safety memsafe-gate v018-test safety-cross safety-embedded verify-gen3

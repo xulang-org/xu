@@ -675,7 +675,7 @@ def main():
             fixture('spec34_H33_branch_implicit_parents',
                     'fn bad(flag bool, p $&int, q $&int) { let s: &int = p\n $r := s\n if flag { r = q }\n h := &*r\n *q = 3\n println(*h) }\nfn main() {}', 'mutably borrowed')
             fixture('spec34_H33_loop_implicit_rebind',
-                    'fn bad(p $&int) { x := 1\n $r := &x\n for i in 0:2 { r = p }\n println(*r) }\nfn main() {}', 'loop back-edge')
+                    'fn bad(p $&int) { x := 1\n $r := &x\n for i in 0:2 { r = p }\n *p = 2\n println(*r) }\nfn main() {}', 'mutably borrowed')
             fixture('spec34_E20_struct_and_slice_pointees',
                     'struct Item { value int }\nfn value(p &Item) int { << p.value }\n'
                     'fn first(p &[]int) int { << p[0] }\n'
@@ -805,8 +805,8 @@ def main():
                     'fn write(r $&int) { *r = 3 }\nfn main() { $x := 1\n r := $&x\n write(r)\n println(*r)\n s := &*r\n $q := s\n println(*q)\n y := 4\n q = &y\n println(*q)\n *r = 5\n println(*r)\n}',
                     output='3\n3\n4\n5\n')
             fixture('spec34_H37_tags_interpolation_pub',
-                    '$' + native_tag + '\npub fn visible() int { << 3 }\nfn main() { name := "xu"\n println("$name $$ \\$name")\n println(visible())\n println(3 & 1)\n println(true && true)\n}',
-                    output='xu $ $name\n3\n1\ntrue\n')
+                    '$' + native_tag + '\npub fn visible() int { << 3 }\nfn main() { name := "xu"\n println(name + " $ $$ \\$name $name")\n println(visible())\n println(3 & 1)\n println(true && true)\n}',
+                    output='xu $ $$ $name $name\n3\n1\ntrue\n')
             fixture('spec34_A1_immutable_assignment',
                     'fn main() { x := 1\n x = 2 }',
                     'cannot assign to immutable variable', diagnostics=("$x := value",))
@@ -879,7 +879,8 @@ def main():
             fixture('branch_closure_loan', 'fn bad(flag bool) { $x := 1\n y := 2\n $r := &x\n if flag { r = &y }\n f := fn() int { << *r }\n x = 3\n println(f())\n}\nfn main() { bad(false) }', 'because it is borrowed')
             fixture('branch_return_edge', 'fn check(flag bool) { $xs := [1]\n ys := [2]\n $r := &xs[0]\n if flag { println(*r)\n << } else { r = &ys[0] }\n xs.push(3)\n println(*r)\n}\nfn main() { check(false) }', output='2\n')
             fixture('branch_owner_escape', 'fn bad(flag bool) { x := 1\n $r := &x\n if flag { y := 2\n r = &y }\n println(*r)\n}\nfn main() { bad(true) }', 'does not outlive')
-            fixture('loop_rebind_reject', 'fn main() { x := 1\n y := 2\n $r := &x\n for i in 0:2 { r = &y }\n println(*r)\n}', 'loop back-edge')
+            fixture('loop_rebind_reject', 'fn main() { x := 1\n $r := &x\n for i in 0:2 { y := 2\n r = &y }\n println(*r)\n}', 'loop back-edge')
+            fixture('loop_rebind_outer_ok', 'fn main() { x := 1\n y := 2\n $r := &x\n for i in 0:2 { r = &y }\n println(*r)\n}', output='2\n')
             fixture('linear_rebind_kills_loan', 'fn main() { $xs := [1]\n ys := [2]\n $r := &xs[0]\n r = &ys[0]\n xs.push(3)\n println(*r)\n}', output='2\n')
             fixture('branch_local_nll', 'fn check(flag bool) { $x := 1\n r := &x\n if flag { x = 2 } else { println(*r) }\n}\nfn main() { check(true)\n check(false)\n}', output='1\n')
             fixture('match_safe_rebind', 'fn check(flag int) { $xs := [1]\n ys := [2]\n zs := [3]\n $r := &xs[0]\n match flag { 0 { r = &ys[0] } else { r = &zs[0] } }\n xs.push(4)\n println(*r)\n}\nfn main() { check(0)\n check(1)\n}', output='2\n3\n')

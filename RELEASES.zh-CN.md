@@ -6,6 +6,33 @@
 
 ---
 
+## Xu 0.18.0
+
+- **破坏性变更 — `${name}` 字符串插值与纯 `$` 字面量**：
+  - 字符串插值语法由 `$name` / `$$` 调整为 `${identifier}`（`src/xu/parser/parser.xu`、`src/xu/parser/expressions.xu`）。
+  - 未紧跟 `{` 的 `$`（如 `$`、`$$`、`$1`、`$name`、`$(cmd)`、`CONOUT$`）现一律作为字面字符 `$` 保留；`\$` 仍可转义 `$`（`\${name}` 得到字面量 `${name}`），非法 `${...}` 将在解析期报错。
+  - 原始反引号字符串、`const` 初始化器（`src/xu/parser/statements.xu`）、`match` 字符串模式与 `static_assert` 消息保持不插值语义。
+
+- **借用检查精度、返回生命周期健全性与结构化诊断（`P0-1`、`P0-2`）**：
+  - **路径敏感不相交字段借用与结构体引用字段重绑定**：在 `src/xu/borrow/path.xu` 新增 64 进制路径编码以支持同结构体不同字段的并发借用（`$&o.sub.x`、`$&o.sub.y`），在 `borrow_register_ref` 与 M162 字段重绑定路径按字段索引追踪结构体字面量引用借用（`src/xu/borrow/borrow.xu`、`src/xu/borrow/borrow_stmt.xu`），在 `borrow_hold_expr` 中按被调函数显式声明的 M156 返回生命周期过滤无关参数借用，并在 `src/xu/checker/scope_move.xu` 升级多引用参数 `expr_ref_origin` 溯源。
+  - **引用载荷枚举与循环回边固定点借用分析（`P2-1`）**：支持 `Opt#&T` / `Opt#$&T` 引用载荷枚举返回与模式绑定（`src/xu/checker/`、`src/xu/parser/`），并在 `src/xu/borrow/loop.xu` 实现循环回边 Kleene 固定点与路径拓宽检查。
+  - **结构化 JSON 诊断与错误码收口**：在 `src/xu/typeenv/diag_json.xu` 新增 `summary`、`related_spans`（含 `borrow_start`、`borrow_last_use`）、`notes` 与 `help` 字段，在 `src/xu/borrow/borrow.xu` 补充借用冲突时间线，并扩展所有权与语义错误分类（`XU020` / `XU099`）。
+
+- **快编译开发档、Drop 引导缓冲复用与仿射重物质化（`P0-3`、`P1-3`）**：
+  - **`--fast` / `XU_FAST_DEV=1` 快编译档**：新增单遍线性寄存器分配（`src/xu/codegen/regalloc_fast.xu`）、轻量中端 `opt.pm_run_fast`（`src/xu/opt/pipeline.xu`）及与常规构建隔离的 `fn_cache` 键（`src/xu/driver/`），支持 `xu run`、`xu build` 与 `xu test`。
+  - **切片原地复用与仿射重物质化**：将 Perceus 启发式原地缓冲复用扩展至拥有型切片 `[]T`（`src/xu/opt/opt_drop_reuse.xu`），并在 `src/xu/codegen/regalloc_remat.xu` 新增 `base + imm` 仿射重物质化以缓解高寄存器压力循环溢出。
+
+- **结构化并发、非拥有切片视图、编译期字段反射与 FFI 资源契约（`P1-1`、`P1-2`）**：
+  - **`split_mut`（`[$]T`）、`xu.scope` 与 `sync.Shared#T`**：新增非拥有视图 `[$]T` 与零拷贝不相交可变切片拆分 `split_mut`、词法作用域结构化协程借用 `xu.scope { ... }` 以及 `src/sync/shared.xu` 不可变原子引用计数句柄（`src/xu/checker/concurrency.xu`、`src/xu/lower/lower_scope.xu`、`src/xu/lower/lower.xu`，并补全临时 `sync.Shared` 接收者及借用延迟释放）。
+  - **编译期字段反射与 FFI 线性契约**：支持单态化期 `if const`、`for const`、`@fields(T)` 与类型安全字段访问原语（`field_get`、`field_get_mut`、`field_set`）及其无循环直线 MIR 展开（`src/xu/checker/comptime.xu`、`src/xu/borrow/comptime.xu`、`src/xu/lower/lower_comptime.xu`）；新增 `@acquire` / `@release` FFI 属性接入 `@obligation` 与 `xu cbind` C11 头属性生成（`src/xu/ffi/`、`src/xu/cbind/cbind.xu`）。
+
+- **SMT 等价验证、XACP 协议增强与 CI 回归覆盖（`P2-2`）**：
+  - **离线 Z3 MIR 验证器与优化器修复**：新增离线 `QF_BV` 等价验证器 `scripts/tools/mir_smt_verify.py`（核验 `--no-opt` 与默认 / `--fast` 等价性并校验候选程序无陷阱条件），修复 `opt_divc` 截断死指令链表及 `dc_propagate_temps` 中 `BIN_ADD`/`BIN_MUL` 未证明不溢出即标记非负导致的误编译（`src/xu/opt/opt_divc_slice.xu`、`src/xu/opt/opt_divc.xu`）。
+  - **语言语义、降级与 Wasm 后端修复**：修复窄整数常量类型保持与回绕/类型不匹配检查（`src/xu/checker/const_eval.xu`）、`@arith(saturate)` `u32` 乘法跨越有符号位时的无符号钳位（`src/xu/lower/lower_arith.xu`）、`@noreturn` 正常返回检查（`src/xu/checker/fn_check.xu`）、`>>>` 块内控制流递归分析（`src/xu/checker/throw.xu`）、freestanding `wasm32` 移除 WASI 导入（`src/xu/driver/driver.xu`）以及 Wasm `f32`/`fsqrt` 指令发射（`src/xu/codegen/wasm_base.xu`）。
+  - **标准库、LSP、结构化诊断与 `xu test` 修复**：补全 CSV 多字节 UTF-8 分隔符支持（`src/encoding/csv/mod.xu`）、修复 `unix_milli`/`unix_micro` 大年份乘法溢出（`src/time/mod.xu`）、为 `os.entries`、`os.dir_fs.read_dir` 与 `os.remove_all` 改用 NUL 分隔目录枚举以保留含换行符文件名（同时保持 `os.read_dir`/`os.listdir` 为 `\n` 分隔，`src/runtime/core/host_fs.xu`、`src/runtime/core/host_win.xu`、`src/os/mod.xu`）、同步流式 JSON `token()` 与 `decode_next()` 容器状态（`src/encoding/json/stream.xu`）、实现作用域敏感且跳过字符串/注释的 LSP 重命名（`src/cmd/lsp/main.xu`）、为 `--diag-format=json` 与常驻 `xu introspect --jsonl` 提供非致命词法/语法错误恢复（`src/xu/lexer/`、`src/xu/parser/`、`src/xu/driver/`），并接入 `xu test` 完整测试入口构建与执行（`src/xu/ast/program.xu`、`src/xu/driver/`）。
+  - **XACP 控制协议与桌面打包**：新增非阻塞谓词等待 `ui.wait_for`（`src/xacp/wait.xu`）、面向 Windows 的纯 Xu 环形缓冲 `proc.output` / `xu xacp record` 回退（`src/xacp/output.xu`、`src/cmd/xacp/main.xu`）及 `--desktop --xacp [--xacp-port PORT]` 打包集成（`src/xu/driver/`、`src/cmd/desktop/`）。
+  - **XuOS 运行时扩展、种子隔离与公开 v0.18 门禁**：扩展 XuOS 运行时原语（`src/runtime/core/`），将 XuOS `@naked` x64 内核按 `$xuos x64` / `$!xuos` / `$xuos !x64` 条件编译标签隔离（`src/runtime/core/host_xuos_naked_*.xu`、`src/xu/ffi/ffi.xu`、`src/xu/checker/checker.xu`）以恢复 `0.17.x` 种子直接自举 `0.18.0`，同步 `VERSION` 与各模块清单至 `0.18.0`，并新增公开 CI 回归门禁 `scripts/test_v018_features.py`（`make v018-test`、`.github/workflows/ci.yml`）。
+
 ## Xu 0.17.2
 
 - **MIR 优化、SIMD 自动向量化与后端代码生成**：
