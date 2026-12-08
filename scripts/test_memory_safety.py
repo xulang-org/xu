@@ -1566,7 +1566,7 @@ fn main() int {
         }
     }
     if acc == 524288 {
-        print("ok\\n")
+        println("ok")
     }
     << 0
 }
