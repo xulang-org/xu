@@ -1640,4 +1640,98 @@ fn strings_index_ok(s &string) string {
             "JSON=3|1,2|4|a:10+20,b:30\n"
         ),
     ),
+    PosCase(
+        name="os_entries_newline_filename",
+        code=r"""@main
+
+#os
+
+fn expect_missing_entries(p string) bool {
+    _ := os.entries(p) >>> (err) {
+        _ := err
+        << true
+    }
+    << false
+}
+
+fn path_exists(p string) bool {
+    _ := os.stat(p) >>> (err) {
+        _ := err
+        << false
+    }
+    << true
+}
+
+fn main() int {
+    base := os.temp_dir()
+    dir := base + "/xu_nl_test_" + str(os.getpid())
+    _ := os.remove_all(dir + "")
+    os.mkdir_all(dir + "") >>> (err) {
+        println("MKDIR_ERR:" + err.msg())
+        << 1
+    }
+    nl_name := "day1\nday2.txt"
+    os.write(dir + "/" + nl_name, "hello-nl") >>> (err) {
+        println("WRITE_NL_ERR:" + err.msg())
+        << 1
+    }
+    os.write(dir + "/plain.txt", "hello-plain") >>> (err) {
+        println("WRITE_PLAIN_ERR:" + err.msg())
+        << 1
+    }
+    ents := os.entries(dir + "") >>> (err) {
+        println("ENTRIES_ERR:" + err.msg())
+        << 1
+    }
+    $found_nl := false
+    $found_plain := false
+    for i in 0:ents.len {
+        if ents[i].name == nl_name && !ents[i].is_dir {
+            found_nl = true
+        } else if ents[i].name == "plain.txt" && !ents[i].is_dir {
+            found_plain = true
+        }
+    }
+    if ents.len != 2 || !found_nl || !found_plain {
+        println("ENTRIES_MISMATCH:" + str(ents.len))
+        << 1
+    }
+    dfs := os.dir_fs(dir + "")
+    dents := dfs.read_dir(".") >>> (err) {
+        println("DIRFS_ERR:" + err.msg())
+        << 1
+    }
+    $df_nl := false
+    for i in 0:dents.len {
+        if dents[i].name == nl_name && !dents[i].is_dir {
+            df_nl = true
+        }
+    }
+    if dents.len != 2 || !df_nl {
+        println("DIRFS_MISMATCH:" + str(dents.len))
+        << 1
+    }
+    got := os.read(dir + "/" + nl_name) >>> (err) {
+        println("READ_NL_ERR:" + err.msg())
+        << 1
+    }
+    if got != "hello-nl" {
+        println("READ_MISMATCH:" + got)
+        << 1
+    }
+    if !expect_missing_entries(dir + "/does-not-exist") {
+        println("MISSING_NO_ERR")
+        << 1
+    }
+    rc := os.remove_all(dir + "")
+    if rc != 0 || path_exists(dir + "") {
+        println("RM_FAIL:" + str(rc))
+        << 1
+    }
+    println("OS_ENTRIES_NL=PASS")
+    << 0
+}
+""",
+        expect_stdout="OS_ENTRIES_NL=PASS\n",
+    ),
 ]
