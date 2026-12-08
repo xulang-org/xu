@@ -6,6 +6,12 @@
 
 ---
 
+## Xu 0.18.2
+
+- **Runtime Global Slot Isolation (`G_MEDIUM_BYTES` vs `G_FFI_CACHE`)**:
+  - Moved `G_MEDIUM_BYTES` from runtime global word `13` to `166` in `src/runtime/core/core.xu`, eliminating a slot collision with `G_FFI_CACHE = 13` (`src/runtime/core/ffi.xu`) where caching freed medium buffers (`>= 32 KiB`) could overwrite the FFI symbol table pointer and trigger a `SIGSEGV` on subsequent `extern "C"` calls.
+  - Added cross-platform regression test `R15_medium_freelist_ffi_slot_isolation` (`opt` + `--no-opt`, `debug_free=False`) to `scripts/test_memory_safety.py`.
+
 ## Xu 0.18.1
 
 `Xu 0.18.1` supersedes the unpublished `0.18.0` cut and includes all `0.18.0` features listed below alongside a bounds-check soundness fix:

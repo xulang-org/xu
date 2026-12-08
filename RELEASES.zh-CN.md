@@ -6,6 +6,12 @@
 
 ---
 
+## Xu 0.18.2
+
+- **运行时全局槽位隔离（`G_MEDIUM_BYTES` 与 `G_FFI_CACHE` 冲突修复）**：
+  - 将 `src/runtime/core/core.xu` 中的 `G_MEDIUM_BYTES` 从全局槽位 `13` 迁至 `166`，消除与 `src/runtime/core/ffi.xu` 中 `G_FFI_CACHE = 13` 的槽位冲突，避免释放中型缓冲（`>= 32 KiB`）后覆盖 FFI 符号缓存指针并在后续 `extern "C"` 调用时触发 `SIGSEGV`。
+  - 在 `scripts/test_memory_safety.py` 新增跨平台回归用例 `R15_medium_freelist_ffi_slot_isolation`（覆盖 `opt` 与 `--no-opt`，`debug_free=False`）。
+
 ## Xu 0.18.1
 
 `Xu 0.18.1` 替代未正式发布的 `0.18.0` 构建，包含下方列出的全部 `0.18.0` 特性及一项优化器边界检查健全性修复：
