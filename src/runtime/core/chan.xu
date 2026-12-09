@@ -36,15 +36,15 @@ const C_RWAIT_TAIL = 440
 const C_SEL_FLAG = 448
 const C_RWAKE_NEED = 456
 const C_SWAKE_NEED = 464
-const C_SPIN_MISS = 472
-// Cache line 4 (512..639): atomic RC isolated from cold header/lock/waiters.
+// Cache line 4 (512..639): atomic RC (512) and spin-miss counter (576, 64B-isolated from C_RC & wake flags).
 const C_RC = 512
+const C_SPIN_MISS = 576
 const C_SIZE = 640
 const C_INLINE_CAP = 16
 const C_INLINE_SIZE = 896
 const C_LF_CLOSED_BIT = 4611686018427387904
 const C_LF_POS_MASK = 4611686018427387903
-const CHAN_LF_FAST_SPIN = 32
+const CHAN_LF_FAST_SPIN = 96
 const CHAN_BUF_SPIN_ITERS = 512
 const CHAN_SPIN_MISS_LIMIT = 2
 const CHAN_SPIN_PROBE_MASK = 63
@@ -534,7 +534,9 @@ fn chan_put(ch int, src int, esize int) {
             }
         }
     }
-    progress()
+    if gword(G_SCHED) != 0 {
+        progress()
+    }
 }
 
 fn chan_take(ch int, dst int, esize int) {
@@ -564,7 +566,9 @@ fn chan_take(ch int, dst int, esize int) {
             }
         }
     }
-    progress()
+    if gword(G_SCHED) != 0 {
+        progress()
+    }
 }
 
 fn panic_send_closed() {
@@ -1029,10 +1033,8 @@ fn chan_send_slow(ch int, src int, esize int) {
                     }
                 }
                 spun = false
-                s := sched()
-                t := current_task_mt(s, mt)
                 chan_record_spin_miss(ch)
-                m_park_switch(mt, t, PARK_CHAN_SEND, ch)
+                m_park_switch_cur(mt, PARK_CHAN_SEND, ch)
             }
             <<
         }
@@ -1122,10 +1124,8 @@ fn chan_send_slow(ch int, src int, esize int) {
                 }
             }
             spun = false
-            s := sched()
-            t := current_task_mt(s, mt)
             if cap > 0 { chan_record_spin_miss(ch) }
-            m_park_switch(mt, t, PARK_CHAN_SEND, ch)
+            m_park_switch_cur(mt, PARK_CHAN_SEND, ch)
         }
         <<
     }
@@ -1198,7 +1198,34 @@ fn chan_send_slow(ch int, src int, esize int) {
 
 // Unbuffered sends complete once a receiver has taken the value.
 pub fn chan_send(ch int, src int, esize int) {
-    if rt_mt_active() && ch != 0 && esize == 8 {
+    if !rt_mt_active() {
+        if ch != 0 && ld(ch + C_CLOSED) == 0 && (ld(ch + C_LF_TAIL) & C_LF_CLOSED_BIT) == 0 {
+            cap := ld(ch + C_CAP)
+            if cap > 0 {
+                if esize == 8 {
+                    $buf := ld(ch + C_LF_BUF)
+                    if buf == 0 { buf = chan_lf_ensure_buf(ch, false) }
+                    pos := ld(ch + C_LF_TAIL)
+                    slot := chan_lf_slot(buf, pos, cap, ld(ch + C_LF_MASK))
+                    if ld(slot) == pos * 2 {
+                        rt_store(slot + 8, 8, rt_load(src, 8))
+                        st(slot, pos * 2 + 1)
+                        st(ch + C_LF_TAIL, pos + 1)
+                        st(ch + C_SENT, ld(ch + C_SENT) + 1)
+                        if ld(ch + C_WAITER) != 0 { chan_wake_st_waiter(ch) }
+                        if gword(G_SCHED) != 0 { progress() }
+                        <<
+                    }
+                } else if ld(ch + C_COUNT) < cap && ld(ch + C_DIRECT) == 0 {
+                    chan_put(ch, src, esize)
+                    <<
+                }
+            }
+        }
+        chan_send_slow(ch, src, esize)
+        <<
+    }
+    if ch != 0 && esize == 8 {
         s := gword(G_SCHED)
         if s != 0 {
             mt := ld(s + S_MT_STATE)
@@ -1233,7 +1260,7 @@ pub fn chan_send(ch int, src int, esize int) {
                             <<
                         }
                     } else if diff < 0 {
-                        if full_spins < CHAN_LF_FAST_SPIN && chan_allow_spin(ch) {
+                        if full_spins < CHAN_LF_FAST_SPIN && atomic_load(c_ptr(mt + MT_ACTIVE_M)) > 1 && atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) == 0 && chan_allow_spin(ch) {
                             if (full_spins & 3) == 0 {
                                 rt_syscall(SYS_CPU_PAUSE, 0, 0, 0, 0, 0, 0)
                             }
@@ -1351,10 +1378,8 @@ fn chan_recv_slow(ch int, dst int, esize int) bool {
                     }
                 }
                 spun = false
-                s := sched()
-                t := current_task_mt(s, mt)
                 chan_record_spin_miss(ch)
-                m_park_switch(mt, t, PARK_CHAN_RECV, ch)
+                m_park_switch_cur(mt, PARK_CHAN_RECV, ch)
             }
             << false
         }
@@ -1430,10 +1455,8 @@ fn chan_recv_slow(ch int, dst int, esize int) bool {
                 atomic_store(c_ptr(ch + C_LOCK), 0)
             }
             spun = false
-            s := sched()
-            t := current_task_mt(s, mt)
             if ld(ch + C_CAP) > 0 { chan_record_spin_miss(ch) }
-            m_park_switch(mt, t, PARK_CHAN_RECV, ch)
+            m_park_switch_cur(mt, PARK_CHAN_RECV, ch)
         }
         << false
     }
@@ -1472,7 +1495,34 @@ fn chan_recv_slow(ch int, dst int, esize int) bool {
 
 // Receive into dst; false when the channel is closed and drained.
 pub fn chan_recv(ch int, dst int, esize int) bool {
-    if rt_mt_active() && ch != 0 && esize == 8 {
+    if !rt_mt_active() {
+        if ch != 0 && ld(ch + C_DIRECT) == 0 {
+            cap := ld(ch + C_CAP)
+            if cap > 0 {
+                if esize == 8 {
+                    buf := ld(ch + C_LF_BUF)
+                    if buf != 0 {
+                        pos := ld(ch + C_LF_HEAD)
+                        slot := chan_lf_slot(buf, pos, cap, ld(ch + C_LF_MASK))
+                        if ld(slot) == pos * 2 + 1 {
+                            rt_store(dst, 8, rt_load(slot + 8, 8))
+                            st(slot, (pos + cap) * 2)
+                            st(ch + C_LF_HEAD, pos + 1)
+                            st(ch + C_RECVD, ld(ch + C_RECVD) + 1)
+                            if ld(ch + C_WAITER) != 0 { chan_wake_st_waiter(ch) }
+                            if gword(G_SCHED) != 0 { progress() }
+                            << true
+                        }
+                    }
+                } else if ld(ch + C_COUNT) > 0 {
+                    chan_take(ch, dst, esize)
+                    << true
+                }
+            }
+        }
+        << chan_recv_slow(ch, dst, esize)
+    }
+    if ch != 0 && esize == 8 {
         s := gword(G_SCHED)
         if s != 0 {
             mt := ld(s + S_MT_STATE)
@@ -1509,7 +1559,7 @@ pub fn chan_recv(ch int, dst int, esize int) bool {
                                 ->
                             }
                         }
-                        if empty_spins < CHAN_LF_FAST_SPIN && chan_allow_spin(ch) {
+                        if empty_spins < CHAN_LF_FAST_SPIN && atomic_load(c_ptr(mt + MT_ACTIVE_M)) > 1 && atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) == 0 && chan_allow_spin(ch) {
                             if (empty_spins & 3) == 0 {
                                 rt_syscall(SYS_CPU_PAUSE, 0, 0, 0, 0, 0, 0)
                             }
