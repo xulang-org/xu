@@ -5,6 +5,8 @@
 
 const SHA256_SUPPORTED = "_xu_crypto_sha256_sha256_hw_supported"
 const SHA256_COMPRESS = "_xu_crypto_sha256_sha256_hw_compress_block"
+const SHA256_COMPRESS_MANY = "_xu_crypto_sha256_sha256_hw_compress_many"
+const SHA256_PBKDF2 = "_xu_crypto_sha256_sha256_hw_pbkdf2_iter"
 const CRC32_IEEE_SUPPORTED = "_xu_hash_crc32_crc32_hw_ieee_supported"
 const CRC32_CAS_SUPPORTED = "_xu_hash_crc32_crc32_hw_cas_supported"
 const CRC32_IEEE = "_xu_hash_crc32_crc32_hw_ieee"
@@ -23,6 +25,7 @@ const SHA256_K [64]int = [64]int{
 
 pub fn sha256_hw_entry(label &string) bool {
     << *label == SHA256_SUPPORTED || *label == SHA256_COMPRESS ||
+       *label == SHA256_COMPRESS_MANY || *label == SHA256_PBKDF2 ||
        *label == CRC32_IEEE_SUPPORTED || *label == CRC32_CAS_SUPPORTED ||
        *label == CRC32_IEEE || *label == CRC32_CAS
 }
@@ -106,11 +109,113 @@ fn emit_arm64_crc32_kernel(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[
     e32(cb, 0xD65F03C0)
 }
 
+fn emit_arm64_sha256_rounds(cb $&mc.CodeBuffer, k_reg int) {
+    for i in 0:16 {
+        v := 2 + (i & 3)
+        e32(cb, 0x3DC00000 | (i << 10) | (k_reg << 5) | 6)
+        a64_rrr(cb, 0x4EA08400, 6, v, 6) // add v6.4s, vV.4s, v6.4s
+        a64_rrr(cb, 0x4EA01C00, 7, 0, 0)
+        emit_sha256h(cb, 0, 1, 6)
+        emit_sha256h2(cb, 1, 7, 6)
+        if i < 12 {
+            e32(cb, 0x5E282800 | ((2 + ((i + 1) & 3)) << 5) | v) // sha256su0
+            a64_rrr(cb, 0x5E006000, v, 2 + ((i + 2) & 3), 2 + ((i + 3) & 3)) // sha256su1
+        }
+    }
+}
+
+// Fused ARMv8 SHA2 PBKDF2-HMAC-SHA256 inner iteration loop:
+// x0 = &inner_st, x1 = &outer_st, x2 = &first_u, x3 = &out_t, x4 = bits, x5 = rounds.
+// Keeps inner/outer midstates, padding words, U, and XOR accumulator T 100% in
+// caller-saved NEON registers (v0..v7, v16..v25) with zero per-round memory stores.
+fn emit_arm64_sha256_pbkdf2(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.Reloc, label &string) {
+    bail_lbl := *label + ".bail"
+    loop_lbl := *label + ".loop"
+    e32(cb, 0xF10000BF) // cmp x5, #0
+    a64_branch_reloc(cb, relocs, 0x5400000D, ~bail_lbl, mc.RELOC_ARM64_COND_BR19) // b.le bail
+
+    // Load inner_st into v18 (ABCD), v19 (EFGH) and outer_st into v20 (ABCD), v21 (EFGH).
+    for i in 0:8 {
+        a64_ldr(cb, 6, 0, i * 8)
+        e32(cb, 0x4E041C00 | ((i & 3) << 19) | (6 << 5) | (18 + (i >> 2)))
+    }
+    for i in 0:8 {
+        a64_ldr(cb, 6, 1, i * 8)
+        e32(cb, 0x4E041C00 | ((i & 3) << 19) | (6 << 5) | (20 + (i >> 2)))
+    }
+
+    // Build constant 32-byte SHA-256 padding words W[8..15] in v22, v23.
+    a64_rrr(cb, 0x6E201C00, 22, 22, 22) // eor v22.16b, v22.16b, v22.16b
+    a64_rrr(cb, 0x6E201C00, 23, 23, 23) // eor v23.16b, v23.16b, v23.16b
+    a64_mov_imm(cb, 6, 0x80000000)
+    e32(cb, 0x4E041C00 | (0 << 19) | (6 << 5) | 22) // ins v22.s[0], w6
+    e32(cb, 0xD360FC86) // lsr x6, x4, #32
+    e32(cb, 0x4E041C00 | (2 << 19) | (6 << 5) | 23) // ins v23.s[2], w6
+    e32(cb, 0x4E041C00 | (3 << 19) | (4 << 5) | 23) // ins v23.s[3], w4
+
+    // Load initial U_1 from [x2] -> v16, v17 (host 32-bit lane order); init T (v24, v25) = U_1.
+    a64_ldr(cb, 2, 2, 0)
+    a64_ldr(cb, 3, 3, 0)
+    e32(cb, 0x3DC00000 | (0 << 10) | (2 << 5) | 16) // ldr q16, [x2, #0]
+    e32(cb, 0x3DC00000 | (1 << 10) | (2 << 5) | 17) // ldr q17, [x2, #16]
+    e32(cb, 0x6E200800 | (16 << 5) | 16) // rev32 v16.16b, v16.16b
+    e32(cb, 0x6E200800 | (17 << 5) | 17) // rev32 v17.16b, v17.16b
+    a64_rrr(cb, 0x4EA01C00, 24, 16, 16)
+    a64_rrr(cb, 0x4EA01C00, 25, 17, 17)
+
+    lit := cb.len()
+    e32(cb, 0) // adr x7, SHA256_K
+
+    syms.define_label(~loop_lbl, cb.len())
+    // Inner compression: state = (v18, v19), msg = (v16, v17, v22, v23).
+    a64_rrr(cb, 0x4EA01C00, 0, 18, 18)
+    a64_rrr(cb, 0x4EA01C00, 1, 19, 19)
+    a64_rrr(cb, 0x4EA01C00, 2, 16, 16)
+    a64_rrr(cb, 0x4EA01C00, 3, 17, 17)
+    a64_rrr(cb, 0x4EA01C00, 4, 22, 22)
+    a64_rrr(cb, 0x4EA01C00, 5, 23, 23)
+    emit_arm64_sha256_rounds(cb, 7)
+    a64_rrr(cb, 0x4EA08400, 2, 0, 18) // v2 = inner digest [h0..h3]
+    a64_rrr(cb, 0x4EA08400, 3, 1, 19) // v3 = inner digest [h4..h7]
+
+    // Outer compression: state = (v20, v21), msg = (v2, v3, v22, v23).
+    a64_rrr(cb, 0x4EA01C00, 0, 20, 20)
+    a64_rrr(cb, 0x4EA01C00, 1, 21, 21)
+    a64_rrr(cb, 0x4EA01C00, 4, 22, 22)
+    a64_rrr(cb, 0x4EA01C00, 5, 23, 23)
+    emit_arm64_sha256_rounds(cb, 7)
+    a64_rrr(cb, 0x4EA08400, 16, 0, 20) // v16 = U_next [h0..h3]
+    a64_rrr(cb, 0x4EA08400, 17, 1, 21) // v17 = U_next [h4..h7]
+    a64_rrr(cb, 0x6E201C00, 24, 24, 16) // eor v24.16b, v24.16b, v16.16b
+    a64_rrr(cb, 0x6E201C00, 25, 25, 17) // eor v25.16b, v25.16b, v17.16b
+
+    e32(cb, 0xF10004A5) // subs x5, x5, #1
+    a64_branch_reloc(cb, relocs, 0x5400000C, loop_lbl, mc.RELOC_ARM64_COND_BR19) // b.gt loop
+
+    e32(cb, 0x6E200800 | (24 << 5) | 24) // rev32 v24.16b, v24.16b
+    e32(cb, 0x6E200800 | (25 << 5) | 25) // rev32 v25.16b, v25.16b
+    e32(cb, 0x3D800000 | (0 << 10) | (3 << 5) | 24) // str q24, [x3, #0]
+    e32(cb, 0x3D800000 | (1 << 10) | (3 << 5) | 25) // str q25, [x3, #16]
+    a64_mov_imm(cb, 0, 1)
+    e32(cb, 0xD65F03C0)
+
+    syms.define_label(bail_lbl, cb.len())
+    a64_mov_imm(cb, 0, 0)
+    e32(cb, 0xD65F03C0)
+
+    a64_patch_adr(cb, lit, 7)
+    for i in 0:64 { cb.emit_u32_le(SHA256_K[i]) }
+}
+
 pub fn emit_arm64_sha256(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.Reloc, label &string, os int, object bool) {
     syms.define_label(*label, cb.len())
     if os == target.OS_LINUX && !object { a64_bti_jc(cb) }
     if *label == SHA256_SUPPORTED {
         emit_arm64_crypto_probe(cb, syms, relocs, label, os, object, 6)
+        <<
+    }
+    if *label == SHA256_PBKDF2 {
+        emit_arm64_sha256_pbkdf2(cb, syms, relocs, label)
         <<
     }
     if *label == CRC32_IEEE_SUPPORTED || *label == CRC32_CAS_SUPPORTED {
@@ -126,14 +231,26 @@ pub fn emit_arm64_sha256(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]m
         <<
     }
 
-    // x0 points to eight int64 state words. x1 is the input descriptor
-    // and x2 the byte offset. SHA2 instructions operate on 32-bit lanes.
+    // x0 = &State (eight int64 words), x1 = &string descriptor, x2 = off, [x3 = blocks].
+    done_lbl := *label + ".done"
+    blk_lbl := *label + ".blk"
+    if *label == SHA256_COMPRESS {
+        a64_mov_imm(cb, 3, 1)
+    } else {
+        e32(cb, 0xF100007F) // cmp x3, #0
+        a64_branch_reloc(cb, relocs, 0x5400000D, ~done_lbl, mc.RELOC_ARM64_COND_BR19) // b.le done
+    }
+
     a64_ldr(cb, 4, 1, 0)
     a64_rrr(cb, 0x8B000000, 4, 4, 2)
     for i in 0:8 {
         a64_ldr(cb, 6, 0, i * 8)
         e32(cb, 0x4E041C00 | ((i & 3) << 19) | (6 << 5) | (i >> 2)) // ins vD.s[lane], w6
     }
+    lit := cb.len()
+    e32(cb, 0) // adr x5, round constants
+
+    syms.define_label(~blk_lbl, cb.len())
     a64_rrr(cb, 0x4EA01C00, 16, 0, 0) // save ABCD
     a64_rrr(cb, 0x4EA01C00, 17, 1, 1) // save EFGH
     for i in 0:4 {
@@ -141,26 +258,19 @@ pub fn emit_arm64_sha256(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]m
         e32(cb, 0x3DC00000 | (i << 10) | (4 << 5) | v) // ldr qV, [x4, #16*i]
         e32(cb, 0x6E200800 | (v << 5) | v) // rev32 vV.16b, vV.16b
     }
-    lit := cb.len()
-    e32(cb, 0) // adr x5, round constants
-    for i in 0:16 {
-        v := 2 + (i & 3)
-        e32(cb, 0x3DC00000 | (i << 10) | (5 << 5) | 6)
-        a64_rrr(cb, 0x4EA08400, 6, v, 6) // add v6.4s, vV.4s, v6.4s
-        a64_rrr(cb, 0x4EA01C00, 7, 0, 0)
-        emit_sha256h(cb, 0, 1, 6)
-        emit_sha256h2(cb, 1, 7, 6)
-        if i < 12 {
-            e32(cb, 0x5E282800 | ((2 + ((i + 1) & 3)) << 5) | v) // sha256su0
-            a64_rrr(cb, 0x5E006000, v, 2 + ((i + 2) & 3), 2 + ((i + 3) & 3)) // sha256su1
-        }
-    }
+    e32(cb, 0x91010084) // add x4, x4, #64
+    emit_arm64_sha256_rounds(cb, 5)
     a64_rrr(cb, 0x4EA08400, 0, 0, 16)
     a64_rrr(cb, 0x4EA08400, 1, 1, 17)
+    e32(cb, 0xF1000463) // subs x3, x3, #1
+    a64_branch_reloc(cb, relocs, 0x5400000C, blk_lbl, mc.RELOC_ARM64_COND_BR19) // b.gt .blk
+
     for i in 0:8 {
         e32(cb, 0x0E043C00 | ((i & 3) << 19) | ((i >> 2) << 5) | 6) // umov w6, vN.s[lane]
         a64_str(cb, 6, 0, i * 8)
     }
+    syms.define_label(done_lbl, cb.len())
+    a64_mov_imm(cb, 0, 1)
     e32(cb, 0xD65F03C0)
     a64_patch_adr(cb, lit, 5)
     for i in 0:64 { cb.emit_u32_le(SHA256_K[i]) }
@@ -177,18 +287,16 @@ fn x64_sha_pack2(cb $&mc.CodeBuffer, xmm_dst int, off_lo int, off_hi int) {
     x64_movq_to_xmm(cb, xmm_dst, X_RAX)
 }
 
-fn x64_sha_add_pair(cb $&mc.CodeBuffer, xmm_src int, off_lo int, off_hi int) {
+fn x64_sha_store_pair(cb $&mc.CodeBuffer, xmm_src int, off_lo int, off_hi int) {
     x64_movq_from_xmm(cb, X_RAX, xmm_src)
     x64_rex(cb, false, X_RAX, X_RCX, false)
     xb(cb, 0x89)
-    x64_modrm_rr(cb, X_RAX, X_RCX) // mov ecx, eax
-    x64_op_mem(cb, false, 0x03, X_RCX, X_RDI, off_lo) // add ecx, [rdi + off_lo]
+    x64_modrm_rr(cb, X_RAX, X_RCX) // mov ecx, eax (zero-extends low 32 bits)
     x64_str(cb, X_RCX, X_RDI, off_lo)
     xb(cb, 0x48)
     xb(cb, 0xC1)
     xb(cb, 0xE8)
-    xb(cb, 32) // shr rax, 32
-    x64_op_mem(cb, false, 0x03, X_RAX, X_RDI, off_hi) // add eax, [rdi + off_hi]
+    xb(cb, 32) // shr rax, 32 (zero-extends high 32 bits)
     x64_str(cb, X_RAX, X_RDI, off_hi)
 }
 
@@ -329,7 +437,7 @@ fn emit_x64_crc32c(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.Relo
     x64_ret(cb)
 }
 
-// Emits x86-64 SHA-NI hardware SHA-256 probe and 64-byte block compressor.
+// Emits x86-64 SHA-NI hardware SHA-256 probe and multi-block 64-byte compressor.
 pub fn emit_x64_sha256(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.Reloc, label &string, os int, emit_cfi bool) {
     syms.define_label(*label, cb.len())
     if emit_cfi { x64_endbr64(cb) }
@@ -337,7 +445,7 @@ pub fn emit_x64_sha256(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.
         emit_x64_cpu_probe(cb, syms, relocs, label, os, 2)
         <<
     }
-    if *label == CRC32_IEEE_SUPPORTED || *label == CRC32_IEEE {
+    if *label == SHA256_PBKDF2 || *label == CRC32_IEEE_SUPPORTED || *label == CRC32_IEEE {
         xb(cb, 0x31)
         xb(cb, 0xC0) // xor eax, eax
         x64_ret(cb)
@@ -351,13 +459,24 @@ pub fn emit_x64_sha256(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.
         emit_x64_crc32c(cb, syms, relocs, label)
         <<
     }
-    // rdi = &State (8 int64 words), rsi = &string, rdx = off.
+
+    // rdi = &State (8 int64 words), rsi = &string, rdx = off, [rcx = blocks].
+    done_lbl := *label + ".done"
+    blk_lbl := *label + ".blk"
+    table_lbl := *label + ".tbl"
+    if *label == SHA256_COMPRESS {
+        x64_mov_imm(cb, X_R11, 1)
+    } else {
+        x64_test(cb, X_RCX)
+        x64_jcc(cb, relocs, CC_LE, ~done_lbl)
+        x64_mov(cb, X_R11, X_RCX) // r11 = blocks remaining (preserved across x64_sha_pack2)
+    }
+
     x64_ldr(cb, X_RSI, X_RSI, 0)
     x64_op_rr(cb, 0x01, X_RDX, X_RSI) // rsi = data + off
-    table_lbl := SHA256_COMPRESS + ".tbl"
     x64_lea_label(cb, relocs, X_R8, ~table_lbl)
 
-    // Pack h0..h7 into xmm1 = (F,E,B,A) and xmm2 = (H,G,D,C).
+    // Pack h0..h7 into xmm1 = (F,E,B,A) and xmm2 = (H,G,D,C) once before loop.
     x64_sha_pack2(cb, 1, 40, 32)
     x64_sha_pack2(cb, 7, 8, 0)
     xb(cb, 0x66)
@@ -371,6 +490,24 @@ pub fn emit_x64_sha256(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.
     xb(cb, 0x6C)
     x64_modrm_rr(cb, 2, 7) // punpcklqdq xmm2, xmm7
 
+    syms.define_label(~blk_lbl, cb.len())
+    // Save xmm1 in (r9, r10) and xmm2 in (rax, rdx) using only caller-saved GPRs & xmm0..xmm7.
+    x64_movq_from_xmm(cb, X_R9, 1)
+    xb(cb, 0x66)
+    xb(cb, 0x0F)
+    xb(cb, 0x70)
+    x64_modrm_rr(cb, 0, 1)
+    xb(cb, 0xEE) // pshufd xmm0, xmm1, 0xEE
+    x64_movq_from_xmm(cb, X_R10, 0)
+
+    x64_movq_from_xmm(cb, X_RAX, 2)
+    xb(cb, 0x66)
+    xb(cb, 0x0F)
+    xb(cb, 0x70)
+    x64_modrm_rr(cb, 0, 2)
+    xb(cb, 0xEE) // pshufd xmm0, xmm2, 0xEE
+    x64_movq_from_xmm(cb, X_RDX, 0)
+
     // Load 64-byte message block and byte-swap 32-bit big-endian words.
     x64_hex_mem(cb, 0x6F, 7, X_R8, 0)
     for i in 0:4 {
@@ -382,6 +519,7 @@ pub fn emit_x64_sha256(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.
         xb(cb, 0x00)
         x64_modrm_rr(cb, v, 7) // pshufb xmmV, xmm7
     }
+    x64_alu_imm(cb, 0, X_RSI, 64)
 
     for i in 0:16 {
         m0 := 3 + (i & 3)
@@ -434,19 +572,48 @@ pub fn emit_x64_sha256(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.
         }
     }
 
-    // Accumulate mod 2^32 back into [rdi + 0..56].
-    x64_sha_add_pair(cb, 1, 40, 32)
+    // Accumulate saved block state mod 2^32 in XMM lanes.
+    x64_movq_to_xmm(cb, 0, X_R9)
+    x64_movq_to_xmm(cb, 7, X_R10)
+    xb(cb, 0x66)
+    xb(cb, 0x0F)
+    xb(cb, 0x6C)
+    x64_modrm_rr(cb, 0, 7) // punpcklqdq xmm0, xmm7
+    xb(cb, 0x66)
+    xb(cb, 0x0F)
+    xb(cb, 0xFE)
+    x64_modrm_rr(cb, 1, 0) // paddd xmm1, xmm0
+
+    x64_movq_to_xmm(cb, 0, X_RAX)
+    x64_movq_to_xmm(cb, 7, X_RDX)
+    xb(cb, 0x66)
+    xb(cb, 0x0F)
+    xb(cb, 0x6C)
+    x64_modrm_rr(cb, 0, 7) // punpcklqdq xmm0, xmm7
+    xb(cb, 0x66)
+    xb(cb, 0x0F)
+    xb(cb, 0xFE)
+    x64_modrm_rr(cb, 2, 0) // paddd xmm2, xmm0
+
+    x64_alu_imm(cb, 5, X_R11, 1) // sub r11, 1
+    x64_jcc(cb, relocs, CC_G, blk_lbl)
+
+    // Store final accumulated h0..h7 back into [rdi + 0..56].
+    x64_sha_store_pair(cb, 1, 40, 32)
     xb(cb, 0x66)
     xb(cb, 0x0F)
     xb(cb, 0x6D)
     x64_modrm_rr(cb, 1, 1) // punpckhqdq xmm1, xmm1
-    x64_sha_add_pair(cb, 1, 8, 0)
-    x64_sha_add_pair(cb, 2, 56, 48)
+    x64_sha_store_pair(cb, 1, 8, 0)
+    x64_sha_store_pair(cb, 2, 56, 48)
     xb(cb, 0x66)
     xb(cb, 0x0F)
     xb(cb, 0x6D)
     x64_modrm_rr(cb, 2, 2) // punpckhqdq xmm2, xmm2
-    x64_sha_add_pair(cb, 2, 24, 16)
+    x64_sha_store_pair(cb, 2, 24, 16)
+
+    syms.define_label(done_lbl, cb.len())
+    x64_mov_imm(cb, X_RAX, 1)
     x64_ret(cb)
 
     syms.define_label(table_lbl, cb.len())
