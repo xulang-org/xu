@@ -1140,3 +1140,599 @@ pub fn re_sep_replace_parts(s &string, repl &string, sep_b int, cls &[7]int, pbu
     set_desc(rt_addr($&out), dp, op, cap_out)
     << out
 }
+// Fused tail validation + unzeroed output allocation + tail write for HW NEON base64 decode.
+pub fn base64_decode_hw_prep(src &string, alphabet &string, out $&string) bool {
+    n := src.len
+    if n < 36 || (n & 3) != 0 || alphabet.len < 256 { << false }
+    input := str_ptr(src)
+    table := str_ptr(alphabet)
+    limit := n - 4
+    last0 := rt_load(table + rt_load(input + limit, 1), 1) - 33
+    last1 := rt_load(table + rt_load(input + limit + 1, 1), 1) - 33
+    ch2 := rt_load(input + limit + 2, 1)
+    ch3 := rt_load(input + limit + 3, 1)
+    if last0 < 0 || last1 < 0 || (ch2 == 61 && ch3 != 61) { << false }
+    $last2 := 0
+    $last3 := 0
+    $tail := 1
+    if ch2 != 61 {
+        last2 = rt_load(table + ch2, 1) - 33
+        tail += 1
+        if ch3 != 61 {
+            last3 = rt_load(table + ch3, 1) - 33
+            tail += 1
+        }
+    }
+    if (last2 | last3) < 0 { << false }
+    prefix_out := (limit >> 2) * 3
+    out_len := prefix_out + tail
+    res := make_string_unzeroed(out_len)
+    wp := str_ptr(&res) + prefix_out
+    rt_store(wp, 1, (last0 << 2) | (last1 >> 4))
+    if tail >= 2 { rt_store(wp + 1, 1, (last1 << 4) | (last2 >> 2)) }
+    if tail == 3 { rt_store(wp + 2, 1, (last2 << 6) | last3) }
+    *out = res
+    << true
+}
+
+// ===== DEFLATE Raw-Pointer LZ77, Bit-Packer & Fast Inflate Kernels =====
+
+fn flate_hash3_raw(sp int, pos int, end int, fast_le bool) int {
+    if fast_le && pos + 4 <= end {
+        w := rt_load(sp + pos, 4)
+        << (((w & 255) * 251 + ((w >> 8) & 255)) * 251 + ((w >> 16) & 255)) & 32767
+    }
+    p := sp + pos
+    << ((rt_load(p, 1) * 251 + rt_load(p + 1, 1)) * 251 + rt_load(p + 2, 1)) & 32767
+}
+
+fn flate_match_len_raw(sp int, cand int, pos int, rem int, best_len int, fast_le bool) int {
+    cp := sp + cand
+    pp := sp + pos
+    if best_len >= 3 && rt_load(cp + best_len, 1) != rt_load(pp + best_len, 1) {
+        << 0
+    }
+    if fast_le && rem >= 4 {
+        diff4 := rt_load(cp, 4) ^ rt_load(pp, 4)
+        if (diff4 & 16777215) != 0 {
+            << 0
+        }
+        if diff4 != 0 {
+            << 3
+        }
+        $n := 4
+        while n + 8 <= rem {
+            d8 := rt_load(cp + n, 8) ^ rt_load(pp + n, 8)
+            if d8 != 0 {
+                << n + (intrin_trailing_zeros(d8) >> 3)
+            }
+            n += 8
+        }
+        while n < rem && rt_load(cp + n, 1) == rt_load(pp + n, 1) {
+            n += 1
+        }
+        << n
+    }
+    if rt_load(cp, 1) != rt_load(pp, 1) || rt_load(cp + 1, 1) != rt_load(pp + 1, 1) || rt_load(cp + 2, 1) != rt_load(pp + 2, 1) {
+        << 0
+    }
+    $n := 3
+    while n < rem && rt_load(cp + n, 1) == rt_load(pp + n, 1) {
+        n += 1
+    }
+    << n
+}
+
+fn flate_dist_to_sym_raw(distance int) int {
+    if distance <= 4 { << distance - 1 }
+    if distance <= 64 {
+        if distance <= 16 {
+            if distance <= 8 { << 4 + ((distance - 5) >> 1) }
+            << 6 + ((distance - 9) >> 2)
+        }
+        if distance <= 32 { << 8 + ((distance - 17) >> 3) }
+        << 10 + ((distance - 33) >> 4)
+    }
+    if distance <= 1024 {
+        if distance <= 256 {
+            if distance <= 128 { << 12 + ((distance - 65) >> 5) }
+            << 14 + ((distance - 129) >> 6)
+        }
+        if distance <= 512 { << 16 + ((distance - 257) >> 7) }
+        << 18 + ((distance - 513) >> 8)
+    }
+    if distance <= 4096 {
+        if distance <= 2048 { << 20 + ((distance - 1025) >> 9) }
+        << 22 + ((distance - 2049) >> 10)
+    }
+    if distance <= 16384 {
+        if distance <= 8192 { << 24 + ((distance - 4097) >> 11) }
+        << 26 + ((distance - 8193) >> 12)
+    }
+    << 28 + ((distance - 16385) >> 13)
+}
+
+fn flate_find_u16_raw(sp int, end int, pos int, max_len int, max_probes int, hp int, pp int, fast_le bool, out_dist $&int) int {
+    if pos + 2 >= end || max_len < 3 {
+        *out_dist = 0
+        << 0
+    }
+    h := flate_hash3_raw(sp, pos, end, fast_le)
+    $cand_p1 := rt_load(hp + (h << 1), 2)
+    $rem := 258
+    if max_len < rem { rem = max_len }
+    $best_len := 0
+    $best_dist := 0
+    $probe := 0
+    while probe < max_probes && cand_p1 > 0 {
+        candidate := cand_p1 - 1
+        if candidate >= pos || pos - candidate > 32768 { <- }
+        n := flate_match_len_raw(sp, candidate, pos, rem, best_len, fast_le)
+        if n > best_len {
+            best_len = n
+            best_dist = pos - candidate
+            if n == rem { <- }
+        }
+        next_p1 := rt_load(pp + (candidate << 1), 2)
+        if next_p1 >= cand_p1 { <- }
+        cand_p1 = next_p1
+        probe += 1
+    }
+    *out_dist = best_dist
+    << best_len
+}
+
+fn flate_lz77_u16_core(
+    buf &string,
+    dict_len int,
+    max_probes int,
+    lazy bool,
+    hp int,
+    pp int,
+    tokens $&[]u32,
+    lit_freq $&[288]int,
+    dist_freq $&[288]int,
+    len_sym &[259]u16,
+    len_extra &[29]u8,
+    dist_extra &[30]u8
+) int {
+    end := buf.len
+    sp := str_ptr(buf)
+    fast_le := xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64
+    $di := 0
+    while di < dict_len {
+        if di + 2 < end {
+            hd := flate_hash3_raw(sp, di, end, fast_le)
+            rt_store(pp + (di << 1), 2, rt_load(hp + (hd << 1), 2))
+            rt_store(hp + (hd << 1), 2, di + 1)
+        }
+        di += 1
+    }
+    tok_d := rt_addr(tokens)
+    need_toks := end - dict_len
+    if need_toks > 0 {
+        desc_reserve(tok_d, need_toks, 4)
+    }
+    tok_p := desc_ptr(tok_d)
+    $tok_n := 0
+    lfp := rt_addr(lit_freq)
+    dfp := rt_addr(dist_freq)
+    lsp := rt_addr(len_sym)
+    lep := rt_addr(len_extra)
+    dep := rt_addr(dist_extra)
+    $extra_bits_total := 0
+    $pos := dict_len
+    $mdist := 0
+    $mdist2 := 0
+
+    while pos < end {
+        mlen := flate_find_u16_raw(sp, end, pos, end - pos, max_probes, hp, pp, fast_le, $&mdist)
+        if mlen >= 3 && lazy && mlen < 258 && pos + 1 < end {
+            mlen2 := flate_find_u16_raw(sp, end, pos + 1, end - (pos + 1), max_probes, hp, pp, fast_le, $&mdist2)
+            if mlen2 > mlen + 1 {
+                sym := rt_load(sp + pos, 1)
+                rt_store(tok_p + (tok_n << 2), 4, sym)
+                tok_n += 1
+                rt_store(lfp + (sym << 3), 8, rt_load(lfp + (sym << 3), 8) + 1)
+                if pos + 2 < end {
+                    h0 := flate_hash3_raw(sp, pos, end, fast_le)
+                    rt_store(pp + (pos << 1), 2, rt_load(hp + (h0 << 1), 2))
+                    rt_store(hp + (h0 << 1), 2, pos + 1)
+                }
+                pos += 1
+                ->
+            }
+        }
+        if mlen >= 3 {
+            lsym := rt_load(lsp + (mlen << 1), 2)
+            dsym := flate_dist_to_sym_raw(mdist)
+            rt_store(tok_p + (tok_n << 2), 4, (mdist << 9) | mlen)
+            tok_n += 1
+            rt_store(lfp + (lsym << 3), 8, rt_load(lfp + (lsym << 3), 8) + 1)
+            rt_store(dfp + (dsym << 3), 8, rt_load(dfp + (dsym << 3), 8) + 1)
+            extra_bits_total += rt_load(lep + (lsym - 257), 1) + rt_load(dep + dsym, 1)
+            $ins_end := pos + mlen
+            if ins_end > end - 2 { ins_end = end - 2 }
+            $p2 := pos
+            while p2 < ins_end {
+                h2 := flate_hash3_raw(sp, p2, end, fast_le)
+                rt_store(pp + (p2 << 1), 2, rt_load(hp + (h2 << 1), 2))
+                rt_store(hp + (h2 << 1), 2, p2 + 1)
+                p2 += 1
+            }
+            pos += mlen
+        } else {
+            sym := rt_load(sp + pos, 1)
+            rt_store(tok_p + (tok_n << 2), 4, sym)
+            tok_n += 1
+            rt_store(lfp + (sym << 3), 8, rt_load(lfp + (sym << 3), 8) + 1)
+            if pos + 2 < end {
+                h1 := flate_hash3_raw(sp, pos, end, fast_le)
+                rt_store(pp + (pos << 1), 2, rt_load(hp + (h1 << 1), 2))
+                rt_store(hp + (h1 << 1), 2, pos + 1)
+            }
+            pos += 1
+        }
+    }
+    rt_store(tok_d + 8, 8, tok_n)
+    << extra_bits_total
+}
+
+pub fn flate_lz77_4k(
+    buf &string,
+    dict_len int,
+    max_probes int,
+    lazy bool,
+    heads $&[32768]u16,
+    previous $&[4096]u16,
+    tokens $&[]u32,
+    lit_freq $&[288]int,
+    dist_freq $&[288]int,
+    len_sym &[259]u16,
+    len_extra &[29]u8,
+    dist_extra &[30]u8
+) int {
+    << flate_lz77_u16_core(buf, dict_len, max_probes, lazy, rt_addr(heads), rt_addr(previous), tokens, lit_freq, dist_freq, len_sym, len_extra, dist_extra)
+}
+
+pub fn flate_lz77_32k(
+    buf &string,
+    dict_len int,
+    max_probes int,
+    lazy bool,
+    heads $&[32768]u16,
+    previous $&[32768]u16,
+    tokens $&[]u32,
+    lit_freq $&[288]int,
+    dist_freq $&[288]int,
+    len_sym &[259]u16,
+    len_extra &[29]u8,
+    dist_extra &[30]u8
+) int {
+    << flate_lz77_u16_core(buf, dict_len, max_probes, lazy, rt_addr(heads), rt_addr(previous), tokens, lit_freq, dist_freq, len_sym, len_extra, dist_extra)
+}
+
+fn flate_store_u32_le_raw(dst int, v int, fast_le bool) {
+    if fast_le {
+        rt_store(dst, 4, v)
+    } else {
+        rt_store(dst, 1, v & 255)
+        rt_store(dst + 1, 1, (v >> 8) & 255)
+        rt_store(dst + 2, 1, (v >> 16) & 255)
+        rt_store(dst + 3, 1, (v >> 24) & 255)
+    }
+}
+
+// Raw-pointer Huffman token emitter into pre-sized owned `buf` (caller ensures `p + tok_cnt * 6 + 16 <= buf.len`).
+pub fn flate_emit_tokens_dyn_raw(
+    buf $&string,
+    pos $&int,
+    bitbuf $&int,
+    bitcnt $&int,
+    tokens &[]u32,
+    tok_cnt int,
+    lit_lut &[288]int,
+    dist_lut &[288]int,
+    len_sym &[259]u16,
+    len_base &[29]u16,
+    len_extra &[29]u8,
+    dist_base &[30]u16,
+    dist_extra &[30]u8
+) {
+    d := rt_addr(buf)
+    if rt_load(d + 16, 8) <= 0 {
+        str_ensure_owned(d)
+    }
+    dp := desc_ptr(d)
+    tp := desc_ptr(rt_addr(tokens))
+    llp := rt_addr(lit_lut)
+    dlp := rt_addr(dist_lut)
+    lsp := rt_addr(len_sym)
+    lbp := rt_addr(len_base)
+    lep := rt_addr(len_extra)
+    dbp := rt_addr(dist_base)
+    dep := rt_addr(dist_extra)
+    fast_le := xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64
+
+    $p := *pos
+    $bb := *bitbuf
+    $bc := *bitcnt
+    $i := 0
+    while i < tok_cnt {
+        tk := rt_load(tp + (i << 2), 4)
+        dist := tk >> 9
+        v := tk & 511
+        if dist == 0 {
+            lp := rt_load(llp + (v << 3), 8)
+            clen := lp & 15
+            bb = bb | ((lp >> 4) << bc)
+            bc += clen
+            if bc >= 32 {
+                flate_store_u32_le_raw(dp + p, bb, fast_le)
+                p += 4
+                bb = (bb >> 32) & 4294967295
+                bc -= 32
+            }
+        } else {
+            sym := rt_load(lsp + (v << 1), 2)
+            sidx := sym - 257
+            lp := rt_load(llp + (sym << 3), 8)
+            lclen := lp & 15
+            lex := rt_load(lep + sidx, 1)
+            lval := (lp >> 4) | ((v - rt_load(lbp + (sidx << 1), 2)) << lclen)
+            bb = bb | (lval << bc)
+            bc += lclen + lex
+            if bc >= 32 {
+                flate_store_u32_le_raw(dp + p, bb, fast_le)
+                p += 4
+                bb = (bb >> 32) & 4294967295
+                bc -= 32
+            }
+            dsym := flate_dist_to_sym_raw(dist)
+            ddp := rt_load(dlp + (dsym << 3), 8)
+            dclen := ddp & 15
+            dex := rt_load(dep + dsym, 1)
+            dval := (ddp >> 4) | ((dist - rt_load(dbp + (dsym << 1), 2)) << dclen)
+            bb = bb | (dval << bc)
+            bc += dclen + dex
+            if bc >= 32 {
+                flate_store_u32_le_raw(dp + p, bb, fast_le)
+                p += 4
+                bb = (bb >> 32) & 4294967295
+                bc -= 32
+            }
+        }
+        i += 1
+    }
+    *pos = p
+    *bitbuf = bb
+    *bitcnt = bc
+}
+
+pub fn flate_emit_tokens_fixed_raw(
+    buf $&string,
+    pos $&int,
+    bitbuf $&int,
+    bitcnt $&int,
+    tokens &[]u32,
+    tok_cnt int,
+    fixed_lit_lut &[288]u16,
+    fixed_dist_lut &[32]u16,
+    len_sym &[259]u16,
+    len_base &[29]u16,
+    len_extra &[29]u8,
+    dist_base &[30]u16,
+    dist_extra &[30]u8
+) {
+    d := rt_addr(buf)
+    if rt_load(d + 16, 8) <= 0 {
+        str_ensure_owned(d)
+    }
+    dp := desc_ptr(d)
+    tp := desc_ptr(rt_addr(tokens))
+    llp := rt_addr(fixed_lit_lut)
+    dlp := rt_addr(fixed_dist_lut)
+    lsp := rt_addr(len_sym)
+    lbp := rt_addr(len_base)
+    lep := rt_addr(len_extra)
+    dbp := rt_addr(dist_base)
+    dep := rt_addr(dist_extra)
+    fast_le := xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64
+
+    $p := *pos
+    $bb := *bitbuf
+    $bc := *bitcnt
+    $i := 0
+    while i < tok_cnt {
+        tk := rt_load(tp + (i << 2), 4)
+        dist := tk >> 9
+        v := tk & 511
+        if dist == 0 {
+            lp := rt_load(llp + (v << 1), 2)
+            clen := lp & 15
+            bb = bb | ((lp >> 4) << bc)
+            bc += clen
+            if bc >= 32 {
+                flate_store_u32_le_raw(dp + p, bb, fast_le)
+                p += 4
+                bb = (bb >> 32) & 4294967295
+                bc -= 32
+            }
+        } else {
+            sym := rt_load(lsp + (v << 1), 2)
+            sidx := sym - 257
+            lp := rt_load(llp + (sym << 1), 2)
+            lclen := lp & 15
+            lex := rt_load(lep + sidx, 1)
+            lval := (lp >> 4) | ((v - rt_load(lbp + (sidx << 1), 2)) << lclen)
+            bb = bb | (lval << bc)
+            bc += lclen + lex
+            if bc >= 32 {
+                flate_store_u32_le_raw(dp + p, bb, fast_le)
+                p += 4
+                bb = (bb >> 32) & 4294967295
+                bc -= 32
+            }
+            dsym := flate_dist_to_sym_raw(dist)
+            ddp := rt_load(dlp + (dsym << 1), 2)
+            dclen := ddp & 15
+            dex := rt_load(dep + dsym, 1)
+            dval := (ddp >> 4) | ((dist - rt_load(dbp + (dsym << 1), 2)) << dclen)
+            bb = bb | (dval << bc)
+            bc += dclen + dex
+            if bc >= 32 {
+                flate_store_u32_le_raw(dp + p, bb, fast_le)
+                p += 4
+                bb = (bb >> 32) & 4294967295
+                bc -= 32
+            }
+        }
+        i += 1
+    }
+    *pos = p
+    *bitbuf = bb
+    *bitcnt = bc
+}
+
+// Fast inner RFC 1951 inflate loop on ARM64/x64 while >=8 input bytes and >=260 output bytes remain.
+// Returns 1 if EOB (symbol 256) was decoded cleanly, or 0 to resume the general `inflate_codes` loop.
+pub fn flate_inflate_fast(
+    data &string,
+    pos $&int,
+    bitbuf $&int,
+    bitcnt $&int,
+    buf $&string,
+    out_op $&int,
+    buf_end int,
+    dist_max_len int,
+    lit_lut &[512]u16,
+    dist_lut &[512]u16,
+    len_base &[29]u16,
+    len_extra &[29]u8,
+    dist_base &[30]u16,
+    dist_extra &[30]u8
+) int {
+    if xu_target_arch() != ARCH_ARM64 && xu_target_arch() != ARCH_X64 {
+        << 0
+    }
+    n := data.len
+    $p := *pos
+    $op := *out_op
+    if p + 8 > n || op + 260 > buf_end || dist_max_len <= 0 {
+        << 0
+    }
+    d := rt_addr(buf)
+    if rt_load(d + 16, 8) <= 0 {
+        str_ensure_owned(d)
+    }
+    sp := str_ptr(data)
+    dp := desc_ptr(d)
+    llp := rt_addr(lit_lut)
+    dlp := rt_addr(dist_lut)
+    lbp := rt_addr(len_base)
+    lep := rt_addr(len_extra)
+    dbp := rt_addr(dist_base)
+    dep := rt_addr(dist_extra)
+
+    $bb := *bitbuf
+    $bc := *bitcnt
+    $eob := 0
+
+    while p + 8 <= n && op + 260 <= buf_end {
+        if bc <= 48 {
+            avail := (56 - bc) >> 3
+            nbits := avail << 3
+            w := rt_load(sp + p, 8) & ((1 << nbits) - 1)
+            bb = bb | (w << bc)
+            p += avail
+            bc += nbits
+        }
+        // Invariant here: bc >= 49, exceeding max 9-bit LUT match (9 + 5 + 9 + 13 = 36 bits).
+        entry := rt_load(llp + ((bb & 511) << 1), 2)
+        if entry == 0 { <- }
+        clen := entry & 15
+        sym := entry >> 4
+        if sym < 256 {
+            rt_store(dp + op, 1, sym)
+            op += 1
+            bb = bb >> clen
+            bc -= clen
+            // Decode a second consecutive literal without refilling when present.
+            e2 := rt_load(llp + ((bb & 511) << 1), 2)
+            if e2 != 0 && (e2 >> 4) < 256 {
+                c2 := e2 & 15
+                rt_store(dp + op, 1, e2 >> 4)
+                op += 1
+                bb = bb >> c2
+                bc -= c2
+            }
+            ->
+        }
+        if sym == 256 {
+            bb = bb >> clen
+            bc -= clen
+            eob = 1
+            <-
+        }
+        if sym > 285 { <- }
+        sidx := sym - 257
+        lex := rt_load(lep + sidx, 1)
+        lshift := clen + lex
+        dentry := rt_load(dlp + (((bb >> lshift) & 511) << 1), 2)
+        if dentry == 0 { <- }
+        dsym := dentry >> 4
+        if dsym > 29 { <- }
+        dclen := dentry & 15
+        dex := rt_load(dep + dsym, 1)
+        length := rt_load(lbp + (sidx << 1), 2) + ((bb >> clen) & ((1 << lex) - 1))
+        distance := rt_load(dbp + (dsym << 1), 2) + ((bb >> (lshift + dclen)) & ((1 << dex) - 1))
+        if distance <= 0 || distance > op { <- }
+
+        tot_bits := lshift + dclen + dex
+        bb = bb >> tot_bits
+        bc -= tot_bits
+
+        dst_m := dp + op
+        src_m := dst_m - distance
+        if distance >= 8 {
+            rt_store(dst_m, 8, rt_load(src_m, 8))
+            if length > 8 {
+                rt_store(dst_m + 8, 8, rt_load(src_m + 8, 8))
+                $k := 16
+                while k + 8 <= length {
+                    rt_store(dst_m + k, 8, rt_load(src_m + k, 8))
+                    k += 8
+                }
+                while k < length {
+                    rt_store(dst_m + k, 1, rt_load(src_m + k, 1))
+                    k += 1
+                }
+            }
+        } else if distance == 1 {
+            bval := rt_load(src_m, 1)
+            pat := bval * 0x0101010101010101
+            $k := 0
+            while k + 8 <= length {
+                rt_store(dst_m + k, 8, pat)
+                k += 8
+            }
+            while k < length {
+                rt_store(dst_m + k, 1, bval)
+                k += 1
+            }
+        } else {
+            $k := 0
+            while k < length {
+                rt_store(dst_m + k, 1, rt_load(src_m + k, 1))
+                k += 1
+            }
+        }
+        op += length
+    }
+
+    *pos = p
+    *bitbuf = bb
+    *bitcnt = bc
+    *out_op = op
+    << eob
+}
