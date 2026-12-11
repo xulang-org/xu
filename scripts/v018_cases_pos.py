@@ -1763,6 +1763,7 @@ fn run() int {
     assert(compile_err_contains("@demo/probe\n'bad'\n", schema_err + "", "probe.xus:2:1: error:"))
     assert(compile_err_contains("@demo/probe\nstruct Probe {", schema_err + "", "error:"))
     assert(compile_err_contains("module demo", schema_err + "", "probe.xus:1:1: error:"))
+    assert(compile_err_contains("@demo/probe\nstruct Probe {\n    acc f64\n}\nfn (self $&Probe) tick(a f64, b f64) f64 {\n    emit_signal#f64(\"moved\", 1.0)\n    << a\n}\n", schema_err + "", "error:"))
 
     bad_coro := "@demo/probe\nstruct Probe {\n    acc f64\n}\nfn (self $&Probe) tick(a f64, b f64) f64 {\n    << a + b\n}\nfn (self $&Probe) on_hit(v f64) f64 {\n    << v\n}\nfn (self $&Probe) co_run() f64 {\n    << 0.0\n}\n"
     assert(compile_err_contains(bad_coro, schema_err + "", "coroutine callback requires one immutable f64 argument"))
