@@ -1734,4 +1734,88 @@ fn main() int {
 """,
         expect_stdout="OS_ENTRIES_NL=PASS\n",
     ),
+    PosCase(
+        name="stdlib_script_soft_errors_fiber_aot",
+        code=r"""@main
+
+bc #script/bytecode
+sc #script/compiler
+vm #script/vm
+aot #script/aot
+#math
+#strings
+#errors
+
+fn near(a f64, b f64) bool {
+    << math.abs(a - b) < 0.000001
+}
+
+fn compile_err_contains(src string, schema string, needle string) bool {
+    _ := sc.compile(src, schema, "probe.xus") >>> (err) {
+        msg := err.msg()
+        << strings.contains(&msg, needle)
+    }
+    << false
+}
+
+fn run() int {
+    schema_err := "{\"profile\":\"xu-scalar-v1\",\"module\":\"demo/probe\",\"class\":\"Probe\",\"fields\":[{\"id\":1,\"name\":\"acc\",\"type\":\"f64\",\"default\":0.0}],\"handlers\":[{\"id\":10,\"name\":\"on_hit\"}],\"coroutines\":[{\"id\":20,\"name\":\"co_run\"}]}"
+    assert(compile_err_contains("@demo/probe\n'bad'\n", schema_err + "", "probe.xus:2:1: error:"))
+    assert(compile_err_contains("@demo/probe\nstruct Probe {", schema_err + "", "error:"))
+    assert(compile_err_contains("module demo", schema_err + "", "probe.xus:1:1: error:"))
+
+    bad_coro := "@demo/probe\nstruct Probe {\n    acc f64\n}\nfn (self $&Probe) tick(a f64, b f64) f64 {\n    << a + b\n}\nfn (self $&Probe) on_hit(v f64) f64 {\n    << v\n}\nfn (self $&Probe) co_run() f64 {\n    << 0.0\n}\n"
+    assert(compile_err_contains(bad_coro, schema_err + "", "coroutine callback requires one immutable f64 argument"))
+
+    schema := "{\"profile\":\"xu-scalar-v1\",\"module\":\"demo/actor\",\"class\":\"Actor\",\"fields\":[{\"id\":1,\"name\":\"acc\",\"type\":\"f64\",\"default\":1.0},{\"id\":2,\"name\":\"bonus\",\"type\":\"f64\",\"default\":2.0}],\"signals\":[{\"id\":7,\"name\":\"fired\"}],\"handlers\":[{\"id\":11,\"name\":\"on_boost\"}],\"coroutines\":[{\"id\":21,\"name\":\"pulse\"}]}"
+    src := "@demo/actor\nstruct Actor {\n    acc f64\n    bonus f64\n}\nfn (self $&Actor) tick(arg0 f64, arg1 f64) f64 {\n    self.acc = self.acc + arg0\n    h := fetch_bonus(arg1)\n    total := self.acc + self.bonus + h\n    emit_signal(\"fired\", total)\n    << total\n}\nfn (self $&Actor) on_boost(v f64) f64 {\n    h := fetch_bonus(v)\n    << self.bonus + h\n}\nfn (self $&Actor) pulse(seed f64) f64 {\n    self.acc = self.acc + seed\n    yield_frame()\n    sig := yield_signal(7.0)\n    self.bonus = self.bonus + sig\n    << self.acc + self.bonus\n}\n"
+
+    opts := sc.CompileOptions{
+        primary_name: "tick",
+        arg0_name: "arg0",
+        arg1_name: "arg1",
+        intrinsics: [sc.HostIntrinsic{name: "fetch_bonus", id: 101, argc: 1}]
+    }
+    prog := sc.compile_with_options(src, schema, "actor.xus", &opts) >>>
+    encoded := prog.encode() >>>
+    decoded := bc.decode(&encoded) >>>
+    assert(decoded.fingerprint() == prog.fingerprint())
+
+    $inst := vm.instantiate(decoded) >>>
+    inst.begin_sync_main(3.0, 5.0, vm.DEFAULT_BUDGET, 10000.0) >>>
+    s1 := inst.resume_sync_fiber() >>>
+    assert(s1.status == vm.STEP_HOST_CALL && s1.host_fn == 101)
+    inst.set_state(2, 50.0) >>>
+    inst.set_state(1, 999.0) >>>
+    inst.provide_sync_host_result(10.0) >>>
+    s2 := inst.resume_sync_fiber() >>>
+    assert(s2.status == vm.STEP_COMPLETED && near(s2.value, 64.0))
+    assert(near(inst.state(1) >>>, 4.0) && near(inst.state(2) >>>, 50.0))
+
+    inst.begin_sync_handler(11, 2.0, vm.DEFAULT_BUDGET, 10000.0) >>>
+    hs1 := inst.resume_sync_fiber() >>>
+    assert(hs1.status == vm.STEP_HOST_CALL)
+    inst.set_state(2, 100.0) >>>
+    inst.provide_sync_host_result(7.0) >>>
+    hs2 := inst.resume_sync_fiber() >>>
+    assert(hs2.status == vm.STEP_COMPLETED && near(hs2.value, 107.0))
+
+    pure_schema := "{\"profile\":\"xu-scalar-v1\",\"module\":\"demo/pure\",\"class\":\"Pure\",\"fields\":[{\"id\":1,\"name\":\"x\",\"type\":\"f64\",\"default\":2.0}],\"signals\":[]}"
+    pure_src := "@demo/pure\nstruct Pure {\n    x f64\n}\nfn (self $&Pure) tick(arg0 f64, arg1 f64) f64 {\n    v := clamp(self.x + arg0 * arg1, 0.0, 100.0)\n    self.x = v\n    << v\n}\n"
+    pure_mod := sc.compile(pure_src, pure_schema, "pure.xus") >>>
+    bundle := aot.compile_aot(&pure_mod, "demo_pure_aot", "pure_") >>>
+    assert(bundle.fingerprint == pure_mod.fingerprint())
+    println("STDLIB_SCRIPT=PASS")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        println("ERR:" + err.msg())
+        << 1
+    }
+}
+""",
+        expect_stdout="STDLIB_SCRIPT=PASS\n",
+    ),
 ]
