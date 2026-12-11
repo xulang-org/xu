@@ -6,6 +6,26 @@
 
 ---
 
+## Xu 0.18.2 (Unreleased)
+
+- **Runtime & Standard Library Core Upgrades**:
+  - Upgraded `src/runtime/core/map.xu` SwissTable probing to **16-slot native SIMD** (`NEON` on ARM64, `SSE2` on x86-64, with scalar SWAR fallback under `--no-fp`/`--no-sse`) and **128-bit folded-multiply** hashing.
+  - Upgraded `src/strings/` substring search to a **rare-byte-pair SIMD filter** (`BYTE_FREQ_RANK` + 32B/iter vector scan) with **Two-Way $O(n)$** worst-case linear-time fallback.
+  - Upgraded `src/sort/` (`pdq.xu`, `mod.xu`) to branchless **BlockQuicksort (`pdqsort`)** with pre-sorted direction detection and equal-key fast folding.
+  - Upgraded `src/index/suffixarray/mod.xu` from $O(n \log n)$ prefix doubling to **$O(n)$ SA-IS induced sorting**.
+  - Optimized `src/crypto/cipher/gcm.xu` and `src/runtime/core/intrin.xu` with unzeroed output allocation, zero-COW-check 64-bit word XOR, and 4-block interleaved hardware CTR pipelining under `XU-CT-CONTRACT v1`.
+- **Compiler Optimizer & Codegen**:
+  - Marked `>>> (err)` propagation and handler blocks cold at MIR lowering (`src/xu/lower/lower_err.xu`) with multi-hop tail out-of-lining in `src/xu/opt/opt_cfg.xu` (overridden by hot PGO counts).
+  - Extended `src/xu/opt/opt_jump_thread.xu` with `QF_BV`-sound wrap-free affine interval/relational difference propagation (`X + c1` vs `Y + c2` and `MI_SELECT` forwarding), widened `opt_coalesce_adj_bounds` to 16 consecutive slice bounds checks, and added 64-bit (`load8`) little-endian byte-gather load combining in `src/xu/opt/opt_byte_gather.xu`.
+  - Extended `src/xu/opt/opt_ra_split.xu` live-range splitting across `TKIND_SWITCH` jump-table CFGs.
+- **Cross-Language Benchmark Alignment**: Unified documentation around **153 cross-language workloads + 14 deterministic stdlib benchmarks**.
+
+## Xu 0.18.1
+
+- **Compiler Optimizer & x64 Codegen**: Ported x64 `icmp`/`ccmp` condition fusion and guarded `idiv` lowering, if-conversion predicate-killed load handling, loop-leaf inlining, and `XU_DEBUG_BCE` / `XU_DEBUG_FULL` loop diagnostic logging (`92fe48bf`, `132e69c8`).
+- **Runtime, Crypto, UI & Embedded Targets**: Restored SHA-256 hardware intrinsic dispatch while gating XuOS x64 crypto kernels behind `OS_XUOS`, and landed XuOS SIMD kernels, media widgets, and RV32/Thumb codegen improvements (`bbd506bb`, `98e3f0ac`).
+- **CLI, Test Harness & SDK Tooling**: Hardened CLI subcommands, `xu test` harness status reporting, SDK tool fixes, and module manifest version synchronization (`31e1b31d`, `8ca675d4`).
+
 ## Xu 0.18.0
 
 - **Breaking — `${name}` String Interpolation & Literal `$`**:

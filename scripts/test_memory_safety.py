@@ -42,6 +42,7 @@ class PosCase:
     expect_trap_substrings: tuple[str, ...] = ()
     test_no_opt: bool = False
     debug_free: bool = True
+    build_env: tuple[tuple[str, str], ...] = ()
 
 
 SYNTAX_NOISE = (
@@ -1476,6 +1477,68 @@ fn main() {
 """,
         expect_stdout="3:apple_padpadpad\n",
     ),
+    PosCase(
+        name="R14_nested_ver_guard_bb0_task_poll_oob",
+        code="""@main
+#os
+
+@noinline
+fn kernel_quantize_q8(x &[]f32, xq $&[]i8, x_scales $&[]f32, xs_off int, nb int) {
+    for b in 0:nb {
+        base := b * 32
+        $amax := 0.0
+        for i in 0:32 {
+            $v := f64(x[base + i])
+            if v < 0.0 { v = -v }
+            if v > amax { amax = v }
+        }
+        scale := f32(amax / 127.0)
+        x_scales[xs_off + b] = scale
+        $inv := 0.0
+        if f64(scale) != 0.0 { inv = 1.0 / f64(scale) }
+        for i in 0:32 {
+            vf := f64(x[base + i]) * inv
+            $q := 0
+            if vf >= 0.0 { q = int(vf + 0.5) } else { q = -int(0.5 - vf) }
+            if q > 127 { q = 127 }
+            if q < -127 { q = -127 }
+            xq[base + i] = i8(q)
+        }
+    }
+}
+
+fn zeros_f32(n int) []f32 {
+    $out := []f32{}
+    for _ in 0:n { out.push(f32(0)) }
+    << out
+}
+
+fn zeros_i8(n int) []i8 {
+    $out := []i8{}
+    for _ in 0:n { out.push(i8(0)) }
+    << out
+}
+
+fn main() int {
+    argc := os.args().len
+    $fx := []f32{}
+    for i in 0:64 { fx.push(f32(i)) }
+    $fxq := zeros_i8(64)
+    $fxs := []f32{}
+    for _ in 0:4 { fxs.push(f32(0.5)) }
+    if argc > 9999 {
+        kernel_quantize_q8(&fx, $&fxq, $&fxs, 0, argc)
+    }
+    $hq := zeros_i8(16)
+    kernel_quantize_q8(&fx, $&hq, $&fxs, 0, 1)
+    << 0
+}
+""",
+        expect_trap=True,
+        expect_trap_substrings=("index out of bounds",),
+        test_no_opt=True,
+        build_env=(("XU_TASK_POLL", "1"), ("XU_TENSOR_FUSION", "0")),
+    ),
 ]
 
 
@@ -1529,11 +1592,15 @@ def run_pos_mode(xu: Path, tmpdir: Path, idx: int, case: PosCase, no_opt: bool) 
         cmd.append("--no-opt")
     cmd.append(str(src))
 
+    build_env = make_env(xu)
+    for k, v in case.build_env:
+        build_env[k] = v
+
     comp = subprocess.run(
         cmd,
         capture_output=True,
         text=True,
-        env=make_env(xu),
+        env=build_env,
         timeout=120,
     )
     if comp.returncode != 0:

@@ -17,13 +17,13 @@
   <a href="https://github.com/xulang-org/xu/releases"><img src="https://img.shields.io/github/v/release/xulang-org/xu?label=Release&color=0284c7" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-emerald.svg" alt="License"></a>
   <a href="https://xulang.org/zh-tw/"><img src="https://img.shields.io/badge/Docs-xulang.org-rose" alt="Docs"></a>
-  <a href="https://xulang.org/zh-tw/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-72%20Workloads-amber" alt="Benchmarks"></a>
+  <a href="https://xulang.org/zh-tw/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-153%20Workloads-amber" alt="Benchmarks"></a>
   <a href="https://github.com/xulang-org/xu/actions/workflows/sdk.yml"><img src="https://github.com/xulang-org/xu/actions/workflows/sdk.yml/badge.svg" alt="SDK CI"></a>
 </p>
 
 <p align="center">
   <a href="https://xulang.org/zh-tw/playground/">🌐 <b>線上演練場（免安裝試玩）</b></a> &nbsp;•&nbsp;
-  <a href="https://xulang.org/zh-tw/benchmarks/">⚡ <b>72 項跨語言基準看板</b></a> &nbsp;•&nbsp;
+  <a href="https://xulang.org/zh-tw/benchmarks/">⚡ <b>153 項跨語言基準看板</b></a> &nbsp;•&nbsp;
   <a href="#quick-start">🚀 <b>30 秒上手</b></a> &nbsp;•&nbsp;
   <a href="RELEASES.zh-CN.md">📋 <b>版本說明</b></a> &nbsp;•&nbsp;
   <a href="https://github.com/xulang-org/xu/releases">📦 <b>下載安裝套件</b></a>
@@ -234,7 +234,7 @@ Xu 原生支援**作業系統核心、嵌入式韌體與裸機驅動程式開發
 - [x] **泛型與 SSA 最佳化基礎**：解除四型別參數上限的泛型單態化、純量 SSA 提升、ARM64 SSA 迴圈核心與迴圈旋轉
 - [x] **編譯器診斷與驗證**：逐階段 MIR 驗證、MIR 傾印、模式命中計數器與具名模式開關
 - [x] **基礎設施生態套件**：獨立 packages 模組提供 29 個擴充套件，涵蓋 MySQL、Postgres、Redis、ClickHouse、Kafka 與 SQLite
-- [x] **可追溯的跨語言基準測試**：涵蓋六個 ARM64/x86-64 平台的 72 項工作負載，保留實測編譯器版本、來源與輸出驗證
+- [x] **可追溯的跨語言基準測試**：涵蓋六個 ARM64/x86-64 平台的 153 項工作負載與 14 項確定性標準庫基準，保留實測編譯器版本、來源與輸出驗證
 - [x] **整合式互動原始碼除錯器**：`xu debug` 透過 LLDB/GDB 驅動 DWARF 原始碼中斷點、呼叫堆疊與強型別區域變數檢視，並支援非互動批次模式
 - [x] **最佳化器深度擴展**：具結構體記錄准入證明的深層 SSA 純量提升、啟發自 TVM 的 Tile 切塊規劃、低位元 LUT-GEMM 與管線化算子融合
 - [ ] **完整目標機執行期驗證**：原生 SDK 安裝門禁已涵蓋 macOS ARM64/x64、Linux ARM64/x64 與 Windows x64/ARM64；持續擴展各目標的函式庫、網路、併發與桌面執行期檢查；LoongArch64 與 RISC-V SDK 採交叉編譯建置。
@@ -249,7 +249,7 @@ Xu 是一門開源且面向未來的系統程式語言。如果你認同 **零 G
 - ⭐ **給予 Star 支持**：如果 Xu 與你的工程理念共鳴，請在 [GitHub](https://github.com/xulang-org/xu) 上點一顆 **Star**，這將是推動我們持續前進的最大動力！
 - 💬 **意見回饋與討論**：有功能建議或發現問題？歡迎在 [GitHub Issues](https://github.com/xulang-org/xu/issues) 開啟討論或回報工單。
 - 🤝 **參與貢獻與提交 PR**：歡迎社群開發者參與貢獻！請 Fork 本儲存庫、從 `dev` 分支建立任務分支，並參照 [CONTRIBUTING.md](CONTRIBUTING.md) 提交 [Pull Request](https://github.com/xulang-org/xu/pulls)。
-- 📊 **基準效能洞察**：在 [xulang.org/zh-tw/benchmarks](https://xulang.org/zh-tw/benchmarks/) 探索跨 72 項工作負載的深度 CPU 與記憶體基準數據。
+- 📊 **基準效能洞察**：在 [xulang.org/zh-tw/benchmarks](https://xulang.org/zh-tw/benchmarks/) 探索跨 153 項工作負載的深度 CPU 與記憶體基準數據。
 - 📚 **完整說明文件**：於 [xulang.org](https://xulang.org/zh-tw/) 閱讀指南、語法規範與教學。
 
 ---

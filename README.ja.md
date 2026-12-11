@@ -17,13 +17,13 @@
   <a href="https://github.com/xulang-org/xu/releases"><img src="https://img.shields.io/github/v/release/xulang-org/xu?label=Release&color=0284c7" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-emerald.svg" alt="License"></a>
   <a href="https://xulang.org/ja/"><img src="https://img.shields.io/badge/Docs-xulang.org-rose" alt="Docs"></a>
-  <a href="https://xulang.org/ja/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-72%20Workloads-amber" alt="Benchmarks"></a>
+  <a href="https://xulang.org/ja/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-153%20Workloads-amber" alt="Benchmarks"></a>
   <a href="https://github.com/xulang-org/xu/actions/workflows/sdk.yml"><img src="https://github.com/xulang-org/xu/actions/workflows/sdk.yml/badge.svg" alt="SDK CI"></a>
 </p>
 
 <p align="center">
   <a href="https://xulang.org/ja/playground/">🌐 <b>オンラインプレイグラウンド（インストール不要）</b></a> &nbsp;•&nbsp;
-  <a href="https://xulang.org/ja/benchmarks/">⚡ <b>72 ワークロード・ベンチマーク</b></a> &nbsp;•&nbsp;
+  <a href="https://xulang.org/ja/benchmarks/">⚡ <b>153 ワークロード・ベンチマーク</b></a> &nbsp;•&nbsp;
   <a href="#quick-start">🚀 <b>30 秒クイックスタート</b></a> &nbsp;•&nbsp;
   <a href="RELEASES.md">📋 <b>リリースノート</b></a> &nbsp;•&nbsp;
   <a href="https://github.com/xulang-org/xu/releases">📦 <b>インストーラーをダウンロード</b></a>
@@ -234,7 +234,7 @@ Xu は **オペレーティングシステムカーネル、組み込みファ�
 - [x] **ジェネリクスと SSA 最適化基盤**：4 型パラメータ上限を撤廃した単相化、スカラー SSA 昇格、ARM64 SSA ループカーネル、ループ回転
 - [x] **コンパイラ診断と検証**：パス毎の MIR 検証、MIR ダンプ、パターンヒットカウンタ、名前付きパターン制御
 - [x] **インフラストラクチャパッケージ**：独立 packages モジュールにて MySQL、Postgres、Redis、ClickHouse、Kafka、SQLite を含む 29 の拡張パッケージを提供
-- [x] **追跡可能なクロス言語ベンチマーク**：6 つの ARM64/x86-64 プラットフォームで 72 ワークロードを計測し、実測コンパイラバージョン・出所・出力検証結果を保持
+- [x] **追跡可能なクロス言語ベンチマーク**：6 つの ARM64/x86-64 プラットフォームで 153 ワークロード＋14 標準ライブラリベンチマークを計測し、実測コンパイラバージョン・出所・出力検証結果を保持
 - [x] **統合インタラクティブソースデバッガ**：`xu debug` が LLDB/GDB 経由で DWARF ソースブレークポイント、コールスタック、型付きローカル変数検査を駆動（非対話バッチモード対応）
 - [x] **最適化器のさらなる拡張**：構造体レコード受入証明を伴う深い SSA スカラー昇格、TVM 着想のタイル計画、低ビット LUT-GEMM、パイプライン化された演算子融合
 - [ ] **ターゲット実機での完全なランタイム検証**：ネイティブ SDK インストールゲートは macOS ARM64/x64、Linux ARM64/x64、Windows x64/ARM64 をカバー。各ターゲットでのライブラリ、ネットワーク、並行処理、デスクトップランタイム検査をさらに拡充中。LoongArch64 および RISC-V SDK はクロスビルドで提供。
@@ -249,7 +249,7 @@ Xu はオープンソースで未来志向のシステムプログラミング�
 - ⭐ **リポジトリに Star を付ける**：Xu のエンジニアリング哲学に共感いただけたら、[GitHub](https://github.com/xulang-org/xu) で **Star** をお願いします。開発の大きな原動力になります！
 - 💬 **フィードバックとディスカッション**：機能要望や提案があれば、[GitHub Issues](https://github.com/xulang-org/xu/issues) でお気軽にディスカッションやチケットを作成してください。
 - 🤝 **コントリビュート・Pull Requests**：外部コミュニティからの貢献を歓迎します！リポジトリを Fork し、`dev` ブランチから作業ブランチを作成して、[CONTRIBUTING.md](CONTRIBUTING.md) に従い [Pull Request](https://github.com/xulang-org/xu/pulls) を送信してください。
-- 📊 **ベンチマークの詳細**：72 ワークロードにわたる CPU・メモリ性能の徹底比較は [xulang.org/ja/benchmarks](https://xulang.org/ja/benchmarks/) で確認できます。
+- 📊 **ベンチマークの詳細**：153 ワークロードにわたる CPU・メモリ性能の徹底比較は [xulang.org/ja/benchmarks](https://xulang.org/ja/benchmarks/) で確認できます。
 - 📚 **包括的なドキュメント**：ガイド、構文仕様、チュートリアルは [xulang.org](https://xulang.org/ja/) をご覧ください。
 
 ---

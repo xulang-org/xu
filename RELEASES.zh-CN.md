@@ -6,6 +6,26 @@
 
 ---
 
+## Xu 0.18.2（开发中）
+
+- **运行时与标准库核心算法代际升级**：
+  - `src/runtime/core/map.xu` SwissTable 探测升级为 **16 槽位原生 SIMD**（ARM64 NEON / x86-64 SSE2，`--no-fp`/`--no-sse` 及 32 位目标自动回退标量 SWAR）与 **128-bit folded-multiply** 快速哈希。
+  - `src/strings/` 子串搜索升级为 **稀有字节对 SIMD 向量过滤**（`BYTE_FREQ_RANK` + 每轮 32 字节并行扫描）与 **Two-Way $O(n)$** 最坏情况线性时间兜底。
+  - `src/sort/`（`pdq.xu`、`mod.xu`）升级为无分支块分区排序（**BlockQuicksort / `pdqsort`**），支持预排序方向检测与等值键快速折叠。
+  - `src/index/suffixarray/mod.xu` 由 $O(n \log n)$ 倍增法升级为 **$O(n)$ SA-IS 诱导排序算法**。
+  - `src/crypto/cipher/gcm.xu` 与 `src/runtime/core/intrin.xu` 在严格遵守 `XU-CT-CONTRACT v1` 常数时间契约下引入免清零输出分配、零 COW 检查 64-bit 宽字异或及 4 块交织硬件 CTR 流水化。
+- **编译器中后端优化**：
+  - MIR 降级期（`src/xu/lower/lower_err.xu`）对 `>>> (err)` 错误传播与捕获块静态标记冷分支，并在 `src/xu/opt/opt_cfg.xu` 实现多跳尾部外提（可被实测热点 PGO 计数覆盖）。
+  - `src/xu/opt/opt_jump_thread.xu` 新增满足 `QF_BV` 无回绕证明的仿射区间/关系差值传播（`X + c1` vs `Y + c2` 及 `MI_SELECT` 转发），将 `opt_coalesce_adj_bounds` 扩至连续 16 路切片边界合并，并在 `src/xu/opt/opt_byte_gather.xu` 新增 64-bit（`load8`）小端字节聚合宽加载合并。
+  - `src/xu/opt/opt_ra_split.xu` 解除 `TKIND_SWITCH` 跳转表控制流图的活跃区间分裂限制。
+- **横测口径统一**：全站横测文档统一对齐至 **153 项跨语言负载 + 14 项确定性标准库基准**。
+
+## Xu 0.18.1
+
+- **编译器优化器与 x64 代码生成**：移植 x64 `icmp`/`ccmp` 条件融合与受护 `idiv` 降级、If-Conversion 谓词杀死加载处理、循环叶函数内联，以及 `XU_DEBUG_BCE` / `XU_DEBUG_FULL` 循环诊断日志（`92fe48bf`、`132e69c8`）。
+- **运行时、密码学、UI 与嵌入式目标**：恢复 SHA-256 硬件内建指令分发并将 XuOS x64 密码学内核收敛至 `OS_XUOS` 门控之后，同时合入 XuOS SIMD 内核、媒体控件及 RV32/Thumb 代码生成改进（`bbd506bb`、`98e3f0ac`）。
+- **CLI、测试框架与 SDK 工具链**：加固 CLI 子命令、`xu test` 测试运行器状态报告、SDK 工具修复及模块清单版本同步（`31e1b31d`、`8ca675d4`）。
+
 ## Xu 0.18.0
 
 - **破坏性变更 — `${name}` 字符串插值与纯 `$` 字面量**：

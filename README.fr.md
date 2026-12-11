@@ -17,13 +17,13 @@
   <a href="https://github.com/xulang-org/xu/releases"><img src="https://img.shields.io/github/v/release/xulang-org/xu?label=Release&color=0284c7" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-emerald.svg" alt="License"></a>
   <a href="https://xulang.org/fr/"><img src="https://img.shields.io/badge/Docs-xulang.org-rose" alt="Docs"></a>
-  <a href="https://xulang.org/fr/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-72%20Workloads-amber" alt="Benchmarks"></a>
+  <a href="https://xulang.org/fr/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-153%20Workloads-amber" alt="Benchmarks"></a>
   <a href="https://github.com/xulang-org/xu/actions/workflows/sdk.yml"><img src="https://github.com/xulang-org/xu/actions/workflows/sdk.yml/badge.svg" alt="SDK CI"></a>
 </p>
 
 <p align="center">
   <a href="https://xulang.org/fr/playground/">🌐 <b>Bac à Sable en Ligne (Sans Installation)</b></a> &nbsp;•&nbsp;
-  <a href="https://xulang.org/fr/benchmarks/">⚡ <b>Tableau de Benchmarks (72 Charges)</b></a> &nbsp;•&nbsp;
+  <a href="https://xulang.org/fr/benchmarks/">⚡ <b>Tableau de Benchmarks (153 Charges)</b></a> &nbsp;•&nbsp;
   <a href="#quick-start">🚀 <b>Démarrage Rapide en 30s</b></a> &nbsp;•&nbsp;
   <a href="RELEASES.md">📋 <b>Notes de Version</b></a> &nbsp;•&nbsp;
   <a href="https://github.com/xulang-org/xu/releases">📦 <b>Télécharger les Installeurs</b></a>
@@ -234,7 +234,7 @@ Le SDK publié constitue la référence de cette feuille de route. Voir [Statut 
 - [x] **Génériques et fondations d'optimisation SSA** : Monomorphisation sans la limite de quatre paramètres de type, promotion scalaire SSA, noyaux de boucle SSA ARM64 et rotation de boucles
 - [x] **Diagnostics et vérification du compilateur** : Vérification MIR par passe, dumps MIR, compteurs de correspondances de motifs et contrôles de motifs nommés
 - [x] **Paquets d'infrastructure** : Le module séparé packages fournit 29 extensions dont MySQL, Postgres, Redis, ClickHouse, Kafka et SQLite
-- [x] **Benchmarks inter-langages traçables** : 72 charges sur six plateformes ARM64/x86-64, conservant versions de compilateurs mesurées, provenance et vérification de sortie
+- [x] **Benchmarks inter-langages traçables** : 153 charges et 14 benchmarks déterministes de stdlib sur six plateformes ARM64/x86-64, conservant versions de compilateurs mesurées, provenance et vérification de sortie
 - [x] **Débogueur source interactif intégré** : `xu debug` pilote les points d'arrêt DWARF, piles d'appels et l'inspection typée des variables locales via LLDB/GDB avec mode lot non interactif
 - [x] **Extension approfondie de l'optimiseur** : Promotion scalaire SSA approfondie avec preuves d'admission de structures, planification de tuiles inspirée de TVM, LUT-GEMM bas-bits et fusion pipelinée d'opérateurs
 - [ ] **Validation runtime complète sur machines cibles** : Les portes d'installation SDK natif couvrent macOS ARM64/x64, Linux ARM64/x64 et Windows x64/ARM64. Extension continue des vérifications bibliothèque, réseau, concurrence et UI bureau sur chaque cible ; les SDK LoongArch64 et RISC-V sont compilés de façon croisée.
@@ -249,7 +249,7 @@ Xu est un langage de programmation système open source tourné vers l'avenir. S
 - ⭐ **Ajoutez une Star au dépôt** : Si Xu correspond à votre philosophie d'ingénierie, offrez-nous une **Star** sur [GitHub](https://github.com/xulang-org/xu) — c'est le moteur de notre développement !
 - 💬 **Retours et discussions** : Des demandes de fonctionnalités ou des suggestions ? Ouvrez une discussion ou un ticket sur [GitHub Issues](https://github.com/xulang-org/xu/issues).
 - 🤝 **Contribuer et Pull Requests** : Les contributions externes sont les bienvenues ! Forkez le dépôt, créez une branche depuis `dev` et soumettez une [Pull Request](https://github.com/xulang-org/xu/pulls) en suivant [CONTRIBUTING.md](CONTRIBUTING.md).
-- 📊 **Analyses de benchmarks** : Explorez les benchmarks approfondis CPU et mémoire sur 72 charges à l'adresse [xulang.org/fr/benchmarks](https://xulang.org/fr/benchmarks/).
+- 📊 **Analyses de benchmarks** : Explorez les benchmarks approfondis CPU et mémoire sur 153 charges à l'adresse [xulang.org/fr/benchmarks](https://xulang.org/fr/benchmarks/).
 - 📚 **Documentation complète** : Lisez guides, spécifications syntaxiques et tutoriels sur [xulang.org](https://xulang.org/fr/).
 
 ---

@@ -17,13 +17,13 @@
   <a href="https://github.com/xulang-org/xu/releases"><img src="https://img.shields.io/github/v/release/xulang-org/xu?label=Release&color=0284c7" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-emerald.svg" alt="License"></a>
   <a href="https://xulang.org/es/"><img src="https://img.shields.io/badge/Docs-xulang.org-rose" alt="Docs"></a>
-  <a href="https://xulang.org/es/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-72%20Workloads-amber" alt="Benchmarks"></a>
+  <a href="https://xulang.org/es/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-153%20Workloads-amber" alt="Benchmarks"></a>
   <a href="https://github.com/xulang-org/xu/actions/workflows/sdk.yml"><img src="https://github.com/xulang-org/xu/actions/workflows/sdk.yml/badge.svg" alt="SDK CI"></a>
 </p>
 
 <p align="center">
   <a href="https://xulang.org/es/playground/">🌐 <b>Playground en Línea (Sin Instalación)</b></a> &nbsp;•&nbsp;
-  <a href="https://xulang.org/es/benchmarks/">⚡ <b>Panel de Benchmarks (72 Cargas)</b></a> &nbsp;•&nbsp;
+  <a href="https://xulang.org/es/benchmarks/">⚡ <b>Panel de Benchmarks (153 Cargas)</b></a> &nbsp;•&nbsp;
   <a href="#quick-start">🚀 <b>Inicio Rápido en 30s</b></a> &nbsp;•&nbsp;
   <a href="RELEASES.md">📋 <b>Notas de Lanzamiento</b></a> &nbsp;•&nbsp;
   <a href="https://github.com/xulang-org/xu/releases">📦 <b>Descargar Instaladores</b></a>
@@ -234,7 +234,7 @@ El SDK publicado es la línea base de esta hoja de ruta. Consulta [Estado y Limi
 - [x] **Genéricos y base de optimización SSA**: Monomorfización sin el límite de cuatro parámetros de tipo, promoción escalar SSA, núcleos de bucle SSA en ARM64 y rotación de bucles
 - [x] **Diagnósticos y verificación del compilador**: Verificación MIR por pase, volcados MIR, contadores de aciertos de patrones y controles de patrones con nombre
 - [x] **Paquetes de infraestructura**: El módulo independiente packages ofrece 29 extensiones que incluyen MySQL, Postgres, Redis, ClickHouse, Kafka y SQLite
-- [x] **Benchmarks multilenguaje trazables**: 72 cargas de trabajo en seis plataformas ARM64/x86-64, conservando versiones de compilador medidas, procedencia y verificación de salida
+- [x] **Benchmarks multilenguaje trazables**: 153 cargas de trabajo y 14 benchmarks deterministas de stdlib en seis plataformas ARM64/x86-64, conservando versiones de compilador medidas, procedencia y verificación de salida
 - [x] **Depurador de código fuente interactivo integrado**: `xu debug` controla puntos de interrupción DWARF, pilas de llamadas e inspección de variables locales tipadas mediante LLDB/GDB con modo por lotes no interactivo
 - [x] **Expansión avanzada del optimizador**: Promoción escalar SSA más profunda con pruebas de admisión de registros de estructuras, planificación de tiles inspirada en TVM, LUT-GEMM de bajos bits y fusión canalizada de operadores
 - [ ] **Validación completa de runtime en máquinas destino**: Las puertas de instalación del SDK nativo cubren macOS ARM64/x64, Linux ARM64/x64 y Windows x64/ARM64. Ampliación de pruebas de bibliotecas, red, concurrencia y UI de escritorio en cada objetivo; los SDK de LoongArch64 y RISC-V se compilan de forma cruzada.
@@ -249,7 +249,7 @@ Xu es un lenguaje de programación de sistemas de código abierto orientado al f
 - ⭐ **Dale una Estrella al repositorio**: Si Xu conecta con tu filosofía de ingeniería, danos una **Star** en [GitHub](https://github.com/xulang-org/xu) — ¡impulsa nuestro desarrollo!
 - 💬 **Comentarios y debates**: ¿Tienes solicitudes de funciones o sugerencias? Abre una discusión o ticket en [GitHub Issues](https://github.com/xulang-org/xu/issues).
 - 🤝 **Contribuir y Pull Requests**: ¡Las contribuciones externas son bienvenidas! Haz un fork del repositorio, crea una rama desde `dev` y envía un [Pull Request](https://github.com/xulang-org/xu/pulls) siguiendo [CONTRIBUTING.md](CONTRIBUTING.md).
-- 📊 **Análisis de benchmarks**: Explora comparativas detalladas de CPU y memoria en 72 cargas de trabajo en [xulang.org/es/benchmarks](https://xulang.org/es/benchmarks/).
+- 📊 **Análisis de benchmarks**: Explora comparativas detalladas de CPU y memoria en 153 cargas de trabajo en [xulang.org/es/benchmarks](https://xulang.org/es/benchmarks/).
 - 📚 **Documentación completa**: Lee guías, especificaciones de sintaxis y tutoriales en [xulang.org](https://xulang.org/es/).
 
 ---

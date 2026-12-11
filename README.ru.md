@@ -17,13 +17,13 @@
   <a href="https://github.com/xulang-org/xu/releases"><img src="https://img.shields.io/github/v/release/xulang-org/xu?label=Release&color=0284c7" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-emerald.svg" alt="License"></a>
   <a href="https://xulang.org/ru/"><img src="https://img.shields.io/badge/Docs-xulang.org-rose" alt="Docs"></a>
-  <a href="https://xulang.org/ru/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-72%20Workloads-amber" alt="Benchmarks"></a>
+  <a href="https://xulang.org/ru/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-153%20Workloads-amber" alt="Benchmarks"></a>
   <a href="https://github.com/xulang-org/xu/actions/workflows/sdk.yml"><img src="https://github.com/xulang-org/xu/actions/workflows/sdk.yml/badge.svg" alt="SDK CI"></a>
 </p>
 
 <p align="center">
   <a href="https://xulang.org/ru/playground/">🌐 <b>Онлайн-песочница (без установки)</b></a> &nbsp;•&nbsp;
-  <a href="https://xulang.org/ru/benchmarks/">⚡ <b>Панель бенчмарков (72 теста)</b></a> &nbsp;•&nbsp;
+  <a href="https://xulang.org/ru/benchmarks/">⚡ <b>Панель бенчмарков (153 теста)</b></a> &nbsp;•&nbsp;
   <a href="#quick-start">🚀 <b>Быстрый старт за 30с</b></a> &nbsp;•&nbsp;
   <a href="RELEASES.md">📋 <b>Заметки о релизах</b></a> &nbsp;•&nbsp;
   <a href="https://github.com/xulang-org/xu/releases">📦 <b>Скачать установщики</b></a>
@@ -234,7 +234,7 @@ Xu нативно поддерживает **ядра операционных �
 - [x] **Обобщения (Generics) и база SSA-оптимизаций**: Мономорфизация без ограничения на 4 параметра типа, скалярное продвижение SSA, ядра циклов ARM64 SSA и вращение циклов
 - [x] **Диагностика и верификация компилятора**: Пошаговая верификация MIR, дампы MIR, счётчики совпадений шаблонов и именованные переключатели оптимизаций
 - [x] **Инфраструктурные пакеты**: Отдельный модуль packages предоставляет 29 расширений, включая MySQL, Postgres, Redis, ClickHouse, Kafka и SQLite
-- [x] **Воспроизводимые кросс-языковые бенчмарки**: 72 нагрузки на шести платформах ARM64/x86-64 с фиксацией измеренных версий компиляторов, происхождения и проверкой вывода
+- [x] **Воспроизводимые кросс-языковые бенчмарки**: 153 нагрузки и 14 детерминированных бенчмарков stdlib на шести платформах ARM64/x86-64 с фиксацией измеренных версий компиляторов, происхождения и проверкой вывода
 - [x] **Встроенный интерактивный отладчик исходного кода**: `xu debug` управляет DWARF-точками останова, стеками вызовов и типизированным просмотром локальных переменных через LLDB/GDB с неинтерактивным пакетным режимом
 - [x] **Дальнейшее расширение оптимизатора**: Глубокое скалярное SSA-продвижение с доказательствами допуска записей структур, планирование тайлинга в духе TVM, низкобитный LUT-GEMM и конвейерное слияние операторов
 - [ ] **Полная рантайм-валидация на целевых машинах**: Шлюзы установки нативного SDK охватывают macOS ARM64/x64, Linux ARM64/x64 и Windows x64/ARM64. Расширение проверок библиотек, сети, конкурентности и десктопного UI на каждой цели; SDK для LoongArch64 и RISC-V собираются кросс-компиляцией.
@@ -249,7 +249,7 @@ Xu — открытый, устремлённый в будущее язык с�
 - ⭐ **Поставьте звёздочку репозиторию**: Если Xu близок вашей инженерной философии, поставьте **Star** на [GitHub](https://github.com/xulang-org/xu) — это вдохновляет команду!
 - 💬 **Отзывы и обсуждения**: Есть предложения или идеи новых возможностей? Откройте обсуждение или задачу в [GitHub Issues](https://github.com/xulang-org/xu/issues).
 - 🤝 **Участие и Pull Requests**: Внешние вклады приветствуются! Сделайте форк репозитория, создайте ветку от `dev` и отправьте [Pull Request](https://github.com/xulang-org/xu/pulls), следуя [CONTRIBUTING.md](CONTRIBUTING.md).
-- 📊 **Аналитика бенчмарков**: Изучите детальные замеры CPU и памяти на 72 нагрузках на [xulang.org/ru/benchmarks](https://xulang.org/ru/benchmarks/).
+- 📊 **Аналитика бенчмарков**: Изучите детальные замеры CPU и памяти на 153 нагрузках на [xulang.org/ru/benchmarks](https://xulang.org/ru/benchmarks/).
 - 📚 **Полная документация**: Руководства, спецификации синтаксиса и учебники доступны на [xulang.org](https://xulang.org/ru/).
 
 ---

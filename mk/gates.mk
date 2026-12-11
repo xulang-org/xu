@@ -3,6 +3,9 @@
 ncall:
 	$(PYTHON) scripts/check_ncall_registry.py
 
+global-slots:
+	$(PYTHON) scripts/check_global_slots.py
+
 stdlib-matrix:
 	$(PYTHON) scripts/generate_stdlib_matrix.py
 
@@ -53,5 +56,5 @@ bench-compiler:
 
 # Run the executable policy gate on every CI bundle, even when
 # bin/xu is already up to date and the self-host recipe is not re-evaluated.
-ci-fast: boundary compiler-layers ncall fixtures
+ci-fast: boundary compiler-layers ncall global-slots fixtures
 ci: ci-fast safety memsafe-gate v018-test safety-cross safety-embedded verify-gen3

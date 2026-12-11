@@ -17,13 +17,13 @@
   <a href="https://github.com/xulang-org/xu/releases"><img src="https://img.shields.io/github/v/release/xulang-org/xu?label=Release&color=0284c7" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-emerald.svg" alt="License"></a>
   <a href="https://xulang.org/ko/"><img src="https://img.shields.io/badge/Docs-xulang.org-rose" alt="Docs"></a>
-  <a href="https://xulang.org/ko/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-72%20Workloads-amber" alt="Benchmarks"></a>
+  <a href="https://xulang.org/ko/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-153%20Workloads-amber" alt="Benchmarks"></a>
   <a href="https://github.com/xulang-org/xu/actions/workflows/sdk.yml"><img src="https://github.com/xulang-org/xu/actions/workflows/sdk.yml/badge.svg" alt="SDK CI"></a>
 </p>
 
 <p align="center">
   <a href="https://xulang.org/ko/playground/">🌐 <b>온라인 플레이그라운드 (무설치)</b></a> &nbsp;•&nbsp;
-  <a href="https://xulang.org/ko/benchmarks/">⚡ <b>72개 워크로드 벤치마크 대시보드</b></a> &nbsp;•&nbsp;
+  <a href="https://xulang.org/ko/benchmarks/">⚡ <b>153개 워크로드 벤치마크 대시보드</b></a> &nbsp;•&nbsp;
   <a href="#quick-start">🚀 <b>30초 빠른 시작</b></a> &nbsp;•&nbsp;
   <a href="RELEASES.md">📋 <b>릴리스 노트</b></a> &nbsp;•&nbsp;
   <a href="https://github.com/xulang-org/xu/releases">📦 <b>설치 파일 다운로드</b></a>
@@ -234,7 +234,7 @@ Xu는 **운영체제 커널, 임베디드 펌웨어, 베어메탈 드라이버 �
 - [x] **제네릭 및 SSA 최적화 기반**: 4개 타입 매개변수 상한을 제거한 단형화(monomorphization), 스칼라 SSA 승격, ARM64 SSA 루프 커널 및 루프 회전
 - [x] **컴파일러 진단 및 검증**: 패스별 MIR 검증, MIR 덤프, 패턴 히트 카운터 및 명명된 패턴 제어
 - [x] **인프라 생태계 패키지**: 독립 packages 모듈을 통해 MySQL, Postgres, Redis, ClickHouse, Kafka, SQLite 등 29개 확장 제공
-- [x] **추적 가능한 크로스 언어 벤치마크**: 6개 ARM64/x86-64 플랫폼의 72개 워크로드, 실측 컴파일러 버전·출처·출력 검증 보존
+- [x] **추적 가능한 크로스 언어 벤치마크**: 6개 ARM64/x86-64 플랫폼의 153개 워크로드 및 14개 표준 라이브러리 벤치마크, 실측 컴파일러 버전·출처·출력 검증 보존
 - [x] **통합 대화형 소스 디버거**: `xu debug`가 LLDB/GDB를 통해 DWARF 소스 중단점, 호출 스택 및 타입별 지역 변수 검사 구동(비대화형 배치 모드 지원)
 - [x] **최적화기 심화 확장**: 구조체 레코드 허용 증명을 갖춘 깊은 SSA 스칼라 승격, TVM 스타일 타일 플래닝, 저비트 LUT-GEMM 및 파이프라인 연산자 융합
 - [ ] **완전한 타깃 머신 런타임 검증**: 네이티브 SDK 설치 게이트는 macOS ARM64/x64, Linux ARM64/x64 및 Windows x64/ARM64를 커버합니다. 각 타깃의 라이브러리, 네트워킹, 동시성 및 데스크톱 런타임 검사를 지속 확장 중이며, LoongArch64 및 RISC-V SDK는 크로스 빌드로 제공됩니다.
@@ -249,7 +249,7 @@ Xu는 오픈소스이자 미래 지향적인 시스템 프로그래밍 언어입
 - ⭐ **저장소에 Star 누르기**: Xu의 엔지니어링 철학에 공감하셨다면 [GitHub](https://github.com/xulang-org/xu)에서 **Star**를 눌러주세요 — 개발에 큰 힘이 됩니다!
 - 💬 **피드백 및 토론**: 기능 요청이나 제안이 있으신가요? [GitHub Issues](https://github.com/xulang-org/xu/issues)에서 토론이나 이슈를 열어주세요.
 - 🤝 **기여 및 Pull Requests**: 커뮤니티 기여를 환영합니다! 저장소를 Fork하고 `dev` 브랜치에서 작업 브랜치를 만든 뒤 [CONTRIBUTING.md](CONTRIBUTING.md)를 참고해 [Pull Request](https://github.com/xulang-org/xu/pulls)를 제출해 주세요.
-- 📊 **벤치마크 인사이트**: [xulang.org/ko/benchmarks](https://xulang.org/ko/benchmarks/)에서 72개 워크로드에 걸친 심층 CPU 및 메모리 벤치마크를 살펴보세요.
+- 📊 **벤치마크 인사이트**: [xulang.org/ko/benchmarks](https://xulang.org/ko/benchmarks/)에서 153개 워크로드에 걸친 심층 CPU 및 메모리 벤치마크를 살펴보세요.
 - 📚 **종합 문서**: 가이드, 문법 명세 및 튜토리얼은 [xulang.org](https://xulang.org/ko/)에서 확인하실 수 있습니다.
 
 ---

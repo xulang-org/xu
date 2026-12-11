@@ -17,13 +17,13 @@
   <a href="https://github.com/xulang-org/xu/releases"><img src="https://img.shields.io/github/v/release/xulang-org/xu?label=Release&color=0284c7" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-emerald.svg" alt="License"></a>
   <a href="https://xulang.org/de/"><img src="https://img.shields.io/badge/Docs-xulang.org-rose" alt="Docs"></a>
-  <a href="https://xulang.org/de/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-72%20Workloads-amber" alt="Benchmarks"></a>
+  <a href="https://xulang.org/de/benchmarks/"><img src="https://img.shields.io/badge/Benchmarks-153%20Workloads-amber" alt="Benchmarks"></a>
   <a href="https://github.com/xulang-org/xu/actions/workflows/sdk.yml"><img src="https://github.com/xulang-org/xu/actions/workflows/sdk.yml/badge.svg" alt="SDK CI"></a>
 </p>
 
 <p align="center">
   <a href="https://xulang.org/de/playground/">🌐 <b>Online-Playground (Ohne Installation)</b></a> &nbsp;•&nbsp;
-  <a href="https://xulang.org/de/benchmarks/">⚡ <b>Benchmark-Dashboard (72 Workloads)</b></a> &nbsp;•&nbsp;
+  <a href="https://xulang.org/de/benchmarks/">⚡ <b>Benchmark-Dashboard (153 Workloads)</b></a> &nbsp;•&nbsp;
   <a href="#quick-start">🚀 <b>30s Schnellstart</b></a> &nbsp;•&nbsp;
   <a href="RELEASES.md">📋 <b>Versionshinweise</b></a> &nbsp;•&nbsp;
   <a href="https://github.com/xulang-org/xu/releases">📦 <b>Installer herunterladen</b></a>
@@ -234,7 +234,7 @@ Das veröffentlichte SDK bildet die Grundlage dieser Roadmap. Zielspezifische La
 - [x] **Generics & SSA-Optimierungsgrundlagen**: Monomorphisierung ohne die Grenze von vier Typparametern, skalare SSA-Promotion, ARM64-SSA-Schleifenkerne und Schleifenrotation
 - [x] **Compiler-Diagnosen und Verifikation**: MIR-Prüfung pro Pass, MIR-Dumps, Muster-Trefferzähler und benannte Mustersteuerungen
 - [x] **Infrastruktur-Pakete**: Das separate packages-Modul bietet 29 Erweiterungen darunter MySQL, Postgres, Redis, ClickHouse, Kafka und SQLite
-- [x] **Nachvollziehbare sprachübergreifende Benchmarks**: 72 Workloads auf sechs ARM64/x86-64-Plattformen mit gemessenen Compilerversionen, Herkunft und Ausgabeverifikation
+- [x] **Nachvollziehbare sprachübergreifende Benchmarks**: 153 Workloads und 14 deterministische Stdlib-Benchmarks auf sechs ARM64/x86-64-Plattformen mit gemessenen Compilerversionen, Herkunft und Ausgabeverifikation
 - [x] **Integrierter interaktiver Quellcode-Debugger**: `xu debug` steuert DWARF-Quell-Breakpoints, Aufrufstapel und typisierte lokale Variableninspektion über LLDB/GDB samt nicht-interaktivem Batch-Modus
 - [x] **Weitere Optimierer-Erweiterung**: Tiefere skalare SSA-Promotion mit Struct-Record-Zulassungsbeweisen, TVM-inspirierte Tile-Planung, Low-Bit-LUT-GEMM und gepipelinete Operatorfusion
 - [ ] **Vollständige Zielmaschinen-Laufzeitvalidierung**: Native SDK-Installationsgates decken macOS ARM64/x64, Linux ARM64/x64 und Windows x64/ARM64 ab. Laufzeitprüfungen für Bibliotheken, Netzwerk, Nebenläufigkeit und Desktop-UI auf jedem Ziel werden weiter ausgebaut; LoongArch64- und RISC-V-SDKs werden cross-kompiliert.
@@ -249,7 +249,7 @@ Xu ist eine offene, zukunftsorientierte Systemprogrammiersprache. Wenn Sie an **
 - ⭐ **Dem Repo einen Stern geben**: Wenn Xu Ihrer Ingenieursphilosophie entspricht, geben Sie uns einen **Star** auf [GitHub](https://github.com/xulang-org/xu) – das treibt unsere Entwicklung voran!
 - 💬 **Feedback & Diskussionen**: Haben Sie Funktionswünsche oder Vorschläge? Eröffnen Sie eine Diskussion oder ein Ticket in den [GitHub Issues](https://github.com/xulang-org/xu/issues).
 - 🤝 **Mitwirken & Pull Requests**: Beiträge aus der Community sind willkommen! Forken Sie das Repository, erstellen Sie einen Branch von `dev` und reichen Sie einen [Pull Request](https://github.com/xulang-org/xu/pulls) gemäß [CONTRIBUTING.md](CONTRIBUTING.md) ein.
-- 📊 **Benchmark-Einblicke**: Entdecken Sie tiefgehende CPU- und Speicher-Benchmarks über 72 Workloads unter [xulang.org/de/benchmarks](https://xulang.org/de/benchmarks/).
+- 📊 **Benchmark-Einblicke**: Entdecken Sie tiefgehende CPU- und Speicher-Benchmarks über 153 Workloads unter [xulang.org/de/benchmarks](https://xulang.org/de/benchmarks/).
 - 📚 **Umfassende Dokumentation**: Lesen Sie Leitfäden, Syntaxspezifikationen und Tutorials auf [xulang.org](https://xulang.org/de/).
 
 ---
