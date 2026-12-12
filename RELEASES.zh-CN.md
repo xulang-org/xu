@@ -6,25 +6,36 @@
 
 ---
 
-## Xu 0.18.2（开发中）
+## Xu 0.18.3
 
-- **运行时与标准库核心算法代际升级**：
-  - `src/runtime/core/map.xu` SwissTable 探测升级为 **16 槽位原生 SIMD**（ARM64 NEON / x86-64 SSE2，`--no-fp`/`--no-sse` 及 32 位目标自动回退标量 SWAR）与 **128-bit folded-multiply** 快速哈希。
-  - `src/strings/` 子串搜索升级为 **稀有字节对 SIMD 向量过滤**（`BYTE_FREQ_RANK` + 每轮 32 字节并行扫描）与 **Two-Way $O(n)$** 最坏情况线性时间兜底。
-  - `src/sort/`（`pdq.xu`、`mod.xu`）升级为无分支块分区排序（**BlockQuicksort / `pdqsort`**），支持预排序方向检测与等值键快速折叠。
-  - `src/index/suffixarray/mod.xu` 由 $O(n \log n)$ 倍增法升级为 **$O(n)$ SA-IS 诱导排序算法**。
-  - `src/crypto/cipher/gcm.xu` 与 `src/runtime/core/intrin.xu` 在严格遵守 `XU-CT-CONTRACT v1` 常数时间契约下引入免清零输出分配、零 COW 检查 64-bit 宽字异或及 4 块交织硬件 CTR 流水化。
-- **编译器中后端优化**：
-  - MIR 降级期（`src/xu/lower/lower_err.xu`）对 `>>> (err)` 错误传播与捕获块静态标记冷分支，并在 `src/xu/opt/opt_cfg.xu` 实现多跳尾部外提（可被实测热点 PGO 计数覆盖）。
-  - `src/xu/opt/opt_jump_thread.xu` 新增满足 `QF_BV` 无回绕证明的仿射区间/关系差值传播（`X + c1` vs `Y + c2` 及 `MI_SELECT` 转发），将 `opt_coalesce_adj_bounds` 扩至连续 16 路切片边界合并，并在 `src/xu/opt/opt_byte_gather.xu` 新增 64-bit（`load8`）小端字节聚合宽加载合并。
-  - `src/xu/opt/opt_ra_split.xu` 解除 `TKIND_SWITCH` 跳转表控制流图的活跃区间分裂限制。
-- **横测口径统一**：全站横测文档统一对齐至 **153 项跨语言负载 + 14 项确定性标准库基准**。
+- **标准库扩展与核心算法升级**：
+  - 新增 `database/sqlite`（`options.xu`、`recovery.xu`）、`encoding/protobuf`、`log/trace`、`net/dns`、`net/oauth2`（OIDC/JWKS、PKCE、授权流与令牌源）、`os/atomic`、`time/cron`（解析器与调度器）、`net/pool` TTL 淘汰、`net/smtp` MIME 编码及 `encoding/json` 竞技场编码器（`src/encoding/json/arena_encode.xu`）。
+  - 将 `src/runtime/core/map.xu` SwissTable 探测升级为 **16 槽原生 SIMD**（ARM64 `NEON`、x86-64 `SSE2`，在 `--no-fp`/`--no-sse` 下自动回退标量 SWAR）与 **128-bit 折叠乘法**哈希。
+  - 将 `src/strings/` 子串搜索升级为 **稀有字节对 SIMD 过滤**（`BYTE_FREQ_RANK` + 每轮 32B 向量扫描）+ **Two-Way $O(n)$** 兜底，`src/sort/` 升级为无分支 **BlockQuicksort（`pdqsort`）**，`src/index/suffixarray/mod.xu` 升级为 **$O(n)$ SA-IS 诱导排序**。
+  - 在 `XU-CT-CONTRACT v1` 下优化 `src/crypto/cipher/gcm.xu`、`src/runtime/core/intrin.xu` 及各标准库热点路径，覆盖压缩（`flate`、`gzip`、`lz4`、`lzw`、`zstd`、`brotli`、`bzip2`）、密码学（`aes`、`chacha20`、`sha1`、`sha256`、`sha512`、`blake3`、`argon2`、`pbkdf2`、`mlkem`、`mldsa`、`sm3`、`sm4`）、编解码（`base64`、`hex`、`json`、`xml`、`xun`、`toml`、`yaml`、`csv`）、网络（`http`、`http2`、`websocket`、`x509`）、`runtime/pprof` 与图像编解码。
+- **编译器优化器、代码生成与目标文件发射器**：
+  - 合入 MIR 中端优化 R18–R31：多块内存 GVN、旋转 push-slice 融合、栈上竞技场提升、SWAR/子区间边界检查消除、不相交 DSE、64-bit 小端字节聚合宽加载合并（`src/xu/opt/opt_byte_gather.xu`）、满足 `QF_BV` 的仿射区间跳转线程化（`src/xu/opt/opt_jump_thread.xu`）、`>>> (err)` 冷路径外提（`src/xu/lower/lower_err.xu`、`src/xu/opt/opt_cfg.xu`）及 `TKIND_SWITCH` 活跃区间分裂（`src/xu/opt/opt_ra_split.xu`）。
+  - 合入第 20–31 阶段 ARM64 NEON / ARMv8 加密指令、x64 AVX/BMI2/SSE4.2、RV32 与 Thumb 后端代码生成优化。
+  - PE 重定位排序升级为 $O(N \log N)$ 堆排序（`src/xu/obj/pe.xu`），ELF 符号查找升级为开放寻址索引（`src/xu/obj/elf.xu`、`src/xu/obj/elf_dyn.xu`），Mach-O `__DATA` BSS 布局对齐 64 KiB 页尺寸（`src/xu/obj/macho.xu`），并将 Linux static-PIE 只读 `PT_LOAD #1` 设为完整页对齐只读段（`filesz == memsz == page`），消除 `qemu-user` 下 `PT_LOAD with non-writable bss` 报错。
+- **运行时、网络、密码学、XuOS 与工具链修复**：
+  - 扩展 XuOS v0.50–v0.57 POSIX/184–240 VFS/系统调用底座及零堆 NIST/RFC 密码原语（AEGIS-128L/256、TurboSHAKE/KT128/KT256/HopMAC、TupleHash/ParallelHash、AES-FF1/FF3-1、CTR_DRBG/Hash_DRBG/HMAC-DRBG、SP 800-108/56C/Ascon-CXOF128、RFC 9380/9180 KDF）。
+  - 合入 HTTP 零拷贝请求交接（`core.string_take`）、连接级读写超时瘦身（`src/net/http/`）以及 Windows 持久 WSAPoll + 回环 UDP 唤醒 `EventSet`（`src/runtime/core/intrin_event_win.xu`、`src/net/poller/event_set.xu`）。
+  - 修复 Darwin XACP `ENOBUFS` 背压与瞬态 TCP 写重试（`src/xacp/stdio.xu`）、`script` 软错误前端解析、`host_xuos` 除数非零守卫消除 `xu-lsp` `XUW02` 告警干扰，以及 `xu/rtabi` R5 与编译器文件行数契约合规。
+
+## Xu 0.18.2
+
+- **运行时全局槽位隔离（`G_MEDIUM_BYTES` 与 `G_FFI_CACHE` 冲突修复）**：
+  - 将 `src/runtime/core/core.xu` 中的 `G_MEDIUM_BYTES` 从全局槽位 `13` 迁至 `166`，消除与 `src/runtime/core/ffi.xu` 中 `G_FFI_CACHE = 13` 的槽位冲突，避免释放中型缓冲（`>= 32 KiB`）后覆盖 FFI 符号缓存指针并在后续 `extern "C"` 调用时触发 `SIGSEGV`。
+  - 在 `scripts/test_memory_safety.py` 新增跨平台回归用例 `R15_medium_freelist_ffi_slot_isolation`（覆盖 `opt` 与 `--no-opt`，`debug_free=False`）。
 
 ## Xu 0.18.1
 
-- **编译器优化器与 x64 代码生成**：移植 x64 `icmp`/`ccmp` 条件融合与受护 `idiv` 降级、If-Conversion 谓词杀死加载处理、循环叶函数内联，以及 `XU_DEBUG_BCE` / `XU_DEBUG_FULL` 循环诊断日志（`92fe48bf`、`132e69c8`）。
-- **运行时、密码学、UI 与嵌入式目标**：恢复 SHA-256 硬件内建指令分发并将 XuOS x64 密码学内核收敛至 `OS_XUOS` 门控之后，同时合入 XuOS SIMD 内核、媒体控件及 RV32/Thumb 代码生成改进（`bbd506bb`、`98e3f0ac`）。
-- **CLI、测试框架与 SDK 工具链**：加固 CLI 子命令、`xu test` 测试运行器状态报告、SDK 工具修复及模块清单版本同步（`31e1b31d`、`8ca675d4`）。
+`Xu 0.18.1` 替代未正式发布的 `0.18.0` 构建，包含下方列出的全部 `0.18.0` 特性及一项优化器边界检查健全性修复：
+
+- **支配关系入口块健全性与边界检查保留**：
+  - 修复 `block_dom`（`src/xu/opt/opt_loop.xu`）与 `licm_dom`（`src/xu/opt/opt_licm.xu`）在 `d != 0` 且 `target == 0` 时漏判入口块导致误返回 `true` 的缺陷，前置下标越界检查并补全 `TKIND_SWITCH` 后继遍历（`mir.switch_succs`）。
+  - 消除嵌套循环通过 `version_inv_len_dom` 版本化且外层 `ver_guard` 并入 `bb0` 后（如 `XU_TASK_POLL=1` 下编译嵌套切片内核），`opt_post_ifconv_ver_bce` 误判支配关系并删除外层 `ver_guard` 边界检查的风险。
+  - 在 `scripts/test_memory_safety.py` 新增跨平台回归用例 `R14_nested_ver_guard_bb0_task_poll_oob`（覆盖 `opt` 与 `--no-opt`）。
 
 ## Xu 0.18.0
 

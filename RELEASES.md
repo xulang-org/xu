@@ -6,25 +6,36 @@
 
 ---
 
-## Xu 0.18.2 (Unreleased)
+## Xu 0.18.3
 
-- **Runtime & Standard Library Core Upgrades**:
+- **Standard Library Additions & Core Upgrades**:
+  - Added `database/sqlite` (`options.xu`, `recovery.xu`), `encoding/protobuf`, `log/trace`, `net/dns`, `net/oauth2` (OIDC/JWKS, PKCE, flows, and token sources), `os/atomic`, `time/cron` (parser and scheduler), `net/pool` TTL eviction, `net/smtp` MIME encoding, and `encoding/json` arena encoder (`src/encoding/json/arena_encode.xu`).
   - Upgraded `src/runtime/core/map.xu` SwissTable probing to **16-slot native SIMD** (`NEON` on ARM64, `SSE2` on x86-64, with scalar SWAR fallback under `--no-fp`/`--no-sse`) and **128-bit folded-multiply** hashing.
-  - Upgraded `src/strings/` substring search to a **rare-byte-pair SIMD filter** (`BYTE_FREQ_RANK` + 32B/iter vector scan) with **Two-Way $O(n)$** worst-case linear-time fallback.
-  - Upgraded `src/sort/` (`pdq.xu`, `mod.xu`) to branchless **BlockQuicksort (`pdqsort`)** with pre-sorted direction detection and equal-key fast folding.
-  - Upgraded `src/index/suffixarray/mod.xu` from $O(n \log n)$ prefix doubling to **$O(n)$ SA-IS induced sorting**.
-  - Optimized `src/crypto/cipher/gcm.xu` and `src/runtime/core/intrin.xu` with unzeroed output allocation, zero-COW-check 64-bit word XOR, and 4-block interleaved hardware CTR pipelining under `XU-CT-CONTRACT v1`.
-- **Compiler Optimizer & Codegen**:
-  - Marked `>>> (err)` propagation and handler blocks cold at MIR lowering (`src/xu/lower/lower_err.xu`) with multi-hop tail out-of-lining in `src/xu/opt/opt_cfg.xu` (overridden by hot PGO counts).
-  - Extended `src/xu/opt/opt_jump_thread.xu` with `QF_BV`-sound wrap-free affine interval/relational difference propagation (`X + c1` vs `Y + c2` and `MI_SELECT` forwarding), widened `opt_coalesce_adj_bounds` to 16 consecutive slice bounds checks, and added 64-bit (`load8`) little-endian byte-gather load combining in `src/xu/opt/opt_byte_gather.xu`.
-  - Extended `src/xu/opt/opt_ra_split.xu` live-range splitting across `TKIND_SWITCH` jump-table CFGs.
-- **Cross-Language Benchmark Alignment**: Unified documentation around **153 cross-language workloads + 14 deterministic stdlib benchmarks**.
+  - Upgraded `src/strings/` substring search to a **rare-byte-pair SIMD filter** (`BYTE_FREQ_RANK` + 32B/iter vector scan) with **Two-Way $O(n)$** worst-case linear-time fallback, `src/sort/` (`pdq.xu`, `mod.xu`) to branchless **BlockQuicksort (`pdqsort`)**, and `src/index/suffixarray/mod.xu` to **$O(n)$ SA-IS induced sorting**.
+  - Optimized `src/crypto/cipher/gcm.xu`, `src/runtime/core/intrin.xu`, and stdlib hot paths with unzeroed allocations, 4-block interleaved CTR pipelining under `XU-CT-CONTRACT v1`, and zero-alloc/SWAR/SIMD fast paths across compression (`flate`, `gzip`, `lz4`, `lzw`, `zstd`, `brotli`, `bzip2`), crypto (`aes`, `chacha20`, `sha1`, `sha256`, `sha512`, `blake3`, `argon2`, `pbkdf2`, `mlkem`, `mldsa`, `sm3`, `sm4`), codecs (`base64`, `hex`, `json`, `xml`, `xun`, `toml`, `yaml`, `csv`), networking (`http`, `http2`, `websocket`, `x509`), `runtime/pprof`, and image codecs.
+- **Compiler Optimizer, Codegen & Object Emitters**:
+  - Landed MIR middle-end optimization rounds R18–R31: multi-block memory GVN, rotated push-slice fusion, arena promotion, SWAR/subrange BCE, disjoint DSE, 64-bit little-endian byte-gather load combining (`src/xu/opt/opt_byte_gather.xu`), `QF_BV`-sound affine interval jump threading (`src/xu/opt/opt_jump_thread.xu`), cold `>>> (err)` error-path out-of-lining (`src/xu/lower/lower_err.xu`, `src/xu/opt/opt_cfg.xu`), and `TKIND_SWITCH` live-range splitting (`src/xu/opt/opt_ra_split.xu`).
+  - Landed Phase 20–31 backend optimizations across ARM64 NEON / ARMv8 crypto, x64 AVX/BMI2/SSE4.2, RV32, and Thumb codegen.
+  - Upgraded PE relocation sorting to $O(N \log N)$ heapsort (`src/xu/obj/pe.xu`), ELF symbol lookup to open-addressing indexing (`src/xu/obj/elf.xu`, `src/xu/obj/elf_dyn.xu`), Mach-O `__DATA` BSS layout to 64 KiB page-aligned sizing (`src/xu/obj/macho.xu`), and Linux static-PIE `PT_LOAD #1` to a full page-backed read-only segment (`filesz == memsz == page`) fixing `qemu-user` (`PT_LOAD with non-writable bss`).
+- **Runtime, Networking, Crypto, XuOS & Tooling Fixes**:
+  - Expanded XuOS v0.50–v0.57 POSIX/184–240 VFS/syscall substrate and zero-heap NIST/RFC crypto primitives (AEGIS-128L/256, TurboSHAKE/KT128/KT256/HopMAC, TupleHash/ParallelHash, AES-FF1/FF3-1, CTR_DRBG/Hash_DRBG/HMAC-DRBG, SP 800-108/56C/Ascon-CXOF128, RFC 9380/9180 KDF).
+  - Added HTTP zero-copy request handoff (`core.string_take`), per-connection read/write timeout reduction (`src/net/http/`), and Windows persistent WSAPoll + loopback UDP wake `EventSet` (`src/runtime/core/intrin_event_win.xu`, `src/net/poller/event_set.xu`).
+  - Fixed Darwin XACP `ENOBUFS` backpressure & transient TCP write retries (`src/xacp/stdio.xu`), `script` soft-error frontend parsing, `host_xuos` checker nonzero-divisor guards eliminating `XUW02` warning noise in `xu-lsp`, and `xu/rtabi` R5 & compiler file-size contract compliance.
+
+## Xu 0.18.2
+
+- **Runtime Global Slot Isolation (`G_MEDIUM_BYTES` vs `G_FFI_CACHE`)**:
+  - Moved `G_MEDIUM_BYTES` from runtime global word `13` to `166` in `src/runtime/core/core.xu`, eliminating a slot collision with `G_FFI_CACHE = 13` (`src/runtime/core/ffi.xu`) where caching freed medium buffers (`>= 32 KiB`) could overwrite the FFI symbol table pointer and trigger a `SIGSEGV` on subsequent `extern "C"` calls.
+  - Added cross-platform regression test `R15_medium_freelist_ffi_slot_isolation` (`opt` + `--no-opt`, `debug_free=False`) to `scripts/test_memory_safety.py`.
 
 ## Xu 0.18.1
 
-- **Compiler Optimizer & x64 Codegen**: Ported x64 `icmp`/`ccmp` condition fusion and guarded `idiv` lowering, if-conversion predicate-killed load handling, loop-leaf inlining, and `XU_DEBUG_BCE` / `XU_DEBUG_FULL` loop diagnostic logging (`92fe48bf`, `132e69c8`).
-- **Runtime, Crypto, UI & Embedded Targets**: Restored SHA-256 hardware intrinsic dispatch while gating XuOS x64 crypto kernels behind `OS_XUOS`, and landed XuOS SIMD kernels, media widgets, and RV32/Thumb codegen improvements (`bbd506bb`, `98e3f0ac`).
-- **CLI, Test Harness & SDK Tooling**: Hardened CLI subcommands, `xu test` harness status reporting, SDK tool fixes, and module manifest version synchronization (`31e1b31d`, `8ca675d4`).
+`Xu 0.18.1` supersedes the unpublished `0.18.0` cut and includes all `0.18.0` features listed below alongside a bounds-check soundness fix:
+
+- **Dominator Entry-Block Soundness & Bounds-Check Preservation**:
+  - Fixed `block_dom` (`src/xu/opt/opt_loop.xu`) and `licm_dom` (`src/xu/opt/opt_licm.xu`) to return `false` when `target == 0` for non-entry `d != 0`, check block bounds up front, and traverse `TKIND_SWITCH` successors via `mir.switch_succs`.
+  - Prevents `opt_post_ifconv_ver_bce` from falsely treating a nested-loop `ver_guard` fast-entry block as dominating entry block `bb0` and dropping outer `ver_guard` bounds checks (such as `XU_TASK_POLL=1` builds of nested slice kernels).
+  - Added cross-platform regression test `R14_nested_ver_guard_bb0_task_poll_oob` (`opt` + `no-opt`) to `scripts/test_memory_safety.py`.
 
 ## Xu 0.18.0
 
