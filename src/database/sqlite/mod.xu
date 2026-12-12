@@ -24,6 +24,7 @@ const SQLITE_OPEN_URI = 0x00000040
 const SQLITE_OPEN_MEMORY = 0x00000080
 const SQLITE_OPEN_FULLMUTEX = 0x00010000
 const SQLITE_DEFAULT_OPEN_FLAGS = 0x00010046
+const SQLITE_READONLY_OPEN_FLAGS = 0x00010041
 
 const SQLITE_INTEGER = 1
 const SQLITE_FLOAT = 2
@@ -106,6 +107,8 @@ pub struct SqliteDriver {}
 
 struct SqliteConnector {
     dsn string
+    has_opts bool
+    opts OpenOptions
 }
 
 struct DbState {
@@ -122,6 +125,8 @@ struct DbBox {
 struct SqliteConn {
     box DbBox
     handle_closed chan int
+    read_only bool
+    tx_mode string
     err string
 }
 
@@ -331,10 +336,28 @@ fn empty_db_box() DbBox {
 fn open_error_conn(msg string) driver.Conn {
     hc := chan int{cap: 1}
     hc <- 1
-    << driver.Conn(SqliteConn{box: empty_db_box(), handle_closed: hc, err: msg + ""})
+    << driver.Conn(SqliteConn{box: empty_db_box(), handle_closed: hc, read_only: false, tx_mode: "", err: msg + ""})
 }
 
-fn open_sqlite_conn(dsn string) driver.Conn {
+fn open_sqlite_conn_opts(dsn string, base_opts &OpenOptions) driver.Conn {
+    if sqlite_has_nul_byte(&dsn) {
+        << open_error_conn("sqlite: path contains NUL byte")
+    }
+    $clean_path := ""
+    opts := parse_dsn_options(dsn, base_opts, $&clean_path)
+    $perr := ""
+    pragmas := validate_and_build_pragmas(&opts, $&perr)
+    if perr.len > 0 {
+        << open_error_conn(perr)
+    }
+    $flags := SQLITE_DEFAULT_OPEN_FLAGS
+    if opts.read_only {
+        flags = SQLITE_READONLY_OPEN_FLAGS
+    }
+    $bt := opts.busy_timeout_ms
+    if bt <= 0 {
+        bt = SQLITE_BUSY_TIMEOUT_MS
+    }
     unsafe {
         syms := ensure_sqlite_syms() >>> (err) {
             << open_error_conn(err.msg())
@@ -350,7 +373,7 @@ fn open_sqlite_conn(dsn string) driver.Conn {
         fn_open := ffi.read_ptr(syms, OFF_OPEN_V2)
         fn_close := ffi.read_ptr(syms, OFF_CLOSE_V2)
         fn_busy := ffi.read_ptr(syms, OFF_BUSY_TIMEOUT)
-        rc := int(c_sqlite3_open_v2(fn_open, &dsn, pp_db, i32(SQLITE_DEFAULT_OPEN_FLAGS), ffi.null()))
+        rc := int(c_sqlite3_open_v2(fn_open, &clean_path, pp_db, i32(flags), ffi.null()))
         db := ffi.read_ptr(pp_db, 0)
         ffi.free(pp_db)
         if rc != SQLITE_OK {
@@ -363,13 +386,32 @@ fn open_sqlite_conn(dsn string) driver.Conn {
         if ffi.is_null(db) {
             << open_error_conn("sqlite: open returned null handle")
         }
-        _ := c_sqlite3_busy_timeout(fn_busy, db, i32(SQLITE_BUSY_TIMEOUT_MS))
+        _ := c_sqlite3_busy_timeout(fn_busy, db, i32(bt))
+        for pi in 0:pragmas.len {
+            p_sql := pragmas[pi] + ""
+            p_msg := exec_simple_sql(syms, db, &p_sql, chan int{cap: 1}, false)
+            if p_msg.len > 0 {
+                _ := c_sqlite3_close_v2(fn_close, db)
+                << open_error_conn(p_msg)
+            }
+        }
         lock := chan DbState{cap: 1}
         lock <- DbState{db: db, refs: 1, closed: false}
         hc := chan int{cap: 1}
         hc <- 0
-        << driver.Conn(SqliteConn{box: DbBox{lock: lock, syms: syms}, handle_closed: hc, err: ""})
+        << driver.Conn(SqliteConn{
+            box: DbBox{lock: lock, syms: syms},
+            handle_closed: hc,
+            read_only: opts.read_only,
+            tx_mode: normalized_tx_mode(&opts.tx_mode),
+            err: ""
+        })
     }
+}
+
+fn open_sqlite_conn(dsn string) driver.Conn {
+    def := default_options()
+    << open_sqlite_conn_opts(dsn, &def)
 }
 
 unsafe fn exec_simple_sql(syms c_ptr, db c_ptr, sql &string, ctx_done chan int, ctx_cancelable bool) string {
@@ -732,6 +774,9 @@ fn (c SqliteConnector) connect(ctx &context.Context) driver.Conn {
     if cmsg.len > 0 {
         << open_error_conn(cmsg)
     }
+    if c.has_opts {
+        << open_sqlite_conn_opts(c.dsn + "", &c.opts)
+    }
     << open_sqlite_conn(c.dsn + "")
 }
 
@@ -1028,7 +1073,13 @@ fn (c SqliteConn) dup() driver.Conn {
     c.box.lock <- st
     new_hc := chan int{cap: 1}
     new_hc <- 0
-    << driver.Conn(SqliteConn{box: c.box.dup_ref(), handle_closed: new_hc, err: ""})
+    << driver.Conn(SqliteConn{
+        box: c.box.dup_ref(),
+        handle_closed: new_hc,
+        read_only: c.read_only,
+        tx_mode: c.tx_mode + "",
+        err: ""
+    })
 }
 
 fn err_stmt(msg string) driver.Stmt {
@@ -1077,23 +1128,27 @@ fn (c SqliteConn) begin_tx(iso int, ro bool) driver.Tx {
     db := conn_live_db(&c)
     if ffi.is_null(db) { << err_tx(driver.err_bad_conn()) }
     $begin_sql := "BEGIN"
-    if iso == sql.LEVEL_SERIALIZABLE || iso == sql.LEVEL_REPEATABLE_READ {
+    if c.tx_mode == "exclusive" {
+        begin_sql = "BEGIN EXCLUSIVE"
+    } else if c.tx_mode == "immediate" || iso == sql.LEVEL_SERIALIZABLE || iso == sql.LEVEL_REPEATABLE_READ {
         begin_sql = "BEGIN IMMEDIATE"
     }
+    $tx_qo := false
     unsafe {
         msg := exec_simple_sql(c.box.syms, db, &begin_sql, chan int{cap: 1}, false)
         if msg.len > 0 { << err_tx(msg) }
-        if ro {
+        if ro && !c.read_only {
             rmsg := exec_simple_sql(c.box.syms, db, &"PRAGMA query_only = ON", chan int{cap: 1}, false)
             if rmsg.len > 0 {
                 _ := exec_simple_sql(c.box.syms, db, &"ROLLBACK", chan int{cap: 1}, false)
                 << err_tx(rmsg)
             }
+            tx_qo = true
         }
     }
     d := chan int{cap: 1}
     d <- 0
-    << driver.Tx(SqliteTx{box: c.box.dup_ref(), done: d, ro: ro, err: ""})
+    << driver.Tx(SqliteTx{box: c.box.dup_ref(), done: d, ro: tx_qo, err: ""})
 }
 
 fn (c SqliteConn) reset_session(ctx &context.Context) string {
@@ -1120,11 +1175,21 @@ pub fn driver() driver.Driver {
 }
 
 pub fn connector(dsn string) driver.Connector {
-    << driver.Connector(SqliteConnector{dsn: dsn + ""})
+    << driver.Connector(SqliteConnector{dsn: dsn + "", has_opts: false, opts: default_options()})
 }
 
 pub fn open(dsn string) sql.DB {
     << sql.open(driver.Driver(SqliteDriver{}), dsn + "")
+}
+
+pub fn open_with_options(dsn string, opts &OpenOptions) sql.DB {
+    conn := driver.Connector(SqliteConnector{dsn: dsn + "", has_opts: true, opts: copy_options(opts)})
+    << sql.open_db(conn)
+}
+
+pub fn open_low_memory(dsn string, cache_kb int) sql.DB {
+    opts := embedded_low_memory_options(cache_kb)
+    << open_with_options(dsn, &opts)
 }
 
 pub fn version() string {
