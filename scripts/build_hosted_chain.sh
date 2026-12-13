@@ -277,6 +277,7 @@ BRIDGE_SEED_SHA256=SKIPPED
 BRIDGE_CONST_SOURCE_SHA256=SKIPPED
 BRIDGE_MATH_SOURCE_SHA256=SKIPPED
 BRIDGE_ERROR_SYNTAX_SOURCE_SHA256=SKIPPED
+BRIDGE_SIDE_TABLE_SOURCE_SHA256=SKIPPED
 # shellcheck disable=SC2086
 set +u
 if "$SEED" build "${HOSTED_ARGS[@]}" $GEN1_SRCS -o "$tmp_native/gen1$CHAIN_BIN_EXT" >"$tmp/seed-build.log" 2>&1; then
@@ -286,6 +287,35 @@ else
 fi
 set -u
 cat "$tmp/seed-build.log"
+if [ "$seed_build_rc" -ne 0 ] && grep -q "checker side-table index limit exceeded" "$tmp/seed-build.log"; then
+    FAILED_STAGE="side_table_seed_bridge"
+    set +u
+    python3 scripts/seed_side_table_bridge.py --seed "$ORIGINAL_SEED" --compiler "$SEED" \
+        --destination "$tmp/side-table-bridge" \
+        --output "$tmp_native/side-table-bootstrap$CHAIN_BIN_EXT" -- "${HOSTED_ARGS[@]}"
+    set -u
+    BRIDGE_SEED=$(pick_bin "$tmp/side-table-bootstrap$CHAIN_BIN_EXT")
+    BRIDGE_SEED_SHA256=$(sha256_file "$BRIDGE_SEED")
+    BRIDGE_SIDE_TABLE_SOURCE_SHA256=$(cat "$tmp/side-table-bridge/source.sha256")
+    if [ "$SEED_MANIFEST_BRIDGE" = none ]; then
+        SEED_MANIFEST_BRIDGE=side_table_limit_v1
+    else
+        SEED_MANIFEST_BRIDGE="${SEED_MANIFEST_BRIDGE}+side_table_limit_v1"
+    fi
+    FAILED_STAGE="bridged_seed_to_gen1"
+    # This transition compiler is disposable and never installed; restart Gen1
+    # against the complete, unchanged source tree.
+    set +u
+    if "$BRIDGE_SEED" build "${HOSTED_ARGS[@]}" $GEN1_SRCS -o "$tmp_native/gen1$CHAIN_BIN_EXT" >"$tmp/side-table-build.log" 2>&1; then
+        seed_build_rc=0
+    else
+        seed_build_rc=$?
+    fi
+    set -u
+    cat "$tmp/side-table-build.log"
+    cp "$tmp/side-table-build.log" "$tmp/seed-build.log"
+    SEED=$BRIDGE_SEED
+fi
 if [ "$seed_build_rc" -ne 0 ] && grep -Eq "error: expected expression, found 'gt'|atomic_(load|store|add|cas) expects" "$tmp/seed-build.log"; then
     FAILED_STAGE="error_syntax_seed_bridge"
     set +u
@@ -604,6 +634,7 @@ bridge_seed_sha256=$BRIDGE_SEED_SHA256
 bridge_const_source_sha256=$BRIDGE_CONST_SOURCE_SHA256
 bridge_math_source_sha256=$BRIDGE_MATH_SOURCE_SHA256
 bridge_error_syntax_source_sha256=$BRIDGE_ERROR_SYNTAX_SOURCE_SHA256
+bridge_side_table_source_sha256=$BRIDGE_SIDE_TABLE_SOURCE_SHA256
 source_seed_files=$SOURCE_SEED_FILES
 source_seed_sha256=$SOURCE_SEED_SHA256
 source_closure_files=$SOURCE_CLOSURE_FILES
