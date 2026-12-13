@@ -407,6 +407,33 @@ def run_review_regression_cli_checks(xu: Path, tmpdir: Path, name_filter: str) -
             rw = subprocess.run(["node", "--no-warnings", "-e", js_wasi, str(f32_wasm)], capture_output=True, text=True, timeout=30)
             if rw.returncode != 0:
                 return f"wasi f32 {mode} node failed: {rw.stdout}\n{rw.stderr}"
+        nop_src = rdir / "wasi_cfg_nop.xu"
+        nop_src.write_text(
+            "@main\npub fn classify(k int) int {\n"
+            "    if k == 16 || k == 17 { << 1 }\n"
+            "    else if k == 18 || k == 19 { << 2 }\n"
+            "    else if k == 20 || k == 21 { << 3 }\n"
+            "    << 0\n"
+            "}\nfn main() int { << 0 }\n",
+            encoding="utf-8",
+        )
+        js_nop = (
+            "const fs=require('node:fs'),a=require('node:assert/strict'),{WASI}=require('node:wasi');"
+            "const wasi=new WASI({version:'preview1'});"
+            "const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));"
+            "const inst=new WebAssembly.Instance(m,wasi.getImportObject());"
+            "const c=inst.exports.classify;"
+            "for(const[k,e]of[[15,0],[16,1],[17,1],[18,2],[19,2],[20,3],[21,3],[22,0]])a.equal(c(k),e);"
+        )
+        for mode in ("", "--no-opt"):
+            nop_wasm = rdir / f"wasi_cfg_nop_{mode.lstrip('-') or 'def'}.wasm"
+            cmd = [str(xu), "build", "--target", "wasm32-wasi", "--wasm-export", "classify", "-o", str(nop_wasm)] + ([mode] if mode else []) + [str(nop_src)]
+            pb = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)
+            if pb.returncode != 0:
+                return f"wasi cfg_nop build {mode} failed: {pb.stdout}\n{pb.stderr}"
+            rw = subprocess.run(["node", "--no-warnings", "-e", js_nop, str(nop_wasm)], capture_output=True, text=True, timeout=30)
+            if rw.returncode != 0:
+                return f"wasi cfg_nop {mode} node failed: {rw.stdout}\n{rw.stderr}"
         return None
 
     def check_lsp_scoped_rename() -> Optional[str]:

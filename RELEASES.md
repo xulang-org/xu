@@ -6,6 +6,14 @@
 
 ---
 
+## Xu 0.18.5
+
+- **WebAssembly Backend Fix**:
+  - Updated `src/xu/codegen/wasm_base.xu` (`wasm_instr`) to skip `mir.MI_NOP` instructions instead of falling through to `unreachable` (`0x00`) when late CFG adjacent-comparison folding (`src/xu/opt/opt_cfg.xu`) clears superseded instructions to `MI_NOP` after `opt_dce`.
+  - Added `wasm32-wasi` regression coverage for CFG comparison folding / `MI_NOP` lowering in `scripts/test_v018_features.py` (`wasm_freestanding_and_f32`).
+
+---
+
 ## Xu 0.18.4
 
 - **Optimizer & Correctness Fixes**:
