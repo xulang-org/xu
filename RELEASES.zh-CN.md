@@ -6,6 +6,14 @@
 
 ---
 
+## Xu 0.18.5
+
+- **WebAssembly 后端修复**：
+  - 修复 `src/xu/codegen/wasm_base.xu`（`wasm_instr`）未跳过 `mir.MI_NOP` 指令的问题——此前在 `opt_dce` 之后运行的 CFG 相邻整型比较折叠（`src/xu/opt/opt_cfg.xu`）会将被替换的指令置为 `MI_NOP`，`wasm32`/`wasm32-wasi` 后端漏判导致落入 `unreachable`（`0x00`）运行时陷阱。
+  - 在 `scripts/test_v018_features.py`（`wasm_freestanding_and_f32`）中新增 `wasm32-wasi` 相邻比较折叠与 `MI_NOP` 回归测试。
+
+---
+
 ## Xu 0.18.4
 
 - **优化器与正确性修复**：
