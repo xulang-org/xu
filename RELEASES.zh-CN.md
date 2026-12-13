@@ -6,6 +6,14 @@
 
 ---
 
+## Xu 0.18.4
+
+- **优化器与正确性修复**：
+  - 修复循环展开合并（unroll-and-jam，`src/xu/opt/opt_loop_jam.xu`）对内外层循环头归纳变量临时寄存器（`h_in`/`h_out`）的重映射遗漏，在 `g_pre` 中具象化外循环不变量操作数，并增加发射前支配关系与操作码校验（修复 `llama_quant_infer` 误编译问题，同时保留 4 行循环不变量向量加载共享）。
+  - 在 `scripts/test_memory_safety.py` 中新增 `R18_loop_jam_inner_header_iv_remap` 回归测试。
+
+---
+
 ## Xu 0.18.3
 
 - **标准库扩展与核心算法升级**：

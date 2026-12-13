@@ -6,6 +6,14 @@
 
 ---
 
+## Xu 0.18.4
+
+- **Optimizer & Correctness Fixes**:
+  - Fixed unroll-and-jam (`src/xu/opt/opt_loop_jam.xu`) remapping of inner and outer loop-header induction-variable temporaries (`h_in`/`h_out`), added pre-entry materialization of outer-loop invariant operands in `g_pre`, and enforced pre-emit dominance and opcode validation (resolves `llama_quant_infer` miscompilation while preserving 4-row sharing of invariant vector loads).
+  - Added regression test `R18_loop_jam_inner_header_iv_remap` in `scripts/test_memory_safety.py`.
+
+---
+
 ## Xu 0.18.3
 
 - **Standard Library Additions & Core Upgrades**:
