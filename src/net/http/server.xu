@@ -65,6 +65,7 @@ struct PendingRequest {
     keep_alive bool
     processing bool
     queued bool
+    read_timed bool
 }
 
 // Indexed min-heap of pending-request deadlines. A slot appears at most once,
@@ -123,7 +124,7 @@ fn (s $&ReadySlots) take() int {
 fn pending_request(fd int, deadline int, token int) PendingRequest {
     << PendingRequest{fd: fd, token: token, data: "", deadline: deadline, header_end: -1,
         header_scan: 0, length: 0, chunked: false, chunk_pos: 0, body_bytes: 0,
-        message_len: 0, keep_alive: false, processing: false, queued: false}
+        message_len: 0, keep_alive: false, processing: false, queued: false, read_timed: false}
 }
 
 fn http_ascii_lower(c int) int {
@@ -411,8 +412,17 @@ fn server_max_request_bytes(options &ServerOptions) int {
     << options.max_header_bytes + options.max_body_bytes
 }
 
-fn append_pending_request(peers $&[]PendingRequest, slot int, part &string, buffered $&int, max_req_bytes int, limit int) bool {
+fn append_pending_request(peers $&[]PendingRequest, slot int, part $&string, buffered $&int, max_req_bytes int, limit int) bool {
     if part.len == 0 { << false }
+    if peers[slot].data.len == 0 && part.len <= max_req_bytes {
+        before0 := core.string_buffer_size(&peers[slot].data)
+        part_buf := core.string_buffer_size(part)
+        if part_buf > 0 && part_buf - before0 <= limit - *buffered {
+            peers[slot].data = core.string_take(part)
+            *buffered = *buffered - before0 + part_buf
+            << true
+        }
+    }
     before := core.string_buffer_size(&peers[slot].data)
     $growth_budget := limit - *buffered
     if peers[slot].header_end >= 0 && !peers[slot].chunked {
@@ -441,7 +451,7 @@ fn pending_read_timeout(fd int) bool {
 }
 
 fn http_set_write_timeout(fd int, timeout_ns int) bool {
-    os.set_sock_timeout(fd, timeout_ns) >>> (err) { << false }
+    os.set_sock_write_timeout(fd, timeout_ns) >>> (err) { << false }
     << true
 }
 
@@ -493,12 +503,12 @@ fn dispatch_pending#T(fd int, data string, done chan int, timeout_ns int, max_re
     << true
 }
 
-fn dispatch_pending_event_set#T(slot int, fd int, data string, keep_alive bool, simple_request bool, done chan int, finished chan int, timeout_ns int, max_req_bytes int, wake poller.EventWake, wake_on_close bool, state chan ServerState, track_state bool, disp StateDispatch#T) bool {
-    os.set_sock_timeout(fd, timeout_ns) >>> (err) { << false }
+fn dispatch_pending_event_set#T(slot int, fd int, data string, keep_alive bool, simple_request bool, done chan int, finished chan int, timeout_ns int, max_req_bytes int, wake poller.EventWake, wake_on_close bool, track_wake bool, state chan ServerState, track_state bool, disp StateDispatch#T) bool {
+    os.set_sock_write_timeout(fd, timeout_ns) >>> (err) { << false }
     if track_state {
         server_handler_enter(state)
     }
-    xu dispatch_request_event_set(slot, fd, data, keep_alive, simple_request, done, finished, max_req_bytes, wake, wake_on_close, state, track_state, disp)
+    xu dispatch_request_event_set(slot, fd, data, keep_alive, simple_request, done, finished, max_req_bytes, wake, wake_on_close, track_wake, state, track_state, disp)
     << true
 }
 
@@ -608,7 +618,7 @@ fn event_wake_ignore(wake poller.EventWake) {
     wake.notify() >>> (err) { << }
 }
 
-fn dispatch_request_event_set#T(slot int, fd int, data string, keep_alive bool, simple_request bool, done chan int, finished chan int, max_req_bytes int, wake poller.EventWake, wake_on_close bool, state chan ServerState, track_state bool, disp StateDispatch#T) {
+fn dispatch_request_event_set#T(slot int, fd int, data string, keep_alive bool, simple_request bool, done chan int, finished chan int, max_req_bytes int, wake poller.EventWake, wake_on_close bool, track_wake bool, state chan ServerState, track_state bool, disp StateDispatch#T) {
     res := disp.invoke_http(fd, data, keep_alive, simple_request, max_req_bytes)
     if track_state {
         server_handler_leave(state)
@@ -624,7 +634,9 @@ fn dispatch_request_event_set#T(slot int, fd int, data string, keep_alive bool, 
     if res.keep_alive || wake_on_close {
         event_wake_ignore(wake)
     }
-    finished <- 1
+    if track_wake {
+        finished <- 1
+    }
 }
 
 // All server helpers share the same incremental intake. Idle and partial
@@ -807,8 +819,8 @@ fn serve_listener_root_legacy_ctrl#T(lfd int, options ServerOptions, stop_ch cha
                 // absolute lifetime below prevents drips renewing the budget.
                 if !pending_timeout(fd) { discard = true }
                 if !discard {
-                    part := pending_read(fd)
-                    discard = !append_pending_request($&peers, i, &part, $&buffered, max_req_bytes, options.max_buffer_bytes)
+                    $part := pending_read(fd)
+                    discard = !append_pending_request($&peers, i, $&part, $&buffered, max_req_bytes, options.max_buffer_bytes)
                     if !discard {
                         req_state := pending_complete($&peers, i, &options)
                         if req_state < 0 { discard = true }
@@ -860,6 +872,13 @@ fn queue_complete_event_set(slot int, peers $&[]PendingRequest, timers $&Pending
 
 fn take_pending_input(peers $&[]PendingRequest, slot int, buffered $&int, limit int) string {
     message_len := peers[slot].message_len
+    if message_len == peers[slot].data.len {
+        before0 := core.string_buffer_size(&peers[slot].data)
+        input0 := core.string_take($&peers[slot].data)
+        *buffered = *buffered - before0
+        peers[slot].queued = false
+        << input0
+    }
     input := peers[slot].data[0:message_len]
     left := peers[slot].data.len - message_len
     $remainder := ""
@@ -947,12 +966,15 @@ fn dispatch_queued_event_set#T(slot int, peers $&[]PendingRequest, buffered $&in
     simple_request := peers[slot].length == 0 && !peers[slot].chunked
     max_req_bytes := server_max_request_bytes(options)
     wake_on_close := active + 8 >= options.max_connections || *active_handlers + 4 >= options.max_active_handlers || has_ready
+    track_wake := keep_alive || wake_on_close
     disp_copy := clone_state_dispatch(disp)
-    if !dispatch_pending_event_set(slot, fd, input, keep_alive, simple_request, done, finished, options.write_timeout_ns, max_req_bytes, wake, wake_on_close, state, track_state, disp_copy) {
+    if !dispatch_pending_event_set(slot, fd, input, keep_alive, simple_request, done, finished, options.write_timeout_ns, max_req_bytes, wake, wake_on_close, track_wake, state, track_state, disp_copy) {
         peers[slot].processing = false
         << false
     }
-    *pending_wakes = *pending_wakes + 1
+    if track_wake {
+        *pending_wakes = *pending_wakes + 1
+    }
     *active_handlers = *active_handlers + 1
     << true
 }
@@ -1331,7 +1353,8 @@ fn serve_listener_root_event_set_ctrl#T(lfd int, options ServerOptions, stop_ch 
         }
         // Give a ready listener priority over socket reads. Under a burst,
         // peer events can fill the event batch before the listener token is
-        // returned; accepting first keeps the kernel listen queue draining.
+        // returned; accepting first keeps the kernel listen queue draining
+        // and immediately observes external listener closure on peer EOF wakes.
         $checked_lfd := false
         if running && listening_watch && active < options.max_connections {
             checked_lfd = true
@@ -1376,14 +1399,19 @@ fn serve_listener_root_event_set_ctrl#T(lfd int, options ServerOptions, stop_ch 
                         discard = true
                     }
                 } else {
-                    if !pending_read_timeout(fd) {
+                    $rt_ok := peers[slot].read_timed
+                    if !rt_ok {
+                        rt_ok = pending_read_timeout(fd)
+                        if rt_ok { peers[slot].read_timed = true }
+                    }
+                    if !rt_ok {
                         discard = true
                     } else {
-                        rd := pending_read_bounded(fd)
+                        $rd := pending_read_bounded(fd)
                         if rd.status < 0 {
                             discard = true
                         } else if rd.status > 0 {
-                            discard = !append_pending_request($&peers, slot, &rd.data, $&buffered, max_req_bytes, options.max_buffer_bytes)
+                            discard = !append_pending_request($&peers, slot, $&rd.data, $&buffered, max_req_bytes, options.max_buffer_bytes)
                             if !discard {
                                 req_state := pending_complete($&peers, slot, &options)
                                 if req_state < 0 { discard = true }
