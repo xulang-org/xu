@@ -3,10 +3,11 @@
 
 An older published seed (such as v0.18.2) enforces a 2,000,000-entry checker
 side-table limit in `src/xu/typeenv/schema.xu`, which the expanded v0.18.3+
-self-host closure exceeds. Use the published seed's SHA-bound SDK sources with
-only the side-table guard raised from 2000000 to 8000000 to compile a disposable
-transition compiler once, then restart Gen1 against the complete, unchanged
-current source tree and require the normal fixed point.
+self-host closure exceeds, and carries a caller-saved `remat_aff` base-register
+clobber in `src/xu/codegen/regalloc_remat.xu`. Use the published seed's
+SHA-bound SDK sources with only those targeted transition patches to compile a
+disposable transition compiler once, then restart Gen1 against the complete,
+unchanged current source tree and require the normal fixed point.
 """
 from __future__ import annotations
 
@@ -22,6 +23,44 @@ import subprocess
 
 OLD_GUARD = "if i > 2000000 {"
 NEW_GUARD = "if i > 8000000 {"
+
+OLD_REMAT_CASE2 = """                if r >= 0 && r < 32 {
+                    inv := (loc < f.nparams && loc_store_cnt[loc] == 0) ||
+                           (loc >= f.nparams && loc_store_cnt[loc] == 1 && loc_store_blk[loc] == 0 && !bb0_has_pred && loc_store_pos[loc] < s.start[t])
+                    in_callee := ra_is_in_callee(callee, r)
+                    $span_lo := 0
+                    if loc >= f.nparams { span_lo = loc_store_pos[loc] }
+                    live_cov := ra_segs_cover(segs, nt + loc, t) && (in_callee || !crosses[t])
+                    excl_ok := ra_reg_exclusive(info, nt, nl, r, nt + loc) && (in_callee || s.calls.len == 0)
+                    local_ok := !s.is_global[t] && !bb0_has_pred && s.home[t] == 0 &&
+                                (in_callee || ra_no_calls_in(s, span_lo, s.end[t])) &&
+                                ra_reg_free_in_span(segs, info, nt, nl, r, nt + loc, span_lo, s.end[t])"""
+
+NEW_REMAT_CASE2 = """                if r >= 0 && r < 32 && ra_is_in_callee(callee, r) {
+                    inv := (loc < f.nparams && loc_store_cnt[loc] == 0) ||
+                           (loc >= f.nparams && loc_store_cnt[loc] == 1 && loc_store_blk[loc] == 0 && !bb0_has_pred && loc_store_pos[loc] < s.start[t])
+                    $span_lo := 0
+                    if loc >= f.nparams { span_lo = loc_store_pos[loc] }
+                    live_cov := ra_segs_cover(segs, nt + loc, t)
+                    excl_ok := ra_reg_exclusive(info, nt, nl, r, nt + loc)
+                    local_ok := !s.is_global[t] && !bb0_has_pred && s.home[t] == 0 &&
+                                ra_reg_free_in_span(segs, info, nt, nl, r, nt + loc, span_lo, s.end[t])"""
+
+OLD_REMAT_CASE3 = """            if dom && !ra_segs_contain_pos(segs, t, def_pos[src_t]) {
+                r := info.temp_reg[src_t]
+                in_callee := ra_is_in_callee(callee, r)
+                live_cov := ra_segs_cover(segs, src_t, t) && (in_callee || (!crosses[t] && !crosses[src_t]))
+                excl_ok := ra_reg_exclusive(info, nt, nl, r, src_t) && (in_callee || s.calls.len == 0)
+                local_ok := !s.is_global[t] && def_blk[src_t] == s.home[t] &&
+                            (in_callee || ra_no_calls_in(s, def_pos[src_t], s.end[t])) &&
+                            ra_reg_free_in_span(segs, info, nt, nl, r, src_t, def_pos[src_t], s.end[t])"""
+
+NEW_REMAT_CASE3 = """            r := info.temp_reg[src_t]
+            if ra_is_in_callee(callee, r) && dom && !ra_segs_contain_pos(segs, t, def_pos[src_t]) {
+                live_cov := ra_segs_cover(segs, src_t, t)
+                excl_ok := ra_reg_exclusive(info, nt, nl, r, src_t)
+                local_ok := !s.is_global[t] && def_blk[src_t] == s.home[t] &&
+                            ra_reg_free_in_span(segs, info, nt, nl, r, src_t, def_pos[src_t], s.end[t])"""
 
 
 def source_digest(source: Path) -> str:
@@ -64,6 +103,18 @@ def prepare(seed: Path, destination: Path) -> dict[str, str]:
     if schema_text.count(OLD_GUARD) != 1:
         raise ValueError("Expected single checker side-table 2M guard in published seed schema.xu")
     schema_path.write_text(schema_text.replace(OLD_GUARD, NEW_GUARD, 1), encoding="utf-8")
+
+    remat_path = destination / "src/xu/codegen/regalloc_remat.xu"
+    if remat_path.is_file():
+        remat_text = remat_path.read_text(encoding="utf-8")
+        c2 = remat_text.count(OLD_REMAT_CASE2)
+        c3 = remat_text.count(OLD_REMAT_CASE3)
+        if c2 != c3 or (c2 not in (0, 1)):
+            raise ValueError(f"Unexpected regalloc_remat.xu caller-saved match counts: case2={c2}, case3={c3}")
+        if c2 == 1:
+            remat_text = remat_text.replace(OLD_REMAT_CASE2, NEW_REMAT_CASE2, 1)
+            remat_text = remat_text.replace(OLD_REMAT_CASE3, NEW_REMAT_CASE3, 1)
+            remat_path.write_text(remat_text, encoding="utf-8")
 
     return {
         "transition": "side_table_limit_v1",
