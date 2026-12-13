@@ -1622,6 +1622,57 @@ fn main() int {
         test_no_opt=True,
         debug_free=False,
     ),
+    PosCase(
+        name="R17_remat_affine_call_arg_no_clobber",
+        code="""@main
+
+struct BigHolder {
+    f0 []int
+    f1 []int
+    f2 []int
+    f3 []int
+    f4 []int
+    f5 []int
+    f6 []int
+    f7 []int
+}
+
+@noinline
+fn check_fields(a &[]int, b &[]int, c &[]int, d &[]int, e &[]int, g &[]int, h &[]int, extra int) int {
+    << a[0] + b[0] * 2 + c[0] * 3 + d[0] * 4 + e[0] * 5 + g[0] * 6 + h[0] * 7 +
+       a.len + b.len + c.len + d.len + e.len + g.len + h.len + extra
+}
+
+@noinline
+fn forward_fields(s &BigHolder, extra int) int {
+    << check_fields(&s.f6, &s.f4, &s.f5, &s.f2, &s.f3, &s.f1, &s.f7, extra)
+}
+
+fn main() int {
+    bh := BigHolder{
+        f0: [10],
+        f1: [11, 1],
+        f2: [12, 2, 3],
+        f3: [13, 4],
+        f4: [14],
+        f5: [15, 5],
+        f6: [16, 6, 7],
+        f7: [17]
+    }
+    got := forward_fields(&bh, 77)
+    // 16 + 14*2 + 15*3 + 12*4 + 13*5 + 11*6 + 17*7 = 16 + 28 + 45 + 48 + 65 + 66 + 119 = 387
+    // lengths: 3 + 1 + 2 + 3 + 2 + 2 + 1 = 14; + 77 = 478
+    if got == 478 {
+        println("ok")
+        << 0
+    }
+    << 1
+}
+""",
+        expect_stdout="ok\n",
+        test_no_opt=True,
+        debug_free=False,
+    ),
 ]
 
 
