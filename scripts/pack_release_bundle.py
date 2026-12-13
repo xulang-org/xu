@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tarfile
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from companion_repos import (
@@ -258,9 +259,15 @@ def assemble_bundle_dir(target: str, stage_dir: Path, xu_bin: Path, cache_dir: P
     shutil.copy2(target_xu, bin_dir / xu_target_name)
     (bin_dir / xu_target_name).chmod(0o755)
 
-    # 2. Sibling tools
-    for tool_name, src_dir in SIBLING_TOOLS:
-        built_tool = ensure_tool_built(xu_bin, target, tool_name, src_dir, cache_dir)
+    # 2. Sibling tools (built concurrently; each writes a distinct cache path and temp dir)
+    max_workers = min(4, max(1, os.cpu_count() or 2), len(SIBLING_TOOLS))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [
+            (tool_name, pool.submit(ensure_tool_built, xu_bin, target, tool_name, src_dir, cache_dir))
+            for tool_name, src_dir in SIBLING_TOOLS
+        ]
+        built_tools = [(tool_name, future.result()) for tool_name, future in futures]
+    for tool_name, built_tool in built_tools:
         dest_name = f"{tool_name}.exe" if is_windows else tool_name
         shutil.copy2(built_tool, bin_dir / dest_name)
         if is_windows and tool_name in ("xu-setup", "xu-update"):
@@ -439,10 +446,47 @@ platform; build outputs from the developer checkout are excluded from the SDK.
 
 
 def package_tar_gz(source_dir: Path, output_file: Path, archive_root_name: str):
-    """Packages directory into .tar.gz with normalized permissions."""
+    """Packages directory into .tar.gz with balanced compression speed."""
     output_file.parent.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(output_file, "w:gz") as tar:
+    with tarfile.open(output_file, "w:gz", compresslevel=6) as tar:
         tar.add(source_dir, arcname=archive_root_name)
+
+
+def assemble_seed_dir(target: str, stage_dir: Path, xu_bin: Path, cache_dir: Path) -> None:
+    """Populate a minimal seed stage directory containing only the target compiler binary."""
+    is_windows = target.startswith("windows")
+    bin_dir = stage_dir / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    xu_target_name = "xu.exe" if is_windows else "xu"
+    target_xu = xu_bin if target == get_host_target() else cache_dir / target / xu_target_name
+    if not target_xu.exists():
+        raise FileNotFoundError(f"Missing compiler binary for target {target}: {target_xu}")
+    validate_binary(target_xu, target)
+    dest_xu = bin_dir / xu_target_name
+    shutil.copy2(target_xu, dest_xu)
+    dest_xu.chmod(0o755)
+    if target.startswith("macos-") and sys.platform == "darwin":
+        sign_macos_executable(dest_xu)
+
+
+def write_bundle_metadata(stage_dir: Path, target: str, lane: str, version: str, provenance_meta: dict | None) -> None:
+    """Write TARGET and bundle.json for a staged SDK or compiler seed directory."""
+    (stage_dir / "TARGET").write_text(target + "\n", encoding="utf-8")
+    bundle_payload = {
+        "schema": 1,
+        "version": version,
+        "target": target,
+        "lane": lane,
+        "binaries": {p.name: compute_sha256(p) for p in sorted((stage_dir / "bin").iterdir())},
+        "files": {
+            p.relative_to(stage_dir).as_posix(): compute_sha256(p)
+            for p in sorted(stage_dir.rglob("*"))
+            if p.is_file() and p.relative_to(stage_dir).as_posix() != "bundle.json"
+        },
+    }
+    if provenance_meta is not None:
+        bundle_payload["provenance"] = provenance_meta
+    (stage_dir / "bundle.json").write_text(json.dumps(bundle_payload, indent=2) + "\n", encoding="utf-8")
 
 
 def package_zip(source_dir: Path, output_file: Path, archive_root_name: str):
@@ -459,7 +503,9 @@ def package_zip(source_dir: Path, output_file: Path, archive_root_name: str):
 def main():
     parser = argparse.ArgumentParser(description="Package cross-platform Xu development environment release bundles.")
     parser.add_argument("--target", choices=SUPPORTED_TARGETS + ["host"], help="Target platform to package")
+    parser.add_argument("--targets", help="Comma-separated list of target platforms to package")
     parser.add_argument("--all", action="store_true", help="Package all supported platforms")
+    parser.add_argument("--seeds-only", action="store_true", help="Package minimal compiler seed archives only (skip sibling tools, docs, and installers)")
     parser.add_argument("--bundle-devkit", action="store_true", help="Also build devkit-all universal archive")
     parser.add_argument("--out-dir", default="dist/release", help="Output directory for generated archives")
     parser.add_argument("--compiler", type=Path, help="Hosted compiler used to build the SDK (native host)")
@@ -512,13 +558,25 @@ def main():
     cache_dir = REPO_ROOT / "dist" / "tool_cache" / version / compute_sha256(xu_bin) / source_hash.hexdigest()
 
     targets_to_build = []
-    if args.all:
+    if args.targets is not None:
+        if args.all or args.target:
+            parser.error("--targets cannot be combined with --all or --target")
+        requested = [item.strip() for item in args.targets.split(",") if item.strip()]
+        if not requested:
+            parser.error("--targets requires at least one target")
+        invalid = [item for item in requested if item not in SUPPORTED_TARGETS]
+        if invalid:
+            parser.error(f"Unsupported targets in --targets: {', '.join(invalid)}")
+        targets_to_build = list(dict.fromkeys(requested))
+    elif args.all:
         targets_to_build = SUPPORTED_TARGETS
     elif args.target:
         targets_to_build = [host_target if args.target == "host" else args.target]
     else:
         # Default to host target
         targets_to_build = [host_target]
+    if args.seeds_only and args.bundle_devkit:
+        parser.error("--seeds-only cannot be combined with --bundle-devkit")
 
     print("================================================================")
     print(f"Xu Development Environment Packaging (v{version})")
@@ -531,24 +589,19 @@ def main():
     generated_archives = []
 
     for target in targets_to_build:
-        print(f"\n[Packaging] Building development environment bundle for {target}...")
+        kind = "compiler seed archive" if args.seeds_only else "development environment bundle"
+        print(f"\n[Packaging] Building {kind} for {target}...")
         stage_dir = stage_root / target / f"xu-{version}"
         if stage_dir.exists():
             shutil.rmtree(stage_dir)
         stage_dir.mkdir(parents=True, exist_ok=True)
 
         ensure_compiler_built(xu_bin, target, cache_dir)
-        assemble_bundle_dir(target, stage_dir, xu_bin, cache_dir, version)
-        (stage_dir / "TARGET").write_text(target + "\n", encoding="utf-8")
-        bundle_payload = {
-            "schema": 1, "version": version, "target": target, "lane": args.lane,
-            "binaries": {p.name: compute_sha256(p) for p in sorted((stage_dir / "bin").iterdir())},
-            "files": {p.relative_to(stage_dir).as_posix(): compute_sha256(p)
-                      for p in sorted(stage_dir.rglob("*")) if p.is_file() and p.relative_to(stage_dir).as_posix() != "bundle.json"},
-        }
-        if provenance_meta is not None:
-            bundle_payload["provenance"] = provenance_meta
-        (stage_dir / "bundle.json").write_text(json.dumps(bundle_payload, indent=2) + "\n", encoding="utf-8")
+        if args.seeds_only:
+            assemble_seed_dir(target, stage_dir, xu_bin, cache_dir)
+        else:
+            assemble_bundle_dir(target, stage_dir, xu_bin, cache_dir, version)
+        write_bundle_metadata(stage_dir, target, args.lane, version, provenance_meta)
 
         archive_stem = f"xu-v{version}-{target}"
         if target.startswith("windows"):
@@ -564,6 +617,9 @@ def main():
         sha256 = compute_sha256(archive_file)
         print(f"  [ok] {archive_file.name} ({size_mb:.2f} MB) - SHA256: {sha256[:12]}...")
         generated_archives.append((archive_file, target, size_mb, sha256))
+
+        if args.seeds_only:
+            continue
 
         # Emit standalone installer program (e.g. xu-v0.8.8-windows-x64-setup.exe and xu-setup-windows-x64.exe)
         exe_suffix = ".exe" if target.startswith("windows") else ""
@@ -605,7 +661,7 @@ def main():
                 generated_archives.append((pkg_file, f"{target}-pkg", pkg_size, pkg_sha))
 
     # Also build universal devkit if requested or if --all is specified
-    if args.bundle_devkit or args.all:
+    if (args.bundle_devkit or args.all) and not args.seeds_only:
         print(f"\n[Packaging] Building universal all-in-one DevKit archive...")
         devkit_stage = stage_root / "devkit-all" / f"xu-{version}-devkit"
         if devkit_stage.exists():
@@ -618,6 +674,10 @@ def main():
         # Every platform needs its own compiler AND sibling tools.
         bin_platform_dir = devkit_stage / "bin" / "platform"
         for target in SUPPORTED_TARGETS:
+            existing_bin = stage_root / target / f"xu-{version}" / "bin"
+            if existing_bin.is_dir():
+                shutil.copytree(existing_bin, bin_platform_dir / target)
+                continue
             ensure_compiler_built(xu_bin, target, cache_dir)
             platform_stage = stage_root / "devkit-platforms" / target
             if platform_stage.exists():
@@ -642,6 +702,10 @@ def main():
         sha256 = compute_sha256(devkit_archive)
         print(f"  [ok] {devkit_archive.name} ({size_mb:.2f} MB)")
         generated_archives.append((devkit_archive, "universal-devkit", size_mb, sha256))
+
+    if args.seeds_only:
+        print("\nAll seed packaging tasks completed successfully!")
+        return
 
     # Write SHA256SUMS
     sha_file = out_dir / "SHA256SUMS"

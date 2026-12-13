@@ -116,10 +116,17 @@ def download_accepted_sdk(run_id: str, target: str, archives: Path) -> None:
     if api('compare/' + source + '...main')['status'] not in ('ahead', 'identical'):
         raise ValueError('SDK seed source has not been accepted into main')
     jobs = api('actions/runs/' + run_id + '/jobs?per_page=100')['jobs']
-    if not any(j['name'] == 'Native macOS Intel SDK and platform seeds'
-               and j['conclusion'] == 'success' for j in jobs):
+    producers = {
+        'Native macOS ARM64 SDK and platform seeds': 'macos-arm64',
+        'Native macOS Intel SDK and platform seeds': 'macos-x64',
+    }
+    passed_producers = {
+        producers[j['name']] for j in jobs
+        if j['name'] in producers and j['conclusion'] == 'success'
+    }
+    if not passed_producers:
         raise ValueError('SDK seed producer did not pass its native acceptance')
-    if target != 'macos-x64' and not any(
+    if target not in passed_producers and not any(
             j['name'] == f'Install and run ({target}, product)' and j['conclusion'] == 'success'
             for j in jobs):
         raise ValueError('SDK seed target did not pass native installation acceptance')
