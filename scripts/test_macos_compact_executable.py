@@ -122,7 +122,8 @@ def check_macho(binary, page, keep_symbols, dwarf=False):
     dc_vm, dc_space, dc_off, dc_size, dc_max, dc_init, _, _ = segments[b"__DATA_CONST"]
     assert dc_max == 3 and dc_init == 3 and dc_space == page and dc_size == page
     data_vm, data_space, data_off, data_size, data_max, data_init, _, _ = segments[b"__DATA"]
-    assert data_max == 3 and data_init == 3 and data_space == page
+    expected_data_space = ((64 + 65536 + page - 1) // page) * page
+    assert data_max == 3 and data_init == 3 and data_space == expected_data_space
     link_vm, _, link_off, link_size, link_max, link_init, _, _ = segments[b"__LINKEDIT"]
     assert link_max == 1 and link_init == 1
     assert link_off + link_size == len(image)
@@ -135,11 +136,11 @@ def check_macho(binary, page, keep_symbols, dwarf=False):
     if dwarf:
         dw_vm, dw_space, dw_off, dw_size, dw_max, dw_init, dw_nsects, _ = segments[b"__DWARF"]
         assert dw_max == 0 and dw_init == 0 and dw_nsects == 4
-        assert dw_vm == data_vm + page and link_vm == dw_vm + dw_space
+        assert dw_vm == data_vm + data_space and link_vm == dw_vm + dw_space
         assert dw_off == data_off + data_size
         assert link_off == dw_off + dw_size
     else:
-        assert link_vm == data_vm + page
+        assert link_vm == data_vm + data_space
         assert link_off == data_off
 
 

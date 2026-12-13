@@ -281,6 +281,9 @@ class ElfHardeningTest(unittest.TestCase):
             self.assertEqual(seg["offset"] % page, seg["vaddr"] % page, f"bad congruence: {seg}")
             self.assertLessEqual(seg["filesz"], seg["memsz"])
             self.assertLessEqual(seg["offset"] + seg["filesz"], len(data))
+            # Non-writable PT_LOAD must not carry a BSS tail (memsz > filesz), which qemu-user rejects.
+            if not (seg["flags"] & PF_W):
+                self.assertEqual(seg["filesz"], seg["memsz"], f"non-writable PT_LOAD with BSS: {seg}")
             seg_page_start = seg["vaddr"] & ~(page - 1)
             seg_page_end = (seg["vaddr"] + seg["memsz"] + page - 1) & ~(page - 1)
             self.assertGreaterEqual(seg_page_start, prev_page_end, f"overlapping PT_LOAD pages: {loads}")

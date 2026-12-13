@@ -209,12 +209,25 @@ def check(archive):
         manifest_path.write_text(original_manifest)
         lock = work / ("." + prefix.name + ".xu-install.lock")
         lock.write_text("another owner")
-        try:
-            run(native, work, env, success=False)
-            assert lock.read_text() == "another owner"
-            verify(prefix, manifest)
-        finally:
-            lock.unlink()
+        with lock.open("r+b") as lock_handle:
+            if os.name == "nt":
+                import msvcrt
+                lock_handle.seek(0)
+                msvcrt.locking(lock_handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                run(native, work, env, success=False)
+                verify(prefix, manifest)
+            finally:
+                if os.name == "nt":
+                    lock_handle.seek(0)
+                    msvcrt.locking(lock_handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+        assert lock.read_text() == "another owner"
+        lock.unlink()
         rollback_probe(payload / "bin" / ("xu" + suffix), work, env)
         print(f"sdk-reinstall: PASS {manifest['target']} {manifest['version']}: readonly native/script "
               "replacement, PATH selection, running updater, complete hashes, userdata, backups, corruption, lock and rollback")
