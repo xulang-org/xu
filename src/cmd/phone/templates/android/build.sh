@@ -1,16 +1,18 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-: "${ANDROID_HOME:?Set ANDROID_HOME to an SDK with platform 35, build-tools 35.0.0, NDK 27.2.12479018 and CMake 3.22.1}"
+ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+: "${ANDROID_HOME:?Set ANDROID_HOME or ANDROID_SDK_ROOT to an SDK with platform 35, build-tools 35.0.0, NDK 27.2.12479018 and CMake 3.22.1}"
 : "${JAVA_HOME:?Set JAVA_HOME to a JDK (17 or newer)}"
 sdk="$ANDROID_HOME"
 tools="$sdk/build-tools/35.0.0"
-ndk="$sdk/ndk/27.2.12479018"
+ndk="${ANDROID_NDK_HOME:-$sdk/ndk/27.2.12479018}"
 android="$sdk/platforms/android-35/android.jar"
 cmake="$sdk/cmake/3.22.1/bin/cmake"
-for path in "$android" "$cmake" "$tools/aapt2" "$tools/d8" "$ndk/build/cmake/android.toolchain.cmake" "$JAVA_HOME/bin/javac"; do
+for path in "$android" "$cmake" "$tools/aapt2" "$tools/d8" "$tools/zipalign" "$tools/apksigner" "$ndk/build/cmake/android.toolchain.cmake" "$JAVA_HOME/bin/javac" "$JAVA_HOME/bin/keytool"; do
   if [ ! -f "$path" ]; then printf 'Missing Phone build prerequisite: %s\n' "$path" >&2; exit 1; fi
 done
+if ! command -v zip >/dev/null 2>&1; then printf 'Missing Phone build prerequisite: zip in PATH\n' >&2; exit 1; fi
 mkdir -p build/classes build/dex build/apk/assets build/apk/lib/arm64-v8a
 "$cmake" -S app/src/main/cpp -B build/native -G Ninja \
   -DCMAKE_MAKE_PROGRAM="$sdk/cmake/3.22.1/bin/ninja" \

@@ -266,12 +266,17 @@ def tcp_checks(app, port):
             if diagnosed.is_set():
                 break
             try:
-                sent = peer.send(pending[offset:])
+                sent = peer.send(pending[offset:offset + 4096])
                 offset = (offset + sent) % len(pending)
             except BlockingIOError:
                 time.sleep(0.001)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 break
+            except OSError as err:
+                if err.errno == errno.ENOBUFS:
+                    time.sleep(0.002)
+                else:
+                    raise
         # Probe a second peer before closing the first: closing the blocked
         # client must not be what releases the sequential server.
         with socket.create_connection(("127.0.0.1", port), timeout=1) as recovered:

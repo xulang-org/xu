@@ -6,6 +6,22 @@
 
 ---
 
+## Xu 0.18.3
+
+- **标准库扩展与核心算法升级**：
+  - 新增 `database/sqlite`（`options.xu`、`recovery.xu`）、`encoding/protobuf`、`log/trace`、`net/dns`、`net/oauth2`（OIDC/JWKS、PKCE、授权流与令牌源）、`os/atomic`、`time/cron`（解析器与调度器）、`net/pool` TTL 淘汰、`net/smtp` MIME 编码及 `encoding/json` 竞技场编码器（`src/encoding/json/arena_encode.xu`）。
+  - 将 `src/runtime/core/map.xu` SwissTable 探测升级为 **16 槽原生 SIMD**（ARM64 `NEON`、x86-64 `SSE2`，在 `--no-fp`/`--no-sse` 下自动回退标量 SWAR）与 **128-bit 折叠乘法**哈希。
+  - 将 `src/strings/` 子串搜索升级为 **稀有字节对 SIMD 过滤**（`BYTE_FREQ_RANK` + 每轮 32B 向量扫描）+ **Two-Way $O(n)$** 兜底，`src/sort/` 升级为无分支 **BlockQuicksort（`pdqsort`）**，`src/index/suffixarray/mod.xu` 升级为 **$O(n)$ SA-IS 诱导排序**。
+  - 在 `XU-CT-CONTRACT v1` 下优化 `src/crypto/cipher/gcm.xu`、`src/runtime/core/intrin.xu` 及各标准库热点路径，覆盖压缩（`flate`、`gzip`、`lz4`、`lzw`、`zstd`、`brotli`、`bzip2`）、密码学（`aes`、`chacha20`、`sha1`、`sha256`、`sha512`、`blake3`、`argon2`、`pbkdf2`、`mlkem`、`mldsa`、`sm3`、`sm4`）、编解码（`base64`、`hex`、`json`、`xml`、`xun`、`toml`、`yaml`、`csv`）、网络（`http`、`http2`、`websocket`、`x509`）、`runtime/pprof` 与图像编解码。
+- **编译器优化器、代码生成与目标文件发射器**：
+  - 合入 MIR 中端优化 R18–R31：多块内存 GVN、旋转 push-slice 融合、栈上竞技场提升、SWAR/子区间边界检查消除、不相交 DSE、64-bit 小端字节聚合宽加载合并（`src/xu/opt/opt_byte_gather.xu`）、满足 `QF_BV` 的仿射区间跳转线程化（`src/xu/opt/opt_jump_thread.xu`）、`>>> (err)` 冷路径外提（`src/xu/lower/lower_err.xu`、`src/xu/opt/opt_cfg.xu`）及 `TKIND_SWITCH` 活跃区间分裂（`src/xu/opt/opt_ra_split.xu`）。
+  - 合入第 20–31 阶段 ARM64 NEON / ARMv8 加密指令、x64 AVX/BMI2/SSE4.2、RV32 与 Thumb 后端代码生成优化。
+  - PE 重定位排序升级为 $O(N \log N)$ 堆排序（`src/xu/obj/pe.xu`），ELF 符号查找升级为开放寻址索引（`src/xu/obj/elf.xu`、`src/xu/obj/elf_dyn.xu`），Mach-O `__DATA` BSS 布局对齐 64 KiB 页尺寸（`src/xu/obj/macho.xu`），并将 Linux static-PIE 只读 `PT_LOAD #1` 设为完整页对齐只读段（`filesz == memsz == page`），消除 `qemu-user` 下 `PT_LOAD with non-writable bss` 报错。
+- **运行时、网络、密码学、XuOS 与工具链修复**：
+  - 扩展 XuOS v0.50–v0.57 POSIX/184–240 VFS/系统调用底座及零堆 NIST/RFC 密码原语（AEGIS-128L/256、TurboSHAKE/KT128/KT256/HopMAC、TupleHash/ParallelHash、AES-FF1/FF3-1、CTR_DRBG/Hash_DRBG/HMAC-DRBG、SP 800-108/56C/Ascon-CXOF128、RFC 9380/9180 KDF）。
+  - 合入 HTTP 零拷贝请求交接（`core.string_take`）、连接级读写超时瘦身（`src/net/http/`）以及 Windows 持久 WSAPoll + 回环 UDP 唤醒 `EventSet`（`src/runtime/core/intrin_event_win.xu`、`src/net/poller/event_set.xu`）。
+  - 修复 Darwin XACP `ENOBUFS` 背压与瞬态 TCP 写重试（`src/xacp/stdio.xu`）、`script` 软错误前端解析、`host_xuos` 除数非零守卫消除 `xu-lsp` `XUW02` 告警干扰，以及 `xu/rtabi` R5 与编译器文件行数契约合规。
+
 ## Xu 0.18.2
 
 - **运行时全局槽位隔离（`G_MEDIUM_BYTES` 与 `G_FFI_CACHE` 冲突修复）**：

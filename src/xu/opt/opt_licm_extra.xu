@@ -54,14 +54,19 @@ pub fn opt_hoist_loop_consts(f $&mir.MFn, allow_cost1 bool) bool {
         $loc_seen := []bool{}
         for _ in 0:f.locals.len { loc_seen.push(false) }
         $loop_locals := 0
+        $non_panic_blks := 0
         for bi in 0:lp.blocks.len {
             blk_b := lp.blocks[bi]
+            bh := f.blocks[blk_b].head
+            if !(bh >= 0 && hc_is_panic_call(f, &f.instrs[bh])) {
+                non_panic_blks += 1
+            }
             $is_cond_arm := blk_b != h && preds[blk_b].len == 1 &&
                             preds[blk_b][0] >= 0 && preds[blk_b][0] < lp.body.len &&
                             lp.body[preds[blk_b][0]] && f.blocks[preds[blk_b][0]].tkind == mir.TKIND_BRANCH
             $saw_cold_call := false
             $saw_hot_call := false
-            $ii := f.blocks[blk_b].head
+            $ii := bh
             while ii >= 0 {
                 ins := &f.instrs[ii]
                 if ins.kind == mir.MI_CALL_IND {
@@ -69,7 +74,9 @@ pub fn opt_hoist_loop_consts(f $&mir.MFn, allow_cost1 bool) bool {
                     saw_hot_call = true
                 } else if ins.kind == mir.MI_CALL && !hc_is_panic_call(f, ins) && !(allow_cost1 && hc_is_inline_bits_call(f, ins)) {
                     has_call = true
-                    if is_cond_arm && hc_is_cold_alloc_call(f, ins) {
+                    if hc_is_leaf_vec_call(f, ins) {
+                        // Pure leaf SIMD helper: requires callee-save budget (has_call) without marking block cold or hot-call.
+                    } else if is_cond_arm && hc_is_cold_alloc_call(f, ins) {
                         saw_cold_call = true
                     } else {
                         saw_hot_call = true
@@ -94,42 +101,67 @@ pub fn opt_hoist_loop_consts(f $&mir.MFn, allow_cost1 bool) bool {
             }
         }
         // Check if an inner loop sits inside lp so outer-only constants don't
-        // occupy registers across a complex inner loop.
+        // occupy registers across a complex inner loop. Also map each block to an
+        // innermost child loop index so a call-free outer loop can hoist up to 2
+        // expensive 64-bit constants (cost >= 4) shared across >= 3 distinct inner loops.
         $inner_only := []bool{}
+        $inner_leaf_id := []int{}
         $has_inner := false
-        for _ in 0:nb { inner_only.push(false) }
+        for _ in 0:nb {
+            inner_only.push(false)
+            inner_leaf_id.push(-1)
+        }
+        $n_leaf_inner := 0
         for li2 in 0:loops.len {
             if loops[li2].header != h && loops[li2].header < lp.body.len && lp.body[loops[li2].header] {
                 has_inner = true
+                $has_sub := false
+                for li3 in 0:loops.len {
+                    if li3 != li2 && loops[li3].header != loops[li2].header &&
+                       loops[li3].header < loops[li2].body.len && loops[li2].body[loops[li3].header] {
+                        has_sub = true
+                        <-
+                    }
+                }
+                $lid := -1
+                if !has_sub {
+                    lid = n_leaf_inner
+                    n_leaf_inner += 1
+                }
                 for b2i in 0:loops[li2].blocks.len {
-                    inner_only[loops[li2].blocks[b2i]] = true
+                    bb2 := loops[li2].blocks[b2i]
+                    inner_only[bb2] = true
+                    if lid >= 0 && inner_leaf_id[bb2] < 0 {
+                        inner_leaf_id[bb2] = lid
+                    }
                 }
             }
         }
-        // Only hoist multi-instruction constants in simple non-nested call loops,
-        // unless all calls sit on conditional cold allocation/push branches.
-        if has_hot_call && (has_inner || loop_locals > 14 || lp.blocks.len > 10) {
-            ->
-        }
-        cold_call_only := has_call && !has_hot_call && (has_inner || loop_locals > 14 || lp.blocks.len > 10)
-        // Find unique external predecessor (either jump preheader or single branch arm).
+        allow_shared_inner_c4 := !has_call && has_inner && n_leaf_inner >= 3
+        // In complex hot-call loops, only hoist at most 1 ultra-frequent multi-insn constant (score >= 16).
+        hot_call_heavy := has_hot_call && (has_inner || loop_locals > 14 || non_panic_blks > 10)
+        cold_call_only := has_call && !has_hot_call && (has_inner || loop_locals > 14 || non_panic_blks > 10)
+        // Find external predecessor(s): either a unique jump/branch preheader,
+        // or multiple jump/branch entries for innermost call-free loops.
         $ph := -1
-        $ext_cnt := 0
+        $ext_preds := []int{}
+        $ext_ok := true
         for pi in 0:preds[h].len {
             p := preds[h][pi]
             if p >= 0 && p < lp.body.len && !lp.body[p] {
                 ph = p
-                ext_cnt += 1
+                ext_preds.push(p)
+                pj := f.blocks[p].tkind == mir.TKIND_JUMP && f.blocks[p].ta == h
+                pb := f.blocks[p].tkind == mir.TKIND_BRANCH && (f.blocks[p].tb == h || f.blocks[p].tc == h)
+                if (!pj && !pb) || (p == 0 && f.nparams > 0 && f.blocks[0].head < 0 && pj) {
+                    ext_ok = false
+                }
             }
         }
-        is_jmp_ph := ph >= 0 && f.blocks[ph].tkind == mir.TKIND_JUMP && f.blocks[ph].ta == h
-        is_br_ph := ph >= 0 && f.blocks[ph].tkind == mir.TKIND_BRANCH && (f.blocks[ph].tb == h || f.blocks[ph].tc == h)
-        if ext_cnt != 1 || (!is_jmp_ph && !is_br_ph) {
+        if !ext_ok || ext_preds.len == 0 {
             ->
         }
-        // Keep empty entry trampoline block 0 clean in parametric functions so
-        // fast-entry shrink-wrapping can still skip block 0 when beneficial.
-        if ph == 0 && f.nparams > 0 && f.blocks[0].head < 0 && is_jmp_ph {
+        if ext_preds.len > 1 && (has_call || has_inner) {
             ->
         }
         // Collect unique constant indices used in loop, scored by savings * frequency.
@@ -137,11 +169,70 @@ pub fn opt_hoist_loop_consts(f $&mir.MFn, allow_cost1 bool) bool {
         $cand_score := []int{}
         $cand_cost := []int{}
         $cand_fp := []bool{}
+        $sh_c_idx := []int{}
+        $sh_c_mask := []int{}
+        $sh_c_cnt := []int{}
         for bi in 0:lp.blocks.len {
             blk_id := lp.blocks[bi]
             if cold_blk[blk_id] { -> }
             in_inner := inner_only[blk_id]
-            if in_inner { -> }
+            if in_inner {
+                if !allow_shared_inner_c4 { -> }
+                lid := inner_leaf_id[blk_id]
+                if lid < 0 || lid >= 60 { -> }
+                lbit := 1 << lid
+                $sii := f.blocks[blk_id].head
+                while sii >= 0 {
+                    sins := &f.instrs[sii]
+                    if sins.kind == mir.MI_BIN {
+                        sfp := sins.b >= mir.BIN_FADD && sins.b <= mir.BIN_FGE
+                        if !sfp {
+                            if sins.c <= -2 {
+                                scv := f.consts[0 - sins.c - 2]
+                                if hc_const_cost(f, sins, 0, scv, allow_cost1) >= 4 {
+                                    $found_sc := -1
+                                    for sci in 0:sh_c_idx.len {
+                                        if sh_c_idx[sci] == sins.c {
+                                            found_sc = sci
+                                            ->
+                                        }
+                                    }
+                                    if found_sc < 0 {
+                                        sh_c_idx.push(sins.c)
+                                        sh_c_mask.push(lbit)
+                                        sh_c_cnt.push(1)
+                                    } else if (sh_c_mask[found_sc] & lbit) == 0 {
+                                        sh_c_mask[found_sc] = sh_c_mask[found_sc] | lbit
+                                        sh_c_cnt[found_sc] = sh_c_cnt[found_sc] + 1
+                                    }
+                                }
+                            }
+                            if sins.d <= -2 {
+                                scv2 := f.consts[0 - sins.d - 2]
+                                if hc_const_cost(f, sins, 1, scv2, allow_cost1) >= 4 {
+                                    $found_sc2 := -1
+                                    for sci in 0:sh_c_idx.len {
+                                        if sh_c_idx[sci] == sins.d {
+                                            found_sc2 = sci
+                                            ->
+                                        }
+                                    }
+                                    if found_sc2 < 0 {
+                                        sh_c_idx.push(sins.d)
+                                        sh_c_mask.push(lbit)
+                                        sh_c_cnt.push(1)
+                                    } else if (sh_c_mask[found_sc2] & lbit) == 0 {
+                                        sh_c_mask[found_sc2] = sh_c_mask[found_sc2] | lbit
+                                        sh_c_cnt[found_sc2] = sh_c_cnt[found_sc2] + 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    sii = sins.next
+                }
+                ->
+            }
             $ii := f.blocks[blk_id].head
             while ii >= 0 {
                 ins := &f.instrs[ii]
@@ -152,7 +243,7 @@ pub fn opt_hoist_loop_consts(f $&mir.MFn, allow_cost1 bool) bool {
                     if ins.c <= -2 {
                         cv := f.consts[0 - ins.c - 2]
                         $cs := hc_const_cost(f, ins, 0, cv, allow_cost1)
-                        if has_inner && !in_inner && cs < 4 && (has_call || loop_locals > 10 || cs < 2) { cs = 0 }
+                        if has_inner && !in_inner && cs < 2 && has_hot_call { cs = 0 }
                         if cs > 0 {
                             hc_record_cand($&cand_idx, $&cand_score, $&cand_cost, $&cand_fp, ins.c, cs, mul_w, is_fp_op)
                         }
@@ -160,9 +251,40 @@ pub fn opt_hoist_loop_consts(f $&mir.MFn, allow_cost1 bool) bool {
                     if ins.d <= -2 {
                         $cv := f.consts[0 - ins.d - 2]
                         $cs := hc_const_cost(f, ins, 1, cv, allow_cost1)
-                        if has_inner && !in_inner && cs < 4 && (has_call || loop_locals > 10 || cs < 2) { cs = 0 }
+                        if has_inner && !in_inner && cs < 2 && has_hot_call { cs = 0 }
                         if cs > 0 {
                             hc_record_cand($&cand_idx, $&cand_score, $&cand_cost, $&cand_fp, ins.d, cs, mul_w, is_fp_op)
+                        }
+                    }
+                } else if ins.kind == mir.MI_MADD || ins.kind == mir.MI_MSUB {
+                    if ins.b <= -2 {
+                        cv := f.consts[0 - ins.b - 2]
+                        if cv != 0 && (allow_cost1 || cv < -2147483648 || cv > 2147483647) {
+                            $cs := hc_imm_cost(cv)
+                            if has_inner && !in_inner && cs < 4 && has_hot_call { cs = 0 }
+                            if cs > 0 {
+                                hc_record_cand($&cand_idx, $&cand_score, $&cand_cost, $&cand_fp, ins.b, cs, mul_w, false)
+                            }
+                        }
+                    }
+                    if ins.c <= -2 {
+                        $cv := f.consts[0 - ins.c - 2]
+                        if cv != 0 && (allow_cost1 || cv < -2147483648 || cv > 2147483647) {
+                            $cs := hc_imm_cost(cv)
+                            if has_inner && !in_inner && cs < 4 && has_hot_call { cs = 0 }
+                            if cs > 0 {
+                                hc_record_cand($&cand_idx, $&cand_score, $&cand_cost, $&cand_fp, ins.c, cs, mul_w, false)
+                            }
+                        }
+                    }
+                    if ins.d <= -2 {
+                        $cv := f.consts[0 - ins.d - 2]
+                        if cv != 0 && (allow_cost1 || cv < -2147483648 || cv > 2147483647) {
+                            $cs := hc_imm_cost(cv)
+                            if has_inner && !in_inner && cs < 4 && has_hot_call { cs = 0 }
+                            if cs > 0 {
+                                hc_record_cand($&cand_idx, $&cand_score, $&cand_cost, $&cand_fp, ins.d, cs, mul_w, false)
+                            }
                         }
                     }
                 } else if ins.kind == mir.MI_SELECT {
@@ -170,7 +292,7 @@ pub fn opt_hoist_loop_consts(f $&mir.MFn, allow_cost1 bool) bool {
                         cv := f.consts[0 - ins.c - 2]
                         if cv != 0 && cv != 1 && cv != -1 {
                             $cs := hc_imm_cost(cv)
-                            if has_inner && !in_inner && cs < 4 && (has_call || loop_locals > 10 || cs < 2) { cs = 0 }
+                            if has_inner && !in_inner && cs < 4 && has_hot_call { cs = 0 }
                             if cs > 0 {
                                 hc_record_cand($&cand_idx, $&cand_score, $&cand_cost, $&cand_fp, ins.c, cs, mul_w, false)
                             }
@@ -180,9 +302,20 @@ pub fn opt_hoist_loop_consts(f $&mir.MFn, allow_cost1 bool) bool {
                         $cv := f.consts[0 - ins.d - 2]
                         if cv != 0 && cv != 1 && cv != -1 {
                             $cs := hc_imm_cost(cv)
-                            if has_inner && !in_inner && cs < 4 && (has_call || loop_locals > 10 || cs < 2) { cs = 0 }
+                            if has_inner && !in_inner && cs < 4 && has_hot_call { cs = 0 }
                             if cs > 0 {
                                 hc_record_cand($&cand_idx, $&cand_score, $&cand_cost, $&cand_fp, ins.d, cs, mul_w, false)
+                            }
+                        }
+                    }
+                } else if ins.kind == mir.MI_STORE_PTR {
+                    if ins.b <= -2 {
+                        cv := f.consts[0 - ins.b - 2]
+                        if cv != 0 && (allow_cost1 || cv < -2147483648 || cv > 2147483647) {
+                            $cs := hc_imm_cost(cv)
+                            if has_inner && !in_inner && cs < 4 && has_hot_call { cs = 0 }
+                            if cs > 0 {
+                                hc_record_cand($&cand_idx, $&cand_score, $&cand_cost, $&cand_fp, ins.b, cs, mul_w, false)
                             }
                         }
                     }
@@ -190,25 +323,47 @@ pub fn opt_hoist_loop_consts(f $&mir.MFn, allow_cost1 bool) bool {
                 ii = ins.next
             }
         }
+        if allow_shared_inner_c4 {
+            for _ in 0:2 {
+                $best_sc := -1
+                for sci in 0:sh_c_idx.len {
+                    if sh_c_cnt[sci] >= 3 && (best_sc < 0 || sh_c_cnt[sci] > sh_c_cnt[best_sc]) {
+                        best_sc = sci
+                    }
+                }
+                if best_sc < 0 { <- }
+                hc_record_cand($&cand_idx, $&cand_score, $&cand_cost, $&cand_fp, sh_c_idx[best_sc], 4, sh_c_cnt[best_sc] * 4, false)
+                sh_c_cnt[best_sc] = 0
+            }
+        }
         if cand_idx.len == 0 { -> }
         // Pick integer and FP constant candidates with separate register budgets.
-        allow_c1_int := allow_cost1 && !has_call && !has_inner && lp.blocks.len <= 4 && loop_locals <= 6
-        allow_c1_multi_int := allow_cost1 && !has_hot_call && !has_inner && lp.blocks.len <= 10 && loop_locals <= 14
+        allow_c1_int := allow_cost1 && !has_call && !has_inner && non_panic_blks <= 8 && loop_locals <= 12
+        allow_c1_multi_int := allow_cost1 && !has_hot_call && !has_inner && non_panic_blks <= 10 && loop_locals <= 14
+        allow_high_mult_outer := !has_hot_call && (has_inner || cold_call_only)
         allow_c1_fp := allow_cost1 && !has_hot_call && !has_inner && lp.blocks.len <= 12
         $max_hoist := 3
         $min_cost := 1
-        if cold_call_only {
-            max_hoist = 2
-            min_cost = 4
+        if hot_call_heavy {
+            max_hoist = 1
+            min_cost = 2
+            if !allow_cost1 { min_cost = 4 }
+        } else if cold_call_only {
+            max_hoist = 3
+            min_cost = 2
+            if !allow_cost1 { min_cost = 4 }
         } else if has_call {
             max_hoist = 2
             min_cost = 2
             if !allow_cost1 { min_cost = 4 }
-        } else if allow_cost1 && loop_locals <= 8 {
+        } else if allow_cost1 && loop_locals <= 10 {
             max_hoist = 4
         }
         if !has_inner && !has_call && loop_locals <= 14 && max_hoist < 6 {
             max_hoist = 6
+        }
+        if has_call && (nb > 160 || f.locals.len > 48) {
+            max_hoist = 0
         }
         $max_fp_hoist := 0
         if !has_call {
@@ -219,14 +374,24 @@ pub fn opt_hoist_loop_consts(f $&mir.MFn, allow_cost1 bool) bool {
         $fp_min_cost := min_cost
         if allow_c1_fp { fp_min_cost = 1 }
         $emit_ph := ph
+        $need_shared_ph := ext_preds.len > 1
         $taken := []int{}
         $taken_fp := []bool{}
         $hoist_temp := []int{}
         for _ in 0:max_hoist {
             $best := -1
             for ki in 0:cand_idx.len {
-                if cand_fp[ki] || cand_score[ki] <= 0 || cand_cost[ki] < min_cost { -> }
-                if cand_cost[ki] < 2 && !(allow_c1_int || (allow_c1_multi_int && cand_score[ki] >= 2)) { -> }
+                if cand_fp[ki] || cand_score[ki] <= 0 { -> }
+                if hot_call_heavy && (cand_score[ki] < 16 || cand_cost[ki] < 2) { -> }
+                $req_score := 6
+                if has_inner {
+                    if has_call { req_score = 9 } else { req_score = 6 }
+                }
+                high_mult_ok := (allow_high_mult_outer && cand_score[ki] >= req_score && (cand_cost[ki] >= 2 || allow_cost1)) ||
+                                (hot_call_heavy && cand_score[ki] >= 16 && cand_cost[ki] >= 2)
+                if cand_cost[ki] < min_cost && !high_mult_ok { -> }
+                if has_inner && cand_cost[ki] < 4 && !high_mult_ok && (has_call || loop_locals > 16 || cand_cost[ki] < 2) { -> }
+                if cand_cost[ki] < 2 && !(allow_c1_int || (allow_c1_multi_int && cand_score[ki] >= 2) || high_mult_ok) { -> }
                 if !allow_cost1 && loop_locals > 10 && cand_score[ki] <= cand_cost[ki] { -> }
                 $already := false
                 for ti in 0:taken.len {
@@ -240,28 +405,49 @@ pub fn opt_hoist_loop_consts(f $&mir.MFn, allow_cost1 bool) bool {
                 }
             }
             if best < 0 { <- }
-            if f.blocks[emit_ph].tkind == mir.TKIND_BRANCH {
+            if need_shared_ph || f.blocks[emit_ph].tkind == mir.TKIND_BRANCH {
                 new_ph := f.blocks.len
                 $nblk := mir.mblock_new()
                 nblk.tkind = mir.TKIND_JUMP
                 nblk.ta = h
                 nblk.line = f.blocks[h].line
                 f.blocks.push(nblk)
-                if f.blocks[emit_ph].tb == h { f.blocks[emit_ph].tb = new_ph }
-                if f.blocks[emit_ph].tc == h { f.blocks[emit_ph].tc = new_ph }
                 $np := []int{}
-                np.push(emit_ph)
-                preds.push(np)
-                for pi in 0:preds[h].len {
-                    if preds[h][pi] == emit_ph { preds[h][pi] = new_ph }
+                for epi in 0:ext_preds.len {
+                    ep := ext_preds[epi]
+                    if f.blocks[ep].tkind == mir.TKIND_JUMP && f.blocks[ep].ta == h {
+                        f.blocks[ep].ta = new_ph
+                    } else if f.blocks[ep].tkind == mir.TKIND_BRANCH {
+                        if f.blocks[ep].tb == h { f.blocks[ep].tb = new_ph }
+                        if f.blocks[ep].tc == h { f.blocks[ep].tc = new_ph }
+                    }
+                    np.push(ep)
                 }
+                preds.push(np)
+                $kept_h_preds := []int{}
+                for pi in 0:preds[h].len {
+                    hp := preds[h][pi]
+                    if hp >= 0 && hp < lp.body.len && lp.body[hp] {
+                        kept_h_preds.push(hp)
+                    }
+                }
+                kept_h_preds.push(new_ph)
+                preds[h] = kept_h_preds
                 for mi in 0:loops.len {
                     olp := $&loops[mi]
-                    $add_in := olp.header != h && emit_ph < olp.body.len && olp.body[emit_ph] && h < olp.body.len && olp.body[h]
-                    olp.body.push(add_in)
-                    if add_in { olp.blocks.push(new_ph) }
+                    $all_ep_in := h < olp.body.len && olp.body[h] && olp.header != h
+                    if all_ep_in {
+                        for epi in 0:ext_preds.len {
+                            ep := ext_preds[epi]
+                            if !(ep < olp.body.len && olp.body[ep]) { all_ep_in = false }
+                        }
+                    }
+                    olp.body.push(all_ep_in)
+                    if all_ep_in { olp.blocks.push(new_ph) }
                 }
                 emit_ph = new_ph
+                need_shared_ph = false
+                ext_preds = [new_ph]
             }
             c_op := cand_idx[best]
             t_c := mir.alloc_temp(f)
@@ -293,28 +479,49 @@ pub fn opt_hoist_loop_consts(f $&mir.MFn, allow_cost1 bool) bool {
                 }
             }
             if best < 0 { <- }
-            if f.blocks[emit_ph].tkind == mir.TKIND_BRANCH {
+            if need_shared_ph || f.blocks[emit_ph].tkind == mir.TKIND_BRANCH {
                 new_ph := f.blocks.len
                 $nblk := mir.mblock_new()
                 nblk.tkind = mir.TKIND_JUMP
                 nblk.ta = h
                 nblk.line = f.blocks[h].line
                 f.blocks.push(nblk)
-                if f.blocks[emit_ph].tb == h { f.blocks[emit_ph].tb = new_ph }
-                if f.blocks[emit_ph].tc == h { f.blocks[emit_ph].tc = new_ph }
                 $np := []int{}
-                np.push(emit_ph)
-                preds.push(np)
-                for pi in 0:preds[h].len {
-                    if preds[h][pi] == emit_ph { preds[h][pi] = new_ph }
+                for epi in 0:ext_preds.len {
+                    ep := ext_preds[epi]
+                    if f.blocks[ep].tkind == mir.TKIND_JUMP && f.blocks[ep].ta == h {
+                        f.blocks[ep].ta = new_ph
+                    } else if f.blocks[ep].tkind == mir.TKIND_BRANCH {
+                        if f.blocks[ep].tb == h { f.blocks[ep].tb = new_ph }
+                        if f.blocks[ep].tc == h { f.blocks[ep].tc = new_ph }
+                    }
+                    np.push(ep)
                 }
+                preds.push(np)
+                $kept_h_preds := []int{}
+                for pi in 0:preds[h].len {
+                    hp := preds[h][pi]
+                    if hp >= 0 && hp < lp.body.len && lp.body[hp] {
+                        kept_h_preds.push(hp)
+                    }
+                }
+                kept_h_preds.push(new_ph)
+                preds[h] = kept_h_preds
                 for mi in 0:loops.len {
                     olp := $&loops[mi]
-                    $add_in := olp.header != h && emit_ph < olp.body.len && olp.body[emit_ph] && h < olp.body.len && olp.body[h]
-                    olp.body.push(add_in)
-                    if add_in { olp.blocks.push(new_ph) }
+                    $all_ep_in := h < olp.body.len && olp.body[h] && olp.header != h
+                    if all_ep_in {
+                        for epi in 0:ext_preds.len {
+                            ep := ext_preds[epi]
+                            if !(ep < olp.body.len && olp.body[ep]) { all_ep_in = false }
+                        }
+                    }
+                    olp.body.push(all_ep_in)
+                    if all_ep_in { olp.blocks.push(new_ph) }
                 }
                 emit_ph = new_ph
+                need_shared_ph = false
+                ext_preds = [new_ph]
             }
             c_op := cand_idx[best]
             t_c := mir.alloc_temp(f)
@@ -331,7 +538,7 @@ pub fn opt_hoist_loop_consts(f $&mir.MFn, allow_cost1 bool) bool {
         }
         if taken.len == 0 { -> }
         for bi in 0:lp.blocks.len {
-            if inner_only[lp.blocks[bi]] { -> }
+            if cold_blk[lp.blocks[bi]] { -> }
             $ii := f.blocks[lp.blocks[bi]].head
             while ii >= 0 {
                 ins := ~f.instrs[ii]
@@ -347,6 +554,17 @@ pub fn opt_hoist_loop_consts(f $&mir.MFn, allow_cost1 bool) bool {
                             f.instrs[ii].d = hoist_temp[ti]
                         }
                     }
+                } else if ins.kind == mir.MI_MADD || ins.kind == mir.MI_MSUB {
+                    for ti in 0:taken.len {
+                        if taken_fp[ti] { -> }
+                        tc := taken[ti]
+                        cv := f.consts[0 - tc - 2]
+                        if cv != 0 && (allow_cost1 || cv < -2147483648 || cv > 2147483647) && hc_imm_cost(cv) > 0 {
+                            if ins.b == tc { f.instrs[ii].b = hoist_temp[ti] }
+                            if ins.c == tc { f.instrs[ii].c = hoist_temp[ti] }
+                            if ins.d == tc { f.instrs[ii].d = hoist_temp[ti] }
+                        }
+                    }
                 } else if ins.kind == mir.MI_SELECT {
                     for ti in 0:taken.len {
                         if taken_fp[ti] { -> }
@@ -355,6 +573,15 @@ pub fn opt_hoist_loop_consts(f $&mir.MFn, allow_cost1 bool) bool {
                         if cv != 0 && cv != 1 && cv != -1 && hc_imm_cost(cv) > 0 {
                             if ins.c == tc { f.instrs[ii].c = hoist_temp[ti] }
                             if ins.d == tc { f.instrs[ii].d = hoist_temp[ti] }
+                        }
+                    }
+                } else if ins.kind == mir.MI_STORE_PTR {
+                    for ti in 0:taken.len {
+                        if taken_fp[ti] { -> }
+                        tc := taken[ti]
+                        cv := f.consts[0 - tc - 2]
+                        if cv != 0 && (allow_cost1 || cv < -2147483648 || cv > 2147483647) && hc_imm_cost(cv) > 0 {
+                            if ins.b == tc { f.instrs[ii].b = hoist_temp[ti] }
                         }
                     }
                 }

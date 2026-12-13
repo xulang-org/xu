@@ -1,0 +1,453 @@
+@script/vm
+
+bc #script/bytecode
+#errors
+#math
+
+pub const DEFAULT_BUDGET = 4096
+const MAX_BUDGET = 100000
+const MAX_RETIRED_IDS = 4096
+pub const MAX_SIGNALS_PER_CALL = 32
+pub const MAX_PENDING_SIGNALS = 128
+
+// Values are immutable snapshots. No host function runs inside the VM.
+pub struct SignalEvent {
+    pub id int
+    pub value f64
+    pub epoch int
+    pub call int
+}
+
+pub struct Instance {
+    program bc.Module
+    values []f64
+    retired []int
+    retired_signals []int
+    retired_handlers []int
+    retired_coroutines []int
+    signals []SignalEvent
+    epoch int
+    calls int
+    scratch_regs []f64
+    scratch_stamps []int
+    reg_stamp int
+    scratch_state []f64
+    sync_fibers []Fiber
+}
+
+fn init_scratch_regs(count int) []f64 {
+    $out := []f64{}
+    for _ in 0:count { out.push(0.0) }
+    << out
+}
+
+fn init_scratch_stamps(count int) []int {
+    $out := []int{}
+    for _ in 0:count { out.push(0) }
+    << out
+}
+
+pub fn instantiate(program bc.Module) Instance {
+    program.check() >>>
+    $values := []f64{}
+    $s_state := []f64{}
+    for i in 0:program.field_count() {
+        field := program.field(i) >>>
+        values.push(field.initial)
+        s_state.push(field.initial)
+    }
+    reg_n := program.register_count()
+    << Instance{program: program, values: values, retired: []int{}, retired_signals: []int{}, retired_handlers: []int{}, retired_coroutines: []int{},
+        signals: []SignalEvent{}, epoch: 1, calls: 0,
+        scratch_regs: init_scratch_regs(reg_n), scratch_stamps: init_scratch_stamps(reg_n),
+        reg_stamp: 0, scratch_state: s_state, sync_fibers: []Fiber{}}
+}
+
+pub fn (instance &Instance) epoch() int { << instance.epoch }
+pub fn (instance &Instance) calls() int { << instance.calls }
+pub fn (instance &Instance) fingerprint() string { << instance.program.fingerprint() }
+pub fn (instance &Instance) field_count() int { << instance.values.len }
+pub fn (instance &Instance) has_signal(id int) bool { << instance.program.signal_index(id) >= 0 }
+pub fn (instance &Instance) signal_id(name string) int { << instance.program.signal_id(name) >>> }
+pub fn (instance &Instance) has_handler(id int) bool { << instance.program.handler_index(id) >= 0 }
+pub fn (instance &Instance) handler_id(name string) int { << instance.program.handler_id(name) >>> }
+pub fn (instance &Instance) has_coroutine(id int) bool { << instance.program.coroutine_index(id) >= 0 }
+pub fn (instance &Instance) coroutine_id(name string) int { << instance.program.coroutine_id(name) >>> }
+pub fn (instance &Instance) pending_signals() int { << instance.signals.len }
+
+// Draining transfers committed events exactly once. The caller owns delivery.
+pub fn (instance $&Instance) drain_signals() []SignalEvent {
+    if instance.epoch < 1 { >> errors.new("XuScript: uninitialized VM instance") }
+    if instance.signals.len == 0 { << []SignalEvent{} }
+    $out := []SignalEvent{}
+    out.reserve(instance.signals.len)
+    for event in instance.signals { out.push(event) }
+    instance.signals = []SignalEvent{}
+    << out
+}
+
+pub fn (instance &Instance) state(id int) f64 {
+    index := instance.program.field_index(id)
+    if index < 0 { >> errors.new("XuScript: unknown state field ID") }
+    << instance.values[index]
+}
+
+pub fn (instance $&Instance) set_state(id int, value f64) int {
+    index := instance.program.field_index(id)
+    if index < 0 || !bc.valid_scalar(value) { >> errors.new("XuScript: invalid state write") }
+    instance.values[index] = value
+    << 0
+}
+
+// Synchronous, no callbacks or suspension. Candidate validation has completed
+// before this call; prepare all state/history before replacing the live program.
+pub fn (instance $&Instance) reload(candidate bc.Module) int {
+    if instance.epoch < 1 { >> errors.new("XuScript: uninitialized VM instance") }
+    candidate.check() >>>
+    if candidate.name() != instance.program.name() || candidate.class_name() != instance.program.class_name() {
+        >> errors.new("XuScript: candidate module/class identity differs")
+    }
+    if candidate.fingerprint() == instance.program.fingerprint() { << 0 }
+    if instance.epoch >= 2147483647 { >> errors.new("XuScript: module epoch exhausted") }
+    $next := []f64{}
+    $retired := []int{}
+    $retired_signals := []int{}
+    $retired_handlers := []int{}
+    $retired_coroutines := []int{}
+    for id in instance.retired { retired.push(id) }
+    for id in instance.retired_signals { retired_signals.push(id) }
+    for id in instance.retired_handlers { retired_handlers.push(id) }
+    for id in instance.retired_coroutines { retired_coroutines.push(id) }
+    for i in 0:candidate.function_count() {
+        f := candidate.function(i) >>>
+        if f.kind == bc.SIGNAL_FUNCTION {
+            for id in instance.retired_handlers {
+                if id == f.id { >> errors.new("XuScript: retired handler ID cannot be reused") }
+            }
+        } else if f.kind == bc.COROUTINE_FUNCTION {
+            for id in instance.retired_coroutines {
+                if id == f.id { >> errors.new("XuScript: retired coroutine ID cannot be reused") }
+            }
+        }
+    }
+    for i in 0:instance.program.function_count() {
+        f := instance.program.function(i) >>>
+        if f.kind == bc.SIGNAL_FUNCTION && candidate.handler_index(f.id) < 0 { retired_handlers.push(f.id) }
+        if f.kind == bc.COROUTINE_FUNCTION && candidate.coroutine_index(f.id) < 0 { retired_coroutines.push(f.id) }
+    }
+    for i in 0:candidate.signal_count() {
+        signal := candidate.signal(i) >>>
+        for id in instance.retired_signals {
+            if id == signal.id { >> errors.new("XuScript: retired signal ID cannot be reused") }
+        }
+    }
+    for i in 0:instance.program.signal_count() {
+        signal := instance.program.signal(i) >>>
+        if candidate.signal_index(signal.id) < 0 { retired_signals.push(signal.id) }
+    }
+    for i in 0:candidate.field_count() {
+        field := candidate.field(i) >>>
+        for id in instance.retired { if id == field.id { >> errors.new("XuScript: retired field ID cannot be reused") } }
+        old := instance.program.field_index(field.id)
+        if old >= 0 { next.push(instance.values[old]) } else { next.push(field.initial) }
+    }
+    for i in 0:instance.program.field_count() {
+        field := instance.program.field(i) >>>
+        if candidate.field_index(field.id) < 0 { retired.push(field.id) }
+    }
+    if retired.len > MAX_RETIRED_IDS || retired_signals.len > MAX_RETIRED_IDS ||
+        retired_handlers.len > MAX_RETIRED_IDS || retired_coroutines.len > MAX_RETIRED_IDS {
+        >> errors.new("XuScript: field/signal/handler retirement history limit exceeded")
+    }
+    instance.program = candidate
+    instance.values = next
+    instance.retired = retired
+    instance.retired_signals = retired_signals
+    instance.retired_handlers = retired_handlers
+    instance.retired_coroutines = retired_coroutines
+    instance.epoch = instance.epoch + 1
+    req_regs := instance.program.register_count()
+    while instance.scratch_regs.len < req_regs {
+        instance.scratch_regs.push(0.0)
+        instance.scratch_stamps.push(0)
+    }
+    while instance.scratch_state.len < instance.values.len {
+        instance.scratch_state.push(0.0)
+    }
+    << 1
+}
+
+fn failure(program &bc.Module, instruction bc.Instruction, message string) string {
+    << "XuScript " + program.name() + ":" + str(instruction.line) + ":" + str(instruction.col) + ": " + message
+}
+
+fn read_stamped(
+    registers &[]f64,
+    stamps &[]int,
+    stamp int,
+    index int,
+    program &bc.Module,
+    instruction bc.Instruction
+) f64 {
+    if stamps[index] != stamp { >> errors.new(failure(program, instruction, "read of uninitialized register")) }
+    << registers[index]
+}
+
+fn validate_entry_args(epoch int, arg_a f64, arg_b f64, budget int, result_limit f64) int {
+    if epoch < 1 { >> errors.new("XuScript: uninitialized VM instance") }
+    if !bc.valid_scalar(arg_a) || !bc.valid_scalar(arg_b) || budget < 1 || budget > MAX_BUDGET ||
+        !bc.valid_scalar(result_limit) || result_limit <= 0.0 {
+        >> errors.new("XuScript: invalid callback arguments/budget/result bound")
+    }
+    << 0
+}
+
+fn eval_alu_op(
+    program &bc.Module,
+    instruction bc.Instruction,
+    regs &[]f64,
+    stamps &[]int,
+    stamp int,
+    state &[]f64
+) f64 {
+    op := instruction.op
+    $value := 0.0
+    if op == bc.CONSTANT {
+        value = program.constant(instruction.a) >>>
+    } else if op == bc.BOOLEAN {
+        value = f64(instruction.a)
+    } else if op == bc.LOAD_FIELD {
+        value = state[instruction.a]
+    } else if op == bc.MATH_UNARY {
+        x := read_stamped(regs, stamps, stamp, instruction.b, program, instruction) >>>
+        if instruction.a == bc.MATH_ABS {
+            value = math.abs(x)
+        } else if instruction.a == bc.MATH_SQRT {
+            if x < 0.0 { >> errors.new(failure(program, instruction, "sqrt of negative scalar")) }
+            value = math.sqrt(x)
+        } else if instruction.a == bc.MATH_SIN {
+            value = math.sin(x)
+        } else if instruction.a == bc.MATH_COS {
+            value = math.cos(x)
+        } else if instruction.a == bc.MATH_FLOOR {
+            value = math.floor(x)
+        } else if instruction.a == bc.MATH_CEIL {
+            value = math.ceil(x)
+        }
+    } else if op == bc.MIN || op == bc.MAX {
+        a := read_stamped(regs, stamps, stamp, instruction.a, program, instruction) >>>
+        b := read_stamped(regs, stamps, stamp, instruction.b, program, instruction) >>>
+        if op == bc.MIN { value = math.min(a, b) } else { value = math.max(a, b) }
+    } else if op >= bc.HOST_ARG {
+        >> errors.new(failure(program, instruction, "host calls and coroutines require fiber runtime"))
+    } else {
+        a := read_stamped(regs, stamps, stamp, instruction.a, program, instruction) >>>
+        if op == bc.MOVE {
+            value = a
+        } else if op == bc.NEGATE {
+            value = -a
+        } else if op == bc.NOT {
+            if a == 0.0 { value = 1.0 }
+        } else {
+            b := read_stamped(regs, stamps, stamp, instruction.b, program, instruction) >>>
+            if op == bc.ADD {
+                value = a + b
+            } else if op == bc.SUBTRACT {
+                value = a - b
+            } else if op == bc.MULTIPLY {
+                value = a * b
+            } else if op == bc.DIVIDE {
+                if b == 0.0 { >> errors.new(failure(program, instruction, "division by zero")) }
+                value = a / b
+            } else if op == bc.EQUAL {
+                if a == b { value = 1.0 }
+            } else if op == bc.NOT_EQUAL {
+                if a != b { value = 1.0 }
+            } else if op == bc.LESS {
+                if a < b { value = 1.0 }
+            } else if op == bc.LESS_EQUAL {
+                if a <= b { value = 1.0 }
+            } else if op == bc.GREATER {
+                if a > b { value = 1.0 }
+            } else if op == bc.GREATER_EQUAL {
+                if a >= b { value = 1.0 }
+            }
+        }
+    }
+    if !bc.valid_scalar(value) { >> errors.new(failure(program, instruction, "non-finite or out-of-range scalar result")) }
+    << value
+}
+
+pub fn (instance $&Instance) execute(arg_a f64, arg_b f64, budget int, result_limit f64) f64 {
+    if instance.epoch < 1 { >> errors.new("XuScript: uninitialized VM instance") }
+    index := instance.program.primary_index()
+    if index < 0 { >> errors.new("XuScript: module has no primary callback") }
+    << instance.execute_entry(index, arg_a, arg_b, budget, result_limit) >>>
+}
+
+pub fn (instance $&Instance) invoke_handler(id int, value f64, budget int, result_limit f64) f64 {
+    if instance.epoch < 1 { >> errors.new("XuScript: uninitialized VM instance") }
+    index := instance.program.handler_index(id)
+    if index < 0 { >> errors.new("XuScript: unknown signal handler ID") }
+    << instance.execute_entry(index, value, 0.0, budget, result_limit) >>>
+}
+
+fn (instance $&Instance) execute_entry(index int, argument_a f64, argument_b f64, budget int, result_limit f64) f64 {
+    validate_entry_args(instance.epoch, argument_a, argument_b, budget, result_limit) >>>
+    req_regs := instance.program.register_count()
+    while instance.scratch_regs.len < req_regs {
+        instance.scratch_regs.push(0.0)
+        instance.scratch_stamps.push(0)
+    }
+    state_len := instance.values.len
+    while instance.scratch_state.len < state_len {
+        instance.scratch_state.push(0.0)
+    }
+    if instance.reg_stamp >= 2000000000 {
+        for i in 0:instance.scratch_stamps.len { instance.scratch_stamps[i] = 0 }
+        instance.reg_stamp = 0
+    }
+    instance.reg_stamp += 1
+    stamp := instance.reg_stamp
+    function := instance.program.function(index) >>>
+    instance.scratch_regs[0] = argument_a
+    instance.scratch_stamps[0] = stamp
+    if function.kind == bc.PRIMARY_FUNCTION {
+        instance.scratch_regs[1] = argument_b
+        instance.scratch_stamps[1] = stamp
+    }
+    for i in 0:state_len {
+        instance.scratch_state[i] = instance.values[i]
+    }
+    code := instance.program.code_slice()
+    consts := instance.program.constants_slice()
+    fn_entry := function.entry
+    fn_end := function.end
+    $signals := []SignalEvent{}
+    $pc := fn_entry
+    $remaining := budget
+    while true {
+        if pc < fn_entry || pc >= fn_end { >> errors.new("XuScript: callback escaped function range") }
+        instruction := code[pc]
+        if remaining <= 0 { >> errors.new(failure(&instance.program, instruction, "instruction budget exhausted")) }
+        remaining -= 1
+        pc += 1
+        op := instruction.op
+        if op == bc.CONSTANT {
+            dst := instruction.dst
+            instance.scratch_regs[dst] = consts[instruction.a]
+            instance.scratch_stamps[dst] = stamp
+            ->
+        }
+        if op == bc.LOAD_FIELD {
+            dst := instruction.dst
+            instance.scratch_regs[dst] = instance.scratch_state[instruction.a]
+            instance.scratch_stamps[dst] = stamp
+            ->
+        }
+        if op == bc.STORE_FIELD {
+            ra := instruction.a
+            if instance.scratch_stamps[ra] != stamp { >> errors.new(failure(&instance.program, instruction, "read of uninitialized register")) }
+            instance.scratch_state[instruction.dst] = instance.scratch_regs[ra]
+            ->
+        }
+        if op == bc.MOVE {
+            ra := instruction.a
+            if instance.scratch_stamps[ra] != stamp { >> errors.new(failure(&instance.program, instruction, "read of uninitialized register")) }
+            dst := instruction.dst
+            instance.scratch_regs[dst] = instance.scratch_regs[ra]
+            instance.scratch_stamps[dst] = stamp
+            ->
+        }
+        if op >= bc.ADD && op <= bc.DIVIDE {
+            ra := instruction.a
+            rb := instruction.b
+            if instance.scratch_stamps[ra] != stamp || instance.scratch_stamps[rb] != stamp {
+                >> errors.new(failure(&instance.program, instruction, "read of uninitialized register"))
+            }
+            a := instance.scratch_regs[ra]
+            b := instance.scratch_regs[rb]
+            $val := 0.0
+            if op == bc.ADD {
+                val = a + b
+            } else if op == bc.SUBTRACT {
+                val = a - b
+            } else if op == bc.MULTIPLY {
+                val = a * b
+            } else {
+                if b == 0.0 { >> errors.new(failure(&instance.program, instruction, "division by zero")) }
+                val = a / b
+            }
+            if !(val >= -1000000000.0 && val <= 1000000000.0) {
+                >> errors.new(failure(&instance.program, instruction, "non-finite or out-of-range scalar result"))
+            }
+            dst := instruction.dst
+            instance.scratch_regs[dst] = val
+            instance.scratch_stamps[dst] = stamp
+            ->
+        }
+        if op >= bc.EQUAL && op <= bc.GREATER_EQUAL {
+            ra := instruction.a
+            rb := instruction.b
+            if instance.scratch_stamps[ra] != stamp || instance.scratch_stamps[rb] != stamp {
+                >> errors.new(failure(&instance.program, instruction, "read of uninitialized register"))
+            }
+            a := instance.scratch_regs[ra]
+            b := instance.scratch_regs[rb]
+            $cv := 0.0
+            if op == bc.LESS {
+                if a < b { cv = 1.0 }
+            } else if op == bc.GREATER {
+                if a > b { cv = 1.0 }
+            } else if op == bc.LESS_EQUAL {
+                if a <= b { cv = 1.0 }
+            } else if op == bc.GREATER_EQUAL {
+                if a >= b { cv = 1.0 }
+            } else if op == bc.EQUAL {
+                if a == b { cv = 1.0 }
+            } else {
+                if a != b { cv = 1.0 }
+            }
+            dst := instruction.dst
+            instance.scratch_regs[dst] = cv
+            instance.scratch_stamps[dst] = stamp
+            ->
+        }
+        if op == bc.JUMP {
+            pc = instruction.dst
+            ->
+        }
+        if op == bc.BRANCH_FALSE {
+            ra := instruction.a
+            if instance.scratch_stamps[ra] != stamp { >> errors.new(failure(&instance.program, instruction, "read of uninitialized register")) }
+            if instance.scratch_regs[ra] == 0.0 { pc = instruction.dst }
+            ->
+        }
+        if op == bc.RETURN {
+            ra := instruction.a
+            if instance.scratch_stamps[ra] != stamp { >> errors.new(failure(&instance.program, instruction, "read of uninitialized register")) }
+            result := instance.scratch_regs[ra]
+            if !(result >= -1000000000.0 && result <= 1000000000.0) || math.abs(result) > result_limit {
+                >> errors.new(failure(&instance.program, instruction, "callback result outside host bound"))
+            }
+            if instance.calls >= 9223372036854775806 { >> errors.new("XuScript: callback counter exhausted") }
+            for i in 0:state_len { instance.values[i] = instance.scratch_state[i] }
+            instance.calls += 1
+            for event in signals { instance.signals.push(event) }
+            << result
+        }
+        if op == bc.EMIT_SIGNAL {
+            if signals.len >= MAX_SIGNALS_PER_CALL || instance.signals.len + signals.len >= MAX_PENDING_SIGNALS {
+                >> errors.new(failure(&instance.program, instruction, "signal outbox limit exceeded"))
+            }
+            value := read_stamped(&instance.scratch_regs, &instance.scratch_stamps, stamp, instruction.a, &instance.program, instruction) >>>
+            signal := instance.program.signal(instruction.dst) >>>
+            signals.push(SignalEvent{id: signal.id, value: value, epoch: instance.epoch, call: instance.calls + 1})
+            ->
+        }
+        value := eval_alu_op(&instance.program, instruction, &instance.scratch_regs, &instance.scratch_stamps, stamp, &instance.scratch_state) >>>
+        instance.scratch_regs[instruction.dst] = value
+        instance.scratch_stamps[instruction.dst] = stamp
+    }
+    >> errors.new("XuScript: callback did not return")
+}

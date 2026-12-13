@@ -36,15 +36,15 @@ const C_RWAIT_TAIL = 440
 const C_SEL_FLAG = 448
 const C_RWAKE_NEED = 456
 const C_SWAKE_NEED = 464
-const C_SPIN_MISS = 472
-// Cache line 4 (512..639): atomic RC isolated from cold header/lock/waiters.
+// Cache line 4 (512..639): atomic RC (512) and spin-miss counter (576, 64B-isolated from C_RC & wake flags).
 const C_RC = 512
+const C_SPIN_MISS = 576
 const C_SIZE = 640
 const C_INLINE_CAP = 16
 const C_INLINE_SIZE = 896
 const C_LF_CLOSED_BIT = 4611686018427387904
 const C_LF_POS_MASK = 4611686018427387903
-const CHAN_LF_FAST_SPIN = 32
+const CHAN_LF_FAST_SPIN = 96
 const CHAN_BUF_SPIN_ITERS = 512
 const CHAN_SPIN_MISS_LIMIT = 2
 const CHAN_SPIN_PROBE_MASK = 63
@@ -517,6 +517,13 @@ fn chan_put(ch int, src int, esize int) {
     }
     if esize == 8 {
         rt_store(buf + at * 8, 8, rt_load(src, 8))
+    } else if esize <= 72 && (esize & 7) == 0 {
+        dp := buf + at * esize
+        $k := 0
+        while k < esize {
+            rt_store(dp + k, 8, rt_load(src + k, 8))
+            k += 8
+        }
     } else {
         mem_copy(buf + at * esize, src, esize)
     }
@@ -534,7 +541,9 @@ fn chan_put(ch int, src int, esize int) {
             }
         }
     }
-    progress()
+    if gword(G_SCHED) != 0 {
+        progress()
+    }
 }
 
 fn chan_take(ch int, dst int, esize int) {
@@ -542,6 +551,13 @@ fn chan_take(ch int, dst int, esize int) {
     head := ld(ch + C_HEAD)
     if esize == 8 {
         rt_store(dst, 8, rt_load(buf + head * 8, 8))
+    } else if esize <= 72 && (esize & 7) == 0 {
+        sp := buf + head * esize
+        $k := 0
+        while k < esize {
+            rt_store(dst + k, 8, rt_load(sp + k, 8))
+            k += 8
+        }
     } else {
         mem_copy(dst, buf + head * esize, esize)
     }
@@ -564,7 +580,9 @@ fn chan_take(ch int, dst int, esize int) {
             }
         }
     }
-    progress()
+    if gword(G_SCHED) != 0 {
+        progress()
+    }
 }
 
 fn panic_send_closed() {
@@ -586,6 +604,13 @@ fn chan_put_ring(ch int, src int, esize int) {
     }
     if esize == 8 {
         rt_store(buf + at * 8, 8, rt_load(src, 8))
+    } else if esize <= 72 && (esize & 7) == 0 {
+        dp := buf + at * esize
+        $k := 0
+        while k < esize {
+            rt_store(dp + k, 8, rt_load(src + k, 8))
+            k += 8
+        }
     } else {
         mem_copy(buf + at * esize, src, esize)
     }
@@ -604,6 +629,13 @@ fn chan_take_ring(ch int, dst int, esize int) {
     head := ld(ch + C_HEAD)
     if esize == 8 {
         rt_store(dst, 8, rt_load(buf + head * 8, 8))
+    } else if esize <= 72 && (esize & 7) == 0 {
+        sp := buf + head * esize
+        $k := 0
+        while k < esize {
+            rt_store(dst + k, 8, rt_load(sp + k, 8))
+            k += 8
+        }
     } else {
         mem_copy(dst, buf + head * esize, esize)
     }
@@ -1029,10 +1061,8 @@ fn chan_send_slow(ch int, src int, esize int) {
                     }
                 }
                 spun = false
-                s := sched()
-                t := current_task_mt(s, mt)
                 chan_record_spin_miss(ch)
-                m_park_switch(mt, t, PARK_CHAN_SEND, ch)
+                m_park_switch_cur(mt, PARK_CHAN_SEND, ch)
             }
             <<
         }
@@ -1122,10 +1152,8 @@ fn chan_send_slow(ch int, src int, esize int) {
                 }
             }
             spun = false
-            s := sched()
-            t := current_task_mt(s, mt)
             if cap > 0 { chan_record_spin_miss(ch) }
-            m_park_switch(mt, t, PARK_CHAN_SEND, ch)
+            m_park_switch_cur(mt, PARK_CHAN_SEND, ch)
         }
         <<
     }
@@ -1198,7 +1226,34 @@ fn chan_send_slow(ch int, src int, esize int) {
 
 // Unbuffered sends complete once a receiver has taken the value.
 pub fn chan_send(ch int, src int, esize int) {
-    if rt_mt_active() && ch != 0 && esize == 8 {
+    if !rt_mt_active() {
+        if ch != 0 && ld(ch + C_CLOSED) == 0 && (ld(ch + C_LF_TAIL) & C_LF_CLOSED_BIT) == 0 {
+            cap := ld(ch + C_CAP)
+            if cap > 0 {
+                if esize == 8 {
+                    $buf := ld(ch + C_LF_BUF)
+                    if buf == 0 { buf = chan_lf_ensure_buf(ch, false) }
+                    pos := ld(ch + C_LF_TAIL)
+                    slot := chan_lf_slot(buf, pos, cap, ld(ch + C_LF_MASK))
+                    if ld(slot) == pos * 2 {
+                        rt_store(slot + 8, 8, rt_load(src, 8))
+                        st(slot, pos * 2 + 1)
+                        st(ch + C_LF_TAIL, pos + 1)
+                        st(ch + C_SENT, ld(ch + C_SENT) + 1)
+                        if ld(ch + C_WAITER) != 0 { chan_wake_st_waiter(ch) }
+                        if gword(G_SCHED) != 0 { progress() }
+                        <<
+                    }
+                } else if ld(ch + C_COUNT) < cap && ld(ch + C_DIRECT) == 0 {
+                    chan_put(ch, src, esize)
+                    <<
+                }
+            }
+        }
+        chan_send_slow(ch, src, esize)
+        <<
+    }
+    if ch != 0 && esize == 8 {
         s := gword(G_SCHED)
         if s != 0 {
             mt := ld(s + S_MT_STATE)
@@ -1233,7 +1288,7 @@ pub fn chan_send(ch int, src int, esize int) {
                             <<
                         }
                     } else if diff < 0 {
-                        if full_spins < CHAN_LF_FAST_SPIN && chan_allow_spin(ch) {
+                        if full_spins < CHAN_LF_FAST_SPIN && atomic_load(c_ptr(mt + MT_ACTIVE_M)) > 1 && atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) == 0 && chan_allow_spin(ch) {
                             if (full_spins & 3) == 0 {
                                 rt_syscall(SYS_CPU_PAUSE, 0, 0, 0, 0, 0, 0)
                             }
@@ -1351,10 +1406,8 @@ fn chan_recv_slow(ch int, dst int, esize int) bool {
                     }
                 }
                 spun = false
-                s := sched()
-                t := current_task_mt(s, mt)
                 chan_record_spin_miss(ch)
-                m_park_switch(mt, t, PARK_CHAN_RECV, ch)
+                m_park_switch_cur(mt, PARK_CHAN_RECV, ch)
             }
             << false
         }
@@ -1430,10 +1483,8 @@ fn chan_recv_slow(ch int, dst int, esize int) bool {
                 atomic_store(c_ptr(ch + C_LOCK), 0)
             }
             spun = false
-            s := sched()
-            t := current_task_mt(s, mt)
             if ld(ch + C_CAP) > 0 { chan_record_spin_miss(ch) }
-            m_park_switch(mt, t, PARK_CHAN_RECV, ch)
+            m_park_switch_cur(mt, PARK_CHAN_RECV, ch)
         }
         << false
     }
@@ -1472,7 +1523,34 @@ fn chan_recv_slow(ch int, dst int, esize int) bool {
 
 // Receive into dst; false when the channel is closed and drained.
 pub fn chan_recv(ch int, dst int, esize int) bool {
-    if rt_mt_active() && ch != 0 && esize == 8 {
+    if !rt_mt_active() {
+        if ch != 0 && ld(ch + C_DIRECT) == 0 {
+            cap := ld(ch + C_CAP)
+            if cap > 0 {
+                if esize == 8 {
+                    buf := ld(ch + C_LF_BUF)
+                    if buf != 0 {
+                        pos := ld(ch + C_LF_HEAD)
+                        slot := chan_lf_slot(buf, pos, cap, ld(ch + C_LF_MASK))
+                        if ld(slot) == pos * 2 + 1 {
+                            rt_store(dst, 8, rt_load(slot + 8, 8))
+                            st(slot, (pos + cap) * 2)
+                            st(ch + C_LF_HEAD, pos + 1)
+                            st(ch + C_RECVD, ld(ch + C_RECVD) + 1)
+                            if ld(ch + C_WAITER) != 0 { chan_wake_st_waiter(ch) }
+                            if gword(G_SCHED) != 0 { progress() }
+                            << true
+                        }
+                    }
+                } else if ld(ch + C_COUNT) > 0 {
+                    chan_take(ch, dst, esize)
+                    << true
+                }
+            }
+        }
+        << chan_recv_slow(ch, dst, esize)
+    }
+    if ch != 0 && esize == 8 {
         s := gword(G_SCHED)
         if s != 0 {
             mt := ld(s + S_MT_STATE)
@@ -1509,7 +1587,7 @@ pub fn chan_recv(ch int, dst int, esize int) bool {
                                 ->
                             }
                         }
-                        if empty_spins < CHAN_LF_FAST_SPIN && chan_allow_spin(ch) {
+                        if empty_spins < CHAN_LF_FAST_SPIN && atomic_load(c_ptr(mt + MT_ACTIVE_M)) > 1 && atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) == 0 && chan_allow_spin(ch) {
                             if (empty_spins & 3) == 0 {
                                 rt_syscall(SYS_CPU_PAUSE, 0, 0, 0, 0, 0, 0)
                             }
@@ -1573,3 +1651,324 @@ pub fn chan_close(ch int) {
     progress()
 }
 
+
+// ===== Shared sync.RWMutex & sync.Map channel state & uncontended fast paths =====
+
+pub struct SyncRWState {
+    pub readers int
+    pub writer_active bool
+    pub waiting_writers int
+    pub reader_waiters []chan int
+    pub writer_waiters []chan int
+}
+
+pub struct SyncMapState {
+    pub data map[string]string
+}
+
+pub fn rwmutex_rlock_fast(state_ch &chan SyncRWState) bool {
+    ch := rt_load(rt_addr(state_ch), 8)
+    if ch == 0 { << false }
+    if !rt_mt_active() {
+        if ld(ch + C_COUNT) == 1 && ld(ch + C_CLOSED) == 0 && ld(ch + C_DIRECT) == 0 {
+            slot := ld(ch + C_BUF) + ld(ch + C_HEAD) * 72
+            if rt_load(slot + 8, 1) == 0 && rt_load(slot + 16, 8) == 0 {
+                rt_store(slot, 8, rt_load(slot, 8) + 1)
+                << true
+            }
+        }
+        << false
+    }
+    if !atomic_cas(c_ptr(ch + C_LOCK), 0, 1) { << false }
+    if ld(ch + C_COUNT) == 1 && ld(ch + C_CLOSED) == 0 && ld(ch + C_RWAIT_HEAD) == 0 && ld(ch + C_SWAIT_HEAD) == 0 && ld(ch + C_SEL_FLAG) == 0 {
+        slot := ld(ch + C_BUF) + ld(ch + C_HEAD) * 72
+        if rt_load(slot + 8, 1) == 0 && rt_load(slot + 16, 8) == 0 {
+            rt_store(slot, 8, rt_load(slot, 8) + 1)
+            atomic_store(c_ptr(ch + C_LOCK), 0)
+            << true
+        }
+    }
+    atomic_store(c_ptr(ch + C_LOCK), 0)
+    << false
+}
+
+pub fn rwmutex_runlock_fast(state_ch &chan SyncRWState) bool {
+    ch := rt_load(rt_addr(state_ch), 8)
+    if ch == 0 { << false }
+    if !rt_mt_active() {
+        if ld(ch + C_COUNT) == 1 && ld(ch + C_CLOSED) == 0 && ld(ch + C_DIRECT) == 0 {
+            slot := ld(ch + C_BUF) + ld(ch + C_HEAD) * 72
+            r := rt_load(slot, 8)
+            if r > 1 || (r == 1 && (rt_load(slot + 8, 1) != 0 || rt_load(slot + 56, 8) == 0)) {
+                rt_store(slot, 8, r - 1)
+                << true
+            }
+        }
+        << false
+    }
+    if !atomic_cas(c_ptr(ch + C_LOCK), 0, 1) { << false }
+    if ld(ch + C_COUNT) == 1 && ld(ch + C_CLOSED) == 0 && ld(ch + C_RWAIT_HEAD) == 0 && ld(ch + C_SWAIT_HEAD) == 0 && ld(ch + C_SEL_FLAG) == 0 {
+        slot := ld(ch + C_BUF) + ld(ch + C_HEAD) * 72
+        r := rt_load(slot, 8)
+        if r > 1 || (r == 1 && (rt_load(slot + 8, 1) != 0 || rt_load(slot + 56, 8) == 0)) {
+            rt_store(slot, 8, r - 1)
+            atomic_store(c_ptr(ch + C_LOCK), 0)
+            << true
+        }
+    }
+    atomic_store(c_ptr(ch + C_LOCK), 0)
+    << false
+}
+
+pub fn rwmutex_wlock_fast(state_ch &chan SyncRWState) bool {
+    ch := rt_load(rt_addr(state_ch), 8)
+    if ch == 0 { << false }
+    if !rt_mt_active() {
+        if ld(ch + C_COUNT) == 1 && ld(ch + C_CLOSED) == 0 && ld(ch + C_DIRECT) == 0 {
+            slot := ld(ch + C_BUF) + ld(ch + C_HEAD) * 72
+            if rt_load(slot + 8, 1) == 0 && rt_load(slot, 8) == 0 {
+                rt_store(slot + 8, 1, 1)
+                << true
+            }
+        }
+        << false
+    }
+    if !atomic_cas(c_ptr(ch + C_LOCK), 0, 1) { << false }
+    if ld(ch + C_COUNT) == 1 && ld(ch + C_CLOSED) == 0 && ld(ch + C_RWAIT_HEAD) == 0 && ld(ch + C_SWAIT_HEAD) == 0 && ld(ch + C_SEL_FLAG) == 0 {
+        slot := ld(ch + C_BUF) + ld(ch + C_HEAD) * 72
+        if rt_load(slot + 8, 1) == 0 && rt_load(slot, 8) == 0 {
+            rt_store(slot + 8, 1, 1)
+            atomic_store(c_ptr(ch + C_LOCK), 0)
+            << true
+        }
+    }
+    atomic_store(c_ptr(ch + C_LOCK), 0)
+    << false
+}
+
+pub fn rwmutex_wunlock_fast(state_ch &chan SyncRWState) bool {
+    ch := rt_load(rt_addr(state_ch), 8)
+    if ch == 0 { << false }
+    if !rt_mt_active() {
+        if ld(ch + C_COUNT) == 1 && ld(ch + C_CLOSED) == 0 && ld(ch + C_DIRECT) == 0 {
+            slot := ld(ch + C_BUF) + ld(ch + C_HEAD) * 72
+            if rt_load(slot + 8, 1) != 0 && rt_load(slot + 56, 8) == 0 && rt_load(slot + 32, 8) == 0 {
+                rt_store(slot + 8, 1, 0)
+                << true
+            }
+        }
+        << false
+    }
+    if !atomic_cas(c_ptr(ch + C_LOCK), 0, 1) { << false }
+    if ld(ch + C_COUNT) == 1 && ld(ch + C_CLOSED) == 0 && ld(ch + C_RWAIT_HEAD) == 0 && ld(ch + C_SWAIT_HEAD) == 0 && ld(ch + C_SEL_FLAG) == 0 {
+        slot := ld(ch + C_BUF) + ld(ch + C_HEAD) * 72
+        if rt_load(slot + 8, 1) != 0 && rt_load(slot + 56, 8) == 0 && rt_load(slot + 32, 8) == 0 {
+            rt_store(slot + 8, 1, 0)
+            atomic_store(c_ptr(ch + C_LOCK), 0)
+            << true
+        }
+    }
+    atomic_store(c_ptr(ch + C_LOCK), 0)
+    << false
+}
+
+fn sync_map_peek_st(state_ch &chan SyncMapState) int {
+    if rt_mt_active() { << 0 }
+    ch := rt_load(rt_addr(state_ch), 8)
+    if ch == 0 || ld(ch + C_CLOSED) != 0 || (ld(ch + C_LF_TAIL) & C_LF_CLOSED_BIT) != 0 || ld(ch + C_WAITER) != 0 || ld(ch + C_DIRECT) != 0 {
+        << 0
+    }
+    buf := ld(ch + C_LF_BUF)
+    if buf == 0 { << 0 }
+    pos := ld(ch + C_LF_HEAD)
+    slot := chan_lf_slot(buf, pos, ld(ch + C_CAP), ld(ch + C_LF_MASK))
+    if ld(slot) != pos * 2 + 1 { << 0 }
+    << rt_load(slot + 8, 8)
+}
+
+pub fn map_str_store_owned(m $&map[string]string, key &string, val $&string) {
+    mp := rt_load(rt_addr(m), 8)
+    $existed := 0
+    vp := map_put_str_has_direct(mp, rt_addr(key), rt_addr($&existed))
+    if existed != 0 { str_free(vp) }
+    dv := rt_addr(val)
+    set_desc(vp, desc_ptr(dv), desc_len(dv), rt_load(dv + 16, 8))
+    set_desc(dv, 0, 0, 0)
+}
+
+pub fn map_str_load_or_store_owned(m $&map[string]string, key &string, val $&string, out $&string) bool {
+    mp := rt_load(rt_addr(m), 8)
+    $existed := 0
+    vp := map_put_str_has_direct(mp, rt_addr(key), rt_addr($&existed))
+    if existed != 0 {
+        $res := ""
+        bytes_new(rt_addr($&res), desc_ptr(vp), desc_len(vp))
+        *out = res
+        << true
+    }
+    dv := rt_addr(val)
+    vptr := desc_ptr(dv)
+    vlen := desc_len(dv)
+    bytes_new(vp, vptr, vlen)
+    $res := ""
+    set_desc(rt_addr($&res), vptr, vlen, rt_load(dv + 16, 8))
+    set_desc(dv, 0, 0, 0)
+    *out = res
+    << false
+}
+
+pub fn sync_map_load_fast(state_ch &chan SyncMapState, key &string, out $&string, found $&bool) bool {
+    mp := sync_map_peek_st(state_ch)
+    if mp == 0 { << false }
+    vp := map_find_val_str_direct(mp, rt_addr(key))
+    if vp == 0 {
+        *found = false
+        << true
+    }
+    $res := ""
+    bytes_new(rt_addr($&res), desc_ptr(vp), desc_len(vp))
+    *out = res
+    *found = true
+    << true
+}
+
+pub fn sync_map_store_fast(state_ch &chan SyncMapState, key &string, val $&string) bool {
+    mp := sync_map_peek_st(state_ch)
+    if mp == 0 { << false }
+    $existed := 0
+    vp := map_put_str_has_direct(mp, rt_addr(key), rt_addr($&existed))
+    if existed != 0 { str_free(vp) }
+    dv := rt_addr(val)
+    set_desc(vp, desc_ptr(dv), desc_len(dv), rt_load(dv + 16, 8))
+    set_desc(dv, 0, 0, 0)
+    << true
+}
+
+pub fn sync_map_delete_fast(state_ch &chan SyncMapState, key &string) bool {
+    mp := sync_map_peek_st(state_ch)
+    if mp == 0 { << false }
+    idx := map_find_idx_str(mp, rt_addr(key))
+    if idx >= 0 {
+        str_free(map_val_at(mp, idx))
+        map_erase_idx(mp, idx)
+    }
+    << true
+}
+
+pub fn sync_map_load_or_store_fast(state_ch &chan SyncMapState, key &string, val $&string, out $&string, found $&bool) bool {
+    mp := sync_map_peek_st(state_ch)
+    if mp == 0 { << false }
+    $existed := 0
+    vp := map_put_str_has_direct(mp, rt_addr(key), rt_addr($&existed))
+    if existed != 0 {
+        $res := ""
+        bytes_new(rt_addr($&res), desc_ptr(vp), desc_len(vp))
+        *out = res
+        *found = true
+        << true
+    }
+    dv := rt_addr(val)
+    vptr := desc_ptr(dv)
+    vlen := desc_len(dv)
+    bytes_new(vp, vptr, vlen)
+    $res := ""
+    set_desc(rt_addr($&res), vptr, vlen, rt_load(dv + 16, 8))
+    set_desc(dv, 0, 0, 0)
+    *out = res
+    *found = false
+    << true
+}
+
+pub fn sync_map_len_fast(state_ch &chan SyncMapState, out_n $&int) bool {
+    mp := sync_map_peek_st(state_ch)
+    if mp == 0 { << false }
+    *out_n = mword(mp, M_LEN)
+    << true
+}
+
+
+pub fn png_str_ptr_off(s &string, off int) int {
+    << desc_ptr(rt_addr(s)) + off
+}
+pub fn png_u8_ptr_off(b &[]u8, off int) int {
+    << desc_ptr(rt_addr(b)) + off
+}
+pub fn png_put_u32_be_ptr(p int, v int) {
+    rt_store(p, 1, (v >> 24) & 255)
+    rt_store(p + 1, 1, (v >> 16) & 255)
+    rt_store(p + 2, 1, (v >> 8) & 255)
+    rt_store(p + 3, 1, v & 255)
+}
+pub fn png_view_ptr_as_str(ptr int, n int, out $&string) {
+    d := rt_addr(out)
+    str_free(d)
+    set_desc(d, ptr, n, 0)
+}
+pub fn png_clear_str_view(out $&string) {
+    d := rt_addr(out)
+    str_free(d)
+    set_desc(d, 0, 0, 0)
+}
+
+
+pub fn png_alloc_u8_unzeroed(n int) []u8 {
+    $out := []u8{}
+    if n <= 0 { << out }
+    buf := alloc_unzeroed(n)
+    set_desc(rt_addr($&out), buf, n, n)
+    << out
+}
+
+
+pub fn png_ints_ptr_off(a &[]int, off int) int {
+    << desc_ptr(rt_addr(a)) + (off << 3)
+}
+pub fn png_pack_ints_row_u8(dst_ptr int, pix &[]int, srow int, rowb int) {
+    sp := desc_ptr(rt_addr(pix)) + (srow << 3)
+    $i := 0
+    while i + 4 <= rowb {
+        p := sp + (i << 3)
+        r := rt_load(p, 8) & 255
+        g := rt_load(p + 8, 8) & 255
+        b := rt_load(p + 16, 8) & 255
+        a := rt_load(p + 24, 8) & 255
+        rt_store(dst_ptr + i, 4, r | (g << 8) | (b << 16) | (a << 24))
+        i += 4
+    }
+    while i < rowb {
+        rt_store(dst_ptr + i, 1, rt_load(sp + (i << 3), 8) & 255)
+        i += 1
+    }
+}
+pub fn png_unpack_u8_to_ints(pix $&[]int, src &string, nbytes int) {
+    dp := desc_ptr(rt_addr(pix))
+    sp := desc_ptr(rt_addr(src))
+    $i := 0
+    while i < nbytes {
+        rt_store(dp + (i << 3), 8, rt_load(sp + i, 1))
+        i += 1
+    }
+}
+pub fn png_u8_to_str_fast(src &[]u8) string {
+    n := src.len
+    if n <= 0 { << "" }
+    $out := make_string_unzeroed(n)
+    mem_copy(desc_ptr(rt_addr($&out)), desc_ptr(rt_addr(src)), n)
+    << out
+}
+pub fn png_unfilter_up_raw(dst_ptr int, raw_ptr int, prev_ptr int, rowb int) {
+    mask7f := 0x7f7f7f7f7f7f7f7f
+    mask80 := 0 - 0x7f7f7f7f7f7f7f80
+    $i := 0
+    while i + 8 <= rowb {
+        a := rt_load(raw_ptr + i, 8)
+        b := rt_load(prev_ptr + i, 8)
+        s := ((a & mask7f) + (b & mask7f)) ^ ((a ^ b) & mask80)
+        rt_store(dst_ptr + i, 8, s)
+        i += 8
+    }
+    while i < rowb {
+        rt_store(dst_ptr + i, 1, (rt_load(raw_ptr + i, 1) + rt_load(prev_ptr + i, 1)) & 255)
+        i += 1
+    }
+}

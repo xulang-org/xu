@@ -6,6 +6,22 @@
 
 ---
 
+## Xu 0.18.3
+
+- **Standard Library Additions & Core Upgrades**:
+  - Added `database/sqlite` (`options.xu`, `recovery.xu`), `encoding/protobuf`, `log/trace`, `net/dns`, `net/oauth2` (OIDC/JWKS, PKCE, flows, and token sources), `os/atomic`, `time/cron` (parser and scheduler), `net/pool` TTL eviction, `net/smtp` MIME encoding, and `encoding/json` arena encoder (`src/encoding/json/arena_encode.xu`).
+  - Upgraded `src/runtime/core/map.xu` SwissTable probing to **16-slot native SIMD** (`NEON` on ARM64, `SSE2` on x86-64, with scalar SWAR fallback under `--no-fp`/`--no-sse`) and **128-bit folded-multiply** hashing.
+  - Upgraded `src/strings/` substring search to a **rare-byte-pair SIMD filter** (`BYTE_FREQ_RANK` + 32B/iter vector scan) with **Two-Way $O(n)$** worst-case linear-time fallback, `src/sort/` (`pdq.xu`, `mod.xu`) to branchless **BlockQuicksort (`pdqsort`)**, and `src/index/suffixarray/mod.xu` to **$O(n)$ SA-IS induced sorting**.
+  - Optimized `src/crypto/cipher/gcm.xu`, `src/runtime/core/intrin.xu`, and stdlib hot paths with unzeroed allocations, 4-block interleaved CTR pipelining under `XU-CT-CONTRACT v1`, and zero-alloc/SWAR/SIMD fast paths across compression (`flate`, `gzip`, `lz4`, `lzw`, `zstd`, `brotli`, `bzip2`), crypto (`aes`, `chacha20`, `sha1`, `sha256`, `sha512`, `blake3`, `argon2`, `pbkdf2`, `mlkem`, `mldsa`, `sm3`, `sm4`), codecs (`base64`, `hex`, `json`, `xml`, `xun`, `toml`, `yaml`, `csv`), networking (`http`, `http2`, `websocket`, `x509`), `runtime/pprof`, and image codecs.
+- **Compiler Optimizer, Codegen & Object Emitters**:
+  - Landed MIR middle-end optimization rounds R18–R31: multi-block memory GVN, rotated push-slice fusion, arena promotion, SWAR/subrange BCE, disjoint DSE, 64-bit little-endian byte-gather load combining (`src/xu/opt/opt_byte_gather.xu`), `QF_BV`-sound affine interval jump threading (`src/xu/opt/opt_jump_thread.xu`), cold `>>> (err)` error-path out-of-lining (`src/xu/lower/lower_err.xu`, `src/xu/opt/opt_cfg.xu`), and `TKIND_SWITCH` live-range splitting (`src/xu/opt/opt_ra_split.xu`).
+  - Landed Phase 20–31 backend optimizations across ARM64 NEON / ARMv8 crypto, x64 AVX/BMI2/SSE4.2, RV32, and Thumb codegen.
+  - Upgraded PE relocation sorting to $O(N \log N)$ heapsort (`src/xu/obj/pe.xu`), ELF symbol lookup to open-addressing indexing (`src/xu/obj/elf.xu`, `src/xu/obj/elf_dyn.xu`), Mach-O `__DATA` BSS layout to 64 KiB page-aligned sizing (`src/xu/obj/macho.xu`), and Linux static-PIE `PT_LOAD #1` to a full page-backed read-only segment (`filesz == memsz == page`) fixing `qemu-user` (`PT_LOAD with non-writable bss`).
+- **Runtime, Networking, Crypto, XuOS & Tooling Fixes**:
+  - Expanded XuOS v0.50–v0.57 POSIX/184–240 VFS/syscall substrate and zero-heap NIST/RFC crypto primitives (AEGIS-128L/256, TurboSHAKE/KT128/KT256/HopMAC, TupleHash/ParallelHash, AES-FF1/FF3-1, CTR_DRBG/Hash_DRBG/HMAC-DRBG, SP 800-108/56C/Ascon-CXOF128, RFC 9380/9180 KDF).
+  - Added HTTP zero-copy request handoff (`core.string_take`), per-connection read/write timeout reduction (`src/net/http/`), and Windows persistent WSAPoll + loopback UDP wake `EventSet` (`src/runtime/core/intrin_event_win.xu`, `src/net/poller/event_set.xu`).
+  - Fixed Darwin XACP `ENOBUFS` backpressure & transient TCP write retries (`src/xacp/stdio.xu`), `script` soft-error frontend parsing, `host_xuos` checker nonzero-divisor guards eliminating `XUW02` warning noise in `xu-lsp`, and `xu/rtabi` R5 & compiler file-size contract compliance.
+
 ## Xu 0.18.2
 
 - **Runtime Global Slot Isolation (`G_MEDIUM_BYTES` vs `G_FFI_CACHE`)**:
