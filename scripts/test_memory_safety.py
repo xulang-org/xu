@@ -1673,6 +1673,145 @@ fn main() int {
         test_no_opt=True,
         debug_free=False,
     ),
+    PosCase(
+        name="R18_loop_jam_inner_header_iv_remap",
+        code="""@main
+
+@noinline
+fn q8_gemv_noinline(out $&[]f64, x &[]f64, qw &[]int, qs &[]f64, w_off int, s_off int, rows int, cols int) {
+    gs := 16
+    g_per_row := cols / gs
+    $r := 0
+    while r < rows {
+        $acc := 0.0
+        row_w := w_off + r * cols
+        row_s := s_off + r * g_per_row
+        $g := 0
+        while g < g_per_row {
+            base := row_w + g * gs
+            $dot := 0.0
+            $k := 0
+            while k < gs {
+                dot += f64(qw[base + k]) * x[g * gs + k]
+                k += 1
+            }
+            acc += dot * qs[row_s + g]
+            g += 1
+        }
+        out[r] = acc
+        r += 1
+    }
+}
+
+fn q8_gemv_inline(out $&[]f64, x &[]f64, qw &[]int, qs &[]f64, w_off int, s_off int, rows int, cols int) {
+    gs := 16
+    g_per_row := cols / gs
+    $r := 0
+    while r < rows {
+        $acc := 0.0
+        row_w := w_off + r * cols
+        row_s := s_off + r * g_per_row
+        $g := 0
+        while g < g_per_row {
+            base := row_w + g * gs
+            $dot := 0.0
+            $k := 0
+            while k < gs {
+                dot += f64(qw[base + k]) * x[g * gs + k]
+                k += 1
+            }
+            acc += dot * qs[row_s + g]
+            g += 1
+        }
+        out[r] = acc
+        r += 1
+    }
+}
+
+fn ref_checksum(x &[]f64, qw &[]int, qs &[]f64, w_off int, s_off int, rows int, cols int) int {
+    gs := 16
+    g_per_row := cols / gs
+    $total := 0
+    for r in 0:rows {
+        $acc := 0.0
+        for g in 0:g_per_row {
+            $dot := 0.0
+            for k in 0:gs {
+                dot += f64(qw[w_off + r * cols + g * gs + k]) * x[g * gs + k]
+            }
+            acc += dot * qs[s_off + r * g_per_row + g]
+        }
+        total += int(acc)
+    }
+    << total
+}
+
+fn main() int {
+    cols := 64
+    max_rows := 19
+    g_per_row := cols / 16
+
+    $x := []f64{}
+    for i in 0:cols {
+        x.push(f64((i % 7) - 3))
+    }
+    $qw := []int{}
+    for i in 0:(max_rows * cols + 32) {
+        qw.push(((i * 17 + 5) % 13) - 6)
+    }
+    $qs := []f64{}
+    for i in 0:(max_rows * g_per_row + 8) {
+        qs.push(f64((i % 5) + 1))
+    }
+
+    $out16_ni := []f64{}
+    $out16_in := []f64{}
+    for _ in 0:16 {
+        out16_ni.push(0.0)
+        out16_in.push(0.0)
+    }
+    q8_gemv_noinline($&out16_ni, &x, &qw, &qs, 16, 4, 16, cols)
+    q8_gemv_inline($&out16_in, &x, &qw, &qs, 16, 4, 16, cols)
+
+    $s16_ni := 0
+    $s16_in := 0
+    for i in 0:16 {
+        s16_ni += int(out16_ni[i])
+        s16_in += int(out16_in[i])
+    }
+    exp16 := ref_checksum(&x, &qw, &qs, 16, 4, 16, cols)
+    if s16_ni != exp16 || s16_in != exp16 {
+        << 1
+    }
+
+    $out19_ni := []f64{}
+    $out19_in := []f64{}
+    for _ in 0:19 {
+        out19_ni.push(0.0)
+        out19_in.push(0.0)
+    }
+    q8_gemv_noinline($&out19_ni, &x, &qw, &qs, 8, 2, 19, cols)
+    q8_gemv_inline($&out19_in, &x, &qw, &qs, 8, 2, 19, cols)
+
+    $s19_ni := 0
+    $s19_in := 0
+    for i in 0:19 {
+        s19_ni += int(out19_ni[i])
+        s19_in += int(out19_in[i])
+    }
+    exp19 := ref_checksum(&x, &qw, &qs, 8, 2, 19, cols)
+    if s19_ni != exp19 || s19_in != exp19 {
+        << 2
+    }
+
+    println("ok")
+    << 0
+}
+""",
+        expect_stdout="ok\n",
+        test_no_opt=True,
+        debug_free=False,
+    ),
 ]
 
 
