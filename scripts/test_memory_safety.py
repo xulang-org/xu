@@ -1575,6 +1575,53 @@ fn main() int {
         test_no_opt=True,
         debug_free=False,
     ),
+    PosCase(
+        name="R16_single_elem_slice_escape_no_stack_promote",
+        code="""@main
+
+struct State {
+    closed int
+    idle []int
+    borrowed []int
+}
+
+struct Holder {
+    st chan State
+}
+
+@noinline
+fn make_holder() Holder {
+    ch := chan State{cap: 1}
+    ch <- State{closed: 0, idle: [11, 12], borrowed: [21]}
+    << Holder{st: ch}
+}
+
+@noinline
+fn clobber_stack(n int) int {
+    $acc := 0
+    for i in 0:n {
+        noise := [99 + i, 98 + i, 97 + i, 96 + i]
+        acc += noise[0] + noise[3]
+    }
+    << acc
+}
+
+fn main() int {
+    h := make_holder()
+    _ := clobber_stack(32)
+    s := <-h.st
+    if s.idle.len == 2 && s.idle[0] == 11 && s.idle[1] == 12 &&
+       s.borrowed.len == 1 && s.borrowed[0] == 21 {
+        println("ok")
+        << 0
+    }
+    << 1
+}
+""",
+        expect_stdout="ok\n",
+        test_no_opt=True,
+        debug_free=False,
+    ),
 ]
 
 
