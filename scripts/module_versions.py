@@ -246,12 +246,9 @@ def release(root: Path, kind: str | None = None, check: bool = False, *, allow_s
                     updates[name] = with_version(updates.get(name, text), target)
         except ValueError as error:
             errors.append(f"{name}: {error}")
-    # Update only the product version fields, not arbitrary version strings.
+    # Update only the single product version field in toolpath, which all tools share.
     fields = (
-        ("src/cmd/setup/main.xu", r'(\$req_version := ")([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)'),
-        ("src/xu/driver/driver_help.xu", r'(fn compiler_version\(\) string \{\s*<< ")([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)'),
         ("src/internal/toolpath/mod.xu", r'(fn toolchain_version\(\) string \{\s*<< ")([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)'),
-        ("src/cmd/desktop/pack_macos.xu", r"(XuToolchainVersion</key>[^\n]*?<string>)([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)"),
     )
     for name, pattern in fields:
         text = updates.get(name, (root / name).read_text(encoding="utf-8"))

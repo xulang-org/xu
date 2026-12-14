@@ -804,6 +804,81 @@ def run_review_regression_cli_checks(xu: Path, tmpdir: Path, name_filter: str) -
             return f"midexit_bce output mismatch: opt={outs['']!r} noopt={outs['--no-opt']!r}"
         return None
 
+    def check_const_bce_coalesce() -> Optional[str]:
+        import re as _re
+        code = (
+            "@main\n"
+            "#os\n"
+            "fn mix_interleaved(a &[]int, b $&[]int) int {\n"
+            "    $s := a[0] + b[0] + 1\n"
+            "    b[1] = b[1] + a[1] + s\n"
+            "    s = (s ^ b[2]) + a[2]\n"
+            "    b[3] = b[3] + a[3] + s\n"
+            "    b[4] = b[4] + b[5]\n"
+            "    b[6] = b[6] + b[7]\n"
+            "    b[8] = b[8] + b[9]\n"
+            "    b[10] = b[10] + b[11]\n"
+            "    b[12] = b[12] + b[13]\n"
+            "    b[14] = b[14] + b[15]\n"
+            "    << b[1] + b[14] + b[15] + s\n"
+            "}\n"
+            "fn main() int {\n"
+            "    $a := [3, 5, 7, 11]\n"
+            "    $b := []int{}\n"
+            "    $i := 0\n"
+            "    while i < 16 {\n"
+            "        b.push(i * 3 + 1)\n"
+            "        i += 1\n"
+            "    }\n"
+            "    println(mix_interleaved(&a, $&b))\n"
+            "    if os.getenv(\"XU_CONST_BCE_OOB\") == \"1\" {\n"
+            "        $short := [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]\n"
+            "        println(mix_interleaved(&a, $&short))\n"
+            "    }\n"
+            "    << 0\n"
+            "}\n"
+        )
+        src_path = rdir / "canary_const_bce.xu"
+        src_path.write_text(code, encoding="utf-8")
+        outs: dict[str, str] = {}
+        for mode in ("", "--no-opt"):
+            out_bin = rdir / f"canary_const_bce_{mode.lstrip('-') or 'def'}"
+            build_env = dict(env)
+            if mode == "":
+                build_env["XU_KEEP_SYMBOLS"] = "1"
+            cmd = [str(xu), "build", str(src_path), "-o", str(out_bin)] + ([mode] if mode else [])
+            pb = subprocess.run(cmd, capture_output=True, text=True, env=build_env, timeout=60)
+            if pb.returncode != 0:
+                return f"const_bce ({mode or 'default'}) build failed: {pb.stdout}\n{pb.stderr}"
+            pr = subprocess.run([str(out_bin)], capture_output=True, text=True, timeout=30)
+            if pr.returncode != 0:
+                return f"const_bce ({mode or 'default'}) run failed: rc={pr.returncode} {pr.stderr}"
+            outs[mode] = pr.stdout.replace("\r\n", "\n")
+            oob_env = dict(os.environ)
+            oob_env["XU_CONST_BCE_OOB"] = "1"
+            poob = subprocess.run([str(out_bin)], capture_output=True, text=True, env=oob_env, timeout=30)
+            if poob.returncode == 0 or "index out of bounds" not in poob.stderr:
+                return f"const_bce ({mode or 'default'}) short slice did not trap as expected: rc={poob.returncode} err={poob.stderr!r}"
+            if mode == "" and platform.system() == "Darwin" and platform.machine().lower() in ("arm64", "aarch64"):
+                pd = subprocess.run(["otool", "-tv", str(out_bin)], capture_output=True, text=True, timeout=30)
+                if pd.returncode != 0:
+                    return f"otool failed on {out_bin}: {pd.stderr}"
+                fn_lines: list[str] = []
+                in_fn = False
+                for ln in pd.stdout.splitlines():
+                    if ln.startswith("__xu_main_mix_interleaved:"):
+                        in_fn = True
+                    elif in_fn and _re.match(r"^[a-zA-Z_]", ln):
+                        break
+                    elif in_fn:
+                        fn_lines.append(ln)
+                bl_cnt = sum(1 for ln in fn_lines if "\tbl\t" in ln or "\tbl " in ln)
+                if bl_cnt > 4:
+                    return f"const_bce did not coalesce mix_interleaved bounds checks (bl={bl_cnt} > 4)"
+        if outs[""] != outs["--no-opt"]:
+            return f"const_bce output mismatch: opt={outs['']!r} noopt={outs['--no-opt']!r}"
+        return None
+
     check_case("json_diag_parse_error", check_json_diag_parse_error)
     check_case("introspect_jsonl_parse_recovery", check_introspect_jsonl_survives_parse_error)
     check_case("smt_verifier_introduced_trap", check_smt_trap_detection)
@@ -811,6 +886,7 @@ def run_review_regression_cli_checks(xu: Path, tmpdir: Path, name_filter: str) -
     check_case("lsp_scoped_rename", check_lsp_scoped_rename)
     check_case("codegen_loop_canary", check_codegen_loop_canary)
     check_case("midexit_unroll_and_addr_bce", check_midexit_unroll_and_addr_bce)
+    check_case("const_bce_coalesce", check_const_bce_coalesce)
     check_case("x64_div_bypass", check_x64_div_bypass)
     return results
 

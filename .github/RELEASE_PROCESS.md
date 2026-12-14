@@ -36,9 +36,7 @@ flowchart TD
    - `xu/VERSION`
    - `xu/src/app/xu.xun` (`xu: !ver X.Y.Z`)
    - `xu/src/cmd/**/xu.xun`（所有子命令模块的 `version:` 与 `xu:` 字段）
-   - `xu/src/cmd/desktop/pack_macos.xu` (`CFBundleShortVersionString` 与 `XuToolchainVersion`)
-   - `xu/src/cmd/setup/main.xu` (`$req_version`)
-   - `xu/src/xu/driver/driver_help.xu` (`compiler_version()`)
+   - `xu/src/internal/toolpath/mod.xu`（`toolchain_version()`，`xu`、`xu-setup`、`xu-desktop` 共用的唯一版本真源）
 2. **编写结构化发布说明**：
    - 在 `xu/RELEASES.md`（英文）与 `xu/RELEASES.zh-CN.md`（中文）顶部追加新版本的完整说明。
    - 必须按模块分类：底层特性（裸机/内核/硬件契约）、编译器优化（GVN/PGO/SROA）、并发与调度、工具链与打包、破坏性变更与迁移指引。

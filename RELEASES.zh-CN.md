@@ -6,12 +6,15 @@
 
 ---
 
-## Xu 0.18.7
+## Xu 0.18.6
 
 - **优化器与性能改进**：
   - 在 `src/xu/opt/opt_loop_full.xu` 新增循环头不变量退出条件切换（`unsw_try_header_inv_exit`），并在 `src/xu/opt/opt_loop_p11.xu` 新增支持单定义循环头逃逸临时值重写的双块中置退出计数循环全展开（`fu_try_shape_c_midexit`）。
   - 更新 `src/xu/opt/opt_loop_bce.xu`（`version_loop_dbg`），在循环存在外提数据指针写操作时不再直接拒绝 `MI_ADDR` 局部切片描述符，而是纳入 `ptr_under_store` 与 `inv_resolve_root`/`inv_cand_disjoint` 不相交校验路径，恢复域运算与局部切片循环的边界检查版本化与后续展开优化（`x25519_dh`）。
-  - 在 `scripts/test_v018_features.py` 新增 `midexit_unroll_and_addr_bce` 回归测试。
+  - 在 `scripts/test_v018_features.py` 新增 `midexit_unroll_and_addr_bce` 与 `const_bce_coalesce` 回归测试。
+  - 扩展 `opt_coalesce_adj_bounds`（`src/xu/opt/opt_byte_gather.xu`），识别非负内联常量下标并按长度分组跨交错直行指令合并切片边界检查（`blake3_merkle`、`aes`、`plb2_sudoku`）。
+  - 恢复 `opt_addr` 对未逃逸 owning 结构体的标量替换并在拆分词上保留 `locals_owning`（`src/xu/opt/opt_addr.xu`），在 `store_ptr_into_local` 中豁免只写第 0 个描述符参数的运行时辅助调用（`src/xu/opt/opt_loop_bce.xu`），并在 `opt_dse_block_stores`（`src/xu/opt/opt_fold_p3.xu`）新增基于独占参数 `scope_id` 的不相交死存储消除。
+  - 将 `xu`、`xu-setup`、`xu-desktop` 与 `scripts/module_versions.py` 的版本真源统一收口至 `src/internal/toolpath/mod.xu`（`toolpath.toolchain_version()`）。
 - **内存安全加固（M1 批次 — 运行时、标准库与 `unsafe` 门禁）**：
   - 将接口/错误堆盒引用计数（`src/xu/lower/lower_resource.xu`、`lower_iface.xu`、`lower_err.xu` 中的 `BOX_RC` 增加、释放与 `as` 拆箱）改为通过 `shared_atomic_load`/`shared_atomic_add` 执行原子操作。
   - 在 `src/runtime/core/core.xu` 中将多线程 `free_owned`/`free_checked` 的释放标记写入替换为 `atomic_cas`，并在 `slice_push` 扩容重分配前保存并重算自引用元素偏移。
@@ -28,12 +31,7 @@
 - **内存安全加固（M4 批次 — MIR 优化器健全性与回归套件）**：
   - 修复 18 项 MIR 优化器健全性缺陷：完善 `hdr_off`、`sq_bound` 与 `lower_only` 64 位有符号溢出前置守卫（`opt_loop_bce.xu`、`opt_loop_sr.xu`）；将 `store_ptr_into_local` 升级为全函数不动点别名追踪；将 `opt_loop_heap_bce.xu` 指令序比较改为链表位置判定；修复独立 `BIN_GE`（`"bounds"`）与无符号 `"u"` 比较在合并与值域分析中的混淆及下界推断存写冲突（`opt_byte_gather.xu`、`opt_local_const.xu`）；完善 BSS 提升对 `RT_TASK_SPAWN*` 并发与 `_xu_main` 互递归的检测（`pipeline.xu`）；修复只写局部切片消除误删切片视图写入及空指针比较（`opt_local_p4.xu`）；为 `.s1cell` 过程间不动点补充收敛兜底与块内调用先后序校验（`opt_local_p4_slice.xu`）；修复切片复用 `lo <= hi` 溢回校验、Transform A1 跨块纯临时值逃逸与 `ptr_loc` 逃逸收敛分析（`opt_drop_reuse.xu`）；禁止跨字节数组写入误省 `bytes_new` 克隆（`opt_clone_elide.xu`）；收紧描述符不相交分析（`opt_loop_push_slice.xu`）；移除不安全 `MI_LOAD_PTR` 推测外提并补齐存储偏移比对（`opt_licm_carry.xu`、`opt_licm.xu`）；收紧 `scope_id` 仅标注 `fn_alias_safe` 引用/接收者参数（`lower.xu`、`lower_expr.xu`）；修复 GVN 对 `"u"` 无符号分支事实与折叠的误判（`opt_gvn_effects.xu`、`opt_gvn_mem.xu`）；完善 `@20000+` `sret` 缓冲安全失效判定（`opt_gvn_p7.xu`）及 `opt_fold_p3.xu` DSE 白名单/逃逸分析。
   - 在 `scripts/test_memory_safety.py` 新增覆盖 M1–M4 的编译期拒绝与运行时陷阱/等价性回归测试（涵盖默认优化、`--no-opt` 与 `XU_DEBUG_FREE=1`）。
-
----
-
-## Xu 0.18.6
-
-- **优化器与性能修复**：
+- **优化器与性能修复（Batch 1）**：
   - 更新 `src/xu/opt/opt_byte_gather.xu`（`opt_dom_and_ro_buf_const` Step 3A 中的 `drc_avail_strictly_doms`），禁止将自然循环内部定义的非常量 SSA 临时值跨循环边界前向替换到循环出口块，避免引入逃逸循环临时值，从而为前置旋转后的计数循环恢复 4× 展开与 NEON/x64 归纳变量规约向量化（`nested_loop`、`fn_val_sum`、`match_sum`）。
   - 在 `scripts/test_v018_features.py` 新增 `codegen_loop_canary` 回归检查，校验默认优化与 `--no-opt` 输出一致及 macOS ARM64 下 `.2d` 向量化/4× 查表展开代码生成特征。
 - **ELF 产物体积优化**：

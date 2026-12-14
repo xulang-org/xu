@@ -6,12 +6,15 @@
 
 ---
 
-## Xu 0.18.7
+## Xu 0.18.6
 
-- **Optimizer & Performance Improvements**:
+- **Optimizer & Performance Fixes**:
   - Added header invariant-exit unswitching (`unsw_try_header_inv_exit` in `src/xu/opt/opt_loop_full.xu`) and 2-block mid-exit counted-loop full unrolling with safe single-def header-escaping temp rewriting (`fu_try_shape_c_midexit` in `src/xu/opt/opt_loop_p11.xu`).
   - Updated `src/xu/opt/opt_loop_bce.xu` (`version_loop_dbg`) to route `MI_ADDR` local slice descriptors through `ptr_under_store` + `inv_resolve_root` + `inv_cand_disjoint` disjointness verification instead of rejecting whenever a hoisted element-buffer pointer store is present, restoring full BCE versioning and downstream optimization on field-arithmetic loops (`x25519_dh`).
-  - Added `midexit_unroll_and_addr_bce` regression coverage in `scripts/test_v018_features.py`.
+  - Added `midexit_unroll_and_addr_bce` and `const_bce_coalesce` regression coverage in `scripts/test_v018_features.py`.
+  - Extended `opt_coalesce_adj_bounds` (`src/xu/opt/opt_byte_gather.xu`) to recognize non-negative inline constant indices and coalesce interleaved straight-line slice bounds checks per length group (`blake3_merkle`, `aes`, `plb2_sudoku`).
+  - Restored SROA splitting on non-escaping owning structs while propagating `locals_owning` (`src/xu/opt/opt_addr.xu`), exempted arg-0 descriptor growth/slicing calls in `store_ptr_into_local` (`src/xu/opt/opt_loop_bce.xu`), and added exclusive-param `scope_id` disjointness to `opt_dse_block_stores` (`src/xu/opt/opt_fold_p3.xu`).
+  - Unified all product version strings (`xu`, `xu-setup`, `xu-desktop`, and `scripts/module_versions.py`) around the single `toolpath.toolchain_version()` source in `src/internal/toolpath/mod.xu`.
 - **Memory-Safety Hardening (Batch M1 — Runtime, Stdlib & `unsafe` Gates)**:
   - Made interface/error box refcounting (`BOX_RC` retain, release, and `as` unboxing in `src/xu/lower/lower_resource.xu`, `lower_iface.xu`, `lower_err.xu`) atomic via `shared_atomic_load`/`shared_atomic_add`.
   - Replaced non-atomic MT free tag updates in `free_owned` and `free_checked` (`src/runtime/core/core.xu`) with `atomic_cas`, and preserved aliased self-elements in `slice_push` across buffer reallocation.
@@ -28,12 +31,7 @@
 - **Memory-Safety Hardening (Batch M4 — MIR Optimizer Soundness & Regression Suite)**:
   - Fixed 18 MIR optimizer soundness bugs across bounds-check elimination, escape/promotion analysis, speculation, and GVN/DSE: signed wrap guards for `hdr_off`, `sq_bound`, and `lower_only` in `opt_loop_bce.xu`/`opt_loop_sr.xu`; converged whole-function aliasing in `store_ptr_into_local` (`opt_loop_bce.xu`); CFG block-order comparisons in `opt_loop_heap_bce.xu`; standalone `BIN_GE` `"bounds"` signed vs unsigned `"u"` classification & coalescing (`opt_byte_gather.xu`, `opt_local_const.xu`); lower-bound inference & store checks (`opt_byte_gather.xu`); `RT_TASK_SPAWN*` and `_xu_main` mutual-recursion detection for BSS promotion (`pipeline.xu`); write-only local slice ownership & nullity checks (`opt_local_p4.xu`); converged `.s1cell` interprocedural fixpoints & intra-block ordering (`opt_local_p4_slice.xu`); `lo <= hi` slice-reuse guard, Transform A1 pure-temp escape check, and converged `ptr_loc` escape analysis (`opt_drop_reuse.xu`); `bytes_new` clone-elision target validation (`opt_clone_elide.xu`); descriptor disjointness (`opt_loop_push_slice.xu`); speculative `MI_LOAD_PTR` hoisting & store offset checks (`opt_licm_carry.xu`, `opt_licm.xu`); `fn_alias_safe` reference-only `scope_id` propagation (`lower.xu`, `lower_expr.xu`); unsigned `"u"` branch facts/folding in GVN (`opt_gvn_effects.xu`, `opt_gvn_mem.xu`); `@20000+` `sret` `fresh_buf_safe` invalidation (`opt_gvn_p7.xu`); and whitelist `no_free_b0`/converged `loc_esc` in `opt_fold_p3.xu`.
   - Expanded `scripts/test_memory_safety.py` with M1–M4 compile-time and runtime regression coverage across optimized, `--no-opt`, and `XU_DEBUG_FREE=1` modes.
-
----
-
-## Xu 0.18.6
-
-- **Optimizer & Performance Fixes**:
+- **Optimizer & Performance Fixes (Batch 1)**:
   - Updated `src/xu/opt/opt_byte_gather.xu` (`drc_avail_strictly_doms` in `opt_dom_and_ro_buf_const` Step 3A) to prevent forwarding loop-defined non-constant SSA temporaries across natural loop boundaries into exit blocks, restoring counted-loop 4× unrolling and NEON/x64 IV-reduction vectorization for loops rotated before `opt_unroll_ex` (`nested_loop`, `fn_val_sum`, `match_sum`).
   - Added the `codegen_loop_canary` regression check in `scripts/test_v018_features.py` covering output equivalence and macOS ARM64 NEON `.2d` / 4× table-lookup codegen.
 - **ELF Binary Size Fix**:

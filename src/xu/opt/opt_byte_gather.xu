@@ -108,6 +108,13 @@ fn bg_decompose_idx(
     f &mir.MFn, def_cnt &[]int, def_ii &[]int, addr_taken &[]bool, init_v int,
     out_kind $&int, out_id $&int, out_off $&int
 ) bool {
+    $cv := 0
+    if bg_const_val(f, def_cnt, def_ii, init_v, $&cv) && cv >= 0 && cv <= (1 << 30) {
+        *out_kind = 2
+        *out_id = 0
+        *out_off = cv
+        << true
+    }
     $cur := bg_peel_copy(f, def_cnt, def_ii, init_v)
     $off := 0
     for _ in 0:16 {
@@ -210,12 +217,15 @@ fn bg_match_bounds_blk(
         << bg_bad_match()
     }
 
-    if idx_raw < 0 { << bg_bad_match() }
+    if idx_raw == -1 { << bg_bad_match() }
     $bk := -1
     $bid := -1
     $off := 0
     if !bg_decompose_idx(f, def_cnt, def_ii, addr_taken, idx_raw, $&bk, $&bid, $&off) {
         << bg_bad_match()
+    }
+    if bk == 2 {
+        has_lo = true
     }
 
     $lk := -1
@@ -294,6 +304,60 @@ fn bg_blk_coalesce_ok_ex(f &mir.MFn, bi int, allow_store_ptr bool, guard_desc_l 
         ii = ins.next
     }
     << true
+}
+
+fn bg_blk_can_step_const(f &mir.MFn, bi int) bool {
+    $ii := f.blocks[bi].head
+    while ii >= 0 {
+        ins := &f.instrs[ii]
+        k := ins.kind
+        if k == mir.MI_BIN && (ins.b == mir.BIN_DIV || ins.b == mir.BIN_MOD) {
+            << false
+        }
+        if k != mir.MI_NOP && k != mir.MI_COPY && k != mir.MI_LOAD_LOCAL &&
+           k != mir.MI_STORE_LOCAL && k != mir.MI_LOAD_PTR && k != mir.MI_STORE_PTR &&
+           k != mir.MI_BIN && k != mir.MI_UN && k != mir.MI_SELECT &&
+           k != mir.MI_ADDR && k != mir.MI_STR_CONST && k != mir.MI_LOAD_FN_ADDR {
+            << false
+        }
+        ii = ins.next
+    }
+    << true
+}
+
+fn bg_const_len_key_valid(
+    f &mir.MFn, bi int, lk int, lid int, lop int, def_cnt &[]int,
+    addr_taken &[]bool, desc3_clean &[]bool
+) bool {
+    if lk == 0 {
+        << lop >= 0 && lop < def_cnt.len && def_cnt[lop] == 1
+    }
+    if lk == 1 {
+        << lid >= 0 && lid < addr_taken.len && !addr_taken[lid]
+    }
+    if lk == 2 {
+        << true
+    }
+    if lk == 3 {
+        << lid >= 0 && lid < desc3_clean.len && desc3_clean[lid]
+    }
+    << false
+}
+
+fn bg_blk_mutates_len(f &mir.MFn, bi int, lk int, lid int, t_desc3 &[]int) bool {
+    if lk != 1 && lk != 3 { << false }
+    $ii := f.blocks[bi].head
+    while ii >= 0 {
+        ins := &f.instrs[ii]
+        if lk == 1 && ins.kind == mir.MI_STORE_LOCAL && ins.a == lid {
+            << true
+        }
+        if lk == 3 && ins.kind == mir.MI_STORE_PTR && ins.a >= 0 && ins.a < t_desc3.len && t_desc3[ins.a] == lid {
+            << true
+        }
+        ii = ins.next
+    }
+    << false
 }
 
 fn bg_same_panic(f &mir.MFn, p0 int, pk int, def_cnt &[]int, def_ii &[]int) bool {
@@ -541,7 +605,7 @@ pub fn opt_coalesce_adj_bounds(f $&mir.MFn, can_select bool) bool {
     for b0 in 0:nb {
         if !reach[b0] || consumed[b0] || is_panic[b0] { -> }
         c0 := bg_match_bounds_blk(f, b0, &is_panic, &def_cnt, &def_ii, &def_blk, &addr_taken)
-        if !c0.ok { -> }
+        if !c0.ok || c0.base_kind == 2 { -> }
 
         // Non-escaping 3-slot local slice descriptors cannot have their `[desc+8]` `.len` mutated
         // by a `MI_STORE_PTR` whose target pointer is disjoint from `MI_ADDR(desc)`.
@@ -721,6 +785,148 @@ pub fn opt_coalesce_adj_bounds(f $&mir.MFn, can_select bool) bool {
             }
         }
         changed = true
+    }
+
+    // Second straight-line pass: coalesce constant-index bounds checks (base_kind == 2)
+    // per (len_kind, len_id) group across interleaved call-free continuation blocks.
+    $const_visited := []bool{}
+    for _ in 0:nb { const_visited.push(false) }
+    for b0 in 0:nb {
+        if !reach[b0] || consumed[b0] || const_visited[b0] || is_panic[b0] { -> }
+        c0 := bg_match_bounds_blk(f, b0, &is_panic, &def_cnt, &def_ii, &def_blk, &addr_taken)
+        if !c0.ok || c0.base_kind != 2 { -> }
+        if !bg_const_len_key_valid(f, b0, c0.len_kind, c0.len_id, c0.len_op, &def_cnt, &addr_taken, &desc3_clean) { -> }
+
+        $chain_blks := []int{}
+        $chk_blks := []int{}
+        $chk_lks := []int{}
+        $chk_lids := []int{}
+        $chk_lops := []int{}
+        $chk_offs := []int{}
+        $chk_chain_pos := []int{}
+        chain_blks.push(b0)
+        chk_blks.push(b0)
+        chk_lks.push(c0.len_kind)
+        chk_lids.push(c0.len_id)
+        chk_lops.push(c0.len_op)
+        chk_offs.push(c0.off)
+        chk_chain_pos.push(0)
+
+        $cur := c0.cont_bb
+        while chain_blks.len < 256 {
+            if cur < 0 || cur >= nb || cur == b0 || !reach[cur] || consumed[cur] || const_visited[cur] ||
+               is_panic[cur] || np_in_deg[cur] != 1 {
+                <-
+            }
+            if !bg_blk_can_step_const(f, cur) { <- }
+            tk := f.blocks[cur].tkind
+            if tk == mir.TKIND_JUMP {
+                pos := chain_blks.len
+                chain_blks.push(cur)
+                if pos < 0 { <- }
+                cur = f.blocks[cur].ta
+            } else if tk == mir.TKIND_BRANCH {
+                ck := bg_match_bounds_blk(f, cur, &is_panic, &def_cnt, &def_ii, &def_blk, &addr_taken)
+                if !ck.ok || ck.base_kind != 2 || !bg_same_panic(f, c0.panic_bb, ck.panic_bb, &def_cnt, &def_ii) {
+                    <-
+                }
+                pos := chain_blks.len
+                chain_blks.push(cur)
+                if bg_const_len_key_valid(f, cur, ck.len_kind, ck.len_id, ck.len_op, &def_cnt, &addr_taken, &desc3_clean) {
+                    chk_blks.push(cur)
+                    chk_lks.push(ck.len_kind)
+                    chk_lids.push(ck.len_id)
+                    chk_lops.push(ck.len_op)
+                    chk_offs.push(ck.off)
+                    chk_chain_pos.push(pos)
+                }
+                cur = ck.cont_bb
+            } else {
+                <-
+            }
+        }
+        for ci in 0:chain_blks.len {
+            const_visited[chain_blks[ci]] = true
+        }
+        if chk_blks.len < 2 { -> }
+
+        $chk_done := []bool{}
+        for _ in 0:chk_blks.len { chk_done.push(false) }
+        for gi in 0:chk_blks.len {
+            if chk_done[gi] { -> }
+            chk_done[gi] = true
+            glk := chk_lks[gi]
+            glid := chk_lids[gi]
+            glop := chk_lops[gi]
+            $gmax := chk_offs[gi]
+            $first_off := chk_offs[gi]
+            $first_b := chk_blks[gi]
+            $grp_blks := []int{}
+            grp_blks.push(first_b)
+            $prev_pos := chk_chain_pos[gi]
+            $broken := false
+            if bg_blk_mutates_len(f, first_b, glk, glid, &t_desc3) {
+                broken = true
+            }
+            for gj in (gi + 1):chk_blks.len {
+                if chk_done[gj] { -> }
+                if !broken && chk_lks[gj] == glk && chk_lids[gj] == glid && (glk != 0 || chk_lops[gj] == glop) {
+                    $span_mut := false
+                    for sp in (prev_pos + 1):(chk_chain_pos[gj] + 1) {
+                        if bg_blk_mutates_len(f, chain_blks[sp], glk, glid, &t_desc3) {
+                            span_mut = true
+                            <-
+                        }
+                    }
+                    if span_mut {
+                        broken = true
+                    } else {
+                        chk_done[gj] = true
+                        grp_blks.push(chk_blks[gj])
+                        if chk_offs[gj] > gmax { gmax = chk_offs[gj] }
+                        prev_pos = chk_chain_pos[gj]
+                    }
+                }
+            }
+            if grp_blks.len < 2 { -> }
+
+            if gmax > first_off {
+                gline := f.blocks[first_b].line
+                cm := mir.alloc_const(f, gmax)
+                t_oob := mir.alloc_temp(f)
+                $ioob := mir.minstr_new(mir.MI_BIN)
+                ioob.a = t_oob
+                ioob.b = mir.BIN_GE
+                ioob.c = cm
+                ioob.d = glop
+                ioob.sym = bounds_sym
+                ioob.line = gline
+                mir.emit_to_bb(f, first_b, ~ioob)
+                f.blocks[first_b].ta = t_oob
+            }
+            for kbi in 1:grp_blks.len {
+                bk := grp_blks[kbi]
+                consumed[bk] = true
+                pk := f.blocks[bk].tb
+                cont_k := f.blocks[bk].tc
+                f.blocks[bk].tkind = mir.TKIND_JUMP
+                f.blocks[bk].ta = cont_k
+                f.blocks[bk].tb = -1
+                f.blocks[bk].tc = -1
+                if pk >= 0 && pk < nb {
+                    raw_in_deg[pk] = raw_in_deg[pk] - 1
+                    if raw_in_deg[pk] == 0 && is_panic[pk] {
+                        f.blocks[pk].head = -1
+                        f.blocks[pk].tail = -1
+                        f.blocks[pk].tkind = mir.TKIND_OPEN
+                        f.blocks[pk].ta = -1
+                        f.blocks[pk].tb = -1
+                        f.blocks[pk].tc = -1
+                    }
+                }
+            }
+            changed = true
+        }
     }
     if bg_fold_join_const_bounds(f, &reach, &is_panic, &def_cnt, &def_blk, &def_ii, &addr_taken) {
         changed = true
