@@ -25,6 +25,9 @@
   - 将借用检查（`borrow_check_fn`）覆盖范围扩大至全部用户代码、外部包与公开标准库（`src/xu/checker/checker.xu` 中的 `mod_needs_borrow_check`），并在 `src/xu/lower/lower.xu` 中与 `fn_alias_safe` 联动确保未检查的 `runtime/core` 与编译器 `xu/*` 内部函数不会获取不安全 `noalias` 提示；同步修复 10 处标准库真实借用冲突与 14 处编译器 UAF/别名缺陷。
   - 修复 `path_lcp(PATH_ROOT, PATH_ROOT)`（`src/xu/borrow/path.xu`）并将字段路径编码从 64 进制升级为 512 进制；完善闭包捕获 `_env` 借用/可变写入追踪（`borrow.xu`、`borrow_stmt.xu`、`path.xu`）与 `expr_ref_origin` 引用来源检查（`scope_move.xu`）。
   - 禁止 `map[K]Wrap`/`map[K][$]T` 等含引用值存入 `map`（`checker/layout.xu`）、禁止通过 `lview` 只读视图消费动态盒字段/元素（`checker/scope_move.xu`）、补充部分移动后的方法调用与 `field_get`/`field_get_mut` 检查（`checker/method.xu`、`checker/comptime.xu`）、补充接口装箱 `@obligation` 拒绝（`checker/modules.xu`）、加固 `$&` 结构体/切片/闭包移动传播，以及 `xu.scope` 共享借用互斥与尾部分支局部变量逃逸检查。
+- **内存安全加固（M4 批次 — MIR 优化器健全性与回归套件）**：
+  - 修复 18 项 MIR 优化器健全性缺陷：完善 `hdr_off`、`sq_bound` 与 `lower_only` 64 位有符号溢出前置守卫（`opt_loop_bce.xu`、`opt_loop_sr.xu`）；将 `store_ptr_into_local` 升级为全函数不动点别名追踪；将 `opt_loop_heap_bce.xu` 指令序比较改为链表位置判定；修复独立 `BIN_GE`（`"bounds"`）与无符号 `"u"` 比较在合并与值域分析中的混淆及下界推断存写冲突（`opt_byte_gather.xu`、`opt_local_const.xu`）；完善 BSS 提升对 `RT_TASK_SPAWN*` 并发与 `_xu_main` 互递归的检测（`pipeline.xu`）；修复只写局部切片消除误删切片视图写入及空指针比较（`opt_local_p4.xu`）；为 `.s1cell` 过程间不动点补充收敛兜底与块内调用先后序校验（`opt_local_p4_slice.xu`）；修复切片复用 `lo <= hi` 溢回校验、Transform A1 跨块纯临时值逃逸与 `ptr_loc` 逃逸收敛分析（`opt_drop_reuse.xu`）；禁止跨字节数组写入误省 `bytes_new` 克隆（`opt_clone_elide.xu`）；收紧描述符不相交分析（`opt_loop_push_slice.xu`）；移除不安全 `MI_LOAD_PTR` 推测外提并补齐存储偏移比对（`opt_licm_carry.xu`、`opt_licm.xu`）；收紧 `scope_id` 仅标注 `fn_alias_safe` 引用/接收者参数（`lower.xu`、`lower_expr.xu`）；修复 GVN 对 `"u"` 无符号分支事实与折叠的误判（`opt_gvn_effects.xu`、`opt_gvn_mem.xu`）；完善 `@20000+` `sret` 缓冲安全失效判定（`opt_gvn_p7.xu`）及 `opt_fold_p3.xu` DSE 白名单/逃逸分析。
+  - 在 `scripts/test_memory_safety.py` 新增覆盖 M1–M4 的编译期拒绝与运行时陷阱/等价性回归测试（涵盖默认优化、`--no-opt` 与 `XU_DEBUG_FREE=1`）。
 
 ---
 
