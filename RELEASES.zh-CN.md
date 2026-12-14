@@ -21,6 +21,10 @@
 - **内存安全加固（M2 批次 — MIR 降级与所有权/移动生命周期）**：
   - 修复 1 字节对齐 `-95` 绑定方法值在 `env & -2` 时截断奇地址接收者并误触发盒释放的问题（`src/xu/lower/lower_fnval.xu`、`lower_expr.xu` 新增 `__xu_bm_wrap_<fi>` 包装适配器）；修复闭包捕获 `sync.Shared#T`、只读借用视图（`!w.owns`）及函数值（`closure_cap_moves`、`clone_into`）的深拷贝/引用计数保持与 `for s in arr`/`map` 闭包捕获崩溃；在 `own_declare`/`own_temp_slot` 设置 `locals_owning[slot] = true` 并配合内联前 `opt_addr` + `opt_fnval_zero_env_drops_ex`（`src/xu/opt/pipeline.xu`、`opt_addr.xu`）保留零环境函数值去虚化优化。
   - 修复 `($&e) as T` 接口强转（`lower_err.xu`）、`Interface(val)`（`-93`）临时所有权判定（`lower.xu`、`lower_stmt.xu`）、`xs[i].f = rhs` 复合目标左值先于右值求值导致悬空写（`lower_expr.xu`）、含引用复合类型的临时生命周期延迟释放（`type_contains_ref`）、`while` 条件表达式移动屏障（`checker/stmt.xu`）、条件短路/`else if`/`?:`/`get_or`/`>>>` 条件移动动态释放标志（`check_cond_moves`）、`>>>` 遮蔽绑定重复释放拒绝（`checker/stmt.xu`）、`xu.scope` 参数求值先于 `xus_cnt` 计数递增，以及并发任务返回/抛出所有权结果的封装清理（`__xu_scope_wrap_`/`__xu_det_wrap_`）。
+- **内存安全加固（M3 批次 — 借用检查与所有权分析完备性）**：
+  - 将借用检查（`borrow_check_fn`）覆盖范围扩大至全部用户代码、外部包与公开标准库（`src/xu/checker/checker.xu` 中的 `mod_needs_borrow_check`），并在 `src/xu/lower/lower.xu` 中与 `fn_alias_safe` 联动确保未检查的 `runtime/core` 与编译器 `xu/*` 内部函数不会获取不安全 `noalias` 提示；同步修复 10 处标准库真实借用冲突与 14 处编译器 UAF/别名缺陷。
+  - 修复 `path_lcp(PATH_ROOT, PATH_ROOT)`（`src/xu/borrow/path.xu`）并将字段路径编码从 64 进制升级为 512 进制；完善闭包捕获 `_env` 借用/可变写入追踪（`borrow.xu`、`borrow_stmt.xu`、`path.xu`）与 `expr_ref_origin` 引用来源检查（`scope_move.xu`）。
+  - 禁止 `map[K]Wrap`/`map[K][$]T` 等含引用值存入 `map`（`checker/layout.xu`）、禁止通过 `lview` 只读视图消费动态盒字段/元素（`checker/scope_move.xu`）、补充部分移动后的方法调用与 `field_get`/`field_get_mut` 检查（`checker/method.xu`、`checker/comptime.xu`）、补充接口装箱 `@obligation` 拒绝（`checker/modules.xu`）、加固 `$&` 结构体/切片/闭包移动传播，以及 `xu.scope` 共享借用互斥与尾部分支局部变量逃逸检查。
 
 ---
 
