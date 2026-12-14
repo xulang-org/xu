@@ -11,6 +11,8 @@
 - **优化器与性能修复**：
   - 更新 `src/xu/opt/opt_byte_gather.xu`（`opt_dom_and_ro_buf_const` Step 3A 中的 `drc_avail_strictly_doms`），禁止将自然循环内部定义的非常量 SSA 临时值跨循环边界前向替换到循环出口块，避免引入逃逸循环临时值，从而为前置旋转后的计数循环恢复 4× 展开与 NEON/x64 归纳变量规约向量化（`nested_loop`、`fn_val_sum`、`match_sum`）。
   - 在 `scripts/test_v018_features.py` 新增 `codegen_loop_canary` 回归检查，校验默认优化与 `--no-opt` 输出一致及 macOS ARM64 下 `.2d` 向量化/4× 查表展开代码生成特征。
+- **ELF 产物体积优化**：
+  - 更新 `src/xu/obj/elf.xu`（`elf_linux_static_code_vaddr`、`elf_write_linux_static_executable`），对 Linux 静态 PIE 可执行文件将 `.text` 文件偏移按 4 KiB 对齐（`elf_align_up(ro_end, 4096)`），同时保持 `p_align == page`（在 `linux-arm64` 与 `linux-loongarch64` 上为 64 KiB 并通过 `elf_next_seg_vaddr` 保证模页同余），将只读 `PT_LOAD` 大小收敛为 `ro_end`、无写段静态 PIE 的 `PT_GNU_RELRO` 设为 0 长度，从而使 64 KiB 页 Linux 目标的可执行文件体积缩减约 60 KiB。
 
 ---
 

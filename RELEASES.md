@@ -11,6 +11,8 @@
 - **Optimizer & Performance Fixes**:
   - Updated `src/xu/opt/opt_byte_gather.xu` (`drc_avail_strictly_doms` in `opt_dom_and_ro_buf_const` Step 3A) to prevent forwarding loop-defined non-constant SSA temporaries across natural loop boundaries into exit blocks, restoring counted-loop 4× unrolling and NEON/x64 IV-reduction vectorization for loops rotated before `opt_unroll_ex` (`nested_loop`, `fn_val_sum`, `match_sum`).
   - Added the `codegen_loop_canary` regression check in `scripts/test_v018_features.py` covering output equivalence and macOS ARM64 NEON `.2d` / 4× table-lookup codegen.
+- **ELF Binary Size Fix**:
+  - Updated `src/xu/obj/elf.xu` (`elf_linux_static_code_vaddr`, `elf_write_linux_static_executable`) to place `.text` at a 4 KiB-aligned file offset (`code_off := elf_align_up(ro_end, 4096)`) while keeping `p_align == page` (64 KiB on `linux-arm64` and `linux-loongarch64`), trimming `PT_LOAD` (`PF_R`) to `ro_end` and using a zero-length `PT_GNU_RELRO` on static-PIE binaries with no writable segments (~60 KiB binary size reduction on 64 KiB-page Linux targets).
 
 ---
 
