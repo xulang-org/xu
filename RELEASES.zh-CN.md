@@ -6,6 +6,44 @@
 
 ---
 
+## Xu 0.18.6
+
+- **优化器与性能改进**：
+  - 在 `src/xu/opt/opt_loop_full.xu` 新增循环头不变量退出条件切换（`unsw_try_header_inv_exit`），并在 `src/xu/opt/opt_loop_p11.xu` 新增支持单定义循环头逃逸临时值重写的双块中置退出计数循环全展开（`fu_try_shape_c_midexit`）。
+  - 更新 `src/xu/opt/opt_loop_bce.xu`（`version_loop_dbg`），在循环存在外提数据指针写操作时不再直接拒绝 `MI_ADDR` 局部切片描述符，而是纳入 `ptr_under_store` 与 `inv_resolve_root`/`inv_cand_disjoint` 不相交校验路径，恢复域运算与局部切片循环的边界检查版本化与后续展开优化（`x25519_dh`）。
+  - 在 `scripts/test_v018_features.py` 新增 `midexit_unroll_and_addr_bce` 与 `const_bce_coalesce` 回归测试。
+  - 扩展 `opt_coalesce_adj_bounds`（`src/xu/opt/opt_byte_gather.xu`），识别非负内联常量下标并按长度分组跨交错直行指令合并切片边界检查（`blake3_merkle`、`aes`、`plb2_sudoku`）。
+  - 恢复 `opt_addr` 对未逃逸 owning 结构体的标量替换并在拆分词上保留 `locals_owning`（`src/xu/opt/opt_addr.xu`），在 `store_ptr_into_local` 中豁免只写第 0 个描述符参数的运行时辅助调用（`src/xu/opt/opt_loop_bce.xu`），并在 `opt_dse_block_stores`（`src/xu/opt/opt_fold_p3.xu`）新增基于独占参数 `scope_id` 的不相交死存储消除。
+  - 在 `src/xu/opt/opt_licm_carry.xu` 新增非循环直连 `RT_ALLOC`/`RT_ALLOC_UNZEROED` 分配的不相交别名域追踪，使标量替换（SROA）后的切片缓冲区保留不相交性以支持 `.piv` 存写到读取循环传递优化，并在 `scripts/test_v018_features.py` 新增 `dp_piv_carry` 回归测试。
+  - 在 `src/xu/codegen/regalloc_freq.xu`（`ra_compute_call_weights_ex`）中为 `cold_arm` 降权补充循环深度守卫，防止循环体内含调用的分支被错误降权，并在 `src/xu/codegen/regalloc.xu` 限制非浮点常量 `0` 的寄存器权重以免占用被调用者保存寄存器（`fib`、`osprey_fib`、`physics_collision`），同时在 `scripts/test_v018_features.py` 新增 `ra_callee_saved_loop_call` 回归测试。
+  - 新增 ARM64 32 位成对访存 `ldp w`/`stp w` 与 `ldp s`/`stp s` 配对（`a64_pair32`、`src/xu/codegen/arm64_base_helpers.xu`、`arm64_base_stubs.xu`）、ARM64 仅 Z 标志位 `subs`/`adds` + `b.eq`/`b.ne` 递减分支融合及 x86-64 直接分支 `zf_reg` 冗余 `test` 消除（`src/xu/codegen/x64_base_isel.xu`），并在 `scripts/test_v018_features.py` 新增 `arm64_ldp32_and_countdown` 回归测试。
+  - 将 `xu`、`xu-setup`、`xu-desktop` 与 `scripts/module_versions.py` 的版本真源统一收口至 `src/internal/toolpath/mod.xu`（`toolpath.toolchain_version()`）。
+- **内存安全加固（M1 批次 — 运行时、标准库与 `unsafe` 门禁）**：
+  - 将接口/错误堆盒引用计数（`src/xu/lower/lower_resource.xu`、`lower_iface.xu`、`lower_err.xu` 中的 `BOX_RC` 增加、释放与 `as` 拆箱）改为通过 `shared_atomic_load`/`shared_atomic_add` 执行原子操作。
+  - 在 `src/runtime/core/core.xu` 中将多线程 `free_owned`/`free_checked` 的释放标记写入替换为 `atomic_cas`，并在 `slice_push` 扩容重分配前保存并重算自引用元素偏移。
+  - 修复 `src/slices/mod.xu`（`repeat_*`）与 `src/runtime/core/`（`ffi.xu`、`map.xu`、`core_extra.xu`、`fnval.xu`、`iface.xu`、`err.xu`、`intrin.xu`、`sched_os.xu`）中的整数乘法溢出、失效 `slice_check` 回退、编解码回溯越界及指针有效性校验问题。
+  - 在 `src/runtime/core/sched.xu` 中校验 `map_task_stack` 的 `mprotect` 返回值，为 macOS/Linux `map_tiny_stack` 增加 32 KiB 步进与 16 KiB `PROT_NONE` 保护页，并在单线程 `task_exit` 栈缓存淘汰中补充 `!xuos_stack_slab_enabled()` 判断。
+  - 在 `src/xu/checker/call.xu` 与 `call_hosted.xu` 中要求非 `runtime/core` 模块下调用 `atomic_*(c_ptr)` 与 `c_call6` 时必须位于 `unsafe` 块内。
+- **内存安全加固（M2 批次 — MIR 降级与所有权/移动生命周期）**：
+  - 修复 1 字节对齐 `-95` 绑定方法值在 `env & -2` 时截断奇地址接收者并误触发盒释放的问题（`src/xu/lower/lower_fnval.xu`、`lower_expr.xu` 新增 `__xu_bm_wrap_<fi>` 包装适配器）；修复闭包捕获 `sync.Shared#T`、只读借用视图（`!w.owns`）及函数值（`closure_cap_moves`、`clone_into`）的深拷贝/引用计数保持与 `for s in arr`/`map` 闭包捕获崩溃；在 `own_declare`/`own_temp_slot` 设置 `locals_owning[slot] = true` 并配合内联前 `opt_addr` + `opt_fnval_zero_env_drops_ex`（`src/xu/opt/pipeline.xu`、`opt_addr.xu`）保留零环境函数值去虚化优化。
+  - 修复 `($&e) as T` 接口强转（`lower_err.xu`）、`Interface(val)`（`-93`）临时所有权判定（`lower.xu`、`lower_stmt.xu`）、`xs[i].f = rhs` 复合目标左值先于右值求值导致悬空写（`lower_expr.xu`）、含引用复合类型的临时生命周期延迟释放（`type_contains_ref`）、`while` 条件表达式移动屏障（`checker/stmt.xu`）、条件短路/`else if`/`?:`/`get_or`/`>>>` 条件移动动态释放标志（`check_cond_moves`）、`>>>` 遮蔽绑定重复释放拒绝（`checker/stmt.xu`）、`xu.scope` 参数求值先于 `xus_cnt` 计数递增，以及并发任务返回/抛出所有权结果的封装清理（`__xu_scope_wrap_`/`__xu_det_wrap_`）。
+- **内存安全加固（M3 批次 — 借用检查与所有权分析完备性）**：
+  - 将借用检查（`borrow_check_fn`）覆盖范围扩大至全部用户代码、外部包与公开标准库（`src/xu/checker/checker.xu` 中的 `mod_needs_borrow_check`），并在 `src/xu/lower/lower.xu` 中与 `fn_alias_safe` 联动确保未检查的 `runtime/core` 与编译器 `xu/*` 内部函数不会获取不安全 `noalias` 提示；同步修复 10 处标准库真实借用冲突与 14 处编译器 UAF/别名缺陷。
+  - 修复 `path_lcp(PATH_ROOT, PATH_ROOT)`（`src/xu/borrow/path.xu`）并将字段路径编码从 64 进制升级为 512 进制；完善闭包捕获 `_env` 借用/可变写入追踪（`borrow.xu`、`borrow_stmt.xu`、`path.xu`）与 `expr_ref_origin` 引用来源检查（`scope_move.xu`）。
+  - 禁止 `map[K]Wrap`/`map[K][$]T` 等含引用值存入 `map`（`checker/layout.xu`）、禁止通过 `lview` 只读视图消费动态盒字段/元素（`checker/scope_move.xu`）、补充部分移动后的方法调用与 `field_get`/`field_get_mut` 检查（`checker/method.xu`、`checker/comptime.xu`）、补充接口装箱 `@obligation` 拒绝（`checker/modules.xu`）、加固 `$&` 结构体/切片/闭包移动传播，以及 `xu.scope` 共享借用互斥与尾部分支局部变量逃逸检查。
+- **内存安全加固（M4 批次 — MIR 优化器健全性与回归套件）**：
+  - 修复 18 项 MIR 优化器健全性缺陷：完善 `hdr_off`、`sq_bound` 与 `lower_only` 64 位有符号溢出前置守卫（`opt_loop_bce.xu`、`opt_loop_sr.xu`）；将 `store_ptr_into_local` 升级为全函数不动点别名追踪；将 `opt_loop_heap_bce.xu` 指令序比较改为链表位置判定；修复独立 `BIN_GE`（`"bounds"`）与无符号 `"u"` 比较在合并与值域分析中的混淆及下界推断存写冲突（`opt_byte_gather.xu`、`opt_local_const.xu`）；完善 BSS 提升对 `RT_TASK_SPAWN*` 并发与 `_xu_main` 互递归的检测（`pipeline.xu`）；修复只写局部切片消除误删切片视图写入及空指针比较（`opt_local_p4.xu`）；为 `.s1cell` 过程间不动点补充收敛兜底与块内调用先后序校验（`opt_local_p4_slice.xu`）；修复切片复用 `lo <= hi` 溢回校验、Transform A1 跨块纯临时值逃逸与 `ptr_loc` 逃逸收敛分析（`opt_drop_reuse.xu`）；禁止跨字节数组写入误省 `bytes_new` 克隆（`opt_clone_elide.xu`）；收紧描述符不相交分析（`opt_loop_push_slice.xu`）；移除不安全 `MI_LOAD_PTR` 推测外提并补齐存储偏移比对（`opt_licm_carry.xu`、`opt_licm.xu`）；收紧 `scope_id` 仅标注 `fn_alias_safe` 引用/接收者参数（`lower.xu`、`lower_expr.xu`）；修复 GVN 对 `"u"` 无符号分支事实与折叠的误判（`opt_gvn_effects.xu`、`opt_gvn_mem.xu`）；完善 `@20000+` `sret` 缓冲安全失效判定（`opt_gvn_p7.xu`）及 `opt_fold_p3.xu` DSE 白名单/逃逸分析。
+  - 在 `scripts/test_memory_safety.py` 新增覆盖 M1–M4 的编译期拒绝与运行时陷阱/等价性回归测试（涵盖默认优化、`--no-opt` 与 `XU_DEBUG_FREE=1`）。
+- **优化器与性能修复（Batch 1）**：
+  - 更新 `src/xu/opt/opt_byte_gather.xu`（`opt_dom_and_ro_buf_const` Step 3A 中的 `drc_avail_strictly_doms`），禁止将自然循环内部定义的非常量 SSA 临时值跨循环边界前向替换到循环出口块，避免引入逃逸循环临时值，从而为前置旋转后的计数循环恢复 4× 展开与 NEON/x64 归纳变量规约向量化（`nested_loop`、`fn_val_sum`、`match_sum`）。
+  - 在 `scripts/test_v018_features.py` 新增 `codegen_loop_canary` 回归检查，校验默认优化与 `--no-opt` 输出一致及 macOS ARM64 下 `.2d` 向量化/4× 查表展开代码生成特征。
+- **ELF 产物体积优化**：
+  - 更新 `src/xu/obj/elf.xu`（`elf_linux_static_code_vaddr`、`elf_write_linux_static_executable`），对 Linux 静态 PIE 可执行文件将 `.text` 文件偏移按 4 KiB 对齐（`elf_align_up(ro_end, 4096)`），同时保持 `p_align == page`（在 `linux-arm64` 与 `linux-loongarch64` 上为 64 KiB 并通过 `elf_next_seg_vaddr` 保证模页同余），将只读 `PT_LOAD` 大小收敛为 `ro_end`、无写段静态 PIE 的 `PT_GNU_RELRO` 设为 0 长度，从而使 64 KiB 页 Linux 目标的可执行文件体积缩减约 60 KiB。
+- **x86-64 代码生成优化**：
+  - 更新 `src/xu/codegen/x64_base_helpers.xu`（`x64_divmod`）与 `src/xu/codegen/x64_base_opt.xu`（`x64_emit_guarded_idiv`），为可变有符号整型除法与取模加入 `(rax | rm) >> 32 == 0` 的 32 位无符号 `div r32` 快速路径（大值回退 64 位 `cqo; idiv`），并在 `scripts/test_v018_features.py` 新增 `x64_div_bypass` Rosetta 等价性与 `divl` 回归测试。
+
+---
+
 ## Xu 0.18.5
 
 - **WebAssembly 后端修复**：

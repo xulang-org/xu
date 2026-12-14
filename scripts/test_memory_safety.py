@@ -729,6 +729,115 @@ fn main() {
 """,
         expect_substrings=("moved", "use of moved"),
     ),
+    NegCase(
+        name="M1_atomic_load_cptr_requires_unsafe",
+        code="""@main
+fn bad(p c_ptr) int {
+    << atomic_load(p)
+}
+fn main() {}
+""",
+        expect_substrings=("unsafe",),
+    ),
+    NegCase(
+        name="M3_map_ref_value_rejected",
+        code="""@main
+struct Wrap { r &int }
+fn main() {
+    m := map[int]Wrap{}
+    println(m.len)
+}
+""",
+        expect_substrings=("reference", "map"),
+    ),
+    NegCase(
+        name="M3_lview_as_consume_rejected",
+        code="""@main
+struct Holder { obj temp }
+fn (self Holder) steal() []int {
+    << self.obj as []int
+}
+fn main() {
+    h := Holder{obj: [1, 2, 3]}
+    _ := h.steal()
+}
+""",
+        expect_substrings=("through a reference", "M6"),
+    ),
+    NegCase(
+        name="M3_partial_move_method_and_field_get_rejected",
+        code="""@main
+struct Holder { obj temp, x int }
+fn (self Holder) peek() int { << self.x }
+fn main() {
+    h := Holder{obj: [1, 2], x: 7}
+    _ := h.obj as []int
+    println(h.peek())
+}
+""",
+        expect_substrings=("moved", "use of moved"),
+    ),
+    NegCase(
+        name="M3_xu_scope_shared_pin_conflict",
+        code="""@main
+#sync
+fn reader(xs &[]int) {}
+fn writer(xs $&[]int) { xs.push(1) }
+fn bad(r $&[]int) {
+    xu.scope {
+        xu reader(&*r)
+        xu writer($&*r)
+    }
+}
+fn main() {}
+""",
+        expect_substrings=("borrow", "scoped"),
+    ),
+    NegCase(
+        name="M3_xu_scope_trailing_if_local_escape",
+        code="""@main
+#sync
+fn worker(p &int) {}
+fn main() {
+    base := [1]
+    xu.scope {
+        $r := &base[0]
+        if true {
+            inner := [42]
+            r = &inner[0]
+            xu worker(r)
+        }
+    }
+}
+""",
+        expect_substrings=("outlive", "xu.scope"),
+    ),
+    NegCase(
+        name="M3_non_main_helper_borrow_conflict",
+        code="""@main
+fn helper() {
+    $xs := [1, 2, 3]
+    r := &xs[0]
+    xs.push(4)
+    println(*r)
+}
+fn main() {}
+""",
+        expect_substrings=("borrow", "cannot mutate"),
+    ),
+    NegCase(
+        name="M3_captured_env_conflict",
+        code="""@main
+fn main() {
+    $x := 1
+    p := &x
+    f := fn() { x = 2 }
+    println(*p)
+    f()
+}
+""",
+        expect_substrings=("borrow", "cannot"),
+    ),
 ]
 
 
@@ -1809,6 +1918,252 @@ fn main() int {
 }
 """,
         expect_stdout="ok\n",
+        test_no_opt=True,
+        debug_free=False,
+    ),
+    PosCase(
+        name="M1_slice_push_self_alias",
+        code="""@main
+struct Wide4 {
+    a int
+    b int
+    c int
+    d int
+}
+fn main() {
+    $xs := [Wide4{a: 11, b: 22, c: 33, d: 44}]
+    for i in 0:32 {
+        $raw := c_ptr(0)
+        unsafe {
+            p := &xs[0] as *Wide4
+            raw = p as c_ptr
+        }
+        unsafe {
+            xs.push(*(raw as *Wide4))
+        }
+    }
+    println(str(xs.len) + ":" + str(xs[0].a) + ":" + str(xs[32].d))
+}
+""",
+        expect_stdout="33:11:44\n",
+        test_no_opt=True,
+    ),
+    PosCase(
+        name="M2_bound_method_odd_aligned_u8",
+        code="""@main
+struct ByteBox {
+    pad u8
+    v u8
+}
+fn (b &ByteBox) get() int { << int(b.v) }
+fn call_cb(f fn() int) int { << f() }
+fn main() {
+    arr := [ByteBox{pad: u8(1), v: u8(42)}, ByteBox{pad: u8(2), v: u8(99)}]
+    f0 := arr[0].get
+    f1 := arr[1].get
+    println(call_cb(f0) + call_cb(f1))
+}
+""",
+        expect_stdout="141\n",
+        test_no_opt=True,
+    ),
+    PosCase(
+        name="M2_mut_ref_as_consume_and_short_circuit_drop",
+        code="""@main
+struct Own { id int }
+fn (o $&Own) drop() {}
+fn make_own(id int) Own { << Own{id: id} }
+fn consume_ok(o Own) bool { << o.id > 0 }
+fn main() {
+    $i := 0
+    $hits := 0
+    while i < 3 && consume_ok(make_own(i + 1)) {
+        hits += 1
+        i += 1
+    }
+    let t: temp = Own{id: 77}
+    got := ($&t) as Own
+    println(str(hits) + ":" + str(got.id))
+}
+""",
+        expect_stdout="3:77\n",
+        test_no_opt=True,
+    ),
+    PosCase(
+        name="M2_compound_index_rhs_before_lhs_addr",
+        code="""@main
+fn grow_and_val(xs $&[]int) int {
+    for k in 0:64 { xs.push(k) }
+    << 999
+}
+fn main() {
+    $xs := [1, 2]
+    xs[0] = grow_and_val($&xs)
+    println(str(xs.len) + ":" + str(xs[0]))
+}
+""",
+        expect_stdout="66:999\n",
+        test_no_opt=True,
+    ),
+    PosCase(
+        name="M3_non_main_borrow_disjoint_fields_ok",
+        code="""@main
+struct Pair { a int, b int }
+fn bump_b(x $&int, y &int) { *x += *y }
+fn helper(p $&Pair) int {
+    ra := &p.a
+    rb := $&p.b
+    bump_b(rb, ra)
+    << p.a + p.b
+}
+fn main() {
+    $p := Pair{a: 10, b: 20}
+    println(helper($&p))
+}
+""",
+        expect_stdout="40\n",
+        test_no_opt=True,
+    ),
+    PosCase(
+        name="M4_hdr_off_near_int64_max",
+        code="""@main
+@noinline
+fn sum_hdr_wrap(a &[]int, start int) int {
+    $i := start
+    $s := 0
+    while i + 2 < a.len {
+        s += a[i]
+        i += 1
+    }
+    << s
+}
+fn main() {
+    xs := [10, 20, 30, 40, 50]
+    println(sum_hdr_wrap(&xs, 9223372036854775806))
+}
+""",
+        expect_trap=True,
+        expect_trap_substrings=("index out of bounds",),
+        test_no_opt=True,
+        debug_free=False,
+    ),
+    PosCase(
+        name="M4_sq_bound_near_int64_max",
+        code="""@main
+@noinline
+fn sum_sq_wrap(a &[]int, start int) int {
+    $i := start
+    $s := 0
+    while i * i < 100 {
+        s += a[i]
+        i += 1
+    }
+    << s
+}
+fn main() {
+    xs := [10, 20, 30, 40, 50]
+    println(sum_sq_wrap(&xs, 9223372036854775807))
+}
+""",
+        expect_trap=True,
+        expect_trap_substrings=("index out of bounds",),
+        test_no_opt=True,
+        debug_free=False,
+    ),
+    PosCase(
+        name="M4_u8_slice_scope_id_alias",
+        code="""@main
+@noinline
+fn write_read_u8(a $&[]u8, i int, j int, n int) int {
+    $sum := 0
+    for _ in 0:n {
+        a[i] = u8(99)
+        sum += int(a[j])
+    }
+    << sum
+}
+fn main() {
+    $a := [u8(1), u8(2), u8(3), u8(4)]
+    println(write_read_u8($&a, 1, 1, 4))
+}
+""",
+        expect_stdout="396\n",
+        test_no_opt=True,
+    ),
+    PosCase(
+        name="M4_empty_u8_licm_no_speculative_segfault",
+        code="""@main
+@noinline
+fn read_zero_trip(a &[]u8, j int, n int) int {
+    $s := 0
+    $i := 0
+    while i < n {
+        s += int(a[j])
+        i += 1
+    }
+    << s
+}
+fn main() {
+    empty := []u8{}
+    println(read_zero_trip(&empty, 1000000, 0))
+}
+""",
+        expect_stdout="0\n",
+        test_no_opt=True,
+    ),
+    PosCase(
+        name="M4_byte_array_string_clone_elide_safe",
+        code="""@main
+@noinline
+fn clone_and_mut(src $&string) string {
+    cp := *src
+    *src = "ZZZ"
+    << cp
+}
+fn main() {
+    $s := "AB" + "CD"
+    got := clone_and_mut($&s)
+    println(got + ":" + s)
+}
+""",
+        expect_stdout="ABCD:ZZZ\n",
+        test_no_opt=True,
+    ),
+    PosCase(
+        name="M4_write_only_fixed_array_param_persists",
+        code="""@main
+@noinline
+fn fill4(a $&[4]int) {
+    for i in 0:4 {
+        a[i] = i + 10
+    }
+}
+fn main() {
+    $arr := [4]int{0, 0, 0, 0}
+    fill4($&arr)
+    println(arr[0] + arr[1] + arr[2] + arr[3])
+}
+""",
+        expect_stdout="46\n",
+        test_no_opt=True,
+    ),
+    PosCase(
+        name="M4_drop_reuse_lo_gt_hi_trap",
+        code="""@main
+@noinline
+fn reuse_bad_slice(lo int, hi int) int {
+    $s := [1, 2, 3, 4, 5, 6, 7, 8]
+    for _ in 0:2 {
+        s = s[lo:hi]
+    }
+    << s.len
+}
+fn main() {
+    println(reuse_bad_slice(9223372036854775800, -9223372036854775800))
+}
+""",
+        expect_trap=True,
+        expect_trap_substrings=("slice out of bounds", "index out of bounds"),
         test_no_opt=True,
         debug_free=False,
     ),

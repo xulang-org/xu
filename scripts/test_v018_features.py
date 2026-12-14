@@ -478,11 +478,686 @@ def run_review_regression_cli_checks(xu: Path, tmpdir: Path, name_filter: str) -
             return f"expected 2 scoped edits on lines 1-2, got {edits!r}"
         return None
 
+    def check_codegen_loop_canary() -> Optional[str]:
+        import re as _re
+        cases = [
+            (
+                "nested_loop",
+                "@main\nfn main() int {\n    $s := 0\n    $i := 0\n    while i < 400 {\n        $j := 0\n        while j < 400 {\n            s += (i * j) & 1023\n            j += 1\n        }\n        i += 1\n    }\n    println(s)\n    << 0\n}\n",
+                f"{sum((i * j) & 1023 for i in range(400) for j in range(400))}\n",
+                "vec2d",
+            ),
+            (
+                "fn_val_sum",
+                "@main\nfn bump(x int) int {\n    << x + 1\n}\nfn main() int {\n    f := bump\n    $s := 0\n    $i := 0\n    while i < 100000 {\n        s += f(i & 7)\n        i += 1\n    }\n    println(s)\n    << 0\n}\n",
+                "450000\n",
+                "vec2d",
+            ),
+            (
+                "match_sum",
+                "@main\nfn main() int {\n    $s := 0\n    $i := 0\n    while i < 300000 {\n        k := i & 7\n        match k {\n            0 { s += 1 }\n            1 { s += 3 }\n            2 { s += 5 }\n            3 { s += 7 }\n            4 { s += 11 }\n            5 { s += 13 }\n            6 { s += 17 }\n            else { s += 19 }\n        }\n        i += 1\n    }\n    println(s)\n    println(i)\n    << 0\n}\n",
+                "2850000\n300000\n",
+                "unroll4_ldr",
+            ),
+        ]
+        is_macos_arm64 = sys.platform == "darwin" and platform.machine() == "arm64"
+        for name, code, expect, asm_kind in cases:
+            src_path = rdir / f"canary_{name}.xu"
+            src_path.write_text(code, encoding="utf-8")
+            for mode in ("", "--no-opt"):
+                out_bin = rdir / f"canary_{name}_{mode.lstrip('-') or 'def'}"
+                cmd = [str(xu), "build", str(src_path), "-o", str(out_bin)] + ([mode] if mode else [])
+                pb = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)
+                if pb.returncode != 0:
+                    return f"{name} ({mode or 'default'}) build failed: {pb.stdout}\n{pb.stderr}"
+                pr = subprocess.run([str(out_bin)], capture_output=True, text=True, timeout=30)
+                if pr.returncode != 0:
+                    return f"{name} ({mode or 'default'}) run failed: rc={pr.returncode} {pr.stderr}"
+                if pr.stdout.replace("\r\n", "\n") != expect:
+                    return f"{name} ({mode or 'default'}) stdout mismatch: got={pr.stdout!r}, want={expect!r}"
+                if mode == "" and is_macos_arm64:
+                    dis = subprocess.run(["otool", "-tv", str(out_bin)], capture_output=True, text=True, timeout=30)
+                    if dis.returncode != 0:
+                        return f"{name} otool failed: {dis.stderr}"
+                    if asm_kind == "vec2d":
+                        n2d = dis.stdout.count(".2d")
+                        if n2d < 4:
+                            return f"{name} lost NEON .2d vectorization: count={n2d}"
+                    elif asm_kind == "unroll4_ldr":
+                        nldr = len(_re.findall(r"ldr\s+x\d+,\s*\[x\d+,\s*x\d+,\s*lsl #3\]", dis.stdout))
+                        if nldr < 4:
+                            return f"{name} lost 4x unrolled table lookup: ldr_lsl3={nldr}"
+        return None
+
+    def check_x64_div_bypass() -> Optional[str]:
+        min_i64 = -(1 << 63)
+        pairs = [
+            (4294967295, 7),
+            (4294967295, 4294967295),
+            (2147483648, 7),
+            (2147483648, 2147483648),
+            (4294967296, 3),
+            (7, 4294967296),
+            (4611686018427400249, 4294967303),
+            (-100, 7),
+            (100, -7),
+            (-100, -7),
+            (min_i64, 2),
+            (min_i64, 3),
+        ]
+        guard_only_pairs = [
+            (min_i64, -1),
+            (12345, 0),
+            (0, 0),
+        ]
+        def c_div(a: int, b: int) -> int:
+            if b == 0:
+                return 0
+            if a == min_i64 and b == -1:
+                return min_i64
+            q = abs(a) // abs(b)
+            return -q if (a < 0) ^ (b < 0) else q
+        def c_mod(a: int, b: int) -> int:
+            if b == 0:
+                return a
+            if a == min_i64 and b == -1:
+                return 0
+            return a - c_div(a, b) * b
+        def xu_int_lit(v: int) -> str:
+            return "-9223372036854775807 - 1" if v == min_i64 else str(v)
+
+        xs_lit = ", ".join(xu_int_lit(a) for a, _ in pairs)
+        ys_lit = ", ".join(xu_int_lit(b) for _, b in pairs)
+        gxs_lit = ", ".join(xu_int_lit(a) for a, _ in guard_only_pairs)
+        gys_lit = ", ".join(xu_int_lit(b) for _, b in guard_only_pairs)
+        code = (
+            "@main\n"
+            "fn div_u(a int, b int) int {\n"
+            "    << a / b\n"
+            "}\n"
+            "fn mod_u(a int, b int) int {\n"
+            "    << a % b\n"
+            "}\n"
+            "fn div_g(a int, b int) int {\n"
+            "    minv := -9223372036854775807 - 1\n"
+            "    if b != 0 && !(a == minv && b == -1) {\n"
+            "        << a / b\n"
+            "    }\n"
+            "    << 0\n"
+            "}\n"
+            "fn mod_g(a int, b int) int {\n"
+            "    minv := -9223372036854775807 - 1\n"
+            "    if b != 0 && !(a == minv && b == -1) {\n"
+            "        << a % b\n"
+            "    }\n"
+            "    << a\n"
+            "}\n"
+            "fn highreg_guarded(n int) int {\n"
+            "    $a := 4294967295\n"
+            "    $b := 2147483648\n"
+            "    $c := 1000000007\n"
+            "    $d := 97\n"
+            "    $e := 193\n"
+            "    $f := 389\n"
+            "    $g := 769\n"
+            "    $h := 1543\n"
+            "    $acc := 0\n"
+            "    $i := 0\n"
+            "    while i < n {\n"
+            "        den := 3 + (i & 31)\n"
+            "        acc += a / den + b % den + c / (d + 1) + e % (f + 1) + g / (h + 1)\n"
+            "        a = a - 17\n"
+            "        b = b + 29\n"
+            "        i += 1\n"
+            "    }\n"
+            "    << acc\n"
+            "}\n"
+            "fn main() int {\n"
+            f"    xs := [{xs_lit}]\n"
+            f"    ys := [{ys_lit}]\n"
+            "    $i := 0\n"
+            "    while i < xs.len {\n"
+            "        a := xs[i]\n"
+            "        b := ys[i]\n"
+            "        println(div_u(a, b))\n"
+            "        println(mod_u(a, b))\n"
+            "        println(div_g(a, b))\n"
+            "        println(mod_g(a, b))\n"
+            "        i += 1\n"
+            "    }\n"
+            f"    gxs := [{gxs_lit}]\n"
+            f"    gys := [{gys_lit}]\n"
+            "    $j := 0\n"
+            "    while j < gxs.len {\n"
+            "        ga := gxs[j]\n"
+            "        gb := gys[j]\n"
+            "        println(div_g(ga, gb))\n"
+            "        println(mod_g(ga, gb))\n"
+            "        j += 1\n"
+            "    }\n"
+            "    println(highreg_guarded(64))\n"
+            "    << 0\n"
+            "}\n"
+        )
+        expect_lines = []
+        for a, b in pairs:
+            du = c_div(a, b)
+            mu = c_mod(a, b)
+            expect_lines.extend([str(du), str(mu), str(du), str(mu)])
+        for a, _ in guard_only_pairs:
+            expect_lines.extend(["0", str(a)])
+        a, b, c, d, e, f, g, h, acc = 4294967295, 2147483648, 1000000007, 97, 193, 389, 769, 1543, 0
+        for i in range(64):
+            den = 3 + (i & 31)
+            acc += c_div(a, den) + c_mod(b, den) + c_div(c, d + 1) + c_mod(e, f + 1) + c_div(g, h + 1)
+            a -= 17
+            b += 29
+        expect_lines.append(str(acc))
+        expect = "\n".join(expect_lines) + "\n"
+
+        src_path = rdir / "x64_div_bypass.xu"
+        src_path.write_text(code, encoding="utf-8")
+        native_out = ""
+        for mode in ("", "--no-opt"):
+            out_bin = rdir / f"x64_div_bypass_{mode.lstrip('-') or 'def'}"
+            cmd = [str(xu), "build", str(src_path), "-o", str(out_bin)] + ([mode] if mode else [])
+            pb = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)
+            if pb.returncode != 0:
+                return f"native build ({mode or 'default'}) failed: {pb.stdout}\n{pb.stderr}"
+            pr = subprocess.run([str(out_bin)], capture_output=True, text=True, timeout=30)
+            if pr.returncode != 0:
+                return f"native run ({mode or 'default'}) failed: rc={pr.returncode} {pr.stderr}"
+            got = pr.stdout.replace("\r\n", "\n")
+            if got != expect:
+                return f"native stdout mismatch ({mode or 'default'}):\ngot={got!r}\nwant={expect!r}"
+            if mode == "":
+                native_out = got
+
+        can_rosetta = False
+        if sys.platform == "darwin" and platform.machine() == "arm64":
+            probe = subprocess.run(["arch", "-x86_64", "/usr/bin/true"], capture_output=True)
+            can_rosetta = probe.returncode == 0
+        if can_rosetta:
+            for mode in ("", "--no-opt"):
+                x64_bin = rdir / f"x64_div_bypass_x64_{mode.lstrip('-') or 'def'}"
+                cmd = [str(xu), "build", "--target", "macos-x64", str(src_path), "-o", str(x64_bin)] + ([mode] if mode else [])
+                pb = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)
+                if pb.returncode != 0:
+                    return f"macos-x64 build ({mode or 'default'}) failed: {pb.stdout}\n{pb.stderr}"
+                pr = subprocess.run(["arch", "-x86_64", str(x64_bin)], capture_output=True, text=True, timeout=30)
+                if pr.returncode != 0:
+                    return f"macos-x64 run ({mode or 'default'}) failed: rc={pr.returncode} {pr.stderr}"
+                got = pr.stdout.replace("\r\n", "\n")
+                if got != native_out:
+                    return f"macos-x64 stdout mismatch ({mode or 'default'}) vs native:\ngot={got!r}\nwant={native_out!r}"
+                if mode == "":
+                    dis = subprocess.run(["otool", "-tv", str(x64_bin)], capture_output=True, text=True, timeout=30)
+                    if dis.returncode != 0:
+                        return f"x64_div_bypass otool failed: {dis.stderr}"
+                    if "divl" not in dis.stdout:
+                        return "macos-x64 x64_div_bypass missing 32-bit divl fast path"
+
+        trap_probes = [
+            ("trap_ovf", "-9223372036854775807 - 1", "-1", "division overflow"),
+            ("trap_zero", "12345", "0", "division by zero"),
+        ]
+        for tname, ta, tb, expected_err in trap_probes:
+            tsrc = rdir / f"x64_div_{tname}.xu"
+            tsrc.write_text(
+                "@main\n"
+                "fn div_u(a int, b int) int {\n"
+                "    << a / b\n"
+                "}\n"
+                "fn main() int {\n"
+                f"    xs := [{ta}]\n"
+                f"    ys := [{tb}]\n"
+                "    println(div_u(xs[0], ys[0]))\n"
+                "    << 0\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            for mode in ("", "--no-opt"):
+                tbin = rdir / f"x64_div_{tname}_{mode.lstrip('-') or 'def'}"
+                cmd = [str(xu), "build", str(tsrc), "-o", str(tbin)] + ([mode] if mode else [])
+                pb = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)
+                if pb.returncode != 0:
+                    return f"{tname} build ({mode or 'default'}) failed: {pb.stdout}\n{pb.stderr}"
+                pr = subprocess.run([str(tbin)], capture_output=True, text=True, timeout=30)
+                if pr.returncode != 1 or expected_err not in pr.stderr:
+                    return f"{tname} native ({mode or 'default'}) expected rc=1 + {expected_err!r}, got rc={pr.returncode} err={pr.stderr!r}"
+                if can_rosetta:
+                    tx64 = rdir / f"x64_div_{tname}_x64_{mode.lstrip('-') or 'def'}"
+                    cmd = [str(xu), "build", "--target", "macos-x64", str(tsrc), "-o", str(tx64)] + ([mode] if mode else [])
+                    pb = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)
+                    if pb.returncode != 0:
+                        return f"{tname} macos-x64 build ({mode or 'default'}) failed: {pb.stdout}\n{pb.stderr}"
+                    pr = subprocess.run(["arch", "-x86_64", str(tx64)], capture_output=True, text=True, timeout=30)
+                    if pr.returncode != 1 or expected_err not in pr.stderr:
+                        return f"{tname} macos-x64 ({mode or 'default'}) expected rc=1 + {expected_err!r}, got rc={pr.returncode} err={pr.stderr!r}"
+        return None
+
+    def check_midexit_unroll_and_addr_bce() -> Optional[str]:
+        import re as _re
+        code = (
+            "@main\n"
+            "fn car16(o $&[]int) {\n"
+            "    $i := 0\n"
+            "    while i < 16 {\n"
+            "        c := o[i] >> 16\n"
+            "        o[i] = o[i] & 65535\n"
+            "        if i < 15 {\n"
+            "            o[i + 1] += c\n"
+            "        } else {\n"
+            "            o[0] += c * 38\n"
+            "        }\n"
+            "        i += 1\n"
+            "    }\n"
+            "}\n"
+            "fn run_local_addr_bce(seed int) int {\n"
+            "    $t := []int{}\n"
+            "    $i := 0\n"
+            "    while i < 16 {\n"
+            "        t.push(seed + i * 70001)\n"
+            "        i += 1\n"
+            "    }\n"
+            "    t[0] = t[0] + 130996\n"
+            "    i = 1\n"
+            "    while i < 16 {\n"
+            "        t[i] = t[i] + 131070 - i\n"
+            "        i += 1\n"
+            "    }\n"
+            "    car16($&t)\n"
+            "    car16($&t)\n"
+            "    $acc := 0\n"
+            "    i = 0\n"
+            "    while i < 16 {\n"
+            "        acc += t[i]\n"
+            "        i += 1\n"
+            "    }\n"
+            "    << acc\n"
+            "}\n"
+            "fn main() int {\n"
+            "    println(run_local_addr_bce(123456))\n"
+            "    << 0\n"
+            "}\n"
+        )
+        src_path = rdir / "canary_midexit_bce.xu"
+        src_path.write_text(code, encoding="utf-8")
+        outs: dict[str, str] = {}
+        for mode in ("", "--no-opt"):
+            out_bin = rdir / f"canary_midexit_bce_{mode.lstrip('-') or 'def'}"
+            build_env = dict(env)
+            if mode == "":
+                build_env["XU_KEEP_SYMBOLS"] = "1"
+                build_env["XU_DEBUG_FULL"] = "1"
+            cmd = [str(xu), "build", str(src_path), "-o", str(out_bin)] + ([mode] if mode else [])
+            pb = subprocess.run(cmd, capture_output=True, text=True, env=build_env, timeout=60)
+            if pb.returncode != 0:
+                return f"midexit_bce ({mode or 'default'}) build failed: {pb.stdout}\n{pb.stderr}"
+            if mode == "" and "ACCEPT:C" not in pb.stderr:
+                return f"midexit_bce did not trigger ACCEPT:C mid-exit unroll:\n{pb.stderr}"
+            pr = subprocess.run([str(out_bin)], capture_output=True, text=True, timeout=30)
+            if pr.returncode != 0:
+                return f"midexit_bce ({mode or 'default'}) run failed: rc={pr.returncode} {pr.stderr}"
+            outs[mode] = pr.stdout.replace("\r\n", "\n")
+        if outs[""] != outs["--no-opt"]:
+            return f"midexit_bce output mismatch: opt={outs['']!r} noopt={outs['--no-opt']!r}"
+        return None
+
+    def check_const_bce_coalesce() -> Optional[str]:
+        import re as _re
+        code = (
+            "@main\n"
+            "#os\n"
+            "fn mix_interleaved(a &[]int, b $&[]int) int {\n"
+            "    $s := a[0] + b[0] + 1\n"
+            "    b[1] = b[1] + a[1] + s\n"
+            "    s = (s ^ b[2]) + a[2]\n"
+            "    b[3] = b[3] + a[3] + s\n"
+            "    b[4] = b[4] + b[5]\n"
+            "    b[6] = b[6] + b[7]\n"
+            "    b[8] = b[8] + b[9]\n"
+            "    b[10] = b[10] + b[11]\n"
+            "    b[12] = b[12] + b[13]\n"
+            "    b[14] = b[14] + b[15]\n"
+            "    << b[1] + b[14] + b[15] + s\n"
+            "}\n"
+            "fn main() int {\n"
+            "    $a := [3, 5, 7, 11]\n"
+            "    $b := []int{}\n"
+            "    $i := 0\n"
+            "    while i < 16 {\n"
+            "        b.push(i * 3 + 1)\n"
+            "        i += 1\n"
+            "    }\n"
+            "    println(mix_interleaved(&a, $&b))\n"
+            "    if os.getenv(\"XU_CONST_BCE_OOB\") == \"1\" {\n"
+            "        $short := [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]\n"
+            "        println(mix_interleaved(&a, $&short))\n"
+            "    }\n"
+            "    << 0\n"
+            "}\n"
+        )
+        src_path = rdir / "canary_const_bce.xu"
+        src_path.write_text(code, encoding="utf-8")
+        outs: dict[str, str] = {}
+        for mode in ("", "--no-opt"):
+            out_bin = rdir / f"canary_const_bce_{mode.lstrip('-') or 'def'}"
+            build_env = dict(env)
+            if mode == "":
+                build_env["XU_KEEP_SYMBOLS"] = "1"
+            cmd = [str(xu), "build", str(src_path), "-o", str(out_bin)] + ([mode] if mode else [])
+            pb = subprocess.run(cmd, capture_output=True, text=True, env=build_env, timeout=60)
+            if pb.returncode != 0:
+                return f"const_bce ({mode or 'default'}) build failed: {pb.stdout}\n{pb.stderr}"
+            pr = subprocess.run([str(out_bin)], capture_output=True, text=True, timeout=30)
+            if pr.returncode != 0:
+                return f"const_bce ({mode or 'default'}) run failed: rc={pr.returncode} {pr.stderr}"
+            outs[mode] = pr.stdout.replace("\r\n", "\n")
+            oob_env = dict(os.environ)
+            oob_env["XU_CONST_BCE_OOB"] = "1"
+            poob = subprocess.run([str(out_bin)], capture_output=True, text=True, env=oob_env, timeout=30)
+            if poob.returncode == 0 or "index out of bounds" not in poob.stderr:
+                return f"const_bce ({mode or 'default'}) short slice did not trap as expected: rc={poob.returncode} err={poob.stderr!r}"
+            if mode == "" and platform.system() == "Darwin" and platform.machine().lower() in ("arm64", "aarch64"):
+                pd = subprocess.run(["otool", "-tv", str(out_bin)], capture_output=True, text=True, timeout=30)
+                if pd.returncode != 0:
+                    return f"otool failed on {out_bin}: {pd.stderr}"
+                fn_lines: list[str] = []
+                in_fn = False
+                for ln in pd.stdout.splitlines():
+                    if ln.startswith("__xu_main_mix_interleaved:"):
+                        in_fn = True
+                    elif in_fn and _re.match(r"^[a-zA-Z_]", ln):
+                        break
+                    elif in_fn:
+                        fn_lines.append(ln)
+                bl_cnt = sum(1 for ln in fn_lines if "\tbl\t" in ln or "\tbl " in ln)
+                if bl_cnt > 4:
+                    return f"const_bce did not coalesce mix_interleaved bounds checks (bl={bl_cnt} > 4)"
+        if outs[""] != outs["--no-opt"]:
+            return f"const_bce output mismatch: opt={outs['']!r} noopt={outs['--no-opt']!r}"
+        return None
+
+    def check_dp_piv_carry() -> Optional[str]:
+        code = (
+            "@main\n"
+            "fn dp_step_alias(a $&[]int, b &[]int) {\n"
+            "    $c := 1\n"
+            "    while c < a.len && c < b.len {\n"
+            "        a[c] = b[c - 1] + 1\n"
+            "        c += 1\n"
+            "    }\n"
+            "}\n"
+            "fn dp_run(n int) int {\n"
+            "    $prev := []int{}\n"
+            "    $curr := []int{}\n"
+            "    $e := []int{}\n"
+            "    $i := 0\n"
+            "    while i < n {\n"
+            "        prev.push(i * 3 + 1)\n"
+            "        curr.push(i * 2)\n"
+            "        e.push(-10)\n"
+            "        i += 1\n"
+            "    }\n"
+            "    $best := 0\n"
+            "    $r := 1\n"
+            "    while r < 24 {\n"
+            "        curr[0] = 0\n"
+            "        $f := -100\n"
+            "        $c := 1\n"
+            "        while c < n {\n"
+            "            eg := prev[c] - 5\n"
+            "            ev := e[c] - 1\n"
+            "            $e_best := ev\n"
+            "            if eg > e_best { e_best = eg }\n"
+            "            e[c] = e_best\n"
+            "            fg := curr[c - 1] - 5\n"
+            "            fv := f - 1\n"
+            "            if fv > fg { f = fv } else { f = fg }\n"
+            "            $sc := prev[c - 1] + ((c + r) & 3)\n"
+            "            if e_best > sc { sc = e_best }\n"
+            "            if f > sc { sc = f }\n"
+            "            if 0 > sc { sc = 0 }\n"
+            "            curr[c] = sc\n"
+            "            if sc > best { best = sc }\n"
+            "            c += 1\n"
+            "        }\n"
+            "        $t := ~prev\n"
+            "        prev = ~curr\n"
+            "        curr = ~t\n"
+            "        r += 1\n"
+            "    }\n"
+            "    dp_step_alias($&prev, &curr)\n"
+            "    << best + prev[n - 1]\n"
+            "}\n"
+            "fn main() int {\n"
+            "    println(dp_run(32))\n"
+            "    << 0\n"
+            "}\n"
+        )
+        src_path = rdir / "canary_dp_piv_carry.xu"
+        src_path.write_text(code, encoding="utf-8")
+        outs: dict[str, str] = {}
+        for mode in ("", "--no-opt"):
+            out_bin = rdir / f"canary_dp_piv_carry_{mode.lstrip('-') or 'def'}"
+            cmd = [str(xu), "build", str(src_path), "-o", str(out_bin)] + ([mode] if mode else [])
+            pb = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)
+            if pb.returncode != 0:
+                return f"dp_piv_carry ({mode or 'default'}) build failed: {pb.stdout}\n{pb.stderr}"
+            pr = subprocess.run([str(out_bin)], capture_output=True, text=True, timeout=30)
+            if pr.returncode != 0:
+                return f"dp_piv_carry ({mode or 'default'}) run failed: rc={pr.returncode} {pr.stderr}"
+            outs[mode] = pr.stdout.replace("\r\n", "\n")
+        if outs[""] != outs["--no-opt"]:
+            return f"dp_piv_carry output mismatch: opt={outs['']!r} noopt={outs['--no-opt']!r}"
+        if platform.system() == "Darwin" and shutil.which("arch") is not None:
+            x64_bin = rdir / "canary_dp_piv_carry_x64"
+            pbx = subprocess.run(
+                [str(xu), "build", "--target", "macos-x64", str(src_path), "-o", str(x64_bin)],
+                capture_output=True, text=True, env=env, timeout=60,
+            )
+            if pbx.returncode != 0:
+                return f"dp_piv_carry (macos-x64) build failed: {pbx.stdout}\n{pbx.stderr}"
+            prx = subprocess.run(["arch", "-x86_64", str(x64_bin)], capture_output=True, text=True, timeout=30)
+            if prx.returncode != 0:
+                return f"dp_piv_carry (macos-x64) run failed: rc={prx.returncode} {prx.stderr}"
+            if prx.stdout.replace("\r\n", "\n") != outs[""]:
+                return f"dp_piv_carry x64 parity mismatch: arm64={outs['']!r} x64={prx.stdout!r}"
+        return None
+
+    def check_ra_callee_saved_loop_call() -> Optional[str]:
+        code = (
+            "@main\n"
+            "fn fib_loop(n int) int {\n"
+            "    if n < 2 { << n }\n"
+            "    $s := 0\n"
+            "    $i := 0\n"
+            "    while i < 2 {\n"
+            "        s += fib_loop(n - 1 - i)\n"
+            "        i += 1\n"
+            "    }\n"
+            "    << s\n"
+            "}\n"
+            "fn main() int {\n"
+            "    println(fib_loop(16))\n"
+            "    << 0\n"
+            "}\n"
+        )
+        src_path = rdir / "canary_ra_loop_call.xu"
+        src_path.write_text(code, encoding="utf-8")
+        outs: dict[str, str] = {}
+        def_bin = rdir / "canary_ra_loop_call_def"
+        for mode in ("", "--no-opt"):
+            out_bin = def_bin if mode == "" else rdir / "canary_ra_loop_call_noopt"
+            cmd = [str(xu), "build", str(src_path), "-o", str(out_bin)] + ([mode] if mode else [])
+            pb = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)
+            if pb.returncode != 0:
+                return f"ra_loop_call ({mode or 'default'}) build failed: {pb.stdout}\n{pb.stderr}"
+            pr = subprocess.run([str(out_bin)], capture_output=True, text=True, timeout=30)
+            if pr.returncode != 0:
+                return f"ra_loop_call ({mode or 'default'}) run failed: rc={pr.returncode} {pr.stderr}"
+            outs[mode] = pr.stdout.replace("\r\n", "\n")
+        if outs[""] != outs["--no-opt"] or outs[""].strip() != "987":
+            return f"ra_loop_call output mismatch: opt={outs['']!r} noopt={outs['--no-opt']!r}"
+        if platform.system() == "Darwin":
+            otool = shutil.which("otool")
+            nm = shutil.which("nm")
+            if otool is not None and nm is not None:
+                pnm = subprocess.run([nm, "-n", str(def_bin)], capture_output=True, text=True, timeout=30)
+                fib_addr = None
+                for ln in pnm.stdout.splitlines():
+                    parts = ln.split()
+                    if len(parts) >= 3 and "fib_loop" in parts[2]:
+                        fib_addr = int(parts[0], 16)
+                        break
+                pot = subprocess.run([otool, "-tv", str(def_bin)], capture_output=True, text=True, timeout=30)
+                if pot.returncode == 0:
+                    lines = pot.stdout.splitlines()
+                    if fib_addr is not None:
+                        start_idx = next((idx for idx, ln in enumerate(lines) if f"{fib_addr:016x}" in ln), 0)
+                        fn_lines = []
+                        for ln in lines[start_idx:]:
+                            fn_lines.append(ln)
+                            if "\tret" in ln:
+                                break
+                        # Inside the loop around `bl`, state stays in callee-saved x19-x28 without sp spills.
+                        bl_indices = [idx for idx, ln in enumerate(fn_lines) if "\tbl\t" in ln or "\tbl " in ln]
+                        if not bl_indices:
+                            return "ra_loop_call missing recursive bl in fib_loop"
+                        body = "\n".join(fn_lines[bl_indices[0] - 4 : bl_indices[0] + 6]) if bl_indices[0] >= 4 else "\n".join(fn_lines)
+                        if not any(f"x{r}" in "\n".join(fn_lines[:6]) for r in range(19, 29)):
+                            return "ra_loop_call prologue did not allocate callee-saved register in fib_loop"
+                        if "[sp," in body and ("\tstr\t" in body or "\tldr\t" in body):
+                            return f"ra_loop_call unexpectedly spilled loop state to [sp] around bl:\n{body}"
+            if shutil.which("arch") is not None:
+                x64_bin = rdir / "canary_ra_loop_call_x64"
+                pbx = subprocess.run(
+                    [str(xu), "build", "--target", "macos-x64", str(src_path), "-o", str(x64_bin)],
+                    capture_output=True, text=True, env=env, timeout=60,
+                )
+                if pbx.returncode != 0:
+                    return f"ra_loop_call (macos-x64) build failed: {pbx.stdout}\n{pbx.stderr}"
+                prx = subprocess.run(["arch", "-x86_64", str(x64_bin)], capture_output=True, text=True, timeout=30)
+                if prx.returncode != 0:
+                    return f"ra_loop_call (macos-x64) run failed: rc={prx.returncode} {prx.stderr}"
+                if prx.stdout.replace("\r\n", "\n") != outs[""]:
+                    return f"ra_loop_call x64 parity mismatch: arm64={outs['']!r} x64={prx.stdout!r}"
+        return None
+
+    def check_arm64_ldp32_and_countdown() -> Optional[str]:
+        code = (
+            "@main\n"
+            "fn pair_u32_sum(xs &[]u32) int {\n"
+            "    if xs.len < 4 { << 0 }\n"
+            "    a := int(xs[0])\n"
+            "    b := int(xs[1])\n"
+            "    << a + b + int(xs[2]) + int(xs[3])\n"
+            "}\n"
+            "fn pair_u32_write(xs $&[]u32, a u32, b u32) {\n"
+            "    if xs.len < 2 { << }\n"
+            "    xs[0] = a\n"
+            "    xs[1] = b\n"
+            "}\n"
+            "fn pair_i32_sum(xs &[]i32) int {\n"
+            "    if xs.len < 2 { << 0 }\n"
+            "    << int(xs[0]) + int(xs[1])\n"
+            "}\n"
+            "fn pair_f32_sum(xs &[]f32) f64 {\n"
+            "    if xs.len < 2 { << 0.0 }\n"
+            "    << f64(xs[0]) + f64(xs[1])\n"
+            "}\n"
+            "fn countdown_sum(n int) int {\n"
+            "    $k := n\n"
+            "    $acc := 0\n"
+            "    while k != 0 {\n"
+            "        acc += k\n"
+            "        k -= 1\n"
+            "    }\n"
+            "    << acc\n"
+            "}\n"
+            "fn int64_min_wrap(x int) int {\n"
+            "    y := x - 1\n"
+            "    if y > 0 { << 1 }\n"
+            "    << 2\n"
+            "}\n"
+            "fn main() int {\n"
+            "    $us := []u32{}\n"
+            "    us.push(u32(0x80000001))\n"
+            "    us.push(u32(0xffffffff))\n"
+            "    us.push(u32(3))\n"
+            "    us.push(u32(4))\n"
+            "    pair_u32_write($&us, u32(0x80000002), u32(0xffffffff))\n"
+            "    $ivals := []i32{}\n"
+            "    ivals.push(i32(-1))\n"
+            "    ivals.push(i32(-2147483647 - 1))\n"
+            "    $fs := []f32{}\n"
+            "    fs.push(f32(1.5))\n"
+            "    fs.push(f32(2.25))\n"
+            "    mn := 0 - 9223372036854775807 - 1\n"
+            "    println(pair_u32_sum(&us))\n"
+            "    println(pair_i32_sum(&ivals))\n"
+            "    println(int(pair_f32_sum(&fs)))\n"
+            "    println(countdown_sum(100))\n"
+            "    println(int64_min_wrap(mn))\n"
+            "    << 0\n"
+            "}\n"
+        )
+        src_path = rdir / "canary_arm64_ldp32_countdown.xu"
+        src_path.write_text(code, encoding="utf-8")
+        outs: dict[str, str] = {}
+        def_bin = rdir / "canary_arm64_ldp32_countdown_def"
+        for mode in ("", "--no-opt"):
+            out_bin = def_bin if mode == "" else rdir / "canary_arm64_ldp32_countdown_noopt"
+            cmd = [str(xu), "build", str(src_path), "-o", str(out_bin)] + ([mode] if mode else [])
+            pb = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)
+            if pb.returncode != 0:
+                return f"arm64_ldp32 ({mode or 'default'}) build failed: {pb.stdout}\n{pb.stderr}"
+            pr = subprocess.run([str(out_bin)], capture_output=True, text=True, timeout=30)
+            if pr.returncode != 0:
+                return f"arm64_ldp32 ({mode or 'default'}) run failed: rc={pr.returncode} {pr.stderr}"
+            outs[mode] = pr.stdout.replace("\r\n", "\n")
+        if outs[""] != outs["--no-opt"] or outs[""].strip().splitlines() != ["6442450952", "-2147483649", "3", "5050", "1"]:
+            return f"arm64_ldp32 output mismatch: opt={outs['']!r} noopt={outs['--no-opt']!r}"
+        if platform.system() == "Darwin":
+            otool = shutil.which("otool")
+            if otool is not None:
+                pot = subprocess.run([otool, "-tv", str(def_bin)], capture_output=True, text=True, timeout=30)
+                if pot.returncode == 0:
+                    asm = pot.stdout
+                    if "ldp\tw" not in asm:
+                        return "arm64_ldp32 missing `ldp w` in ARM64 disassembly"
+                    if "stp\tw" not in asm:
+                        return "arm64_ldp32 missing `stp w` in ARM64 disassembly"
+                    if "\tsubs\t" not in asm:
+                        return "arm64_ldp32 missing `subs` countdown in ARM64 disassembly"
+            if shutil.which("arch") is not None:
+                x64_bin = rdir / "canary_arm64_ldp32_countdown_x64"
+                pbx = subprocess.run(
+                    [str(xu), "build", "--target", "macos-x64", str(src_path), "-o", str(x64_bin)],
+                    capture_output=True, text=True, env=env, timeout=60,
+                )
+                if pbx.returncode != 0:
+                    return f"arm64_ldp32 (macos-x64) build failed: {pbx.stdout}\n{pbx.stderr}"
+                prx = subprocess.run(["arch", "-x86_64", str(x64_bin)], capture_output=True, text=True, timeout=30)
+                if prx.returncode != 0:
+                    return f"arm64_ldp32 (macos-x64) run failed: rc={prx.returncode} {prx.stderr}"
+                if prx.stdout.replace("\r\n", "\n") != outs[""]:
+                    return f"arm64_ldp32 x64 parity mismatch: arm64={outs['']!r} x64={prx.stdout!r}"
+        return None
+
     check_case("json_diag_parse_error", check_json_diag_parse_error)
     check_case("introspect_jsonl_parse_recovery", check_introspect_jsonl_survives_parse_error)
     check_case("smt_verifier_introduced_trap", check_smt_trap_detection)
     check_case("wasm_freestanding_and_f32", check_wasm_freestanding_and_f32)
     check_case("lsp_scoped_rename", check_lsp_scoped_rename)
+    check_case("codegen_loop_canary", check_codegen_loop_canary)
+    check_case("midexit_unroll_and_addr_bce", check_midexit_unroll_and_addr_bce)
+    check_case("const_bce_coalesce", check_const_bce_coalesce)
+    check_case("dp_piv_carry", check_dp_piv_carry)
+    check_case("ra_callee_saved_loop_call", check_ra_callee_saved_loop_call)
+    check_case("arm64_ldp32_and_countdown", check_arm64_ldp32_and_countdown)
+    check_case("x64_div_bypass", check_x64_div_bypass)
     return results
 
 
