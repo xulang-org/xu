@@ -16,6 +16,7 @@
   - 恢复 `opt_addr` 对未逃逸 owning 结构体的标量替换并在拆分词上保留 `locals_owning`（`src/xu/opt/opt_addr.xu`），在 `store_ptr_into_local` 中豁免只写第 0 个描述符参数的运行时辅助调用（`src/xu/opt/opt_loop_bce.xu`），并在 `opt_dse_block_stores`（`src/xu/opt/opt_fold_p3.xu`）新增基于独占参数 `scope_id` 的不相交死存储消除。
   - 在 `src/xu/opt/opt_licm_carry.xu` 新增非循环直连 `RT_ALLOC`/`RT_ALLOC_UNZEROED` 分配的不相交别名域追踪，使标量替换（SROA）后的切片缓冲区保留不相交性以支持 `.piv` 存写到读取循环传递优化，并在 `scripts/test_v018_features.py` 新增 `dp_piv_carry` 回归测试。
   - 在 `src/xu/codegen/regalloc_freq.xu`（`ra_compute_call_weights_ex`）中为 `cold_arm` 降权补充循环深度守卫，防止循环体内含调用的分支被错误降权，并在 `src/xu/codegen/regalloc.xu` 限制非浮点常量 `0` 的寄存器权重以免占用被调用者保存寄存器（`fib`、`osprey_fib`、`physics_collision`），同时在 `scripts/test_v018_features.py` 新增 `ra_callee_saved_loop_call` 回归测试。
+  - 新增 ARM64 32 位成对访存 `ldp w`/`stp w` 与 `ldp s`/`stp s` 配对（`a64_pair32`、`src/xu/codegen/arm64_base_helpers.xu`、`arm64_base_stubs.xu`）、ARM64 仅 Z 标志位 `subs`/`adds` + `b.eq`/`b.ne` 递减分支融合及 x86-64 直接分支 `zf_reg` 冗余 `test` 消除（`src/xu/codegen/x64_base_isel.xu`），并在 `scripts/test_v018_features.py` 新增 `arm64_ldp32_and_countdown` 回归测试。
   - 将 `xu`、`xu-setup`、`xu-desktop` 与 `scripts/module_versions.py` 的版本真源统一收口至 `src/internal/toolpath/mod.xu`（`toolpath.toolchain_version()`）。
 - **内存安全加固（M1 批次 — 运行时、标准库与 `unsafe` 门禁）**：
   - 将接口/错误堆盒引用计数（`src/xu/lower/lower_resource.xu`、`lower_iface.xu`、`lower_err.xu` 中的 `BOX_RC` 增加、释放与 `as` 拆箱）改为通过 `shared_atomic_load`/`shared_atomic_add` 执行原子操作。

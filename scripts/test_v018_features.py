@@ -1045,6 +1045,107 @@ def run_review_regression_cli_checks(xu: Path, tmpdir: Path, name_filter: str) -
                     return f"ra_loop_call x64 parity mismatch: arm64={outs['']!r} x64={prx.stdout!r}"
         return None
 
+    def check_arm64_ldp32_and_countdown() -> Optional[str]:
+        code = (
+            "@main\n"
+            "fn pair_u32_sum(xs &[]u32) int {\n"
+            "    if xs.len < 4 { << 0 }\n"
+            "    a := int(xs[0])\n"
+            "    b := int(xs[1])\n"
+            "    << a + b + int(xs[2]) + int(xs[3])\n"
+            "}\n"
+            "fn pair_u32_write(xs $&[]u32, a u32, b u32) {\n"
+            "    if xs.len < 2 { << }\n"
+            "    xs[0] = a\n"
+            "    xs[1] = b\n"
+            "}\n"
+            "fn pair_i32_sum(xs &[]i32) int {\n"
+            "    if xs.len < 2 { << 0 }\n"
+            "    << int(xs[0]) + int(xs[1])\n"
+            "}\n"
+            "fn pair_f32_sum(xs &[]f32) f64 {\n"
+            "    if xs.len < 2 { << 0.0 }\n"
+            "    << f64(xs[0]) + f64(xs[1])\n"
+            "}\n"
+            "fn countdown_sum(n int) int {\n"
+            "    $k := n\n"
+            "    $acc := 0\n"
+            "    while k != 0 {\n"
+            "        acc += k\n"
+            "        k -= 1\n"
+            "    }\n"
+            "    << acc\n"
+            "}\n"
+            "fn int64_min_wrap(x int) int {\n"
+            "    y := x - 1\n"
+            "    if y > 0 { << 1 }\n"
+            "    << 2\n"
+            "}\n"
+            "fn main() int {\n"
+            "    $us := []u32{}\n"
+            "    us.push(u32(0x80000001))\n"
+            "    us.push(u32(0xffffffff))\n"
+            "    us.push(u32(3))\n"
+            "    us.push(u32(4))\n"
+            "    pair_u32_write($&us, u32(0x80000002), u32(0xffffffff))\n"
+            "    $ivals := []i32{}\n"
+            "    ivals.push(i32(-1))\n"
+            "    ivals.push(i32(-2147483647 - 1))\n"
+            "    $fs := []f32{}\n"
+            "    fs.push(f32(1.5))\n"
+            "    fs.push(f32(2.25))\n"
+            "    mn := 0 - 9223372036854775807 - 1\n"
+            "    println(pair_u32_sum(&us))\n"
+            "    println(pair_i32_sum(&ivals))\n"
+            "    println(int(pair_f32_sum(&fs)))\n"
+            "    println(countdown_sum(100))\n"
+            "    println(int64_min_wrap(mn))\n"
+            "    << 0\n"
+            "}\n"
+        )
+        src_path = rdir / "canary_arm64_ldp32_countdown.xu"
+        src_path.write_text(code, encoding="utf-8")
+        outs: dict[str, str] = {}
+        def_bin = rdir / "canary_arm64_ldp32_countdown_def"
+        for mode in ("", "--no-opt"):
+            out_bin = def_bin if mode == "" else rdir / "canary_arm64_ldp32_countdown_noopt"
+            cmd = [str(xu), "build", str(src_path), "-o", str(out_bin)] + ([mode] if mode else [])
+            pb = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)
+            if pb.returncode != 0:
+                return f"arm64_ldp32 ({mode or 'default'}) build failed: {pb.stdout}\n{pb.stderr}"
+            pr = subprocess.run([str(out_bin)], capture_output=True, text=True, timeout=30)
+            if pr.returncode != 0:
+                return f"arm64_ldp32 ({mode or 'default'}) run failed: rc={pr.returncode} {pr.stderr}"
+            outs[mode] = pr.stdout.replace("\r\n", "\n")
+        if outs[""] != outs["--no-opt"] or outs[""].strip().splitlines() != ["6442450952", "-2147483649", "3", "5050", "1"]:
+            return f"arm64_ldp32 output mismatch: opt={outs['']!r} noopt={outs['--no-opt']!r}"
+        if platform.system() == "Darwin":
+            otool = shutil.which("otool")
+            if otool is not None:
+                pot = subprocess.run([otool, "-tv", str(def_bin)], capture_output=True, text=True, timeout=30)
+                if pot.returncode == 0:
+                    asm = pot.stdout
+                    if "ldp\tw" not in asm:
+                        return "arm64_ldp32 missing `ldp w` in ARM64 disassembly"
+                    if "stp\tw" not in asm:
+                        return "arm64_ldp32 missing `stp w` in ARM64 disassembly"
+                    if "\tsubs\t" not in asm:
+                        return "arm64_ldp32 missing `subs` countdown in ARM64 disassembly"
+            if shutil.which("arch") is not None:
+                x64_bin = rdir / "canary_arm64_ldp32_countdown_x64"
+                pbx = subprocess.run(
+                    [str(xu), "build", "--target", "macos-x64", str(src_path), "-o", str(x64_bin)],
+                    capture_output=True, text=True, env=env, timeout=60,
+                )
+                if pbx.returncode != 0:
+                    return f"arm64_ldp32 (macos-x64) build failed: {pbx.stdout}\n{pbx.stderr}"
+                prx = subprocess.run(["arch", "-x86_64", str(x64_bin)], capture_output=True, text=True, timeout=30)
+                if prx.returncode != 0:
+                    return f"arm64_ldp32 (macos-x64) run failed: rc={prx.returncode} {prx.stderr}"
+                if prx.stdout.replace("\r\n", "\n") != outs[""]:
+                    return f"arm64_ldp32 x64 parity mismatch: arm64={outs['']!r} x64={prx.stdout!r}"
+        return None
+
     check_case("json_diag_parse_error", check_json_diag_parse_error)
     check_case("introspect_jsonl_parse_recovery", check_introspect_jsonl_survives_parse_error)
     check_case("smt_verifier_introduced_trap", check_smt_trap_detection)
@@ -1055,6 +1156,7 @@ def run_review_regression_cli_checks(xu: Path, tmpdir: Path, name_filter: str) -
     check_case("const_bce_coalesce", check_const_bce_coalesce)
     check_case("dp_piv_carry", check_dp_piv_carry)
     check_case("ra_callee_saved_loop_call", check_ra_callee_saved_loop_call)
+    check_case("arm64_ldp32_and_countdown", check_arm64_ldp32_and_countdown)
     check_case("x64_div_bypass", check_x64_div_bypass)
     return results
 
