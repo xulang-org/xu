@@ -966,6 +966,85 @@ def run_review_regression_cli_checks(xu: Path, tmpdir: Path, name_filter: str) -
                 return f"dp_piv_carry x64 parity mismatch: arm64={outs['']!r} x64={prx.stdout!r}"
         return None
 
+    def check_ra_callee_saved_loop_call() -> Optional[str]:
+        code = (
+            "@main\n"
+            "fn fib_loop(n int) int {\n"
+            "    if n < 2 { << n }\n"
+            "    $s := 0\n"
+            "    $i := 0\n"
+            "    while i < 2 {\n"
+            "        s += fib_loop(n - 1 - i)\n"
+            "        i += 1\n"
+            "    }\n"
+            "    << s\n"
+            "}\n"
+            "fn main() int {\n"
+            "    println(fib_loop(16))\n"
+            "    << 0\n"
+            "}\n"
+        )
+        src_path = rdir / "canary_ra_loop_call.xu"
+        src_path.write_text(code, encoding="utf-8")
+        outs: dict[str, str] = {}
+        def_bin = rdir / "canary_ra_loop_call_def"
+        for mode in ("", "--no-opt"):
+            out_bin = def_bin if mode == "" else rdir / "canary_ra_loop_call_noopt"
+            cmd = [str(xu), "build", str(src_path), "-o", str(out_bin)] + ([mode] if mode else [])
+            pb = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)
+            if pb.returncode != 0:
+                return f"ra_loop_call ({mode or 'default'}) build failed: {pb.stdout}\n{pb.stderr}"
+            pr = subprocess.run([str(out_bin)], capture_output=True, text=True, timeout=30)
+            if pr.returncode != 0:
+                return f"ra_loop_call ({mode or 'default'}) run failed: rc={pr.returncode} {pr.stderr}"
+            outs[mode] = pr.stdout.replace("\r\n", "\n")
+        if outs[""] != outs["--no-opt"] or outs[""].strip() != "987":
+            return f"ra_loop_call output mismatch: opt={outs['']!r} noopt={outs['--no-opt']!r}"
+        if platform.system() == "Darwin":
+            otool = shutil.which("otool")
+            nm = shutil.which("nm")
+            if otool is not None and nm is not None:
+                pnm = subprocess.run([nm, "-n", str(def_bin)], capture_output=True, text=True, timeout=30)
+                fib_addr = None
+                for ln in pnm.stdout.splitlines():
+                    parts = ln.split()
+                    if len(parts) >= 3 and "fib_loop" in parts[2]:
+                        fib_addr = int(parts[0], 16)
+                        break
+                pot = subprocess.run([otool, "-tv", str(def_bin)], capture_output=True, text=True, timeout=30)
+                if pot.returncode == 0:
+                    lines = pot.stdout.splitlines()
+                    if fib_addr is not None:
+                        start_idx = next((idx for idx, ln in enumerate(lines) if f"{fib_addr:016x}" in ln), 0)
+                        fn_lines = []
+                        for ln in lines[start_idx:]:
+                            fn_lines.append(ln)
+                            if "\tret" in ln:
+                                break
+                        # Inside the loop around `bl`, state stays in callee-saved x19-x28 without sp spills.
+                        bl_indices = [idx for idx, ln in enumerate(fn_lines) if "\tbl\t" in ln or "\tbl " in ln]
+                        if not bl_indices:
+                            return "ra_loop_call missing recursive bl in fib_loop"
+                        body = "\n".join(fn_lines[bl_indices[0] - 4 : bl_indices[0] + 6]) if bl_indices[0] >= 4 else "\n".join(fn_lines)
+                        if not any(f"x{r}" in "\n".join(fn_lines[:6]) for r in range(19, 29)):
+                            return "ra_loop_call prologue did not allocate callee-saved register in fib_loop"
+                        if "[sp," in body and ("\tstr\t" in body or "\tldr\t" in body):
+                            return f"ra_loop_call unexpectedly spilled loop state to [sp] around bl:\n{body}"
+            if shutil.which("arch") is not None:
+                x64_bin = rdir / "canary_ra_loop_call_x64"
+                pbx = subprocess.run(
+                    [str(xu), "build", "--target", "macos-x64", str(src_path), "-o", str(x64_bin)],
+                    capture_output=True, text=True, env=env, timeout=60,
+                )
+                if pbx.returncode != 0:
+                    return f"ra_loop_call (macos-x64) build failed: {pbx.stdout}\n{pbx.stderr}"
+                prx = subprocess.run(["arch", "-x86_64", str(x64_bin)], capture_output=True, text=True, timeout=30)
+                if prx.returncode != 0:
+                    return f"ra_loop_call (macos-x64) run failed: rc={prx.returncode} {prx.stderr}"
+                if prx.stdout.replace("\r\n", "\n") != outs[""]:
+                    return f"ra_loop_call x64 parity mismatch: arm64={outs['']!r} x64={prx.stdout!r}"
+        return None
+
     check_case("json_diag_parse_error", check_json_diag_parse_error)
     check_case("introspect_jsonl_parse_recovery", check_introspect_jsonl_survives_parse_error)
     check_case("smt_verifier_introduced_trap", check_smt_trap_detection)
@@ -975,6 +1054,7 @@ def run_review_regression_cli_checks(xu: Path, tmpdir: Path, name_filter: str) -
     check_case("midexit_unroll_and_addr_bce", check_midexit_unroll_and_addr_bce)
     check_case("const_bce_coalesce", check_const_bce_coalesce)
     check_case("dp_piv_carry", check_dp_piv_carry)
+    check_case("ra_callee_saved_loop_call", check_ra_callee_saved_loop_call)
     check_case("x64_div_bypass", check_x64_div_bypass)
     return results
 
