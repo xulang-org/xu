@@ -18,6 +18,9 @@
   - 修复 `src/slices/mod.xu`（`repeat_*`）与 `src/runtime/core/`（`ffi.xu`、`map.xu`、`core_extra.xu`、`fnval.xu`、`iface.xu`、`err.xu`、`intrin.xu`、`sched_os.xu`）中的整数乘法溢出、失效 `slice_check` 回退、编解码回溯越界及指针有效性校验问题。
   - 在 `src/runtime/core/sched.xu` 中校验 `map_task_stack` 的 `mprotect` 返回值，为 macOS/Linux `map_tiny_stack` 增加 32 KiB 步进与 16 KiB `PROT_NONE` 保护页，并在单线程 `task_exit` 栈缓存淘汰中补充 `!xuos_stack_slab_enabled()` 判断。
   - 在 `src/xu/checker/call.xu` 与 `call_hosted.xu` 中要求非 `runtime/core` 模块下调用 `atomic_*(c_ptr)` 与 `c_call6` 时必须位于 `unsafe` 块内。
+- **内存安全加固（M2 批次 — MIR 降级与所有权/移动生命周期）**：
+  - 修复 1 字节对齐 `-95` 绑定方法值在 `env & -2` 时截断奇地址接收者并误触发盒释放的问题（`src/xu/lower/lower_fnval.xu`、`lower_expr.xu` 新增 `__xu_bm_wrap_<fi>` 包装适配器）；修复闭包捕获 `sync.Shared#T`、只读借用视图（`!w.owns`）及函数值（`closure_cap_moves`、`clone_into`）的深拷贝/引用计数保持与 `for s in arr`/`map` 闭包捕获崩溃；在 `own_declare`/`own_temp_slot` 设置 `locals_owning[slot] = true` 并配合内联前 `opt_addr` + `opt_fnval_zero_env_drops_ex`（`src/xu/opt/pipeline.xu`、`opt_addr.xu`）保留零环境函数值去虚化优化。
+  - 修复 `($&e) as T` 接口强转（`lower_err.xu`）、`Interface(val)`（`-93`）临时所有权判定（`lower.xu`、`lower_stmt.xu`）、`xs[i].f = rhs` 复合目标左值先于右值求值导致悬空写（`lower_expr.xu`）、含引用复合类型的临时生命周期延迟释放（`type_contains_ref`）、`while` 条件表达式移动屏障（`checker/stmt.xu`）、条件短路/`else if`/`?:`/`get_or`/`>>>` 条件移动动态释放标志（`check_cond_moves`）、`>>>` 遮蔽绑定重复释放拒绝（`checker/stmt.xu`）、`xu.scope` 参数求值先于 `xus_cnt` 计数递增，以及并发任务返回/抛出所有权结果的封装清理（`__xu_scope_wrap_`/`__xu_det_wrap_`）。
 
 ---
 
