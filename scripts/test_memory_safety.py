@@ -838,6 +838,87 @@ fn main() {
 """,
         expect_substrings=("borrow", "cannot"),
     ),
+    NegCase(
+        name="M3_exiting_arm_still_uses_borrow_after_close",
+        code="""@main
+#errors
+struct Inner { v int }
+struct Conn { a Inner }
+fn (c $&Conn) close() { c.a.v = 0 }
+fn (i $&Inner) bump() int {
+    i.v += 1
+    << i.v
+}
+fn run(c $&Conn, bad bool) int {
+    r := $&c.a
+    if bad {
+        c.close()
+        _ := r.bump()
+        >> errors.new("bad")
+    }
+    << r.bump()
+}
+fn main() {
+    $c := Conn{a: Inner{v: 1}}
+    println(run($&c, true) >>> (_) { << -1 })
+}
+""",
+        expect_substrings=("borrow", "cannot"),
+    ),
+    NegCase(
+        name="M3_loop_continue_or_break_preserves_outer_borrow",
+        code="""@main
+struct Inner { v int }
+struct Conn { a Inner }
+fn (c $&Conn) close() { c.a.v = 0 }
+fn (i $&Inner) bump() int {
+    i.v += 1
+    << i.v
+}
+fn run(c $&Conn) int {
+    r := $&c.a
+    for i in 0:2 {
+        if i == 0 {
+            c.close()
+            ->
+        }
+    }
+    << r.bump()
+}
+fn main() {
+    $c := Conn{a: Inner{v: 1}}
+    println(run($&c))
+}
+""",
+        expect_substrings=("borrow", "cannot"),
+    ),
+    NegCase(
+        name="M3_loop_break_with_post_loop_use_preserves_borrow",
+        code="""@main
+struct Inner { v int }
+struct Conn { a Inner }
+fn (c $&Conn) close() { c.a.v = 0 }
+fn (i $&Inner) bump() int {
+    i.v += 1
+    << i.v
+}
+fn run(c $&Conn) int {
+    r := $&c.a
+    for i in 0:2 {
+        if i == 0 {
+            c.close()
+            <-
+        }
+    }
+    << r.bump()
+}
+fn main() {
+    $c := Conn{a: Inner{v: 1}}
+    println(run($&c))
+}
+""",
+        expect_substrings=("borrow", "cannot"),
+    ),
 ]
 
 
@@ -2166,6 +2247,70 @@ fn main() {
         expect_trap_substrings=("slice out of bounds", "index out of bounds"),
         test_no_opt=True,
         debug_free=False,
+    ),
+    PosCase(
+        name="M3_exiting_arm_and_fallback_release_borrow",
+        code="""@main
+#errors
+struct Inner { v int }
+struct Conn { a Inner }
+fn (c $&Conn) close() { c.a.v = 0 }
+fn (i $&Inner) write_or_fail(fail bool) int {
+    if fail { >> errors.new("io") }
+    i.v += 10
+    << i.v
+}
+fn run(c $&Conn, early bool, io_fail bool) int {
+    r := $&c.a
+    if early {
+        c.close()
+        >> errors.new("early")
+    }
+    res := r.write_or_fail(io_fail) >>> (err) {
+        c.close()
+        >> err
+    }
+    << res
+}
+fn call_run(c $&Conn, early bool, io_fail bool) int {
+    << run(c, early, io_fail) >>> (err) {
+        if err.msg() == "early" { << -1 }
+        << -2
+    }
+}
+fn main() int {
+    $c := Conn{a: Inner{v: 5}}
+    a := call_run($&c, true, false)
+    b := call_run($&c, false, true)
+    d := call_run($&c, false, false)
+    println(str(a) + ":" + str(b) + ":" + str(d))
+    << 0
+}
+""",
+        expect_stdout="-1:-2:10\n",
+        test_no_opt=True,
+    ),
+    PosCase(
+        name="M3_shared_method_on_field_disjoint_from_other_field",
+        code="""@main
+struct Prog { code []int }
+struct Vm {
+    prog Prog
+    scratch []int
+}
+fn (p &Prog) slice_view() []int { << p.code[0:p.code.len] }
+fn step(vm $&Vm) int {
+    code := vm.prog.slice_view()
+    vm.scratch[0] = code[0] + code[1]
+    << vm.scratch[0]
+}
+fn main() {
+    $vm := Vm{prog: Prog{code: [19, 23]}, scratch: [0]}
+    println(step($&vm))
+}
+""",
+        expect_stdout="42\n",
+        test_no_opt=True,
     ),
 ]
 

@@ -1000,7 +1000,7 @@ def run_review_regression_cli_checks(xu: Path, tmpdir: Path, name_filter: str) -
             outs[mode] = pr.stdout.replace("\r\n", "\n")
         if outs[""] != outs["--no-opt"] or outs[""].strip() != "987":
             return f"ra_loop_call output mismatch: opt={outs['']!r} noopt={outs['--no-opt']!r}"
-        if platform.system() == "Darwin":
+        if sys.platform == "darwin" and platform.machine() == "arm64":
             otool = shutil.which("otool")
             nm = shutil.which("nm")
             if otool is not None and nm is not None:
@@ -1119,7 +1119,7 @@ def run_review_regression_cli_checks(xu: Path, tmpdir: Path, name_filter: str) -
             outs[mode] = pr.stdout.replace("\r\n", "\n")
         if outs[""] != outs["--no-opt"] or outs[""].strip().splitlines() != ["6442450952", "-2147483649", "3", "5050", "1"]:
             return f"arm64_ldp32 output mismatch: opt={outs['']!r} noopt={outs['--no-opt']!r}"
-        if platform.system() == "Darwin":
+        if sys.platform == "darwin" and platform.machine() == "arm64":
             otool = shutil.which("otool")
             if otool is not None:
                 pot = subprocess.run([otool, "-tv", str(def_bin)], capture_output=True, text=True, timeout=30)
