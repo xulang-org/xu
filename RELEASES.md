@@ -14,6 +14,7 @@
   - Added `midexit_unroll_and_addr_bce` and `const_bce_coalesce` regression coverage in `scripts/test_v018_features.py`.
   - Extended `opt_coalesce_adj_bounds` (`src/xu/opt/opt_byte_gather.xu`) to recognize non-negative inline constant indices and coalesce interleaved straight-line slice bounds checks per length group (`blake3_merkle`, `aes`, `plb2_sudoku`).
   - Restored SROA splitting on non-escaping owning structs while propagating `locals_owning` (`src/xu/opt/opt_addr.xu`), exempted arg-0 descriptor growth/slicing calls in `store_ptr_into_local` (`src/xu/opt/opt_loop_bce.xu`), and added exclusive-param `scope_id` disjointness to `opt_dse_block_stores` (`src/xu/opt/opt_fold_p3.xu`).
+  - Added direct non-loop `RT_ALLOC`/`RT_ALLOC_UNZEROED` disjoint alias scope tracking (`src/xu/opt/opt_licm_carry.xu`) so SROA'd slice buffers retain disjointness for `.piv` store-to-load loop-carry forwarding, with `dp_piv_carry` regression coverage in `scripts/test_v018_features.py`.
   - Unified all product version strings (`xu`, `xu-setup`, `xu-desktop`, and `scripts/module_versions.py`) around the single `toolpath.toolchain_version()` source in `src/internal/toolpath/mod.xu`.
 - **Memory-Safety Hardening (Batch M1 — Runtime, Stdlib & `unsafe` Gates)**:
   - Made interface/error box refcounting (`BOX_RC` retain, release, and `as` unboxing in `src/xu/lower/lower_resource.xu`, `lower_iface.xu`, `lower_err.xu`) atomic via `shared_atomic_load`/`shared_atomic_add`.

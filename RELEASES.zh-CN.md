@@ -14,6 +14,7 @@
   - 在 `scripts/test_v018_features.py` 新增 `midexit_unroll_and_addr_bce` 与 `const_bce_coalesce` 回归测试。
   - 扩展 `opt_coalesce_adj_bounds`（`src/xu/opt/opt_byte_gather.xu`），识别非负内联常量下标并按长度分组跨交错直行指令合并切片边界检查（`blake3_merkle`、`aes`、`plb2_sudoku`）。
   - 恢复 `opt_addr` 对未逃逸 owning 结构体的标量替换并在拆分词上保留 `locals_owning`（`src/xu/opt/opt_addr.xu`），在 `store_ptr_into_local` 中豁免只写第 0 个描述符参数的运行时辅助调用（`src/xu/opt/opt_loop_bce.xu`），并在 `opt_dse_block_stores`（`src/xu/opt/opt_fold_p3.xu`）新增基于独占参数 `scope_id` 的不相交死存储消除。
+  - 在 `src/xu/opt/opt_licm_carry.xu` 新增非循环直连 `RT_ALLOC`/`RT_ALLOC_UNZEROED` 分配的不相交别名域追踪，使标量替换（SROA）后的切片缓冲区保留不相交性以支持 `.piv` 存写到读取循环传递优化，并在 `scripts/test_v018_features.py` 新增 `dp_piv_carry` 回归测试。
   - 将 `xu`、`xu-setup`、`xu-desktop` 与 `scripts/module_versions.py` 的版本真源统一收口至 `src/internal/toolpath/mod.xu`（`toolpath.toolchain_version()`）。
 - **内存安全加固（M1 批次 — 运行时、标准库与 `unsafe` 门禁）**：
   - 将接口/错误堆盒引用计数（`src/xu/lower/lower_resource.xu`、`lower_iface.xu`、`lower_err.xu` 中的 `BOX_RC` 增加、释放与 `as` 拆箱）改为通过 `shared_atomic_load`/`shared_atomic_add` 执行原子操作。

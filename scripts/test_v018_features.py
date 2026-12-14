@@ -879,6 +879,93 @@ def run_review_regression_cli_checks(xu: Path, tmpdir: Path, name_filter: str) -
             return f"const_bce output mismatch: opt={outs['']!r} noopt={outs['--no-opt']!r}"
         return None
 
+    def check_dp_piv_carry() -> Optional[str]:
+        code = (
+            "@main\n"
+            "fn dp_step_alias(a $&[]int, b &[]int) {\n"
+            "    $c := 1\n"
+            "    while c < a.len && c < b.len {\n"
+            "        a[c] = b[c - 1] + 1\n"
+            "        c += 1\n"
+            "    }\n"
+            "}\n"
+            "fn dp_run(n int) int {\n"
+            "    $prev := []int{}\n"
+            "    $curr := []int{}\n"
+            "    $e := []int{}\n"
+            "    $i := 0\n"
+            "    while i < n {\n"
+            "        prev.push(i * 3 + 1)\n"
+            "        curr.push(i * 2)\n"
+            "        e.push(-10)\n"
+            "        i += 1\n"
+            "    }\n"
+            "    $best := 0\n"
+            "    $r := 1\n"
+            "    while r < 24 {\n"
+            "        curr[0] = 0\n"
+            "        $f := -100\n"
+            "        $c := 1\n"
+            "        while c < n {\n"
+            "            eg := prev[c] - 5\n"
+            "            ev := e[c] - 1\n"
+            "            $e_best := ev\n"
+            "            if eg > e_best { e_best = eg }\n"
+            "            e[c] = e_best\n"
+            "            fg := curr[c - 1] - 5\n"
+            "            fv := f - 1\n"
+            "            if fv > fg { f = fv } else { f = fg }\n"
+            "            $sc := prev[c - 1] + ((c + r) & 3)\n"
+            "            if e_best > sc { sc = e_best }\n"
+            "            if f > sc { sc = f }\n"
+            "            if 0 > sc { sc = 0 }\n"
+            "            curr[c] = sc\n"
+            "            if sc > best { best = sc }\n"
+            "            c += 1\n"
+            "        }\n"
+            "        $t := ~prev\n"
+            "        prev = ~curr\n"
+            "        curr = ~t\n"
+            "        r += 1\n"
+            "    }\n"
+            "    dp_step_alias($&prev, &curr)\n"
+            "    << best + prev[n - 1]\n"
+            "}\n"
+            "fn main() int {\n"
+            "    println(dp_run(32))\n"
+            "    << 0\n"
+            "}\n"
+        )
+        src_path = rdir / "canary_dp_piv_carry.xu"
+        src_path.write_text(code, encoding="utf-8")
+        outs: dict[str, str] = {}
+        for mode in ("", "--no-opt"):
+            out_bin = rdir / f"canary_dp_piv_carry_{mode.lstrip('-') or 'def'}"
+            cmd = [str(xu), "build", str(src_path), "-o", str(out_bin)] + ([mode] if mode else [])
+            pb = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)
+            if pb.returncode != 0:
+                return f"dp_piv_carry ({mode or 'default'}) build failed: {pb.stdout}\n{pb.stderr}"
+            pr = subprocess.run([str(out_bin)], capture_output=True, text=True, timeout=30)
+            if pr.returncode != 0:
+                return f"dp_piv_carry ({mode or 'default'}) run failed: rc={pr.returncode} {pr.stderr}"
+            outs[mode] = pr.stdout.replace("\r\n", "\n")
+        if outs[""] != outs["--no-opt"]:
+            return f"dp_piv_carry output mismatch: opt={outs['']!r} noopt={outs['--no-opt']!r}"
+        if platform.system() == "Darwin" and shutil.which("arch") is not None:
+            x64_bin = rdir / "canary_dp_piv_carry_x64"
+            pbx = subprocess.run(
+                [str(xu), "build", "--target", "macos-x64", str(src_path), "-o", str(x64_bin)],
+                capture_output=True, text=True, env=env, timeout=60,
+            )
+            if pbx.returncode != 0:
+                return f"dp_piv_carry (macos-x64) build failed: {pbx.stdout}\n{pbx.stderr}"
+            prx = subprocess.run(["arch", "-x86_64", str(x64_bin)], capture_output=True, text=True, timeout=30)
+            if prx.returncode != 0:
+                return f"dp_piv_carry (macos-x64) run failed: rc={prx.returncode} {prx.stderr}"
+            if prx.stdout.replace("\r\n", "\n") != outs[""]:
+                return f"dp_piv_carry x64 parity mismatch: arm64={outs['']!r} x64={prx.stdout!r}"
+        return None
+
     check_case("json_diag_parse_error", check_json_diag_parse_error)
     check_case("introspect_jsonl_parse_recovery", check_introspect_jsonl_survives_parse_error)
     check_case("smt_verifier_introduced_trap", check_smt_trap_detection)
@@ -887,6 +974,7 @@ def run_review_regression_cli_checks(xu: Path, tmpdir: Path, name_filter: str) -
     check_case("codegen_loop_canary", check_codegen_loop_canary)
     check_case("midexit_unroll_and_addr_bce", check_midexit_unroll_and_addr_bce)
     check_case("const_bce_coalesce", check_const_bce_coalesce)
+    check_case("dp_piv_carry", check_dp_piv_carry)
     check_case("x64_div_bypass", check_x64_div_bypass)
     return results
 
