@@ -13,6 +13,8 @@
   - Added the `codegen_loop_canary` regression check in `scripts/test_v018_features.py` covering output equivalence and macOS ARM64 NEON `.2d` / 4× table-lookup codegen.
 - **ELF Binary Size Fix**:
   - Updated `src/xu/obj/elf.xu` (`elf_linux_static_code_vaddr`, `elf_write_linux_static_executable`) to place `.text` at a 4 KiB-aligned file offset (`code_off := elf_align_up(ro_end, 4096)`) while keeping `p_align == page` (64 KiB on `linux-arm64` and `linux-loongarch64`), trimming `PT_LOAD` (`PF_R`) to `ro_end` and using a zero-length `PT_GNU_RELRO` on static-PIE binaries with no writable segments (~60 KiB binary size reduction on 64 KiB-page Linux targets).
+- **x86-64 Codegen**:
+  - Updated `src/xu/codegen/x64_base_helpers.xu` (`x64_divmod`) and `src/xu/codegen/x64_base_opt.xu` (`x64_emit_guarded_idiv`) to emit a runtime 32-bit unsigned `div r32` fast path (`(rax | rm) >> 32 == 0`) for variable signed division and remainder before falling back to 64-bit `cqo; idiv`, with `x64_div_bypass` Rosetta regression coverage in `scripts/test_v018_features.py`.
 
 ---
 

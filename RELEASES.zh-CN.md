@@ -13,6 +13,8 @@
   - 在 `scripts/test_v018_features.py` 新增 `codegen_loop_canary` 回归检查，校验默认优化与 `--no-opt` 输出一致及 macOS ARM64 下 `.2d` 向量化/4× 查表展开代码生成特征。
 - **ELF 产物体积优化**：
   - 更新 `src/xu/obj/elf.xu`（`elf_linux_static_code_vaddr`、`elf_write_linux_static_executable`），对 Linux 静态 PIE 可执行文件将 `.text` 文件偏移按 4 KiB 对齐（`elf_align_up(ro_end, 4096)`），同时保持 `p_align == page`（在 `linux-arm64` 与 `linux-loongarch64` 上为 64 KiB 并通过 `elf_next_seg_vaddr` 保证模页同余），将只读 `PT_LOAD` 大小收敛为 `ro_end`、无写段静态 PIE 的 `PT_GNU_RELRO` 设为 0 长度，从而使 64 KiB 页 Linux 目标的可执行文件体积缩减约 60 KiB。
+- **x86-64 代码生成优化**：
+  - 更新 `src/xu/codegen/x64_base_helpers.xu`（`x64_divmod`）与 `src/xu/codegen/x64_base_opt.xu`（`x64_emit_guarded_idiv`），为可变有符号整型除法与取模加入 `(rax | rm) >> 32 == 0` 的 32 位无符号 `div r32` 快速路径（大值回退 64 位 `cqo; idiv`），并在 `scripts/test_v018_features.py` 新增 `x64_div_bypass` Rosetta 等价性与 `divl` 回归测试。
 
 ---
 
