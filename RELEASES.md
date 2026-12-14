@@ -6,6 +6,14 @@
 
 ---
 
+## Xu 0.18.6
+
+- **Optimizer & Performance Fixes**:
+  - Updated `src/xu/opt/opt_byte_gather.xu` (`drc_avail_strictly_doms` in `opt_dom_and_ro_buf_const` Step 3A) to prevent forwarding loop-defined non-constant SSA temporaries across natural loop boundaries into exit blocks, restoring counted-loop 4× unrolling and NEON/x64 IV-reduction vectorization for loops rotated before `opt_unroll_ex` (`nested_loop`, `fn_val_sum`, `match_sum`).
+  - Added the `codegen_loop_canary` regression check in `scripts/test_v018_features.py` covering output equivalence and macOS ARM64 NEON `.2d` / 4× table-lookup codegen.
+
+---
+
 ## Xu 0.18.5
 
 - **WebAssembly Backend Fix**:

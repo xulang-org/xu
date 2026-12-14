@@ -478,11 +478,63 @@ def run_review_regression_cli_checks(xu: Path, tmpdir: Path, name_filter: str) -
             return f"expected 2 scoped edits on lines 1-2, got {edits!r}"
         return None
 
+    def check_codegen_loop_canary() -> Optional[str]:
+        import re as _re
+        cases = [
+            (
+                "nested_loop",
+                "@main\nfn main() int {\n    $s := 0\n    $i := 0\n    while i < 400 {\n        $j := 0\n        while j < 400 {\n            s += (i * j) & 1023\n            j += 1\n        }\n        i += 1\n    }\n    println(s)\n    << 0\n}\n",
+                f"{sum((i * j) & 1023 for i in range(400) for j in range(400))}\n",
+                "vec2d",
+            ),
+            (
+                "fn_val_sum",
+                "@main\nfn bump(x int) int {\n    << x + 1\n}\nfn main() int {\n    f := bump\n    $s := 0\n    $i := 0\n    while i < 100000 {\n        s += f(i & 7)\n        i += 1\n    }\n    println(s)\n    << 0\n}\n",
+                "450000\n",
+                "vec2d",
+            ),
+            (
+                "match_sum",
+                "@main\nfn main() int {\n    $s := 0\n    $i := 0\n    while i < 300000 {\n        k := i & 7\n        match k {\n            0 { s += 1 }\n            1 { s += 3 }\n            2 { s += 5 }\n            3 { s += 7 }\n            4 { s += 11 }\n            5 { s += 13 }\n            6 { s += 17 }\n            else { s += 19 }\n        }\n        i += 1\n    }\n    println(s)\n    println(i)\n    << 0\n}\n",
+                "2850000\n300000\n",
+                "unroll4_ldr",
+            ),
+        ]
+        is_macos_arm64 = sys.platform == "darwin" and platform.machine() == "arm64"
+        for name, code, expect, asm_kind in cases:
+            src_path = rdir / f"canary_{name}.xu"
+            src_path.write_text(code, encoding="utf-8")
+            for mode in ("", "--no-opt"):
+                out_bin = rdir / f"canary_{name}_{mode.lstrip('-') or 'def'}"
+                cmd = [str(xu), "build", str(src_path), "-o", str(out_bin)] + ([mode] if mode else [])
+                pb = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)
+                if pb.returncode != 0:
+                    return f"{name} ({mode or 'default'}) build failed: {pb.stdout}\n{pb.stderr}"
+                pr = subprocess.run([str(out_bin)], capture_output=True, text=True, timeout=30)
+                if pr.returncode != 0:
+                    return f"{name} ({mode or 'default'}) run failed: rc={pr.returncode} {pr.stderr}"
+                if pr.stdout.replace("\r\n", "\n") != expect:
+                    return f"{name} ({mode or 'default'}) stdout mismatch: got={pr.stdout!r}, want={expect!r}"
+                if mode == "" and is_macos_arm64:
+                    dis = subprocess.run(["otool", "-tv", str(out_bin)], capture_output=True, text=True, timeout=30)
+                    if dis.returncode != 0:
+                        return f"{name} otool failed: {dis.stderr}"
+                    if asm_kind == "vec2d":
+                        n2d = dis.stdout.count(".2d")
+                        if n2d < 4:
+                            return f"{name} lost NEON .2d vectorization: count={n2d}"
+                    elif asm_kind == "unroll4_ldr":
+                        nldr = len(_re.findall(r"ldr\s+x\d+,\s*\[x\d+,\s*x\d+,\s*lsl #3\]", dis.stdout))
+                        if nldr < 4:
+                            return f"{name} lost 4x unrolled table lookup: ldr_lsl3={nldr}"
+        return None
+
     check_case("json_diag_parse_error", check_json_diag_parse_error)
     check_case("introspect_jsonl_parse_recovery", check_introspect_jsonl_survives_parse_error)
     check_case("smt_verifier_introduced_trap", check_smt_trap_detection)
     check_case("wasm_freestanding_and_f32", check_wasm_freestanding_and_f32)
     check_case("lsp_scoped_rename", check_lsp_scoped_rename)
+    check_case("codegen_loop_canary", check_codegen_loop_canary)
     return results
 
 
