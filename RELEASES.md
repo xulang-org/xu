@@ -6,6 +6,15 @@
 
 ---
 
+## Xu 0.18.7
+
+- **Optimizer & Performance Improvements**:
+  - Added header invariant-exit unswitching (`unsw_try_header_inv_exit` in `src/xu/opt/opt_loop_full.xu`) and 2-block mid-exit counted-loop full unrolling with safe single-def header-escaping temp rewriting (`fu_try_shape_c_midexit` in `src/xu/opt/opt_loop_p11.xu`).
+  - Updated `src/xu/opt/opt_loop_bce.xu` (`version_loop_dbg`) to route `MI_ADDR` local slice descriptors through `ptr_under_store` + `inv_resolve_root` + `inv_cand_disjoint` disjointness verification instead of rejecting whenever a hoisted element-buffer pointer store is present, restoring full BCE versioning and downstream optimization on field-arithmetic loops (`x25519_dh`).
+  - Added `midexit_unroll_and_addr_bce` regression coverage in `scripts/test_v018_features.py`.
+
+---
+
 ## Xu 0.18.6
 
 - **Optimizer & Performance Fixes**:

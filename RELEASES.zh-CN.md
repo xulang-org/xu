@@ -6,6 +6,15 @@
 
 ---
 
+## Xu 0.18.7
+
+- **优化器与性能改进**：
+  - 在 `src/xu/opt/opt_loop_full.xu` 新增循环头不变量退出条件切换（`unsw_try_header_inv_exit`），并在 `src/xu/opt/opt_loop_p11.xu` 新增支持单定义循环头逃逸临时值重写的双块中置退出计数循环全展开（`fu_try_shape_c_midexit`）。
+  - 更新 `src/xu/opt/opt_loop_bce.xu`（`version_loop_dbg`），在循环存在外提数据指针写操作时不再直接拒绝 `MI_ADDR` 局部切片描述符，而是纳入 `ptr_under_store` 与 `inv_resolve_root`/`inv_cand_disjoint` 不相交校验路径，恢复域运算与局部切片循环的边界检查版本化与后续展开优化（`x25519_dh`）。
+  - 在 `scripts/test_v018_features.py` 新增 `midexit_unroll_and_addr_bce` 回归测试。
+
+---
+
 ## Xu 0.18.6
 
 - **优化器与性能修复**：

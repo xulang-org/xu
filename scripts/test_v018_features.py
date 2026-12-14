@@ -736,12 +736,81 @@ def run_review_regression_cli_checks(xu: Path, tmpdir: Path, name_filter: str) -
                         return f"{tname} macos-x64 ({mode or 'default'}) expected rc=1 + {expected_err!r}, got rc={pr.returncode} err={pr.stderr!r}"
         return None
 
+    def check_midexit_unroll_and_addr_bce() -> Optional[str]:
+        import re as _re
+        code = (
+            "@main\n"
+            "fn car16(o $&[]int) {\n"
+            "    $i := 0\n"
+            "    while i < 16 {\n"
+            "        c := o[i] >> 16\n"
+            "        o[i] = o[i] & 65535\n"
+            "        if i < 15 {\n"
+            "            o[i + 1] += c\n"
+            "        } else {\n"
+            "            o[0] += c * 38\n"
+            "        }\n"
+            "        i += 1\n"
+            "    }\n"
+            "}\n"
+            "fn run_local_addr_bce(seed int) int {\n"
+            "    $t := []int{}\n"
+            "    $i := 0\n"
+            "    while i < 16 {\n"
+            "        t.push(seed + i * 70001)\n"
+            "        i += 1\n"
+            "    }\n"
+            "    t[0] = t[0] + 130996\n"
+            "    i = 1\n"
+            "    while i < 16 {\n"
+            "        t[i] = t[i] + 131070 - i\n"
+            "        i += 1\n"
+            "    }\n"
+            "    car16($&t)\n"
+            "    car16($&t)\n"
+            "    $acc := 0\n"
+            "    i = 0\n"
+            "    while i < 16 {\n"
+            "        acc += t[i]\n"
+            "        i += 1\n"
+            "    }\n"
+            "    << acc\n"
+            "}\n"
+            "fn main() int {\n"
+            "    println(run_local_addr_bce(123456))\n"
+            "    << 0\n"
+            "}\n"
+        )
+        src_path = rdir / "canary_midexit_bce.xu"
+        src_path.write_text(code, encoding="utf-8")
+        outs: dict[str, str] = {}
+        for mode in ("", "--no-opt"):
+            out_bin = rdir / f"canary_midexit_bce_{mode.lstrip('-') or 'def'}"
+            build_env = dict(env)
+            if mode == "":
+                build_env["XU_KEEP_SYMBOLS"] = "1"
+                build_env["XU_DEBUG_FULL"] = "1"
+            cmd = [str(xu), "build", str(src_path), "-o", str(out_bin)] + ([mode] if mode else [])
+            pb = subprocess.run(cmd, capture_output=True, text=True, env=build_env, timeout=60)
+            if pb.returncode != 0:
+                return f"midexit_bce ({mode or 'default'}) build failed: {pb.stdout}\n{pb.stderr}"
+            if mode == "" and "ACCEPT:C" not in pb.stderr:
+                return f"midexit_bce did not trigger ACCEPT:C mid-exit unroll:\n{pb.stderr}"
+            pr = subprocess.run([str(out_bin)], capture_output=True, text=True, timeout=30)
+            if pr.returncode != 0:
+                return f"midexit_bce ({mode or 'default'}) run failed: rc={pr.returncode} {pr.stderr}"
+            outs[mode] = pr.stdout.replace("\r\n", "\n")
+        if outs[""] != outs["--no-opt"]:
+            return f"midexit_bce output mismatch: opt={outs['']!r} noopt={outs['--no-opt']!r}"
+        return None
+
     check_case("json_diag_parse_error", check_json_diag_parse_error)
     check_case("introspect_jsonl_parse_recovery", check_introspect_jsonl_survives_parse_error)
     check_case("smt_verifier_introduced_trap", check_smt_trap_detection)
     check_case("wasm_freestanding_and_f32", check_wasm_freestanding_and_f32)
     check_case("lsp_scoped_rename", check_lsp_scoped_rename)
     check_case("codegen_loop_canary", check_codegen_loop_canary)
+    check_case("midexit_unroll_and_addr_bce", check_midexit_unroll_and_addr_bce)
     check_case("x64_div_bypass", check_x64_div_bypass)
     return results
 
