@@ -1,7 +1,7 @@
 # GPU texture layouts
 
 `#gpu/layout` computes 2D texture and transfer-buffer layouts without opening a
-window, creating a GPU device, loading SDL, or allocating pixel payloads.
+window, creating a GPU device, or allocating pixel payloads.
 
 ```xu
 #gpu/layout
@@ -24,13 +24,11 @@ levels. Returned level descriptions are independent value copies.
 
 The format catalog covers R/RG/RGBA unorm or floating formats, RGBA8/BGRA8 sRGB,
 32-bit float depth, and BC1/BC3/BC5/BC7 blocks. These are Xu format IDs, not
-SDL, Metal, Vulkan or Direct3D enum values. Metadata availability does not imply
+Metal, Vulkan or Direct3D enum values. Metadata availability does not imply
 hardware or usage support; the backend must query the actual device. Tight
 sizes describe logical texels/blocks, not driver allocation or memory usage.
 Device maximums, application budgets, copies and mip generation stay with
 their respective device or renderer services.
 
-The format and transfer concepts follow the
-[SDL format definitions](https://wiki.libsdl.org/SDL3/SDL_GPUTextureFormat) and
-[texture transfer description](https://wiki.libsdl.org/SDL3/SDL_GPUTextureTransferInfo).
+The format and transfer concepts use portable Xu layout rules independently of driver enums.
 Alignment is explicit rather than imposing one backend's padding on all users.

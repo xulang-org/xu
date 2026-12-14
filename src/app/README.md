@@ -3,7 +3,7 @@
 `#app.next_frame()` suspends a Phone game application until the system requests
 the next frame. It returns `false` during normal shutdown. A game keeps its
 ordinary typed owners and local state around the loop; the host preserves its
-execution stack on the SDL application thread. Errors propagate normally.
+execution stack on the native application thread. Errors propagate normally.
 
 ```xu
 #app
@@ -24,14 +24,13 @@ The host retains an 8 MiB guarded application stack. `next_frame` is the frame
 boundary; it does not automatically run other Xu tasks or render anything.
 Return promptly to that boundary, and allow `false` to unwind local owners.
 Creating GPU resources, submitting frames and releasing owners stay on the
-same SDL thread. On Android this differs from the Java UI thread.
+same main thread. On Android this differs from the Java UI thread.
 
-In this host mode `window.pump()` only routes the copied callback inbox; SDL
-alone pumps the OS queue. Event/text data is copied before callbacks return.
+In this host mode `window.pump()` only routes the copied callback inbox; the host
+runtime pumps the OS queue. Event/text data is copied before callbacks return.
 
 Calling `next_frame` from an ordinary executable without the game host throws.
-The current implementation targets ARM64 iOS devices and Android. SDL GPU does
-not support iOS Simulator. See the [Phone game profile](../ui/host/phone/README.md)
+The current implementation targets ARM64 iOS devices and Android. Native GPU game profile requires a physical `ios-arm64` device instead of iOS Simulator. See the [Phone game profile](../ui/host/phone/README.md)
 and `../examples/phone_game` ([`xulang-org/examples`](https://github.com/xulang-org/examples/tree/main/phone_game)) for a native GPU presentation probe.
 
 `app.resume_epoch()` changes when the host enters the foreground. Reset the

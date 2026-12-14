@@ -35,7 +35,7 @@ closure; it does not destroy the owner from inside event handling.
 
 Call process-wide `pump()` once per update, then drain each window with `poll()`
 until `EVENT_NONE`. Polling does not pump the OS. `pending_events()` reports the
-copied queue length. SDL event/text pointers never escape the synchronous native
+copied queue length. Platform event/text pointers never escape the synchronous native
 boundary; returned event strings remain valid after further pumping, queue
 reuse and window closure. UTF-8 and IME codepoint selection ranges are validated
 using the standard Xu UTF-8 library. Invalid input yields INPUT_RESET.
@@ -57,13 +57,12 @@ Pointer values retain fractions. Logical positions differ from surface pixels;
 relative motion retains backend units. See the [event data contract](events/README.md)
 for key namespaces, modifiers, wheel signs, button masks, timestamps and metadata.
 
-`pump()` temporarily filters the current SDL queue without installing a permanent
-watch/filter. Owned window/input events are copied and removed. Unsupported
-owned events drain; touch, pen, gamepad, drag/drop and custom IME candidate-list
-APIs are not provided. Foreign-window, user-defined and global quit events stay
-for their external consumers. A global quit latches close and queues it at most
-once per window. With no windows, pumping is a no-op that loads no SDL library.
-Do not combine this loop with another consumer that drains the whole SDL queue.
+`pump()` temporarily drains the OS queue cleanly into per-window ring buffers.
+Owned window/input events are copied and normalized. Unsupported owned events
+drain; touch, pen, gamepad, drag/drop and custom IME candidate-list APIs are not
+provided. Foreign-window, user-defined and global quit events stay separate. With
+no windows, pumping is a no-op that loads no platform subsystems.
+Do not combine this loop with another consumer that drains the OS queue.
 
 ## Text and pointer controls
 
@@ -74,8 +73,7 @@ not logical keycodes. `text_input_area(x,y,width,height,cursor)` sets the logica
 caret area (positive width/height; cursor offset 0...width); clear it with
 `clear_text_input_area()`. Selection offsets count codepoints, not bytes or
 visual grapheme clusters. Custom editor/IME candidate rendering remains outside
-this API. [SDL text activation](https://wiki.libsdl.org/SDL3/SDL_StartTextInput),
-[editing offsets](https://wiki.libsdl.org/SDL3/SDL_TextEditingEvent).
+this API.
 
 `set_relative_pointer(bool)` and `set_pointer_grab(bool)` request backend modes;
 queries are `relative_pointer()` and `pointer_grab()`. Platform support and focus
@@ -91,15 +89,14 @@ release queued text and presentation descendants before destroying the window.
 Cleanup may wait for GPU completion and reports its first error. Stale owners
 can close again; `live_count()` counts live window owners separately from GPU.
 
-The backend uses SDL 3.2+ and shares private `internal/sdl` with GPU. Import of
-`#window` compiles that source using the same SDK's `xu-native`; no SDL headers
-or application native mapping is needed. SDL loads on first device/window open.
-`XU_SDL_LIBRARY` selects one explicit library with no fallback. Window/device
-owners hold separate balanced video references; the loader stays for process life.
-The pure events package needs neither C tools nor SDL.
+The backend uses pure-Xu `#internal/platform` (AppKit/Metal on macOS, X11/Vulkan/ALSA
+on Linux, Win32/D3D12/WASAPI on Windows, Ring-3 syscalls on XuOS) with zero external
+C libraries. `XU_WINDOW_BACKEND=nonexistent` forces explicit unavailable-backend errors.
+Window/device owners keep separate reference counts; the pure events package needs
+neither C tools nor platform libraries.
 
 Native macOS/Linux/Windows 64-bit targets share the API. Metal presentation has
-real macOS arm64 evidence. Input checks include actual SDL queue routing with
+real macOS arm64 evidence. Input checks cover platform event routing with
 injected key/pointer/text events, exact public ABI/owned-text roundtrips, ASan
 budget/failure/lifetime tests, and real macOS focus notifications. Real OS keyboard/text interaction remains unverified; injected events are
 distinct from physical input. Installed SDK checks

@@ -77,18 +77,6 @@ def make_fake_android_sdk(base: pathlib.Path, *, include_llvm_readelf: bool = Tr
     }
 
 
-def make_fake_sdl_dir(base: pathlib.Path, major: int = 3, minor: int = 4, micro: int = 14) -> pathlib.Path:
-    sdl = base / f"sdl-{major}.{minor}.{micro}"
-    (sdl / "include" / "SDL3").mkdir(parents=True, exist_ok=True)
-    (sdl / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.16)\n")
-    (sdl / "include" / "SDL3" / "SDL_version.h").write_text(
-        f"#define SDL_MAJOR_VERSION {major}\n"
-        f"#define SDL_MINOR_VERSION {minor}\n"
-        f"#define SDL_MICRO_VERSION {micro}\n"
-    )
-    return sdl
-
-
 class TestXuDoctor(unittest.TestCase):
     def test_installed_sdk_root_line_compat(self) -> None:
         target = "macos-arm64" if sys.platform == "darwin" else ("windows-x64" if sys.platform.startswith("win") else "linux-x64")
@@ -154,29 +142,16 @@ class TestXuDoctor(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="xu-doc-android-") as td:
             base = pathlib.Path(td)
             env_ui = make_fake_android_sdk(base, include_llvm_readelf=True, jdk_version="17.0.10")
-            env_ui["XU_PHONE_SDL_SOURCE"] = ""
             res_ui = run_doc(["--target", "android-arm64", "--phone-profile", "ui", "--json"], extra_env=env_ui)
             data_ui = json.loads(res_ui.stdout)
             self.assertEqual(res_ui.returncode, 0, data_ui)
             self.assertTrue(data_ui["passed"], data_ui)
 
-            # Game profile without XU_PHONE_SDL_SOURCE must fail
-            res_no_sdl = run_doc(["--target", "android-arm64", "--phone-profile", "game", "--json"], extra_env=env_ui)
-            self.assertEqual(res_no_sdl.returncode, 1)
-
-            # Wrong SDL version must fail
-            bad_sdl = make_fake_sdl_dir(base, 3, 2, 0)
-            env_bad_sdl = dict(env_ui, XU_PHONE_SDL_SOURCE=str(bad_sdl))
-            res_bad_sdl = run_doc(["--target", "android-arm64", "--phone-profile", "game", "--json"], extra_env=env_bad_sdl)
-            self.assertEqual(res_bad_sdl.returncode, 1)
-
-            # Correct SDL 3.4.14 must pass
-            good_sdl = make_fake_sdl_dir(base, 3, 4, 14)
-            env_good_sdl = dict(env_ui, XU_PHONE_SDL_SOURCE=str(good_sdl))
-            res_good_sdl = run_doc(["--target", "android-arm64", "--phone-profile", "game", "--json"], extra_env=env_good_sdl)
-            data_good = json.loads(res_good_sdl.stdout)
-            self.assertEqual(res_good_sdl.returncode, 0, data_good)
-            self.assertTrue(data_good["passed"], data_good)
+            # Game profile with valid Android SDK must pass without any external SDL source
+            res_game = run_doc(["--target", "android-arm64", "--phone-profile", "game", "--json"], extra_env=env_ui)
+            data_game = json.loads(res_game.stdout)
+            self.assertEqual(res_game.returncode, 0, data_game)
+            self.assertTrue(data_game["passed"], data_game)
 
             # Old JDK 11 must fail
             env_old_jdk = make_fake_android_sdk(base / "oldjdk", jdk_version="11.0.20")
@@ -197,14 +172,12 @@ class TestXuDoctor(unittest.TestCase):
         self.assertIn("xu-doctor", v.stdout)
 
         # --phone-profile game alone should infer --phone mode
-        gp = run_doc(["--phone-profile", "game", "--json"], extra_env={"XU_PHONE_SDL_SOURCE": ""})
+        gp = run_doc(["--phone-profile", "game", "--json"], extra_env={"ANDROID_HOME": "", "JAVA_HOME": ""})
         self.assertEqual(gp.returncode, 1)
         gp_data = json.loads(gp.stdout)
         self.assertEqual(gp_data["schema_version"], 1)
         self.assertEqual(gp_data["mode"], "phone")
-        # XU_PHONE_SDL_SOURCE should be checked once in phone-all mode (not duplicated)
-        sdl_checks = [c for c in gp_data["checks"] if c["name"] == "XU_PHONE_SDL_SOURCE"]
-        self.assertEqual(len(sdl_checks), 1, sdl_checks)
+        self.assertFalse(any("SDL" in c["name"] for c in gp_data["checks"]), gp_data["checks"])
 
         # --sdk --phone combines both sections
         sp = run_doc(["--sdk", "--phone", "--json"])
