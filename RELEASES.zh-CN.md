@@ -12,6 +12,12 @@
   - 在 `src/xu/opt/opt_loop_full.xu` 新增循环头不变量退出条件切换（`unsw_try_header_inv_exit`），并在 `src/xu/opt/opt_loop_p11.xu` 新增支持单定义循环头逃逸临时值重写的双块中置退出计数循环全展开（`fu_try_shape_c_midexit`）。
   - 更新 `src/xu/opt/opt_loop_bce.xu`（`version_loop_dbg`），在循环存在外提数据指针写操作时不再直接拒绝 `MI_ADDR` 局部切片描述符，而是纳入 `ptr_under_store` 与 `inv_resolve_root`/`inv_cand_disjoint` 不相交校验路径，恢复域运算与局部切片循环的边界检查版本化与后续展开优化（`x25519_dh`）。
   - 在 `scripts/test_v018_features.py` 新增 `midexit_unroll_and_addr_bce` 回归测试。
+- **内存安全加固（M1 批次 — 运行时、标准库与 `unsafe` 门禁）**：
+  - 将接口/错误堆盒引用计数（`src/xu/lower/lower_resource.xu`、`lower_iface.xu`、`lower_err.xu` 中的 `BOX_RC` 增加、释放与 `as` 拆箱）改为通过 `shared_atomic_load`/`shared_atomic_add` 执行原子操作。
+  - 在 `src/runtime/core/core.xu` 中将多线程 `free_owned`/`free_checked` 的释放标记写入替换为 `atomic_cas`，并在 `slice_push` 扩容重分配前保存并重算自引用元素偏移。
+  - 修复 `src/slices/mod.xu`（`repeat_*`）与 `src/runtime/core/`（`ffi.xu`、`map.xu`、`core_extra.xu`、`fnval.xu`、`iface.xu`、`err.xu`、`intrin.xu`、`sched_os.xu`）中的整数乘法溢出、失效 `slice_check` 回退、编解码回溯越界及指针有效性校验问题。
+  - 在 `src/runtime/core/sched.xu` 中校验 `map_task_stack` 的 `mprotect` 返回值，为 macOS/Linux `map_tiny_stack` 增加 32 KiB 步进与 16 KiB `PROT_NONE` 保护页，并在单线程 `task_exit` 栈缓存淘汰中补充 `!xuos_stack_slab_enabled()` 判断。
+  - 在 `src/xu/checker/call.xu` 与 `call_hosted.xu` 中要求非 `runtime/core` 模块下调用 `atomic_*(c_ptr)` 与 `c_call6` 时必须位于 `unsafe` 块内。
 
 ---
 

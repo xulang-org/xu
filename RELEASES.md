@@ -12,6 +12,12 @@
   - Added header invariant-exit unswitching (`unsw_try_header_inv_exit` in `src/xu/opt/opt_loop_full.xu`) and 2-block mid-exit counted-loop full unrolling with safe single-def header-escaping temp rewriting (`fu_try_shape_c_midexit` in `src/xu/opt/opt_loop_p11.xu`).
   - Updated `src/xu/opt/opt_loop_bce.xu` (`version_loop_dbg`) to route `MI_ADDR` local slice descriptors through `ptr_under_store` + `inv_resolve_root` + `inv_cand_disjoint` disjointness verification instead of rejecting whenever a hoisted element-buffer pointer store is present, restoring full BCE versioning and downstream optimization on field-arithmetic loops (`x25519_dh`).
   - Added `midexit_unroll_and_addr_bce` regression coverage in `scripts/test_v018_features.py`.
+- **Memory-Safety Hardening (Batch M1 — Runtime, Stdlib & `unsafe` Gates)**:
+  - Made interface/error box refcounting (`BOX_RC` retain, release, and `as` unboxing in `src/xu/lower/lower_resource.xu`, `lower_iface.xu`, `lower_err.xu`) atomic via `shared_atomic_load`/`shared_atomic_add`.
+  - Replaced non-atomic MT free tag updates in `free_owned` and `free_checked` (`src/runtime/core/core.xu`) with `atomic_cas`, and preserved aliased self-elements in `slice_push` across buffer reallocation.
+  - Added integer-overflow, match-distance, pointer-tag, and slice-bounds hardening across `src/slices/mod.xu` (`repeat_*`) and `src/runtime/core/` (`ffi.xu`, `map.xu`, `core_extra.xu`, `fnval.xu`, `iface.xu`, `err.xu`, `intrin.xu`, `sched_os.xu`).
+  - Checked `mprotect` return status in `map_task_stack`, added 16 KiB `PROT_NONE` guard pages with 32 KiB stride in `map_tiny_stack` on macOS/Linux, and guarded XuOS ST `task_exit` stack-cache unmapping with `!xuos_stack_slab_enabled()` (`src/runtime/core/sched.xu`).
+  - Enforced `unsafe` blocks for `atomic_load`/`atomic_store`/`atomic_add`/`atomic_cas(c_ptr)` (`src/xu/checker/call.xu`) and `c_call6` (`src/xu/checker/call_hosted.xu`).
 
 ---
 
