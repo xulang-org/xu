@@ -238,7 +238,7 @@ fn main() int { << run() >>> (err){ eprintln(err.msg())
 
 
 def gpu_layout(xu: str, project: Path, env):
-    """Exercise the installed layout API without a window or SDL runtime."""
+    """Exercise the installed layout API without a window or GPU device."""
     project.mkdir()
     (project / "gpu_layout.xu").write_text('''@main
 #gpu/layout
@@ -279,7 +279,7 @@ fn main() int {
         << 1 }
 }
 ''')
-    isolated = env | {"SDL_VIDEODRIVER": "nonexistent", "XU_GAME_SDL_LIBRARY": "nonexistent"}
+    isolated = env | {"XU_WINDOW_BACKEND": "nonexistent", "XU_GPU_BACKEND": "nonexistent"}
     program = project / ("gpu layout.exe" if os.name == "nt" else "gpu layout")
     for flags in ((), ("--no-opt",)):
         run([xu, "build", "gpu_layout.xu", *flags, "-o", str(program)], cwd=project, env=isolated)
@@ -294,7 +294,7 @@ def gpu_device_import(xu: str, project: Path, env):
 #gpu
 #strings
 // Compile the public compute surface on every SDK target. This path is not
-// executed without a real device; the runtime test below rejects missing SDL.
+// executed without a real device; the runtime test below rejects unavailable backend.
 fn invalid_texture_reference() bool {
     reference := gpu.TextureRef{}
     reference.validate() >>> (err){ << true }
@@ -345,7 +345,7 @@ fn check() int {
     assert(invalid_texture_reference() && invalid_device_reference())
     $device := gpu.open(gpu.DeviceOptions{backend: gpu.AUTO, debug: false, shader_formats: 0}) >>> (err) {
         message := err.msg()
-        assert(strings.contains(&message, "SDL 3 runtime unavailable"))
+        assert(strings.contains(&message, "GPU backend unavailable"))
         println("GPU device: source backend, explicit missing-runtime error")
         << 0
     }
@@ -355,11 +355,11 @@ fn check() int {
 fn main() int { << check() >>> (err) { eprintln(err.msg())
     << 1 } }
 ''')
-    isolated = env | {"XU_SDL_LIBRARY": str(project / "missing SDL runtime")}
+    isolated = env | {"XU_GPU_BACKEND": "nonexistent"}
     program = project / ("GPU device.exe" if os.name == "nt" else "GPU device")
     run([xu, "build", "main.xu", "-o", str(program)], cwd=project, env=isolated)
     assert run([str(program)], cwd=project, env=isolated).strip() == "GPU device: source backend, explicit missing-runtime error"
-    print("installed-sdk: gpu-device-import PASS (compute API compile, no SDL headers/runtime or application native declaration)")
+    print("installed-sdk: gpu-device-import PASS (compute API compile, pure-Xu #internal/platform backend)")
 
 
 def window_event_data(xu: str, project: Path, env):
@@ -367,16 +367,16 @@ def window_event_data(xu: str, project: Path, env):
     project.mkdir()
     (project / "main.xu").write_text('@main\n#window/events\nfn main() int {\n    $event := events.empty()\n    assert(event.kind==events.EVENT_NONE && event.text=="")\n    event.kind=events.EVENT_KEY_DOWN\n    event.physical_key=events.KEY_A\n    event.logical_key=228\n    event.modifiers=events.MOD_LEFT_SHIFT | events.MOD_RIGHT_CTRL\n    event.x=12.5\n    event.text="你好🎮"\n    assert(event.physical_key==4 && event.logical_key==228 && event.modifiers==9)\n    assert(event.x==12.5 && event.text=="你好🎮")\n    event.kind=events.EVENT_INPUT_RESET\n    event.reset_reason=events.RESET_QUEUE_FULL\n    assert(event.reset_reason==1 && events.QUEUE_CAPACITY==256)\n    println("Window events: pure owned portable data")\n    << 0\n}\n')
     isolated = env | {"XU_NATIVE_CC": str(project / "missing compiler"),
-                      "XU_SDL_LIBRARY": str(project / "missing SDL runtime")}
+                      "XU_WINDOW_BACKEND": "nonexistent"}
     program = project / ("Window events.exe" if os.name == "nt" else "Window events")
     for flags in ((), ("--no-opt",)):
         run([xu, "build", "main.xu", *flags, "-o", str(program)], cwd=project, env=isolated)
         assert run([str(program)], cwd=project, env=isolated).strip() == "Window events: pure owned portable data"
-    print("installed-sdk: window-event-data PASS (default and --no-opt; no native compiler or SDL)")
+    print("installed-sdk: window-event-data PASS (default and --no-opt; no native compiler or platform backend)")
 
 
 def window_surface_import(xu: str, project: Path, env):
-    """Compile window/surface APIs and run only explicit missing-SDL handling."""
+    """Compile window/surface APIs and verify explicit unavailable-backend handling."""
     project.mkdir()
     (project / "main.xu").write_text('''@main
 #window
@@ -408,7 +408,7 @@ fn check() int {
     options := window.Options{title: "SDK window",width: 64,height: 64,resizable: false,high_pixel_density: true,hidden: true}
     $target := window.open(&options) >>> (err) {
         message := err.msg()
-        assert(strings.contains(&message,"SDL 3 runtime unavailable"))
+        assert(strings.contains(&message,"window platform backend unavailable"))
         println("Window: shared source backend, explicit missing-runtime error")
         << 0
     }
@@ -442,7 +442,7 @@ fn check() int {
 fn main() int { << check() >>> (err) { eprintln(err.msg())
     << 1 } }
 ''')
-    isolated = env | {"XU_SDL_LIBRARY": str(project / "missing shared SDL runtime")}
+    isolated = env | {"XU_WINDOW_BACKEND": "nonexistent"}
     program = project / ("Window surface.exe" if os.name == "nt" else "Window surface")
     run([xu, "build", "main.xu", "-o", str(program)], cwd=project, env=isolated)
     assert run([str(program)], cwd=project, env=isolated).strip() == "Window: shared source backend, explicit missing-runtime error"
@@ -584,7 +584,7 @@ fn main() int { << check() >>> (err) { eprintln(err.msg())
     (project / 'main.xu').write_text(source)
     program = project / ('binary floats.exe' if os.name == 'nt' else 'binary floats')
     isolated = env | {'XU_NATIVE_CC': str(project / 'missing C compiler'),
-                      'XU_SDL_LIBRARY': str(project / 'missing SDL runtime')}
+                      'XU_WINDOW_BACKEND': 'nonexistent'}
     for flags in ((), ('--no-opt',)):
         run([xu, 'build', 'main.xu', 'runtime_probe.xu', *flags, '-o', str(program)], cwd=project, env=isolated)
         assert run([str(program)], cwd=project, env=isolated).strip() == 'Binary floats: IEEE reference, tight bytes, endian, COW and failure atomicity'

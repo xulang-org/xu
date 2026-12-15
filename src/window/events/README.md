@@ -1,14 +1,14 @@
 # Portable window event data
 
 `#window/events` contains only Xu data/constants. It has no native compiler,
-SDL, GPU, file, scene or window-creation dependency. `window.Window.poll()`
+GPU, file, scene or window-creation dependency. `window.Window.poll()`
 returns an owned `Event`; game input actions belong in engine adapters.
 
 `EVENT_NONE` means an empty queue. Lifecycle events cover close, focus and
 logical/pixel resize. Keyboard events separate physical USB HID keyboard-page
 usages 4...231 (0 unknown) from logical keys: printable Unicode scalars, or
 `KEY_SPECIAL_BASE + physical key` for named control/navigation keys. Unknown
-or unsupported keys use 0. Modifier bits use the constants here, not SDL masks.
+or unsupported keys use 0. Modifier bits use the constants here, not OS/toolkit masks.
 Text/IME events are separate from key presses; do not derive text from keycodes.
 
 Pointer positions are fractional logical window coordinates; relative movement

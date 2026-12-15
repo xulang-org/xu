@@ -23,13 +23,9 @@ for cand in "$ndk"/toolchains/llvm/prebuilt/*/bin/llvm-readelf; do
   if [ -x "$cand" ]; then readelf_bin="$cand"; break; fi
 done
 if [ -z "$readelf_bin" ]; then printf 'Missing llvm-readelf under %s/toolchains/llvm/prebuilt\n' "$ndk" >&2; exit 1; fi
-for library in build/native/libmain.so build/native/native/SDL/libSDL3.so; do
-  "$readelf_bin" \
-    -lW "$library" > build/elf-alignment.txt
-  awk '$1=="LOAD" { count++; if ($NF!="0x4000") bad=1 } END { exit (!count || bad) }' build/elf-alignment.txt
-done
-find native/SDL/android-project/app/src/main/java -name '*.java' > build/java-sources.txt
-printf '%s\n' MainActivity.java >> build/java-sources.txt
+"$readelf_bin" -lW build/native/libmain.so > build/elf-alignment.txt
+awk '$1=="LOAD" { count++; if ($NF!="0x4000") bad=1 } END { exit (!count || bad) }' build/elf-alignment.txt
+printf '%s\n' MainActivity.java > build/java-sources.txt
 "$JAVA_HOME/bin/javac" --release 17 -classpath "$android" -d build/classes @build/java-sources.txt
 (cd build/classes && zip -q -r ../classes.jar .)
 "$tools/d8" --min-api 26 --lib "$android" --output build/dex build/classes.jar
@@ -44,7 +40,6 @@ else
     --version-code '@VERSION_CODE@' --version-name '@APP_VERSION@' -o build/unsigned.apk
 fi
 cp build/native/libmain.so build/apk/lib/arm64-v8a/
-cp build/native/native/SDL/libSDL3.so build/apk/lib/arm64-v8a/
 cp build/dex/classes.dex build/apk/
 (cd build/apk && zip -q -r ../unsigned.apk lib classes.dex)
 "$tools/zipalign" -P 16 -f 4 build/unsigned.apk build/aligned.apk

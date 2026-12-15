@@ -1,9 +1,10 @@
-/* Bounded callback-mode SDL event inbox shared by App.c and tests.
- * SDL's callback host owns the raw queue; only the owner thread pops events
- * into Xu's pure-Xu SDL decoder. */
-#include <SDL3/SDL.h>
+/* Bounded callback-mode event inbox shared by App.c and tests. */
+#ifndef XU_PHONE_CALLBACK_INBOX_H
+#define XU_PHONE_CALLBACK_INBOX_H
+
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -20,7 +21,7 @@ enum {
 };
 
 typedef struct {
-    SDL_Event event;
+    uint8_t raw[128];
     char *text;
 } CallbackEvent;
 
@@ -29,7 +30,7 @@ static CallbackEvent pump_events[XU_CB_EVENT_CAPACITY];
 static unsigned callback_count, pump_count, pump_index;
 static size_t callback_text_bytes;
 static bool callback_overflow, callback_suspended, callback_accepting, callback_quit, callback_mode;
-static SDL_WindowID callback_closes[XU_CB_EVENT_CAPACITY];
+static unsigned int callback_closes[XU_CB_EVENT_CAPACITY];
 static unsigned callback_close_count;
 static pthread_mutex_t callback_mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -43,62 +44,16 @@ static void clear_pump_events(void) {
     pump_index = 0;
 }
 
-void xu_sdl_callback_begin(void) {
+static inline void xu_phone_callback_begin(void) {
     pthread_mutex_lock(&callback_mutex);
     callback_accepting = true;
     callback_mode = true;
     pthread_mutex_unlock(&callback_mutex);
 }
 
-void xu_sdl_callback_suspend(void) {
+static inline void xu_phone_callback_suspend(void) {
     pthread_mutex_lock(&callback_mutex);
     if (callback_accepting) callback_suspended = true;
-    pthread_mutex_unlock(&callback_mutex);
-}
-
-void xu_sdl_callback_event(const SDL_Event *event) {
-    if (!event) return;
-    pthread_mutex_lock(&callback_mutex);
-    if (!callback_accepting) {
-        pthread_mutex_unlock(&callback_mutex);
-        return;
-    }
-    if (event->type == SDL_EVENT_QUIT) callback_quit = true;
-    if (event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
-        bool seen = false;
-        for (unsigned i = 0; i < callback_close_count; ++i)
-            if (callback_closes[i] == event->window.windowID) seen = true;
-        if (!seen) {
-            if (callback_close_count < XU_CB_EVENT_CAPACITY)
-                callback_closes[callback_close_count++] = event->window.windowID;
-            else
-                callback_quit = true;
-        }
-    }
-    if (callback_overflow) {
-        pthread_mutex_unlock(&callback_mutex);
-        return;
-    }
-    const char *text = NULL;
-    if (event->type == SDL_EVENT_TEXT_INPUT) text = event->text.text;
-    if (event->type == SDL_EVENT_TEXT_EDITING) text = event->edit.text;
-    size_t bytes = text ? strnlen(text, XU_CB_TEXT_LIMIT + 1) : 0;
-    char *copy = bytes <= XU_CB_TEXT_LIMIT && text ? (char *)malloc(bytes + 1) : NULL;
-    if (callback_count == XU_CB_EVENT_CAPACITY || bytes > XU_CB_TEXT_LIMIT ||
-        bytes > XU_CB_TEXT_BUDGET - callback_text_bytes || (text && !copy)) {
-        free(copy);
-        callback_overflow = true;
-    } else {
-        CallbackEvent *slot = &callback_events[callback_count++];
-        slot->event = *event;
-        slot->text = copy;
-        if (text) {
-            memcpy(copy, text, bytes + 1);
-            if (event->type == SDL_EVENT_TEXT_INPUT) slot->event.text.text = copy;
-            else slot->event.edit.text = copy;
-        }
-        callback_text_bytes += bytes;
-    }
     pthread_mutex_unlock(&callback_mutex);
 }
 
@@ -160,7 +115,6 @@ int xu_phone_callback_pop(void *out_event_bytes, char *text_buf, int text_cap) {
         return 0;
     }
     CallbackEvent *slot = &pump_events[pump_index++];
-    SDL_Event ev = slot->event;
     if (slot->text) {
         size_t len = strlen(slot->text);
         if (!text_buf || text_cap <= 0 || len >= (size_t)text_cap) {
@@ -169,11 +123,9 @@ int xu_phone_callback_pop(void *out_event_bytes, char *text_buf, int text_cap) {
             return -1;
         }
         memcpy(text_buf, slot->text, len + 1);
-        if (ev.type == SDL_EVENT_TEXT_INPUT) ev.text.text = text_buf;
-        else if (ev.type == SDL_EVENT_TEXT_EDITING) ev.edit.text = text_buf;
         free(slot->text);
     }
-    if (out_event_bytes) memcpy(out_event_bytes, &ev, sizeof(ev));
+    if (out_event_bytes) memcpy(out_event_bytes, slot->raw, sizeof(slot->raw));
     memset(slot, 0, sizeof(*slot));
     if (pump_index >= pump_count) {
         pump_count = 0;
@@ -182,7 +134,7 @@ int xu_phone_callback_pop(void *out_event_bytes, char *text_buf, int text_cap) {
     return 1;
 }
 
-void xu_sdl_callback_end(void) {
+static inline void xu_phone_callback_end(void) {
     pthread_mutex_lock(&callback_mutex);
     callback_accepting = false;
     pthread_mutex_unlock(&callback_mutex);
@@ -194,4 +146,5 @@ void xu_sdl_callback_end(void) {
 
 #ifdef __cplusplus
 }
+#endif
 #endif

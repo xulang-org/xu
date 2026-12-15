@@ -41,8 +41,7 @@ passed (staging replaces the existing directory atomically only after
 compilation and copying succeed). Supply `--app-name` and `--version` (or
 `--app-version`) to customize the mobile display name and version string;
 an optional `phone.resources` file in the application module directory packages
-assets for both `ui` and `game` profiles. For the `game` profile, `XU_PHONE_SDL_SOURCE` accepts either a
-git checkout or an unpacked SDL 3.4.14 source tree.
+assets for both `ui` and `game` profiles. For the `game` profile, the native mobile host builds directly against pure-Xu stdlib `#internal/platform` with no external SDL source dependency.
 
 ## UI profile
 
@@ -93,7 +92,7 @@ acceptance require separate validation.
 
 ## Developer CLI & Packaging Flags
 
-- `xu phone doctor [--strict]` — checks Xcode iOS/Simulator SDKs, Android SDK/NDK/CMake, JDK 17+, `sips`, and `XU_PHONE_SDL_SOURCE`.
+- `xu phone doctor [--strict]` — checks Xcode iOS/Simulator SDKs, Android SDK/NDK/CMake, JDK 17+, and `sips`.
 - `xu phone devices` — lists available iOS Simulators (`xcrun simctl`) and connected ADB devices (`adb devices -l`).
 - `xu phone run APP --target TARGET [...]` — packages, builds, and installs/launches onto iOS Simulator or Android device (pass `--build-only` to stop after building).
 - `--internet` — opts in `android.permission.INTERNET` / `ACCESS_NETWORK_STATE` and bundles CA roots (`ca-bundle.pem`) on iOS.

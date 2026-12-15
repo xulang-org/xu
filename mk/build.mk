@@ -110,6 +110,13 @@ $(XU_NATIVE): $(XU) src/cmd/native/xu.xun $(NATIVE_XU) $(XU_PKG_XU) | $(BIN)
 $(XU_XACP): $(XU) src/cmd/xacp/xu.xun $(XACP_XU) $(XU_PKG_XU) | $(BIN)
 	$(call build_product_tool,xu-xacp)
 
+warm-prebuilt-cache: $(XU)
+	@rm -rf "$(BIN)/.xu_prebuilt"
+	@tmp_dir=$$(mktemp -d "$${TMPDIR:-/tmp}/xu_warm.XXXXXX"); \
+	printf '@main\n\nfn main() int {\n    println(args().len)\n    << 0\n}\n' > "$$tmp_dir/main.xu"; \
+	env -u XU_ROOT -u XU_STDLIB_ROOT -u XUPATH XU_NO_PREBUILT_CACHE=1 XU_CACHE="$(CURDIR)/$(BIN)/.xu_prebuilt" "$(CURDIR)/$(XU)" build "$$tmp_dir/main.xu" -o "$$tmp_dir/warm_bin"; \
+	rc=$$?; rm -rf "$$tmp_dir"; exit $$rc
+
 clean:
 	rm -rf $(BIN)
 	rm -f hello a.out hello.exe
