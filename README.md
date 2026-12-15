@@ -17,7 +17,7 @@
   <a href="https://github.com/xulang-org/xu/releases"><img src="https://img.shields.io/github/v/release/xulang-org/xu?label=Release&color=0284c7" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-emerald.svg" alt="License"></a>
   <a href="https://xulang.org"><img src="https://img.shields.io/badge/Docs-xulang.org-rose" alt="Docs"></a>
-  <a href="https://xulang.org/benchmarks"><img src="https://img.shields.io/badge/Benchmarks-153%20Measured%20%7C%20161%20Suite-amber" alt="Benchmarks"></a>
+  <a href="https://xulang.org/benchmarks"><img src="https://img.shields.io/badge/Benchmarks-161%20Workloads%20%7C%206%20Platforms-amber" alt="Benchmarks"></a>
   <a href="https://github.com/xulang-org/xu/actions/workflows/sdk.yml"><img src="https://github.com/xulang-org/xu/actions/workflows/sdk.yml/badge.svg" alt="SDK CI"></a>
 </p>
 
@@ -125,7 +125,7 @@ fn main() int {
 ## 🎯 Why Xu? Six Core Capabilities
 
 1. **Zero-GC Ownership Without Lifetime Annotation Hell**
-   Compile-time ownership and borrow inference, 64-ary path-sensitive disjoint field borrows, `Opt#&T` ref-payload enums, non-owning `split_mut` (`[$]T`) views, Perceus-inspired slice drop-guided reuse (`opt_drop_reuse`), and compile-time `@obligation` / `@acquire` / `@release` linear contracts.
+   Compile-time ownership and borrow inference, 512-ary path-sensitive disjoint field borrows, `Opt#&T` ref-payload enums, non-owning `split_mut` (`[$]T`) views, Perceus-inspired slice drop-guided reuse (`opt_drop_reuse`), and compile-time `@obligation` / `@acquire` / `@release` linear contracts.
 2. **Native M:N Multi-Core Concurrency & Structured Scopes**
    Built-in M:N scheduler across Linux, macOS, and Windows (x64 & ARM64), call-graph bounded 16 KiB micro-coroutines, stack-to-stack zero-copy channel rendezvous, lexical `xu.scope` borrowing, and `sync.Shared#T` atomic shared handles.
 3. **Visible, Boilerplate-Free Control & Error Flow**
@@ -162,11 +162,11 @@ Real systems and ecosystem repositories engineered in Xu today:
 | Project | What It Proves |
 | :--- | :--- |
 | [**XuOS (`xuos`)**](https://github.com/xulang-org/xuos) | Pure-Xu freestanding x86_64 hybrid microkernel with 60 hardware-verified XNU/Darwin + POSIX subsystems (SMP, VFS, TCP/IP, Mach IPC, `.xex` loader). |
-| [**Official Packages (`packages`)**](https://github.com/xulang-org/packages) | **55 official packages (`v1.63.0`)**: MySQL, PostgreSQL, pure-Xu `dlopen` SQLite, Redis, Kafka, S3, OpenAI/Anthropic/Gemini, MCP, A2A, Agent, RAG, Guardrails, Eval, `voice_tts`, and multi-backend GPU (`gpu`, `metal`, `llm_metal`, `cuda_native`, `vulkan_native`). |
+| [**Official Packages (`packages`)**](https://github.com/xulang-org/packages) | **55 official packages (`v1.63.1`)**: MySQL, PostgreSQL, pure-Xu `dlopen` SQLite, Redis, Kafka, S3, OpenAI/Anthropic/Gemini, MCP, A2A, Agent, RAG, Guardrails, Eval, `voice_tts`, and multi-backend GPU (`gpu`, `metal`, `llm_metal`, `cuda_native`, `vulkan_native`). |
 | [**XuMedia (`xum`)**](https://github.com/xulang-org/xum) | GPU-first pure-Xu multimedia, audio/video processing, and broadcast engine. |
 | [**Nexus (`nexus`)**](https://github.com/xulang-org/nexus) | Pure-Xu 2D/3D game engine (`#gpu` + `#window`, PBR + CSM shadows, 3D collision & physics, GLB/OBJ/STL, native editor). |
 | [**Fatext (`fatext` / `fatext-cli`)**](https://fatext.com) | Federated Human + AI Agent post-quantum E2EE network (`ristretto255` ring signatures, hybrid `X25519 + ML-KEM-768` PQ-TreeKEM, pure-Xu TLS 1.3 + ACME v2). |
-| [**Bench (`bench`)**](https://github.com/xulang-org/bench) | **161 cross-language workloads** (153 currently published across 6 OS × Arch CI platforms; Batch L expands to 161 with native **Zig `0.17.1`** alongside C, Rust, Go, and Swift). |
+| [**Bench (`bench`)**](https://github.com/xulang-org/bench) | **161 cross-language workloads** (0 Xu failures) measured across 6 OS × Arch CI platforms against C (Clang), Rust (`rustc`), and Go — e.g., `1.00x` C, `0.92x` Rust, and `0.59x` Go full-suite geomean wall time on `macos-arm64`. |
 | [**Examples**](https://github.com/xulang-org/examples) · [**VS Code / Cursor**](https://github.com/xulang-org/vscode-xu) · [**Website**](https://github.com/xulang-org/xulang-org) | Runnable examples (including local GGUF LLM inference), `xu-lsp` editor integration, and the browser WebAssembly playground at [xulang.org](https://xulang.org). |
 
 ---
@@ -223,13 +223,13 @@ See [CLI Reference](https://xulang.org/docs/cli/), [Desktop UI Guide](https://xu
 Baseline: published SDK releases. See [Status & Limitations](https://xulang.org/docs/status/) for exact per-platform boundaries.
 
 - [x] **Self-Hosted Native AOT Compiler (Zero LLVM)**: Fixed-point self-hosting emitting ARM64, x86-64, LoongArch64, RISC-V 64, XuOS `.xex`, WASI, UEFI, and MCU ELF32 (`thumbv7em`, `riscv32imac`, `xtensa-esp32`)
-- [x] **Precision Ownership, Borrows & Linear Obligations**: 64-ary path-sensitive field borrows, `Opt#&T` ref enums, `split_mut` (`[$]T`), `opt_drop_reuse`, `@obligation` / `@acquire` / `@release` contracts, and `XU_DEBUG_FREE` allocator verification
+- [x] **Precision Ownership, Borrows & Linear Obligations**: 512-ary path-sensitive field borrows, `Opt#&T` ref enums, `split_mut` (`[$]T`), `opt_drop_reuse`, `@obligation` / `@acquire` / `@release` contracts, and `XU_DEBUG_FREE` allocator verification
 - [x] **Multi-Core M:N Concurrency & Structured Scopes**: Default M:N scheduler on Linux/macOS/Windows, 16 KiB bounded-stack micro-coroutines, zero-copy rendezvous channels, `xu.scope`, and `sync.Shared#T`
 - [x] **Compiler & Optimizer Pipeline**: `--fast` dev mode, `-j N` parallel codegen, PGO, greedy regalloc, NEON/AVX2 vectorization, `--tensor-fusion`, jump tables, and offline Z3 MIR equivalence checks
 - [x] **Freestanding OS & Hardware Substrate**: `$freestanding`, 25 `#core/*` modules (MMU, NVMe, AHCI, xHCI, VirtIO, GICv3/PSCI/SBI), `@interrupt`, `@repr("C")`, inline `asm!`, and `xu init --baremetal`
 - [x] **Modern & Post-Quantum Cryptography**: Pure-Xu `ML-KEM`, `ML-DSA`, `HPKE`, `BLAKE3`, `ristretto255`, `ring`, `X25519`, `Ed25519`, TLS 1.3, and `SM2/SM3/SM4/SM9/ZUC/GMTLS`
-- [x] **Native UI, GPU, AI & XACP**: Desktop (`--desktop`), Mobile (`--phone`), `#gpu`/`#window`, `#simd`/`#tile`/`#tensor`, 55 official packages (`v1.63.0`), and XACP agentic control
-- [x] **Developer Tooling & Benchmarks**: `xu debug` (DWARF + LLDB/GDB), `xu introspect` + `xu-lsp 0.2.0`, `--diag-format=json`, `xu cbind`, reproducible MVS packages, and 6-platform cross-language benchmarks (adding native Zig `0.17.1` in `bench`)
+- [x] **Native UI, GPU, AI & XACP**: Desktop (`--desktop`), Mobile (`--phone`), `#gpu`/`#window`, `#simd`/`#tile`/`#tensor`, 55 official packages (`v1.63.1`), and XACP agentic control
+- [x] **Developer Tooling & Benchmarks**: `xu debug` (DWARF + LLDB/GDB), `xu introspect` + `xu-lsp 0.4.0`, `--diag-format=json`, `xu cbind`, reproducible MVS packages, and 161-workload 6-platform cross-language benchmarks against C (Clang), Rust (`rustc`), and Go
 - [ ] **Complete Target-Machine Runtime Validation**: Expand live hardware test matrices across all 6 hosted OS × Arch targets plus cross-built LoongArch64, RISC-V, and MCU boards
 - [ ] **Public Package Registry & Witness Services**: Host public `XUPROXY` / `XUSUMDB` services and independent transparency witnesses (client verification is already implemented)
 
