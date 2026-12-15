@@ -17,7 +17,7 @@
   <a href="https://github.com/xulang-org/xu/releases"><img src="https://img.shields.io/github/v/release/xulang-org/xu?label=Release&color=0284c7" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-emerald.svg" alt="License"></a>
   <a href="https://xulang.org/zh"><img src="https://img.shields.io/badge/Docs-xulang.org-rose" alt="Docs"></a>
-  <a href="https://xulang.org/zh/benchmarks"><img src="https://img.shields.io/badge/Benchmarks-153%20Measured%20%7C%20161%20Suite-amber" alt="Benchmarks"></a>
+  <a href="https://xulang.org/zh/benchmarks"><img src="https://img.shields.io/badge/Benchmarks-161%20Workloads%20%7C%206%20Platforms-amber" alt="Benchmarks"></a>
   <a href="https://github.com/xulang-org/xu/actions/workflows/sdk.yml"><img src="https://github.com/xulang-org/xu/actions/workflows/sdk.yml/badge.svg" alt="SDK CI"></a>
 </p>
 
@@ -125,7 +125,7 @@ fn main() int {
 ## 🎯 为什么选择 Xu？六大核心差异化能力
 
 1. **零 GC 静态所有权，无“显式生命周期标注地狱”**
-   编译期所有权与借用推导、64 进制路径敏感不相交字段借用、`Opt#&T` 引用载荷枚举、非拥有 `split_mut`（`[$]T`）切片视图、Perceus 启发式切片原地复用（`opt_drop_reuse`），以及编译期 `@obligation` / `@acquire` / `@release` 线性资源契约。
+   编译期所有权与借用推导、512 进制路径敏感不相交字段借用、`Opt#&T` 引用载荷枚举、非拥有 `split_mut`（`[$]T`）切片视图、Perceus 启发式切片原地复用（`opt_drop_reuse`），以及编译期 `@obligation` / `@acquire` / `@release` 线性资源契约。
 2. **原生 M:N 多核并发与结构化作用域**
    Linux / macOS / Windows（x64 与 ARM64）默认启用多核 M:N 调度器，配合调用图有界 16 KiB 微协程、栈-栈零拷贝通道会合、`xu.scope` 词法作用域借用与 `sync.Shared#T` 原子引用计数共享句柄。
 3. **直观清晰的符号化控制流与错误处理**
@@ -162,11 +162,11 @@ fn main() int {
 | 项目 | 工程验证方向 |
 | :--- | :--- |
 | [**XuOS (`xuos`)**](https://github.com/xulang-org/xuos) | 纯 Xu 编写的独立 x86_64 混合微内核操作系统，完成 60 项硬件实测的 XNU/Darwin + POSIX 子系统（SMP、VFS、TCP/IP、Mach IPC、`.xex` 加载器）。 |
-| [**官方扩展包 (`packages`)**](https://github.com/xulang-org/packages) | **55 个官方扩展包（`v1.63.0`）**：MySQL、PostgreSQL、纯 Xu `dlopen` SQLite、Redis、Kafka、S3、OpenAI/Anthropic/Gemini、MCP、A2A、Agent、RAG、Guardrails、Eval、`voice_tts` 及多后端 GPU（`gpu`、`metal`、`llm_metal`、`cuda_native`、`vulkan_native`）。 |
+| [**官方扩展包 (`packages`)**](https://github.com/xulang-org/packages) | **55 个官方扩展包（`v1.63.1`）**：MySQL、PostgreSQL、纯 Xu `dlopen` SQLite、Redis、Kafka、S3、OpenAI/Anthropic/Gemini、MCP、A2A、Agent、RAG、Guardrails、Eval、`voice_tts` 及多后端 GPU（`gpu`、`metal`、`llm_metal`、`cuda_native`、`vulkan_native`）。 |
 | [**XuMedia (`xum`)**](https://github.com/xulang-org/xum) | GPU 优先的纯 Xu 多媒体音视频处理与广电级播控引擎。 |
 | [**Nexus (`nexus`)**](https://github.com/xulang-org/nexus) | 纯 Xu 2D/3D 游戏引擎（`#gpu` + `#window`，PBR + CSM 阴影、3D 碰撞物理、GLB/OBJ/STL 导入、原生编辑器）。 |
 | [**Fatext (`fatext` / `fatext-cli`)**](https://fatext.com) | 面向人类与 AI Agent 的后量子端到端加密网络（`ristretto255` 环签名、混合 `X25519 + ML-KEM-768` PQ-TreeKEM、纯 Xu TLS 1.3 + ACME v2）。 |
-| [**跨语言基准 (`bench`)**](https://github.com/xulang-org/bench) | **161 项跨语言工作负载**（官网当前公开 153 项六大 OS × 架构 CI 实测数据；Batch L 扩充至 161 项并引入原生 **Zig `0.17.1`** 与 C、Rust、Go、Swift 六语言同台评测）。 |
+| [**跨语言基准 (`bench`)**](https://github.com/xulang-org/bench) | **161 项跨语言工作负载**（Xu 零失败），覆盖六大 OS × 架构 CI 平台，与 C（Clang）、Rust（`rustc`）、Go 同台实测（`macos-arm64` 全套几何均值：`1.00x` C、`0.92x` Rust、`0.59x` Go）。 |
 | [**官方示例**](https://github.com/xulang-org/examples) · [**VS Code / Cursor 插件**](https://github.com/xulang-org/vscode-xu) · [**官网**](https://github.com/xulang-org/xulang-org) | 可运行示例集（含本地 GGUF 大模型推理）、`xu-lsp` 编辑器集成与 [xulang.org](https://xulang.org/zh) WebAssembly 在线演练场。 |
 
 ---
@@ -223,13 +223,13 @@ xu init --baremetal my_os && cd my_os && make qemu
 以正式发布 SDK 为基线；各目标平台运行边界见 [限制与现状](https://xulang.org/zh/docs/status/)。
 
 - [x] **零 LLVM 自举原生 AOT 编译器**：自举定点校验，原生发射 ARM64、x86-64、LoongArch64、RISC-V 64、XuOS `.xex`、WASI、UEFI 及 MCU ELF32（`thumbv7em`、`riscv32imac`、`xtensa-esp32`）
-- [x] **精确所有权、借用推导与线性义务契约**：64 进制路径敏感字段借用、`Opt#&T` 引用枚举、`split_mut`（`[$]T`）、`opt_drop_reuse`、`@obligation` / `@acquire` / `@release` 及 `XU_DEBUG_FREE` 分配器校验
+- [x] **精确所有权、借用推导与线性义务契约**：512 进制路径敏感字段借用、`Opt#&T` 引用枚举、`split_mut`（`[$]T`）、`opt_drop_reuse`、`@obligation` / `@acquire` / `@release` 及 `XU_DEBUG_FREE` 分配器校验
 - [x] **多核 M:N 并发与结构化作用域**：Linux / macOS / Windows 默认多核 M:N 调度器、16 KiB 有界栈微协程、零拷贝会合通道、`xu.scope` 与 `sync.Shared#T`
 - [x] **编译器与优化器管线**：`--fast` 快编译档、`-j N` 并行代码生成、PGO、优先级贪心寄存器分配、NEON/AVX2 向量化、`--tensor-fusion`、跳转表与离线 Z3 MIR 等价校验
 - [x] **裸机内核与硬件底座**：`$freestanding`、25 个 `#core/*` 模块（MMU、NVMe、AHCI、xHCI、VirtIO、GICv3/PSCI/SBI）、`@interrupt`、`@repr("C")`、内联 `asm!` 与 `xu init --baremetal`
 - [x] **现代密码与后量子密码栈**：纯 Xu `ML-KEM`、`ML-DSA`、`HPKE`、`BLAKE3`、`ristretto255`、`ring`、`X25519`、`Ed25519`、TLS 1.3 及 `SM2/SM3/SM4/SM9/ZUC/GMTLS`
-- [x] **原生 UI、GPU、AI 与 XACP**：桌面（`--desktop`）、移动端（`--phone`）、`#gpu`/`#window`、`#simd`/`#tile`/`#tensor`、55 个官方扩展包（`v1.63.0`）与 XACP 控制协议
-- [x] **工程工具链与跨语言基准**：`xu debug`（DWARF + LLDB/GDB）、`xu introspect` + `xu-lsp 0.2.0`、`--diag-format=json`、`xu cbind`、MVS 可复现包管理及六平台跨语言横测（`bench` 已新增原生 Zig `0.17.1`）
+- [x] **原生 UI、GPU、AI 与 XACP**：桌面（`--desktop`）、移动端（`--phone`）、`#gpu`/`#window`、`#simd`/`#tile`/`#tensor`、55 个官方扩展包（`v1.63.1`）与 XACP 控制协议
+- [x] **工程工具链与跨语言基准**：`xu debug`（DWARF + LLDB/GDB）、`xu introspect` + `xu-lsp 0.4.0`、`--diag-format=json`、`xu cbind`、MVS 可复现包管理及六平台 161 项跨语言横测（对比 C/Clang、Rust/`rustc` 与 Go）
 - [ ] **全目标机运行验收**：持续扩展六大宿主 OS × 架构实机验收覆盖，以及交叉构建的 LoongArch64、RISC-V 与 MCU 开发板实测
 - [ ] **公共包代理与透明校验基础设施**：部署公共 `XUPROXY` / `XUSUMDB` 服务与独立见证节点（客户端校验能力已内置）
 
