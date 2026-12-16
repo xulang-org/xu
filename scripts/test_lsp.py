@@ -740,8 +740,8 @@ def run_tests(lsp_bin: str, compiler_bin: str) -> None:
             )
             print("PASS non-exhaustive match quickfix")
 
-            # 18. Stage 3 semantic inlay hints (ownership/@obligation/@no_send), hover badges, & lint warnings
-            s3_file = ws / "stage3_dx.xu"
+            # 18. Stage 3 semantic inlay hints (ownership/@obligation/@no_send), hover badges, & lint warnings on UNSAVED buffer
+            s3_file = ws / "stage3_dx_unsaved.xu"
             s3_src = (
                 "@main\n"
                 "#errors\n"
@@ -779,7 +779,8 @@ def run_tests(lsp_bin: str, compiler_bin: str) -> None:
                 "    << 0\n"
                 "}\n"
             )
-            s3_file.write_text(s3_src, encoding="utf-8")
+            # Intentionally keep s3_file unsaved on disk to prove resident buffer introspection works.
+            assert not s3_file.exists()
             s3_uri = s3_file.as_uri()
             client.notify(
                 "textDocument/didOpen",
@@ -815,6 +816,19 @@ def run_tests(lsp_bin: str, compiler_bin: str) -> None:
             s3_labels = [h.get("label", "") for h in s3_hints if h.get("kind") == 1]
             assert any("@obligation" in lbl for lbl in s3_labels), s3_hints
             assert any("@no_send" in lbl for lbl in s3_labels), s3_hints
+
+            s3_src_v2 = s3_src.replace("$unused_m := 5\n", "unused_m := 5\n")
+            client.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": s3_uri, "version": 2},
+                    "contentChanges": [{"text": s3_src_v2}],
+                },
+            )
+            diag_s3_v2 = client.wait_notification("textDocument/publishDiagnostics", uri=s3_uri)
+            warn_codes_v2 = {d.get("code") for d in diag_s3_v2["params"]["diagnostics"] if d.get("severity") == 2}
+            assert "XL001" not in warn_codes_v2 and "XL004" in warn_codes_v2, diag_s3_v2
+            assert list(ws.glob(".xu-lsp-live-*")) == []
             print("PASS stage3 hover/inlayHint/lint warnings")
 
             # 19. shutdown + 20. exit
@@ -829,6 +843,83 @@ def run_tests(lsp_bin: str, compiler_bin: str) -> None:
         except Exception:
             client.proc.kill()
             raise
+
+    # 21. Single-resident introspect process verification (didOpen + diagnostic + hover + def + inlayHint + didChange + hover)
+    with tempfile.TemporaryDirectory(prefix="xu-lsp-resident-") as tmpdir2:
+        ws2 = Path(tmpdir2)
+        log_file = ws2 / "invocations.log"
+        wrapper = ws2 / "xu_wrapper.sh"
+        wrapper.write_text(
+            f"#!/bin/sh\n"
+            f'printf "%s\\n" "$*" >> "{log_file}"\n'
+            f'exec "{compiler_path}" "$@"\n',
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+        env2 = dict(env)
+        env2["XU"] = str(wrapper)
+
+        res_file = ws2 / "res.xu"
+        res_src = (
+            "@main\n"
+            "fn inc(v int) int {\n"
+            "    << v + 1\n"
+            "}\n"
+            "fn main() int {\n"
+            "    $x := inc(10)\n"
+            "    << x\n"
+            "}\n"
+        )
+        res_uri = res_file.as_uri()
+        client2 = LspClient(str(lsp_path), env=env2)
+        try:
+            _ = client2.request("initialize", {"processId": os.getpid(), "rootUri": ws2.as_uri(), "capabilities": {}})
+            client2.notify("initialized", {})
+            client2.notify(
+                "textDocument/didOpen",
+                {"textDocument": {"uri": res_uri, "languageId": "xu", "version": 1, "text": res_src}},
+            )
+            d1 = client2.wait_notification("textDocument/publishDiagnostics", uri=res_uri)
+            assert any(d.get("code") == "XL001" for d in d1["params"]["diagnostics"]), d1
+
+            pull1 = client2.request("textDocument/diagnostic", {"textDocument": {"uri": res_uri}})
+            assert any(d.get("code") == "XL001" for d in pull1["items"]), pull1
+
+            hov1 = client2.request("textDocument/hover", {"textDocument": {"uri": res_uri}, "position": {"line": 5, "character": 5}})
+            assert hov1 and "int" in hov1["contents"]["value"], hov1
+
+            def1 = client2.request("textDocument/definition", {"textDocument": {"uri": res_uri}, "position": {"line": 5, "character": 11}})
+            assert def1 and def1["range"]["start"]["line"] == 1, def1
+
+            ih1 = client2.request(
+                "textDocument/inlayHint",
+                {"textDocument": {"uri": res_uri}, "range": {"start": {"line": 4, "character": 0}, "end": {"line": 7, "character": 0}}},
+            )
+            assert any(h.get("kind") == 1 for h in ih1), ih1
+
+            res_src_v2 = res_src.replace("$x := inc(10)", "x := inc(10)")
+            client2.notify(
+                "textDocument/didChange",
+                {"textDocument": {"uri": res_uri, "version": 2}, "contentChanges": [{"text": res_src_v2}]},
+            )
+            d2 = client2.wait_notification("textDocument/publishDiagnostics", uri=res_uri)
+            assert d2["params"]["diagnostics"] == [], d2
+
+            hov2 = client2.request("textDocument/hover", {"textDocument": {"uri": res_uri}, "position": {"line": 6, "character": 7}})
+            assert hov2 and "int" in hov2["contents"]["value"], hov2
+
+            _ = client2.request("shutdown", None)
+            client2.notify("exit", None)
+            rc2 = client2.close()
+            assert rc2 == 0, rc2
+        except Exception:
+            client2.proc.kill()
+            raise
+
+        invocations = [ln.strip() for ln in log_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert invocations == ["introspect --jsonl --lint"], f"Expected 1 resident introspect call, got: {invocations}"
+        assert list(ws2.glob(".xu-lsp-live-*")) == []
+        print("PASS resident introspect --jsonl --lint single-process reuse")
 
 
 def main() -> int:

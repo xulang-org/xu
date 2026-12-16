@@ -360,7 +360,12 @@ def main() -> int:
         assert "@obligation" in hov["markdown"] and "owned" in hov["markdown"], hov
         print("PASS [stage3.1 introspect inlay-hints & hover metadata]")
 
-        # 2. Lint (XL001-XL008) & zero-false-positive clean check
+        # 2. Lint (XL001-XL008), allow/deny/list-rules, check vs lint boundary, and zero-false-positive clean check
+        r_rules = run_cmd([str(compiler), "lint", "--list-rules"], REPO_ROOT)
+        assert r_rules.returncode == 0, r_rules.stderr
+        for code_id in ("XL001", "XL002", "XL003", "XL004", "XL005", "XL006", "XL007", "XL008"):
+            assert code_id in r_rules.stdout, r_rules.stdout
+
         bad_src = tmp / "lint_bad.xu"
         bad_src.write_text(LINT_BAD_SRC, encoding="utf-8")
 
@@ -371,15 +376,45 @@ def main() -> int:
         for expected in ("XL001", "XL002", "XL003", "XL004", "XL005", "XL006", "XL007", "XL008"):
             assert expected in codes, f"Missing {expected} in {codes}; diagnostics={ldata}"
 
-        r_deny = run_cmd([str(compiler), "check", "--lint", "--deny-warnings", str(bad_src)], REPO_ROOT)
-        assert r_deny.returncode != 0, "Expected --deny-warnings to return non-zero"
+        r_allow = run_cmd([str(compiler), "lint", "--allow", "XL001,XL002", "--diag-format=json", str(bad_src)], REPO_ROOT)
+        assert r_allow.returncode == 0, r_allow.stderr
+        acodes = {d["code"] for d in json.loads(r_allow.stdout)["diagnostics"] if d["severity"] == "warning"}
+        assert "XL001" not in acodes and "XL002" not in acodes, acodes
+        for expected in ("XL003", "XL004", "XL005", "XL006", "XL007", "XL008"):
+            assert expected in acodes, f"Expected {expected} with --allow XL001,XL002, got {acodes}"
+
+        r_deny = run_cmd([str(compiler), "lint", "--deny-warnings", str(bad_src)], REPO_ROOT)
+        assert r_deny.returncode != 0, "Expected xu lint --deny-warnings to return non-zero"
         assert "XL001" in r_deny.stderr and "XL008" in r_deny.stderr, r_deny.stderr
+
+        r_deny_xl4 = run_cmd([str(compiler), "lint", "--deny", "XL004", str(bad_src)], REPO_ROOT)
+        assert r_deny_xl4.returncode != 0, "Expected xu lint --deny XL004 to fail"
+        r_allow_xl4 = run_cmd([str(compiler), "lint", "--allow", "XL004", "--deny", "XL004", str(bad_src)], REPO_ROOT)
+        assert r_allow_xl4.returncode == 0, f"Expected suppressed XL004 not to trip --deny XL004: {r_allow_xl4.stderr}"
+
+        # Boundary checks: xu check rejects lint flags; xu lint rejects --deny-cap
+        for lint_flag in (["--lint"], ["--deny-warnings"], ["--allow", "XL001"], ["--deny", "XL001"], ["--list-rules"]):
+            rb_chk = run_cmd([str(compiler), "check", *lint_flag, str(bad_src)], REPO_ROOT)
+            assert rb_chk.returncode != 0 and "xu lint" in rb_chk.stderr, (lint_flag, rb_chk.stderr)
+        rb_lnt = run_cmd([str(compiler), "lint", "--deny-cap", "ffi", str(bad_src)], REPO_ROOT)
+        assert rb_lnt.returncode != 0 and "xu check" in rb_lnt.stderr, rb_lnt.stderr
+
+        # Resident introspect --jsonl --lint
+        lint_jsonl_in = (
+            json.dumps({"cmd": "check", "file": str(bad_src), "text": LINT_BAD_SRC, "lib": False, "lint": True, "allow": "XL001"}) + "\n"
+            + json.dumps({"cmd": "quit"}) + "\n"
+        )
+        r_lint_jl = run_cmd([str(compiler), "introspect", "--jsonl", "--lint"], REPO_ROOT, stdin_text=lint_jsonl_in)
+        assert r_lint_jl.returncode == 0, r_lint_jl.stderr
+        jl_diag_obj = json.loads(r_lint_jl.stdout.strip().splitlines()[0])
+        jl_codes = {d["code"] for d in jl_diag_obj["diagnostics"] if d["severity"] == "warning"}
+        assert "XL001" not in jl_codes and {"XL002", "XL004", "XL008"}.issubset(jl_codes), jl_diag_obj
 
         clean_src = tmp / "lint_clean.xu"
         clean_src.write_text(LINT_CLEAN_SRC, encoding="utf-8")
         r_clean = run_cmd([str(compiler), "lint", "--diag-format=json", "--deny-warnings", str(clean_src)], REPO_ROOT)
         assert r_clean.returncode == 0, f"Unexpected lint warnings on clean code:\n{r_clean.stdout}\n{r_clean.stderr}"
-        print("PASS [stage3.2 xu lint & xu check --lint XL001-XL008]")
+        print("PASS [stage3.2 xu lint & xu check/lint boundary XL001-XL008]")
 
         # 3. ?? coalescing operator across modes, targets, fmt, and negative checks
         coal_src = tmp / "coalesce.xu"
