@@ -615,7 +615,128 @@ def run_tests(lsp_bin: str, compiler_bin: str) -> None:
             assert hints[0]["paddingRight"] is True, hints[0]
             print("PASS textDocument/inlayHint")
 
-            # 16. shutdown + 17. exit
+            # 16. Borrow timeline relatedInformation (push + pull diagnostics)
+            borrow_file = ws / "borrow_timeline.xu"
+            borrow_src = (
+                "@main\n"
+                "fn main() int {\n"
+                "    $x := 10\n"
+                "    r := &x\n"
+                "    x = 20\n"
+                "    println(*r)\n"
+                "    << 0\n"
+                "}\n"
+            )
+            borrow_uri = borrow_file.as_uri()
+            client.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": borrow_uri,
+                        "languageId": "xu",
+                        "version": 1,
+                        "text": borrow_src,
+                    }
+                },
+            )
+            diag_borrow = client.wait_notification("textDocument/publishDiagnostics", uri=borrow_uri)
+            borrow_diags = diag_borrow["params"]["diagnostics"]
+            assert len(borrow_diags) >= 1, diag_borrow
+            rel_diags = [d for d in borrow_diags if d.get("relatedInformation")]
+            assert len(rel_diags) >= 1, borrow_diags
+            rels = rel_diags[0]["relatedInformation"]
+            assert len(rels) >= 1, rel_diags
+            for rel in rels:
+                loc_uri = rel["location"]["uri"]
+                assert loc_uri == borrow_uri, f"Expected mapped URI {borrow_uri}, got {loc_uri}"
+                assert ".xu-lsp-live-" not in loc_uri, rel
+                assert rel["message"], rel
+                assert rel["location"]["range"]["start"]["line"] >= 0, rel
+            assert any("starts here" in r["message"] or "last used" in r["message"] for r in rels), rels
+
+            borrow_file.write_text(borrow_src, encoding="utf-8")
+            pull_borrow = client.request("textDocument/diagnostic", {"textDocument": {"uri": borrow_uri}})
+            assert pull_borrow["kind"] == "full", pull_borrow
+            pull_rel_diags = [d for d in pull_borrow["items"] if d.get("relatedInformation")]
+            assert len(pull_rel_diags) >= 1, pull_borrow
+            print("PASS borrow timeline relatedInformation")
+
+            # 17. non-exhaustive match quickfix codeAction (apply edit and verify 0 errors)
+            match_file = ws / "match_missing.xu"
+            match_src = (
+                "@main\n"
+                "enum DeviceState {\n"
+                "    Normal(string)\n"
+                "    Error(int, string)\n"
+                "    Offline\n"
+                "}\n"
+                "fn handle(st DeviceState) int {\n"
+                "    match st {\n"
+                "        DeviceState.Normal(n) {\n"
+                "            println(n)\n"
+                "        }\n"
+                "    }\n"
+                "    << 0\n"
+                "}\n"
+                "fn main() int {\n"
+                "    << handle(DeviceState.Offline)\n"
+                "}\n"
+            )
+            match_uri = match_file.as_uri()
+            client.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": match_uri,
+                        "languageId": "xu",
+                        "version": 1,
+                        "text": match_src,
+                    }
+                },
+            )
+            diag_match = client.wait_notification("textDocument/publishDiagnostics", uri=match_uri)
+            match_diags = diag_match["params"]["diagnostics"]
+            assert any("non-exhaustive match" in d["message"] for d in match_diags), match_diags
+
+            ca_match = client.request(
+                "textDocument/codeAction",
+                {
+                    "textDocument": {"uri": match_uri},
+                    "range": {"start": {"line": 7, "character": 4}, "end": {"line": 7, "character": 12}},
+                    "context": {"diagnostics": match_diags},
+                },
+            )
+            match_acts = [
+                a for a in ca_match
+                if a.get("title") == "Add missing match arm(s) for 'DeviceState'" and a.get("kind") == "quickfix"
+            ]
+            assert len(match_acts) == 1, ca_match
+            edit = match_acts[0]["edit"]["changes"][match_uri][0]
+            ins_line = edit["range"]["start"]["line"]
+            ins_col = edit["range"]["start"]["character"]
+            new_text = edit["newText"]
+            assert "DeviceState.Error(v0, v1)" in new_text, edit
+            assert "DeviceState.Offline" in new_text, edit
+
+            match_lines = match_src.splitlines(keepends=True)
+            prefix_text = "".join(match_lines[:ins_line]) + match_lines[ins_line][:ins_col]
+            suffix_text = match_lines[ins_line][ins_col:] + "".join(match_lines[ins_line + 1:])
+            updated_match_src = prefix_text + new_text + suffix_text
+
+            client.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": match_uri, "version": 2},
+                    "contentChanges": [{"text": updated_match_src}],
+                },
+            )
+            diag_match_after = client.wait_notification("textDocument/publishDiagnostics", uri=match_uri)
+            assert diag_match_after["params"]["diagnostics"] == [], (
+                f"Expected 0 diagnostics after applying match quickfix, got: {diag_match_after}\nsrc:\n{updated_match_src}"
+            )
+            print("PASS non-exhaustive match quickfix")
+
+            # 18. shutdown + 19. exit
             shut_res = client.request("shutdown", None)
             assert shut_res is None, shut_res
             print("PASS shutdown")

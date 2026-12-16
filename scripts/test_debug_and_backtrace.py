@@ -411,6 +411,168 @@ def run_part2_dwarf(compiler: Path, work: Path) -> None:
         print("SKIP lldb frame variable inspection", flush=True)
 
 
+PRETTY_SOURCE = r"""@main
+
+struct TagBox {
+    label string
+    nums []int
+}
+
+@noinline
+fn inspect_box(b TagBox) int {
+    << b.label.len + b.nums.len
+}
+
+fn main() int {
+    b := TagBox{label: "box", nums: [10, 20, 30]}
+    println(inspect_box(b))
+    << 0
+}
+"""
+
+TASKS_INSPECT_SOURCE = r"""@main
+#time
+
+fn worker(ready chan int, hold chan int) {
+    ready <- 1
+    _ := <-hold
+}
+
+@noinline
+fn inspect_tasks(hold chan int) int {
+    << 1
+}
+
+fn main() int {
+    ready := chan int{cap: 2}
+    hold := chan int{cap: 0}
+    xu worker(ready, hold)
+    xu worker(ready, hold)
+    _ := <-ready
+    _ := <-ready
+    time.sleep(20 * 1000000)
+    res := inspect_tasks(hold)
+    hold <- 1
+    hold <- 1
+    println(res)
+    << 0
+}
+"""
+
+
+def run_part3_xu_debug_runtime(compiler: Path, work: Path) -> None:
+    import re
+
+    dbg = shutil.which("lldb") or shutil.which("gdb")
+    if not dbg:
+        print("SKIP xu debug runtime helpers (no lldb/gdb)", flush=True)
+        return
+
+    pretty_src = work / "pretty_types.xu"
+    pretty_src.write_text(PRETTY_SOURCE, encoding="utf-8", newline="\n")
+
+    pretty_res = subprocess.run(
+        [
+            str(compiler),
+            "debug",
+            "--batch",
+            "-b",
+            "inspect_box",
+            "--run",
+            "-e",
+            "frame variable b",
+            "-e",
+            "kill",
+            str(pretty_src),
+        ],
+        cwd=work,
+        env=compiler_env(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    pretty_out = pretty_res.stdout + "\n" + pretty_res.stderr
+    if pretty_res.returncode != 0:
+        raise AssertionError(f"xu debug pretty-printer failed rc={pretty_res.returncode}:\n{pretty_out}")
+    if '"box" (len = 3)' not in pretty_out:
+        raise AssertionError(f"xu debug missing formatted string summary '\"box\" (len = 3)':\n{pretty_out}")
+    if "len = 3" not in pretty_out or "[10, 20, 30]" not in pretty_out:
+        raise AssertionError(f"xu debug missing slice summary 'len = 3 ... [10, 20, 30]':\n{pretty_out}")
+    print("PASS xu debug pretty-printer", flush=True)
+
+    raw_res = subprocess.run(
+        [
+            str(compiler),
+            "debug",
+            "--no-pretty",
+            "--batch",
+            "-b",
+            "inspect_box",
+            "--run",
+            "-e",
+            "frame variable b",
+            "-e",
+            "kill",
+            str(pretty_src),
+        ],
+        cwd=work,
+        env=compiler_env(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    raw_out = raw_res.stdout + "\n" + raw_res.stderr
+    if raw_res.returncode != 0:
+        raise AssertionError(f"xu debug --no-pretty failed rc={raw_res.returncode}:\n{raw_out}")
+    if '"box" (len = 3)' in raw_out:
+        raise AssertionError(f"xu debug --no-pretty unexpectedly applied string summary:\n{raw_out}")
+    print("PASS xu debug --no-pretty", flush=True)
+
+    tasks_src = work / "tasks_inspect.xu"
+    tasks_src.write_text(TASKS_INSPECT_SOURCE, encoding="utf-8", newline="\n")
+    tasks_res = subprocess.run(
+        [
+            str(compiler),
+            "debug",
+            "--batch",
+            "-b",
+            "inspect_tasks",
+            "--run",
+            "-e",
+            "xu tasks",
+            "-e",
+            "xu chan hold",
+            "-e",
+            "kill",
+            str(tasks_src),
+        ],
+        cwd=work,
+        env=compiler_env(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    tasks_out = tasks_res.stdout + "\n" + tasks_res.stderr
+    if tasks_res.returncode != 0:
+        raise AssertionError(f"xu debug tasks/chan failed rc={tasks_res.returncode}:\n{tasks_out}")
+    if "Xu Scheduler:" not in tasks_out:
+        raise AssertionError(f"xu tasks missing 'Xu Scheduler:':\n{tasks_out}")
+    m_nt = re.search(r"ntasks=(\d+)", tasks_out)
+    if not m_nt or int(m_nt.group(1)) < 3:
+        raise AssertionError(f"xu tasks expected ntasks >= 3:\n{tasks_out}")
+    m_blk = re.search(r"blocked=(\d+)", tasks_out)
+    if not m_blk or int(m_blk.group(1)) < 2:
+        raise AssertionError(f"xu tasks expected blocked >= 2:\n{tasks_out}")
+    if "task 0x" not in tasks_out:
+        raise AssertionError(f"xu tasks expected at least one task line:\n{tasks_out}")
+    if "Xu Channel 0x" not in tasks_out:
+        raise AssertionError(f"xu chan hold missing 'Xu Channel 0x':\n{tasks_out}")
+    recv_waits = re.findall(r"task 0x[0-9a-f]+ \[recv-wait\].*sp=0x[0-9a-f]+", tasks_out)
+    if len(recv_waits) < 2:
+        raise AssertionError(f"xu chan hold expected >= 2 recv-wait tasks, got {len(recv_waits)}:\n{tasks_out}")
+    print("PASS xu debug xu tasks & xu chan inspection", flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=default_xu_path(), help="Path to xu compiler")
@@ -425,6 +587,7 @@ def main() -> int:
     try:
         run_part1_backtrace(compiler, tmpdir)
         run_part2_dwarf(compiler, tmpdir)
+        run_part3_xu_debug_runtime(compiler, tmpdir)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
