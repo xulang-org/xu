@@ -106,7 +106,7 @@ print("runtime alignment: PASS", ", ".join(f"{name}={labels[name][1]}" for name 
 PY
 
 if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
-    BIN="$TMP/channel.xin"
+    BIN="$TMP/channel"
     "$PRODUCT_COMPILER_RUNNER" "$XU" build "$FIXTURE" --target macos-arm64 -o "$BIN"
     chmod +x "$BIN"
     python3 - "$BIN" <<'PY'

@@ -22,7 +22,7 @@
 # Usage:
 #   scripts/selfhost_perturb.sh                       # seed bin/xu, 3 rounds
 #   scripts/selfhost_perturb.sh --rounds=5 --random-seed=100
-#   scripts/selfhost_perturb.sh --seed=/tmp/xu-p50/xu.xin --full-chain
+#   scripts/selfhost_perturb.sh --seed=/tmp/xu-p50/xu --full-chain
 #   scripts/selfhost_perturb.sh --files=src/cmd/compile/emit_ra_fp.xu,src/cmd/compile/emit_vec.xu
 #   scripts/selfhost_perturb.sh --self-test          # prove the harness compiles the perturbed tree
 #
@@ -89,7 +89,7 @@ sha256_file() {
 }
 
 pick_bin() {
-    for cand in "$1" "${1}.xin" "${1}.exe"; do
+    for cand in "$1" "${1}.exe"; do
         if [ -x "$cand" ]; then
             echo "$cand"
             return 0

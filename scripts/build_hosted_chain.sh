@@ -31,7 +31,7 @@ if [ "${OS:-}" = "Windows_NT" ]; then HOST_IS_WINDOWS=1; fi
 if [ "$HOST_IS_WINDOWS" = 1 ]; then
     CHAIN_BIN_EXT=".exe"
 else
-    CHAIN_BIN_EXT=".xin"
+    CHAIN_BIN_EXT=""
 fi
 
 DEST=${2:-bin/xu$CHAIN_BIN_EXT}

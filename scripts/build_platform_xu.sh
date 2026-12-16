@@ -153,9 +153,7 @@ for t in "${TARGETS[@]}"; do
             fail=1
             continue
         fi
-        if [ -f "$stem.xin" ]; then
-            mv -f "$stem.xin" "$dest"
-        elif [ -f "$stem.exe" ]; then
+        if [ -f "$stem.exe" ]; then
             if [ "$dest" != "$stem.exe" ]; then
                 mv -f "$stem.exe" "$dest"
             fi

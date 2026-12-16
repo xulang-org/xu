@@ -37,7 +37,7 @@ for fixture_name in vreg_branch_value vreg_call_live vreg_local_cfg vreg_search_
     for mode in default no-opt; do
         set --
         if [ "$mode" = no-opt ]; then set -- --no-opt; fi
-        program="$tmp_dir/${fixture_name}.${mode}.xin"
+        program="$tmp_dir/${fixture_name}.${mode}"
         "$PRODUCT_COMPILER_RUNNER" "$compiler" build "$fixture_dir/main.xu" "$@" -o "$program" \
             >"$tmp_dir/${fixture_name}.${mode}.compile.log" 2>&1
         chmod +x "$program"

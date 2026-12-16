@@ -33,7 +33,7 @@ fi
 [ -x "$xu_bin" ] || { echo "x509_revocation_test: compiler is not executable: $xu_bin" >&2; exit 1; }
 work=$(mktemp -d /tmp/xu-x509-revocation.XXXXXX)
 trap 'rm -rf "$work"' EXIT
-program="$work/revocation.xin"
+program="$work/revocation"
 
 "$PRODUCT_COMPILER_RUNNER" "$xu_bin" build \
     tests/fixtures/crypto_x509_revocation/main.xu -o "$program"

@@ -302,7 +302,7 @@ def assemble_bundle_dir(target: str, stage_dir: Path, xu_bin: Path, cache_dir: P
             shutil.copytree(
                 src_sub,
                 dest_src / sub,
-                ignore=shutil.ignore_patterns("*.xin", "*.o", "*.a", "*.obj", "*.xulib", "*.lib", "*.so", "*.so.*", "*.dll", "*.dylib", ".DS_Store", "__pycache__"),
+                ignore=shutil.ignore_patterns("*.o", "*.a", "*.obj", "*.xulib", "*.lib", "*.so", "*.so.*", "*.dll", "*.dylib", ".DS_Store", "__pycache__"),
             )
 
     # 4. Drivers & Packages (packages/)
@@ -316,7 +316,7 @@ def assemble_bundle_dir(target: str, stage_dir: Path, xu_bin: Path, cache_dir: P
             shutil.copy2(packages_source / "xu.xun", dest_packages / "xu.xun")
         for module in package_directories(packages_source):
             shutil.copytree(module, dest_packages / module.name,
-                ignore=shutil.ignore_patterns("*.xin", "*.o", "*.a", "*.obj", "*.xulib", "*.lib", "*.so", "*.so.*", "*.dll", "*.dylib", ".DS_Store",
+                ignore=shutil.ignore_patterns("*.o", "*.a", "*.obj", "*.xulib", "*.lib", "*.so", "*.so.*", "*.dll", "*.dylib", ".DS_Store",
                     "__pycache__", ".git", ".pytest_cache", "docs", "reports", "notes", "tmp", "build"))
 
     # 5. C Native Headers (include/)
@@ -340,7 +340,7 @@ def assemble_bundle_dir(target: str, stage_dir: Path, xu_bin: Path, cache_dir: P
     examples_src = examples_source_root(project_root("examples"))
     if examples_src.exists():
         common_ignore = shutil.ignore_patterns(
-            "*.xin", "*.exe", "*.o", "*.a", "*.obj", "*.xuobj", "*.xulib",
+            "*.exe", "*.o", "*.a", "*.obj", "*.xuobj", "*.xulib",
             "*.lib", "*.so", "*.so.*", "*.dll", "*.dylib", "*.pdb",
             "test_go_bin", "test_rust_bin", "test_static_bin",
             "*.pyc", "*.pyo", "*.local.md", ".DS_Store", "__pycache__", ".pytest_cache",
