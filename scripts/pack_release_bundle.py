@@ -155,7 +155,7 @@ def build_environment() -> dict[str, str]:
     return env
 
 
-def ensure_compiler_built(xu_bin: Path, target: str, cache_dir: Path) -> None:
+def ensure_compiler_built(xu_bin: Path, target: str, cache_dir: Path, build_flags: list[str] | None = None) -> None:
     if target == get_host_target():
         return
     output = cache_dir / target / ("xu.exe" if target.startswith("windows-") else "xu")
@@ -164,7 +164,8 @@ def ensure_compiler_built(xu_bin: Path, target: str, cache_dir: Path) -> None:
         main = REPO_ROOT / "src/cmd/compile/main.xu"
         sources = [main] + [p for p in sorted(main.parent.glob("*.xu")) if p != main]
         print(f"  [cross-compile] Building xu for {target}...")
-        result = subprocess.run([str(xu_bin), "build", *map(str, sources), "--target", target, "-o", str(output)],
+        flags = list(build_flags or [])
+        result = subprocess.run([str(xu_bin), "build", *flags, *map(str, sources), "--target", target, "-o", str(output)],
                                 cwd=REPO_ROOT, env=build_environment(), stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT)
         if result.returncode:
@@ -182,7 +183,7 @@ def macos_setup_command(xu_bin: Path, target: str, output: Path) -> list[str]:
             "--arch", target.removeprefix("macos-"), "--xu", str(xu_bin), "-o", str(output)]
 
 
-def ensure_tool_built(xu_bin: Path, target: str, tool_name: str, src_dir: str, cache_dir: Path) -> Path:
+def ensure_tool_built(xu_bin: Path, target: str, tool_name: str, src_dir: str, cache_dir: Path, build_flags: list[str] | None = None) -> Path:
     """Ensures sibling tool is built for the given target."""
     is_windows = target.startswith("windows")
     exe_suffix = ".exe" if is_windows else ""
@@ -196,9 +197,11 @@ def ensure_tool_built(xu_bin: Path, target: str, tool_name: str, src_dir: str, c
     cached_tool.parent.mkdir(parents=True, exist_ok=True)
     # Otherwise cross-compile with xu
     print(f"  [cross-compile] Building {tool_name} for {target}...")
+    flags = list(build_flags or [])
     cmd = [
         str(xu_bin),
         "build",
+        *flags,
         str(REPO_ROOT / src_dir),
         "--target",
         target,
@@ -237,7 +240,7 @@ def sign_macos_executable(path: Path) -> None:
     subprocess.run(["codesign", "--verify", "--strict", str(path)], check=True)
 
 
-def assemble_bundle_dir(target: str, stage_dir: Path, xu_bin: Path, cache_dir: Path, version: str):
+def assemble_bundle_dir(target: str, stage_dir: Path, xu_bin: Path, cache_dir: Path, version: str, build_flags: list[str] | None = None):
     """Assembles all files into stage_dir for the given target."""
     is_windows = target.startswith("windows")
     bin_dir = stage_dir / "bin"
@@ -263,7 +266,7 @@ def assemble_bundle_dir(target: str, stage_dir: Path, xu_bin: Path, cache_dir: P
     max_workers = min(4, max(1, os.cpu_count() or 2), len(SIBLING_TOOLS))
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = [
-            (tool_name, pool.submit(ensure_tool_built, xu_bin, target, tool_name, src_dir, cache_dir))
+            (tool_name, pool.submit(ensure_tool_built, xu_bin, target, tool_name, src_dir, cache_dir, build_flags))
             for tool_name, src_dir in SIBLING_TOOLS
         ]
         built_tools = [(tool_name, future.result()) for tool_name, future in futures]
@@ -336,7 +339,12 @@ def assemble_bundle_dir(target: str, stage_dir: Path, xu_bin: Path, cache_dir: P
     dest_examples = stage_dir / "examples"
     examples_src = examples_source_root(project_root("examples"))
     if examples_src.exists():
-        common_ignore = shutil.ignore_patterns("*.xin", "*.exe", "*.o", "*.a", "*.pyc", "*.pyo", "*.local.md", ".DS_Store", "__pycache__", ".pytest_cache")
+        common_ignore = shutil.ignore_patterns(
+            "*.xin", "*.exe", "*.o", "*.a", "*.obj", "*.xuobj", "*.xulib",
+            "*.lib", "*.so", "*.so.*", "*.dll", "*.dylib", "*.pdb",
+            "test_go_bin", "test_rust_bin", "test_static_bin",
+            "*.pyc", "*.pyo", "*.local.md", ".DS_Store", "__pycache__", ".pytest_cache",
+        )
 
         def ignore_examples(directory: str, names: list[str]) -> set[str]:
             ignored = set(common_ignore(directory, names))
@@ -510,7 +518,14 @@ def main():
     parser.add_argument("--out-dir", default="dist/release", help="Output directory for generated archives")
     parser.add_argument("--compiler", type=Path, help="Hosted compiler used to build the SDK (native host)")
     parser.add_argument("--lane", choices=("product", "oracle"), default="product", help="Evidence lane; oracle archives are CI diagnostics")
+    parser.add_argument("--strip", action="store_true", help="Pass --strip when building bundled binaries")
+    parser.add_argument("--opt-size", choices=("s", "z"), default=None, help="Pass --opt-size when building bundled binaries")
     args = parser.parse_args()
+    build_flags: list[str] = []
+    if args.opt_size:
+        build_flags.append(f"--opt-size={args.opt_size}")
+    if args.strip:
+        build_flags.append("--strip")
 
     version = read_version()
     host_target = get_host_target()
@@ -555,7 +570,8 @@ def main():
             source_hash.update(source.read_bytes())
     for name in ("pack_windows_ui_oneexe.py", "xuobj_to_coff_o.py", "ar_xu_host.py"):
         source_hash.update((REPO_ROOT / "scripts" / name).read_bytes())
-    cache_dir = REPO_ROOT / "dist" / "tool_cache" / version / compute_sha256(xu_bin) / source_hash.hexdigest()
+    flag_key = "_".join(build_flags) if build_flags else "default"
+    cache_dir = REPO_ROOT / "dist" / "tool_cache" / version / compute_sha256(xu_bin) / f"{source_hash.hexdigest()}-{flag_key}"
 
     targets_to_build = []
     if args.targets is not None:
@@ -596,11 +612,11 @@ def main():
             shutil.rmtree(stage_dir)
         stage_dir.mkdir(parents=True, exist_ok=True)
 
-        ensure_compiler_built(xu_bin, target, cache_dir)
+        ensure_compiler_built(xu_bin, target, cache_dir, build_flags)
         if args.seeds_only:
             assemble_seed_dir(target, stage_dir, xu_bin, cache_dir)
         else:
-            assemble_bundle_dir(target, stage_dir, xu_bin, cache_dir, version)
+            assemble_bundle_dir(target, stage_dir, xu_bin, cache_dir, version, build_flags)
         write_bundle_metadata(stage_dir, target, args.lane, version, provenance_meta)
 
         archive_stem = f"xu-v{version}-{target}"
