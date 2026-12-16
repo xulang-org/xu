@@ -674,7 +674,7 @@ fn lv32_match_loop(f &mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, addr_taken &[
             }
             fi := t_ridx[ins.b]
             if ptr_stride[fi] != stride { << lv32_bad_plan() }
-            if ins.c < -256 || ins.c > 240 { << lv32_bad_plan() }
+            if !((ins.c >= -256 && ins.c <= 240) || (ins.c >= 0 && ins.c <= 16380 && (ins.c & (stride * 4 - 1)) == 0)) { << lv32_bad_plan() }
             $lo := 0
             $hi := -1
             if !lv32_width_bounds(ins.d, $&lo, $&hi) { << lv32_bad_plan() }
@@ -699,7 +699,7 @@ fn lv32_match_loop(f &mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, addr_taken &[
             }
             fi := t_ridx[ins.a]
             if ptr_stride[fi] != stride { << lv32_bad_plan() }
-            if ins.c < -256 || ins.c > 240 { << lv32_bad_plan() }
+            if !((ins.c >= -256 && ins.c <= 240) || (ins.c >= 0 && ins.c <= 16380 && (ins.c & (stride * 4 - 1)) == 0)) { << lv32_bad_plan() }
             $vlo := 0
             $vhi := -1
             $vmk := false
@@ -1104,7 +1104,7 @@ fn lv32_match_loop(f &mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, addr_taken &[
     n_splats := inv_locals.len + inv_temps.len + inv_consts.len
     if n_splats > 10 || guard_u15_temps.len > 2 { << lv32_bad_plan() }
 
-    // Enforce same-base exact offset/stride for stores, and collect cross-pointer alias pairs.
+    // Enforce same-base vector-safe dependence distance (>= 4 * st1) or exact offset, and collect cross-pointer alias pairs.
     for ai in 0:acc_fi.len {
         if !acc_is_store[ai] { -> }
         fi1 := acc_fi[ai]
@@ -1115,7 +1115,12 @@ fn lv32_match_loop(f &mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, addr_taken &[
             off2 := acc_off[aj]
             st2 := acc_stride[aj]
             if fi1 == fi2 {
-                if off1 != off2 || st1 != st2 { << lv32_bad_plan() }
+                if st1 != st2 || st1 <= 0 { << lv32_bad_plan() }
+                if off1 != off2 {
+                    $adiff := off2 - off1
+                    if adiff < 0 { adiff = 0 - adiff }
+                    if (adiff & (st1 - 1)) != 0 || adiff < 4 * st1 { << lv32_bad_plan() }
+                }
             }
         }
     }
@@ -1232,7 +1237,7 @@ fn lv32_stride_shift(st int) int {
     << 0
 }
 
-fn lv32_emit_loop(f $&mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, def_cnt &[]int, def_ii &[]int, fwds &[]UnrollFwd, plan &Lv32Plan) bool {
+fn lv32_emit_loop(f $&mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, def_cnt &[]int, def_ii &[]int, fwds &[]UnrollFwd, plan &Lv32Plan, buf_owner &[]int, slice_ub &[]int) bool {
     h := spec.h
     line := f.blocks[h].line
     $ext_preds := []int{}
@@ -1244,6 +1249,8 @@ fn lv32_emit_loop(f $&mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, def_cnt &[]in
         }
     }
     if ext_preds.len == 0 { << false }
+    $ctrips := 0
+    has_ctrips := lv32_detect_const_trips(f, spec, def_cnt, def_ii, &ext_preds, $&ctrips)
     // Skip 4-lane vectorization + 26-insn range guard if all loop entries already
     // sit on a short-trip (< 32) guard arm (peeling up to 2 single-pred jump preheaders).
     $in_cnt := []int{}
@@ -1302,11 +1309,21 @@ fn lv32_emit_loop(f $&mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, def_cnt &[]in
             <-
         }
     }
-    if all_short_capped { << false }
-
     nt0 := f.temps.len
     iv_starts_zero := mb_iv_const_zero(f, &ext_preds, spec.iv)
     static_hi := spec.hi.kind == 0 && lp_is_const(f, spec.hi.v1)
+    $min_v32_trips := 8
+    if plan.has_red {
+        min_v32_trips = 16
+    } else if has_ctrips && (ctrips & 3) == 0 && plan.seq_ii.len >= 12 {
+        min_v32_trips = 4
+    } else if !static_hi && plan.seq_ii.len >= 16 {
+        min_v32_trips = 4
+    }
+    if has_ctrips && (ctrips < min_v32_trips || (plan.has_red && ctrips > plan.red_max_trips)) {
+        << false
+    }
+    if all_short_capped && !has_ctrips { << false }
 
     g := f.blocks.len
     vinit := g + 1
@@ -1325,7 +1342,7 @@ fn lv32_emit_loop(f $&mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, def_cnt &[]in
         lp_redirect_exit(f, ext_preds[ei], h, g)
     }
 
-    // Block g: guard bounds + trips >= 4 + u15 invariant guards + pointer disjointness -> vinit else h.
+    // Block g: guard bounds + trips >= min_v32_trips + u15 invariant guards + pointer disjointness -> vinit else h.
     iv0 := mir.alloc_temp(f)
     add_instr(f, g, new_instr(mir.MI_LOAD_LOCAL, iv0, spec.iv, 0, 0, line))
     $h_val := -1
@@ -1337,56 +1354,52 @@ fn lv32_emit_loop(f $&mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, def_cnt &[]in
     $bad := -1
     bound_lo := mir.alloc_const(f, -4611686018427387904)
     bound_hi := mir.alloc_const(f, 4611686018427387904)
-    if !iv_starts_zero {
-        ilo := mir.alloc_temp(f)
-        add_instr(f, g, new_instr(mir.MI_BIN, ilo, mir.BIN_LT, iv0, bound_lo, line))
-        ihi := mir.alloc_temp(f)
-        add_instr(f, g, new_instr(mir.MI_BIN, ihi, mir.BIN_GT, iv0, bound_hi, line))
-        bad = mir.alloc_temp(f)
-        add_instr(f, g, new_instr(mir.MI_BIN, bad, mir.BIN_OR, ilo, ihi, line))
+    if !(has_ctrips && static_hi) {
+        if !iv_starts_zero {
+            ilo := mir.alloc_temp(f)
+            add_instr(f, g, new_instr(mir.MI_BIN, ilo, mir.BIN_LT, iv0, bound_lo, line))
+            ihi := mir.alloc_temp(f)
+            add_instr(f, g, new_instr(mir.MI_BIN, ihi, mir.BIN_GT, iv0, bound_hi, line))
+            bad = mir.alloc_temp(f)
+            add_instr(f, g, new_instr(mir.MI_BIN, bad, mir.BIN_OR, ilo, ihi, line))
+        }
+        if !static_hi && !has_ctrips {
+            hlo := mir.alloc_temp(f)
+            add_instr(f, g, new_instr(mir.MI_BIN, hlo, mir.BIN_LT, h_val, bound_lo, line))
+            hhi := mir.alloc_temp(f)
+            add_instr(f, g, new_instr(mir.MI_BIN, hhi, mir.BIN_GT, h_val, bound_hi, line))
+            hb2 := mir.alloc_temp(f)
+            add_instr(f, g, new_instr(mir.MI_BIN, hb2, mir.BIN_OR, hlo, hhi, line))
+            if bad < 0 {
+                bad = hb2
+            } else {
+                nb := mir.alloc_temp(f)
+                add_instr(f, g, new_instr(mir.MI_BIN, nb, mir.BIN_OR, bad, hb2, line))
+                bad = nb
+            }
+        }
     }
-    if !static_hi {
-        hlo := mir.alloc_temp(f)
-        add_instr(f, g, new_instr(mir.MI_BIN, hlo, mir.BIN_LT, h_val, bound_lo, line))
-        hhi := mir.alloc_temp(f)
-        add_instr(f, g, new_instr(mir.MI_BIN, hhi, mir.BIN_GT, h_val, bound_hi, line))
-        hb2 := mir.alloc_temp(f)
-        add_instr(f, g, new_instr(mir.MI_BIN, hb2, mir.BIN_OR, hlo, hhi, line))
+    $trips := -1
+    if has_ctrips {
+        trips = mir.alloc_const(f, ctrips)
+    } else {
+        trips = mir.alloc_temp(f)
+        add_instr(f, g, new_instr(mir.MI_BIN, trips, mir.BIN_SUB, h_val, iv0, line))
+        if spec.inclusive {
+            tr1 := mir.alloc_temp(f)
+            add_instr(f, g, new_instr(mir.MI_BIN, tr1, mir.BIN_ADD, trips, mir.alloc_const(f, 1), line))
+            trips = tr1
+        }
+        t_small := mir.alloc_temp(f)
+        add_instr(f, g, new_instr(mir.MI_BIN, t_small, mir.BIN_LT, trips, mir.alloc_const(f, min_v32_trips), line))
         if bad < 0 {
-            bad = hb2
+            bad = t_small
         } else {
             nb := mir.alloc_temp(f)
-            add_instr(f, g, new_instr(mir.MI_BIN, nb, mir.BIN_OR, bad, hb2, line))
+            add_instr(f, g, new_instr(mir.MI_BIN, nb, mir.BIN_OR, bad, t_small, line))
             bad = nb
         }
-    }
-    $trips := mir.alloc_temp(f)
-    add_instr(f, g, new_instr(mir.MI_BIN, trips, mir.BIN_SUB, h_val, iv0, line))
-    if spec.inclusive {
-        tr1 := mir.alloc_temp(f)
-        add_instr(f, g, new_instr(mir.MI_BIN, tr1, mir.BIN_ADD, trips, mir.alloc_const(f, 1), line))
-        trips = tr1
-    }
-    $min_v32_trips := 8
-    if plan.has_red { min_v32_trips = 16 }
-    t_small := mir.alloc_temp(f)
-    add_instr(f, g, new_instr(mir.MI_BIN, t_small, mir.BIN_LT, trips, mir.alloc_const(f, min_v32_trips), line))
-    if bad < 0 {
-        bad = t_small
-    } else {
-        nb := mir.alloc_temp(f)
-        add_instr(f, g, new_instr(mir.MI_BIN, nb, mir.BIN_OR, bad, t_small, line))
-        bad = nb
-    }
-
-    if plan.has_red {
-        $need_max_g := true
-        if iv_starts_zero && static_hi {
-            $ctrips := lp_cval(f, h_val)
-            if spec.inclusive { ctrips += 1 }
-            if ctrips <= plan.red_max_trips { need_max_g = false }
-        }
-        if need_max_g {
+        if plan.has_red {
             t_big := mir.alloc_temp(f)
             add_instr(f, g, new_instr(mir.MI_BIN, t_big, mir.BIN_GT, trips, mir.alloc_const(f, plan.red_max_trips), line))
             nb := mir.alloc_temp(f)
@@ -1400,13 +1413,21 @@ fn lv32_emit_loop(f $&mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, def_cnt &[]in
     for gi in 0:plan.guard_u15_temps.len {
         gt := plan.guard_u15_temps[gi]
         $known_nonneg := false
+        $proven_u15 := false
         if gt >= 0 && gt < def_cnt.len && def_cnt[gt] == 1 && def_ii[gt] >= 0 {
             gii := def_ii[gt]
             gins := &f.instrs[gii]
             if gins.kind == mir.MI_LOAD_PTR && (gins.d == 1 || gins.d == 2) {
                 known_nonneg = true
+                if gins.d == 2 && gins.b >= 0 && gins.b < buf_owner.len {
+                    ow := buf_owner[gins.b]
+                    if ow >= 0 && ow < slice_ub.len && slice_ub[ow] >= 0 && slice_ub[ow] <= 32767 {
+                        proven_u15 = true
+                    }
+                }
             }
         }
+        if proven_u15 { -> }
         ggt := mir.alloc_temp(f)
         add_instr(f, g, new_instr(mir.MI_BIN, ggt, mir.BIN_GT, gt, c_u15, line))
         $gchk := ggt
@@ -1417,92 +1438,133 @@ fn lv32_emit_loop(f $&mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, def_cnt &[]in
             add_instr(f, g, new_instr(mir.MI_BIN, gor, mir.BIN_OR, glt, ggt, line))
             gchk = gor
         }
-        nb := mir.alloc_temp(f)
-        add_instr(f, g, new_instr(mir.MI_BIN, nb, mir.BIN_OR, bad, gchk, line))
-        bad = nb
-    }
-
-    if plan.al_fi1.len > 0 {
-        $base_p := []int{}
-        for fi in 0:fwds.len {
-            if plan.ptr_stride[fi] != 0 {
-                pt := mir.alloc_temp(f)
-                add_instr(f, g, new_instr(mir.MI_LOAD_LOCAL, pt, fwds[fi].loc, 0, 0, line))
-                base_p.push(pt)
-            } else {
-                base_p.push(-1)
-            }
-        }
-        v_elems_tmp := mir.alloc_temp(f)
-        v_it_tmp := mir.alloc_temp(f)
-        add_instr(f, g, new_instr(mir.MI_BIN, v_it_tmp, mir.BIN_SHR, trips, mir.alloc_const(f, 2), line))
-        add_instr(f, g, new_instr(mir.MI_BIN, v_elems_tmp, mir.BIN_SHL, v_it_tmp, mir.alloc_const(f, 2), line))
-        $span_by_sh := [v_elems_tmp, -1, -1]
-        $neg_span_by_sh := [-1, -1, -1]
-        for pi in 0:plan.al_fi1.len {
-            fi1 := plan.al_fi1[pi]
-            off1 := plan.al_off1[pi]
-            st1 := plan.al_st1[pi]
-            fi2 := plan.al_fi2[pi]
-            off2 := plan.al_off2[pi]
-            st2 := plan.al_st2[pi]
-            $p1 := base_p[fi1]
-            if off1 != 0 {
-                p1o := mir.alloc_temp(f)
-                add_instr(f, g, new_instr(mir.MI_BIN, p1o, mir.BIN_ADD, p1, mir.alloc_const(f, off1), line))
-                p1 = p1o
-            }
-            $p2 := base_p[fi2]
-            if off2 != 0 {
-                p2o := mir.alloc_temp(f)
-                add_instr(f, g, new_instr(mir.MI_BIN, p2o, mir.BIN_ADD, p2, mir.alloc_const(f, off2), line))
-                p2 = p2o
-            }
-            sh1 := lv32_stride_shift(st1)
-            if span_by_sh[sh1] < 0 {
-                spt := mir.alloc_temp(f)
-                add_instr(f, g, new_instr(mir.MI_BIN, spt, mir.BIN_SHL, v_elems_tmp, mir.alloc_const(f, sh1), line))
-                span_by_sh[sh1] = spt
-            }
-            sp1 := span_by_sh[sh1]
-            sh2 := lv32_stride_shift(st2)
-            if span_by_sh[sh2] < 0 {
-                spt2 := mir.alloc_temp(f)
-                add_instr(f, g, new_instr(mir.MI_BIN, spt2, mir.BIN_SHL, v_elems_tmp, mir.alloc_const(f, sh2), line))
-                span_by_sh[sh2] = spt2
-            }
-            if neg_span_by_sh[sh2] < 0 {
-                nspt2 := mir.alloc_temp(f)
-                add_instr(f, g, new_instr(mir.MI_BIN, nspt2, mir.BIN_SUB, c_zero, span_by_sh[sh2], line))
-                neg_span_by_sh[sh2] = nspt2
-            }
-            neg_sp2 := neg_span_by_sh[sh2]
-            diff := mir.alloc_temp(f)
-            add_instr(f, g, new_instr(mir.MI_BIN, diff, mir.BIN_SUB, p2, p1, line))
-            c1 := mir.alloc_temp(f)
-            add_instr(f, g, new_instr(mir.MI_BIN, c1, mir.BIN_GT, diff, neg_sp2, line))
-            c2 := mir.alloc_temp(f)
-            add_instr(f, g, new_instr(mir.MI_BIN, c2, mir.BIN_LT, diff, sp1, line))
-            ov := mir.alloc_temp(f)
-            add_instr(f, g, new_instr(mir.MI_BIN, ov, mir.BIN_AND, c1, c2, line))
+        if bad < 0 {
+            bad = gchk
+        } else {
             nb := mir.alloc_temp(f)
-            add_instr(f, g, new_instr(mir.MI_BIN, nb, mir.BIN_OR, bad, ov, line))
+            add_instr(f, g, new_instr(mir.MI_BIN, nb, mir.BIN_OR, bad, gchk, line))
             bad = nb
         }
     }
 
-    f.blocks[g].tkind = mir.TKIND_BRANCH
-    f.blocks[g].ta = bad
-    f.blocks[g].tb = h
-    f.blocks[g].tc = vinit
+    if plan.al_fi1.len > 0 {
+        $need_al_pi := []int{}
+        v_elems_const := (ctrips >> 2) << 2
+        for pi in 0:plan.al_fi1.len {
+            fi1 := plan.al_fi1[pi]
+            fi2 := plan.al_fi2[pi]
+            if !(has_ctrips && lv32_static_alias_disjoint(f, def_cnt, def_ii, &ext_preds, fwds[fi1].loc, plan.al_off1[pi], plan.al_st1[pi], fwds[fi2].loc, plan.al_off2[pi], plan.al_st2[pi], v_elems_const)) {
+                need_al_pi.push(pi)
+            }
+        }
+        if need_al_pi.len > 0 {
+            $base_p := []int{}
+            for fi in 0:fwds.len {
+                if plan.ptr_stride[fi] != 0 {
+                    pt := mir.alloc_temp(f)
+                    add_instr(f, g, new_instr(mir.MI_LOAD_LOCAL, pt, fwds[fi].loc, 0, 0, line))
+                    base_p.push(pt)
+                } else {
+                    base_p.push(-1)
+                }
+            }
+            $v_elems_tmp := -1
+            if has_ctrips {
+                v_elems_tmp = mir.alloc_const(f, v_elems_const)
+            } else {
+                v_elems_tmp = mir.alloc_temp(f)
+                v_it_tmp := mir.alloc_temp(f)
+                add_instr(f, g, new_instr(mir.MI_BIN, v_it_tmp, mir.BIN_SHR, trips, mir.alloc_const(f, 2), line))
+                add_instr(f, g, new_instr(mir.MI_BIN, v_elems_tmp, mir.BIN_SHL, v_it_tmp, mir.alloc_const(f, 2), line))
+            }
+            $span_by_sh := [v_elems_tmp, -1, -1]
+            $neg_span_by_sh := [-1, -1, -1]
+            for ni in 0:need_al_pi.len {
+                pi := need_al_pi[ni]
+                fi1 := plan.al_fi1[pi]
+                off1 := plan.al_off1[pi]
+                st1 := plan.al_st1[pi]
+                fi2 := plan.al_fi2[pi]
+                off2 := plan.al_off2[pi]
+                st2 := plan.al_st2[pi]
+                $p1 := base_p[fi1]
+                if off1 != 0 {
+                    p1o := mir.alloc_temp(f)
+                    add_instr(f, g, new_instr(mir.MI_BIN, p1o, mir.BIN_ADD, p1, mir.alloc_const(f, off1), line))
+                    p1 = p1o
+                }
+                $p2 := base_p[fi2]
+                if off2 != 0 {
+                    p2o := mir.alloc_temp(f)
+                    add_instr(f, g, new_instr(mir.MI_BIN, p2o, mir.BIN_ADD, p2, mir.alloc_const(f, off2), line))
+                    p2 = p2o
+                }
+                sh1 := lv32_stride_shift(st1)
+                if span_by_sh[sh1] < 0 {
+                    spt := mir.alloc_temp(f)
+                    add_instr(f, g, new_instr(mir.MI_BIN, spt, mir.BIN_SHL, v_elems_tmp, mir.alloc_const(f, sh1), line))
+                    span_by_sh[sh1] = spt
+                }
+                sp1 := span_by_sh[sh1]
+                sh2 := lv32_stride_shift(st2)
+                if span_by_sh[sh2] < 0 {
+                    spt2 := mir.alloc_temp(f)
+                    add_instr(f, g, new_instr(mir.MI_BIN, spt2, mir.BIN_SHL, v_elems_tmp, mir.alloc_const(f, sh2), line))
+                    span_by_sh[sh2] = spt2
+                }
+                if neg_span_by_sh[sh2] < 0 {
+                    nspt2 := mir.alloc_temp(f)
+                    add_instr(f, g, new_instr(mir.MI_BIN, nspt2, mir.BIN_SUB, c_zero, span_by_sh[sh2], line))
+                    neg_span_by_sh[sh2] = nspt2
+                }
+                neg_sp2 := neg_span_by_sh[sh2]
+                diff := mir.alloc_temp(f)
+                add_instr(f, g, new_instr(mir.MI_BIN, diff, mir.BIN_SUB, p2, p1, line))
+                c1 := mir.alloc_temp(f)
+                add_instr(f, g, new_instr(mir.MI_BIN, c1, mir.BIN_GT, diff, neg_sp2, line))
+                c2 := mir.alloc_temp(f)
+                add_instr(f, g, new_instr(mir.MI_BIN, c2, mir.BIN_LT, diff, sp1, line))
+                ov := mir.alloc_temp(f)
+                add_instr(f, g, new_instr(mir.MI_BIN, ov, mir.BIN_AND, c1, c2, line))
+                if bad < 0 {
+                    bad = ov
+                } else {
+                    nb := mir.alloc_temp(f)
+                    add_instr(f, g, new_instr(mir.MI_BIN, nb, mir.BIN_OR, bad, ov, line))
+                    bad = nb
+                }
+            }
+        }
+    }
+
+    if bad < 0 {
+        f.blocks[g].tkind = mir.TKIND_JUMP
+        f.blocks[g].ta = vinit
+    } else {
+        f.blocks[g].tkind = mir.TKIND_BRANCH
+        f.blocks[g].ta = bad
+        f.blocks[g].tb = h
+        f.blocks[g].tc = vinit
+    }
 
     // Block vinit: compute v_iters = trips >> 2, v_elems = v_iters << 2, splat 4xi32 invariants.
-    v_iters := mir.alloc_temp(f)
-    add_instr(f, vinit, new_instr(mir.MI_BIN, v_iters, mir.BIN_SHR, trips, mir.alloc_const(f, 2), line))
-    v_elems := mir.alloc_temp(f)
-    add_instr(f, vinit, new_instr(mir.MI_BIN, v_elems, mir.BIN_SHL, v_iters, mir.alloc_const(f, 2), line))
-    cnt_loc := lc_new_local(f, 1, ".vcnt")
-    add_instr(f, vinit, new_instr(mir.MI_STORE_LOCAL, cnt_loc, v_iters, 0, 0, line))
+    single_v_iter := has_ctrips && (ctrips >> 2) == 1
+    $v_iters := -1
+    $v_elems := -1
+    $cnt_loc := -1
+    if has_ctrips {
+        v_iters = mir.alloc_const(f, ctrips >> 2)
+        v_elems = mir.alloc_const(f, (ctrips >> 2) << 2)
+    } else {
+        v_iters = mir.alloc_temp(f)
+        add_instr(f, vinit, new_instr(mir.MI_BIN, v_iters, mir.BIN_SHR, trips, mir.alloc_const(f, 2), line))
+        v_elems = mir.alloc_temp(f)
+        add_instr(f, vinit, new_instr(mir.MI_BIN, v_elems, mir.BIN_SHL, v_iters, mir.alloc_const(f, 2), line))
+    }
+    if !single_v_iter {
+        cnt_loc = lc_new_local(f, 1, ".vcnt")
+        add_instr(f, vinit, new_instr(mir.MI_STORE_LOCAL, cnt_loc, v_iters, 0, 0, line))
+    }
 
     $red_vacc := -1
     if plan.has_red {
@@ -1740,19 +1802,24 @@ fn lv32_emit_loop(f $&mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, def_cnt &[]in
         }
     }
 
-    c0 := mir.alloc_temp(f)
-    add_instr(f, ub, new_instr(mir.MI_LOAD_LOCAL, c0, cnt_loc, 0, 0, line))
-    c1 := mir.alloc_temp(f)
-    add_instr(f, ub, new_instr(mir.MI_BIN, c1, mir.BIN_SUB, c0, mir.alloc_const(f, 1), line))
-    add_instr(f, ub, new_instr(mir.MI_STORE_LOCAL, cnt_loc, c1, 0, 0, line))
-    cont := mir.alloc_temp(f)
-    add_instr(f, ub, new_instr(mir.MI_BIN, cont, mir.BIN_NE, c1, mir.alloc_const(f, 0), line))
-    f.blocks[ub].tkind = mir.TKIND_BRANCH
-    f.blocks[ub].ta = cont
-    f.blocks[ub].tb = ub
-    f.blocks[ub].tc = u_exit
+    if single_v_iter {
+        f.blocks[ub].tkind = mir.TKIND_JUMP
+        f.blocks[ub].ta = u_exit
+    } else {
+        c0 := mir.alloc_temp(f)
+        add_instr(f, ub, new_instr(mir.MI_LOAD_LOCAL, c0, cnt_loc, 0, 0, line))
+        c1 := mir.alloc_temp(f)
+        add_instr(f, ub, new_instr(mir.MI_BIN, c1, mir.BIN_SUB, c0, mir.alloc_const(f, 1), line))
+        add_instr(f, ub, new_instr(mir.MI_STORE_LOCAL, cnt_loc, c1, 0, 0, line))
+        cont := mir.alloc_temp(f)
+        add_instr(f, ub, new_instr(mir.MI_BIN, cont, mir.BIN_NE, c1, mir.alloc_const(f, 0), line))
+        f.blocks[ub].tkind = mir.TKIND_BRANCH
+        f.blocks[ub].ta = cont
+        f.blocks[ub].tb = ub
+        f.blocks[ub].tc = u_exit
+    }
 
-    // Block u_exit: horizontal reduction + scalar IV writeback, then jump to scalar tail.
+    // Block u_exit: horizontal reduction + scalar IV writeback, then jump to scalar tail (or direct exit if ctrips % 4 == 0).
     if plan.has_red {
         w01 := mir.alloc_temp(f)
         add_instr(f, u_exit, new_instr(mir.MI_VEXTRACT, w01, red_vacc, -1, 1, line))
@@ -1792,6 +1859,12 @@ fn lv32_emit_loop(f $&mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, def_cnt &[]in
         acc1 := mir.alloc_temp(f)
         add_instr(f, u_exit, new_instr(mir.MI_BIN, acc1, mir.BIN_ADD, acc0, hsum, line))
         add_instr(f, u_exit, new_instr(mir.MI_STORE_LOCAL, plan.red_loc, acc1, 0, 0, line))
+    }
+    if has_ctrips && !spec.inclusive && (ctrips & 3) == 0 {
+        add_instr(f, u_exit, new_instr(mir.MI_STORE_LOCAL, spec.iv, h_val, 0, 0, line))
+        f.blocks[u_exit].tkind = mir.TKIND_JUMP
+        f.blocks[u_exit].ta = spec.exit_b
+        << true
     }
     iv_fin := mir.alloc_temp(f)
     add_instr(f, u_exit, new_instr(mir.MI_BIN, iv_fin, mir.BIN_ADD, iv0, v_elems, line))

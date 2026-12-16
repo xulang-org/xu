@@ -805,7 +805,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             expected = case.expected.read_bytes()
             for profile in profiles:
                 stem = f"{case.name}.{profile}".replace("/", "_")
-                binary = temp_root / f"{stem}.xin"
+                binary = temp_root / (f"{stem}.exe" if os.name == "nt" else stem)
                 build_command = _build_command(
                     compiler,
                     compile_mode,

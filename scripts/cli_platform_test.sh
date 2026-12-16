@@ -64,8 +64,6 @@ compiler_help=$(run_compiler --help 2>&1 || true)
 printf '%s\n' "$compiler_help" | grep -E '^[[:space:]]*build[[:space:]]' >/dev/null \
   || fail "hosted compiler does not expose the product build command"
 run_compiler build $GEN1_SRCS -o "$tmp/xu" || fail "compile product xu"
-# Keep the real product name in help's invocation examples. Naming this
-# compiler `.xin` made the suffix-policy assertion match argv[0] itself.
 if [ -x "$tmp/xu" ]; then
   BUILT_XU="$tmp/xu"
 else
@@ -90,30 +88,28 @@ FIX_LOCAL=$work/hello_string/main.xu
 cd "$work" || fail "cd work"
 
 # --- explicit -o / --output (mac host run) ---
-run_built build "$FIX_LOCAL" -o out_dash.xin || fail "build -o"
+run_built build "$FIX_LOCAL" -o out_dash || fail "build -o"
 # Must be runnable without an extra chmod (write_file uses 0755).
-got=$(./out_dash.xin) || fail "run out_dash (missing +x?)"
+got=$(./out_dash) || fail "run out_dash (missing +x?)"
 [ -n "$got" ] || fail "empty stdout -o"
 ok "mac build -o name + run (no chmod)"
 
-run_built build "$FIX_LOCAL" --output out_long.xin || fail "build --output"
-got2=$(./out_long.xin) || fail "run out_long"
+run_built build "$FIX_LOCAL" --output out_long || fail "build --output"
+got2=$(./out_long) || fail "run out_long"
 [ "$got" = "$got2" ] || fail "-o vs --output stdout differ"
 ok "mac build --output"
 
 # bare -o name → unsuffixed on non-Windows
 run_built build "$FIX_LOCAL" -o bare_name || fail "build bare -o"
 [ -f bare_name ] || fail "bare -o did not create bare_name"
-[ ! -f bare_name.xin ] || fail "bare -o should not write bare_name.xin"
 got3=$(./bare_name) || fail "run bare_name"
 [ "$got" = "$got3" ] || fail "bare -o stdout differ"
 ok "mac bare -o → unsuffixed"
 
 # default (no -o) → main from main.xu (no extension)
-rm -f main.xin main.exe main
+rm -f main.exe main
 run_built build "$FIX_LOCAL" || fail "build default"
 [ -f main ] || fail "default out missing main (got: $(ls -1))"
-[ ! -f main.xin ] || fail "default should not write main.xin"
 got4=$(./main) || fail "run main"
 [ "$got" = "$got4" ] || fail "default main stdout differ"
 # mode must include owner-execute
@@ -127,30 +123,30 @@ ok "mac default → main +x + run"
 # --- linux cross ---
 # The product wrapper clears ambient target overrides for reproducibility;
 # exercise target selection explicitly in the product lane.
-run_built build "$FIX_LOCAL" --target linux-x64 -o linux_x64.xin \
+run_built build "$FIX_LOCAL" --target linux-x64 -o linux_x64_out \
   || fail "linux target build"
-file linux_x64.xin | grep -Eq "ELF 64-bit LSB (pie executable|executable|shared object), x86-64" \
+file linux_x64_out | grep -Eq "ELF 64-bit LSB (pie executable|executable|shared object), x86-64" \
   || fail "linux-x64 target did not produce linux-x64 ELF"
-ok "linux-x64 via explicit --target (.xin)"
+ok "linux-x64 via explicit --target"
 
-rm -f main main.xin
+rm -f main
 run_built build "$FIX_LOCAL" --target linux-arm64 || fail "linux-arm64 target"
 [ -f main ] || fail "linux default missing main"
 file main | grep -Eq "ELF 64-bit LSB (pie executable|executable|shared object), ARM aarch64" \
   || fail "linux-arm64 target not aarch64 ELF"
 ok "linux-arm64 explicit --target → main"
 
-run_built build "$FIX_LOCAL" --target linux-arm64 -o ov.xin \
+run_built build "$FIX_LOCAL" --target linux-arm64 -o ov_arm64 \
   || fail "--target override"
-file ov.xin | grep -Eq "ELF 64-bit LSB (pie executable|executable|shared object), ARM aarch64" \
+file ov_arm64 | grep -Eq "ELF 64-bit LSB (pie executable|executable|shared object), ARM aarch64" \
   || fail "--target did not override XUOS/XUARCH"
 ok "--target overrides XUOS/XUARCH"
 
 # windows cross: default / bare → .exe (compile-only)
-rm -f main.exe main.xin
+rm -f main.exe main
 run_built build "$FIX_LOCAL" --target windows-x64 || fail "windows target"
 [ -f main.exe ] || fail "windows default missing main.exe"
-[ ! -f main.xin ] || fail "windows default should not write .xin"
+[ ! -f main ] || fail "windows default should not write unsuffixed main"
 file main.exe | grep -q "PE32+" || fail "windows default not PE"
 ok "windows-x64 default → main.exe (compile-only)"
 
@@ -169,9 +165,9 @@ if [ -f tests/fixtures/pkg_import_xupath/main.xu ]; then
   mkdir -p "$work/pkg_import_xupath/extra"
   cp "$REPO/$fx/main.xu" "$work/pkg_import_xupath/main.xu"
   cp -R "$REPO/tests/pkg_libs/extra/." "$work/pkg_import_xupath/extra/"
-  run_built build "$work/pkg_import_xupath/main.xu" -o "$tmp/xupath_app.xin" \
+  run_built build "$work/pkg_import_xupath/main.xu" -o "$tmp/xupath_app" \
     || fail "package-root build (product wrapper clears ambient XUPATH)"
-  xgot=$("$tmp/xupath_app.xin") || fail "XUPATH run (missing +x?)"
+  xgot=$("$tmp/xupath_app") || fail "XUPATH run (missing +x?)"
   exp=$(tr -d '\r' < "$fx/expected.txt")
   [ "$xgot" = "$exp" ] || fail "XUPATH stdout want '$exp' got '$xgot'"
   ok "mac package-root search + run (hermetic product lane)"
@@ -182,9 +178,8 @@ help=$(run_built --help 2>&1) || fail "help exit"
 echo "$help" | grep -qi 'gen1' && fail "help still mentions gen1"
 echo "$help" | grep -q -- '--output' || fail "help missing --output"
 echo "$help" | grep -q 'XUOS' || fail "help missing XUOS"
-echo "$help" | grep -q '\.xin' && fail "help still mentions .xin"
 echo "$help" | grep -q 'default <stem>' || fail "help missing default <stem>"
 echo "$help" | grep -q '\.exe' || fail "help missing .exe"
-ok "help contract (.xin/.exe)"
+ok "help contract (.exe)"
 
 echo "cli_platform_test: PASS ($pass checks) [lane=$LANE; mac run + linux/windows cross]"

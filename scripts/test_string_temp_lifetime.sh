@@ -60,7 +60,7 @@ fi
 resolve_binary() {
     local base="$1"
     local candidate
-    for candidate in "$base" "$base.xin" "$base.exe"; do
+    for candidate in "$base" "$base.exe"; do
         if [ -f "$candidate" ]; then
             printf '%s\n' "$candidate"
             return 0

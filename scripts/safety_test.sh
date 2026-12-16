@@ -53,7 +53,7 @@ safety_n=0
 for bad in tests/gen1/safety/*.xu; do
     n=$(basename "$bad" .xu)
     set +e
-    compile_product "$bad" -o "$tmp/safety_${n}.xin" >"$tmp/safety_${n}.out" 2>"$tmp/safety_${n}.err"
+    compile_product "$bad" -o "$tmp/safety_${n}" >"$tmp/safety_${n}.out" 2>"$tmp/safety_${n}.err"
     rc=$?
     set -e
     [ "$rc" = "1" ] || fail "product compiler accepted unsafe program $bad"
@@ -71,10 +71,10 @@ loud_n=0
 for n in $LOUD_PROBES; do
     prog="tests/gen1/programs/${n}.xu"
     [ -f "$prog" ] || fail "missing loud probe $prog"
-    compile_product "$prog" -o "$tmp/${n}.xin" || fail "could not build $prog"
-    chmod +x "$tmp/${n}.xin"
+    compile_product "$prog" -o "$tmp/${n}" || fail "could not build $prog"
+    chmod +x "$tmp/${n}"
     set +e
-    "$tmp/${n}.xin" > "$tmp/${n}.out" 2> "$tmp/${n}.err"; eg=$?
+    "$tmp/${n}" > "$tmp/${n}.out" 2> "$tmp/${n}.err"; eg=$?
     set -e
     [ "$eg" = "1" ] || fail "$n did not fail loudly (exit $eg)"
     [ -s "$tmp/${n}.err" ] || fail "$n produced no diagnostic on stderr"
@@ -87,10 +87,10 @@ chan_loud_n=0
 for n in $CHAN_LOUD_PROBES; do
     prog="tests/gen1/programs/${n}.xu"
     [ -f "$prog" ] || fail "missing chan loud probe $prog"
-    compile_product "$prog" -o "$tmp/${n}.xin" || fail "could not build $prog"
-    chmod +x "$tmp/${n}.xin"
+    compile_product "$prog" -o "$tmp/${n}" || fail "could not build $prog"
+    chmod +x "$tmp/${n}"
     set +e
-    "$tmp/${n}.xin" > "$tmp/${n}.out" 2> "$tmp/${n}.err"; eg=$?
+    "$tmp/${n}" > "$tmp/${n}.out" 2> "$tmp/${n}.err"; eg=$?
     set -e
     [ "$eg" = "1" ] || fail "$n did not fail loudly (exit 1, got $eg)"
     chan_loud_n=$((chan_loud_n + 1))
@@ -102,9 +102,9 @@ chan_beh_n=0
 for n in $CHAN_BEHAVIOR; do
     prog="tests/gen1/programs/${n}.xu"
     [ -f "$prog" ] || fail "missing chan behavior probe $prog"
-    compile_product "$prog" -o "$tmp/${n}.xin" || fail "could not build $prog"
-    chmod +x "$tmp/${n}.xin"
-    "$tmp/${n}.xin" > "$tmp/${n}.out" 2> "$tmp/${n}.err"; eg=$?
+    compile_product "$prog" -o "$tmp/${n}" || fail "could not build $prog"
+    chmod +x "$tmp/${n}"
+    "$tmp/${n}" > "$tmp/${n}.out" 2> "$tmp/${n}.err"; eg=$?
     [ "$eg" = "0" ] || fail "$n exited non-zero ($eg)"
     chan_beh_n=$((chan_beh_n + 1))
 done
@@ -115,9 +115,9 @@ result_n=0
 for n in $RESULT_PROBES; do
     prog="tests/gen1/programs/${n}.xu"
     [ -f "$prog" ] || fail "missing string-index probe $prog"
-    compile_product "$prog" -o "$tmp/${n}.xin" || fail "could not build $prog"
-    chmod +x "$tmp/${n}.xin"
-    "$tmp/${n}.xin" > "$tmp/${n}.out" 2> "$tmp/${n}.err"; eg=$?
+    compile_product "$prog" -o "$tmp/${n}" || fail "could not build $prog"
+    chmod +x "$tmp/${n}"
+    "$tmp/${n}" > "$tmp/${n}.out" 2> "$tmp/${n}.err"; eg=$?
     [ "$eg" = "0" ] || fail "$n exited non-zero ($eg)"
     result_n=$((result_n + 1))
 done

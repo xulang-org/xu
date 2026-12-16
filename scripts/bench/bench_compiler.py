@@ -152,7 +152,7 @@ def build_command(
     run_dir: Path,
     extra_args: list[str],
 ) -> list[str]:
-    out_bin = run_dir / "out.xin"
+    out_bin = run_dir / "out"
     if workload == "selfhost":
         return [str(compiler), "build", *extra_args, *gen1_srcs, "-o", str(out_bin)]
     if workload == "stdlib-matrix":

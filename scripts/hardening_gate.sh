@@ -129,10 +129,9 @@ step "Hosted runtime data alignment"
 run env XU="$XU_COMPILER_PATH" \
     "$ROOT/scripts/test_runtime_data_alignment.sh"
 
-# Locate the regular output emitted by either compiler flavor.  Both currently
-# append .xin on hosted Unix targets, while Windows builds use .exe; accepting
-# the bare path also keeps this probe compatible with custom toolchains.  The
-# caller normalizes the executable bit on this temporary artifact.
+# Locate the regular output emitted by the compiler (unsuffixed on hosted Unix
+# targets, while Windows builds use .exe). The caller normalizes the executable
+# bit on this temporary artifact.
 resolve_heap_binary() {
     local base="$1"
     local candidate

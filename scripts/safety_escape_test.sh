@@ -53,7 +53,7 @@ for bad in tests/gen1/safety/escape/*.xu; do
     [ -f "$bad" ] || continue
     n=$(basename "$bad" .xu)
     set +e
-    compile_product "$bad" -o "$tmp/escape_${n}.xin" >"$tmp/escape_${n}.out" 2>"$tmp/escape_${n}.err"
+    compile_product "$bad" -o "$tmp/escape_${n}" >"$tmp/escape_${n}.out" 2>"$tmp/escape_${n}.err"
     rc=$?
     set -e
     [ "$rc" = "1" ] || fail "product compiler accepted escape unsafe program $bad"
@@ -74,9 +74,9 @@ ok_n=0
 for n in $ESCAPE_OK; do
     prog="tests/gen1/programs/${n}.xu"
     [ -f "$prog" ] || fail "missing escape OK probe $prog"
-    compile_product "$prog" -o "$tmp/${n}.xin" || fail "could not build OK $prog"
-    chmod +x "$tmp/${n}.xin"
-    "$tmp/${n}.xin" > "$tmp/${n}.out" 2> "$tmp/${n}.err"; eg=$?
+    compile_product "$prog" -o "$tmp/${n}" || fail "could not build OK $prog"
+    chmod +x "$tmp/${n}"
+    "$tmp/${n}" > "$tmp/${n}.out" 2> "$tmp/${n}.err"; eg=$?
     [ "$eg" = "0" ] || fail "escape OK $n exited non-zero ($eg)"
     ok_n=$((ok_n + 1))
 done

@@ -2,7 +2,7 @@
 """Product multi-instance memory-safety battery.
 
 Usage:
-  XUPATH=$PWD/src python3 scripts/memsafe_multi_test.py [--xu /tmp/xu_prod.xin]
+  XUPATH=$PWD/src python3 scripts/memsafe_multi_test.py [--xu /tmp/xu_prod]
 
 Exit 0 only when every instance matches its contract:
   stdout  — compile+run, stdout must match

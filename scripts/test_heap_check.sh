@@ -72,7 +72,7 @@ XU_GEN1_HEAP_LEDGER=1 "$XU" build "$tmp/df.xu" -o "$tmp/df" >"$tmp/df.clog" 2>&1
     exit 1
 }
 prog="$tmp/df"
-[ -x "$tmp/df.xin" ] && prog="$tmp/df.xin"
+[ -x "$tmp/df.exe" ] && prog="$tmp/df.exe"
 set +e
 "$prog" >"$tmp/df.out" 2>"$tmp/df.err"
 df_rc=$?

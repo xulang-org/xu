@@ -108,7 +108,7 @@ for pad in "${PAD_LIST[@]}"; do
     fi
     if [ ! -f "$out" ]; then
         # The compiler appends .exe for Windows targets.
-        [ -f "${out%.xin}.exe" ] && out="${out%.xin}.exe"
+        [ -f "${out}.exe" ] && out="${out}.exe"
     fi
     sha=$(sha256_file "$out")
     echo "build_determinism: pad=$pad bytes sha256=$sha"

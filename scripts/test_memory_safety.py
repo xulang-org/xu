@@ -919,6 +919,47 @@ fn main() {
 """,
         expect_substrings=("borrow", "cannot"),
     ),
+    NegCase(
+        name="R34_shared_ref_nested_field_mut_method",
+        code="""@main
+struct Counter { v int }
+fn (c $&Counter) add(d int) { c.v += d }
+struct Outer { a Counter }
+fn bad(o &Outer) { o.a.add(1) }
+fn main() {
+    $o := Outer{a: Counter{v: 0}}
+    bad(&o)
+}
+""",
+        expect_substrings=("cannot call mut method", "shared reference"),
+    ),
+    NegCase(
+        name="R34_shared_ref_field_slice_push",
+        code="""@main
+struct Wrap { arr []int }
+fn bad(w &Wrap) { w.arr.push(1) }
+fn main() {
+    $w := Wrap{arr: [1]}
+    bad(&w)
+}
+""",
+        expect_substrings=("cannot call mut method", "shared reference"),
+    ),
+    NegCase(
+        name="R34_overlapping_field_borrow_across_nested_mut",
+        code="""@main
+struct Counter { v int }
+fn (c $&Counter) add(d int) { c.v += d }
+struct Outer { a Counter }
+fn main() {
+    $o := Outer{a: Counter{v: 3}}
+    ra := &o.a
+    o.a.add(4)
+    println(ra.v)
+}
+""",
+        expect_substrings=("borrow", "cannot"),
+    ),
 ]
 
 
@@ -2310,6 +2351,53 @@ fn main() {
 }
 """,
         expect_stdout="42\n",
+        test_no_opt=True,
+    ),
+    PosCase(
+        name="R34_nested_field_and_slice_elem_mut_recv",
+        code="""@main
+struct Counter { v int }
+fn (c $&Counter) add(d int) { c.v += d }
+struct Mid { c Counter }
+struct Outer {
+    mid Mid
+    items []Counter
+}
+fn bump_all(o $&Outer) {
+    o.mid.c.add(5)
+    o.items[0].add(7)
+}
+fn main() {
+    $o := Outer{mid: Mid{c: Counter{v: 2}}, items: [Counter{v: 3}, Counter{v: 4}]}
+    o.mid.c.add(10)
+    o.items[1].add(20)
+    bump_all($&o)
+    println(o.mid.c.v + o.items[0].v + o.items[1].v)
+}
+""",
+        expect_stdout="51\n",
+        test_no_opt=True,
+    ),
+    PosCase(
+        name="R34_disjoint_sibling_borrow_across_nested_mut",
+        code="""@main
+struct Counter { v int }
+fn (c $&Counter) add(d int) { c.v += d }
+struct Pair {
+    a Counter
+    b Counter
+}
+fn step(p $&Pair) int {
+    rb := &p.b
+    p.a.add(rb.v)
+    << p.a.v + rb.v
+}
+fn main() {
+    $p := Pair{a: Counter{v: 5}, b: Counter{v: 5}}
+    println(step($&p))
+}
+""",
+        expect_stdout="15\n",
         test_no_opt=True,
     ),
 ]

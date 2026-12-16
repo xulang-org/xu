@@ -601,7 +601,8 @@ def run_tests(lsp_bin: str, compiler_bin: str) -> None:
             # 15. textDocument/inlayHint
             # main.xu line 26: "    total := add(alpha, 20)"
             # alpha == param[0] ("alpha") -> skipped!
-            # 20 != param[1] ("beta") -> emitted as "beta:"!
+            # 20 != param[1] ("beta") -> emitted as "beta:" (kind 2)!
+            # total / raw / parts inferred types -> emitted as ": <ty>" (kind 1)!
             hints = client.request(
                 "textDocument/inlayHint",
                 {
@@ -609,13 +610,228 @@ def run_tests(lsp_bin: str, compiler_bin: str) -> None:
                     "range": {"start": {"line": 24, "character": 0}, "end": {"line": 31, "character": 0}},
                 },
             )
-            assert len(hints) == 1, hints
-            assert hints[0]["label"] == "beta:" and hints[0]["kind"] == 2, hints[0]
-            assert hints[0]["position"] == {"line": 26, "character": 24}, hints[0]
-            assert hints[0]["paddingRight"] is True, hints[0]
+            param_hints = [h for h in hints if h.get("kind") == 2]
+            type_hints = [h for h in hints if h.get("kind") == 1]
+            assert len(param_hints) == 1, hints
+            assert param_hints[0]["label"] == "beta:", param_hints[0]
+            assert param_hints[0]["position"] == {"line": 26, "character": 24}, param_hints[0]
+            assert param_hints[0]["paddingRight"] is True, param_hints[0]
+            assert any(h.get("label") == ": int" and h["position"]["line"] == 26 for h in type_hints), type_hints
             print("PASS textDocument/inlayHint")
 
-            # 16. shutdown + 17. exit
+            # 16. Borrow timeline relatedInformation (push + pull diagnostics)
+            borrow_file = ws / "borrow_timeline.xu"
+            borrow_src = (
+                "@main\n"
+                "fn main() int {\n"
+                "    $x := 10\n"
+                "    r := &x\n"
+                "    x = 20\n"
+                "    println(*r)\n"
+                "    << 0\n"
+                "}\n"
+            )
+            borrow_uri = borrow_file.as_uri()
+            client.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": borrow_uri,
+                        "languageId": "xu",
+                        "version": 1,
+                        "text": borrow_src,
+                    }
+                },
+            )
+            diag_borrow = client.wait_notification("textDocument/publishDiagnostics", uri=borrow_uri)
+            borrow_diags = diag_borrow["params"]["diagnostics"]
+            assert len(borrow_diags) >= 1, diag_borrow
+            rel_diags = [d for d in borrow_diags if d.get("relatedInformation")]
+            assert len(rel_diags) >= 1, borrow_diags
+            rels = rel_diags[0]["relatedInformation"]
+            assert len(rels) >= 1, rel_diags
+            for rel in rels:
+                loc_uri = rel["location"]["uri"]
+                assert loc_uri == borrow_uri, f"Expected mapped URI {borrow_uri}, got {loc_uri}"
+                assert ".xu-lsp-live-" not in loc_uri, rel
+                assert rel["message"], rel
+                assert rel["location"]["range"]["start"]["line"] >= 0, rel
+            assert any("starts here" in r["message"] or "last used" in r["message"] for r in rels), rels
+
+            borrow_file.write_text(borrow_src, encoding="utf-8")
+            pull_borrow = client.request("textDocument/diagnostic", {"textDocument": {"uri": borrow_uri}})
+            assert pull_borrow["kind"] == "full", pull_borrow
+            pull_rel_diags = [d for d in pull_borrow["items"] if d.get("relatedInformation")]
+            assert len(pull_rel_diags) >= 1, pull_borrow
+            print("PASS borrow timeline relatedInformation")
+
+            # 17. non-exhaustive match quickfix codeAction (apply edit and verify 0 errors)
+            match_file = ws / "match_missing.xu"
+            match_src = (
+                "@main\n"
+                "enum DeviceState {\n"
+                "    Normal(string)\n"
+                "    Error(int, string)\n"
+                "    Offline\n"
+                "}\n"
+                "fn handle(st DeviceState) int {\n"
+                "    match st {\n"
+                "        DeviceState.Normal(n) {\n"
+                "            println(n)\n"
+                "        }\n"
+                "    }\n"
+                "    << 0\n"
+                "}\n"
+                "fn main() int {\n"
+                "    << handle(DeviceState.Offline)\n"
+                "}\n"
+            )
+            match_uri = match_file.as_uri()
+            client.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": match_uri,
+                        "languageId": "xu",
+                        "version": 1,
+                        "text": match_src,
+                    }
+                },
+            )
+            diag_match = client.wait_notification("textDocument/publishDiagnostics", uri=match_uri)
+            match_diags = diag_match["params"]["diagnostics"]
+            assert any("non-exhaustive match" in d["message"] for d in match_diags), match_diags
+
+            ca_match = client.request(
+                "textDocument/codeAction",
+                {
+                    "textDocument": {"uri": match_uri},
+                    "range": {"start": {"line": 7, "character": 4}, "end": {"line": 7, "character": 12}},
+                    "context": {"diagnostics": match_diags},
+                },
+            )
+            match_acts = [
+                a for a in ca_match
+                if a.get("title") == "Add missing match arm(s) for 'DeviceState'" and a.get("kind") == "quickfix"
+            ]
+            assert len(match_acts) == 1, ca_match
+            edit = match_acts[0]["edit"]["changes"][match_uri][0]
+            ins_line = edit["range"]["start"]["line"]
+            ins_col = edit["range"]["start"]["character"]
+            new_text = edit["newText"]
+            assert "DeviceState.Error(v0, v1)" in new_text, edit
+            assert "DeviceState.Offline" in new_text, edit
+
+            match_lines = match_src.splitlines(keepends=True)
+            prefix_text = "".join(match_lines[:ins_line]) + match_lines[ins_line][:ins_col]
+            suffix_text = match_lines[ins_line][ins_col:] + "".join(match_lines[ins_line + 1:])
+            updated_match_src = prefix_text + new_text + suffix_text
+
+            client.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": match_uri, "version": 2},
+                    "contentChanges": [{"text": updated_match_src}],
+                },
+            )
+            diag_match_after = client.wait_notification("textDocument/publishDiagnostics", uri=match_uri)
+            assert diag_match_after["params"]["diagnostics"] == [], (
+                f"Expected 0 diagnostics after applying match quickfix, got: {diag_match_after}\nsrc:\n{updated_match_src}"
+            )
+            print("PASS non-exhaustive match quickfix")
+
+            # 18. Stage 3 semantic inlay hints (ownership/@obligation/@no_send), hover badges, & lint warnings on UNSAVED buffer
+            s3_file = ws / "stage3_dx_unsaved.xu"
+            s3_src = (
+                "@main\n"
+                "#errors\n"
+                "@obligation\n"
+                "struct Obl {\n"
+                "    v int\n"
+                "}\n"
+                "@release\n"
+                "fn close_obl(o Obl) {\n"
+                "    _ := o.v\n"
+                "}\n"
+                "@no_send\n"
+                "struct Tok {\n"
+                "    id int\n"
+                "}\n"
+                "fn bg() { }\n"
+                "fn may_fail(k int) int {\n"
+                "    if k < 0 { >> errors.new(\"neg\") }\n"
+                "    << k\n"
+                "}\n"
+                "fn main() int {\n"
+                "    x := may_fail(1) >>> (err) { << 0 }\n"
+                "    ob := Obl{v: 1}\n"
+                "    tk := Tok{id: 2}\n"
+                "    $unused_m := 5\n"
+                "    _ := unused_m\n"
+                "    _ := tk.id\n"
+                "    _ := x\n"
+                "    $i := 0\n"
+                "    while i < 1 {\n"
+                "        xu bg()\n"
+                "        i += 1\n"
+                "    }\n"
+                "    close_obl(ob)\n"
+                "    << 0\n"
+                "}\n"
+            )
+            # Intentionally keep s3_file unsaved on disk to prove resident buffer introspection works.
+            assert not s3_file.exists()
+            s3_uri = s3_file.as_uri()
+            client.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": s3_uri,
+                        "languageId": "xu",
+                        "version": 1,
+                        "text": s3_src,
+                    }
+                },
+            )
+            diag_s3 = client.wait_notification("textDocument/publishDiagnostics", uri=s3_uri)
+            s3_diags = diag_s3["params"]["diagnostics"]
+            warn_codes = {d.get("code") for d in s3_diags if d.get("severity") == 2}
+            assert "XL001" in warn_codes, s3_diags
+            assert "XL004" in warn_codes, s3_diags
+            assert "XL005" in warn_codes, s3_diags
+
+            hov_ob = client.request(
+                "textDocument/hover",
+                {"textDocument": {"uri": s3_uri}, "position": {"line": 21, "character": 5}},
+            )
+            assert hov_ob and "@obligation" in hov_ob["contents"]["value"] and "owned" in hov_ob["contents"]["value"], hov_ob
+
+            s3_hints = client.request(
+                "textDocument/inlayHint",
+                {
+                    "textDocument": {"uri": s3_uri},
+                    "range": {"start": {"line": 19, "character": 0}, "end": {"line": 25, "character": 0}},
+                },
+            )
+            s3_labels = [h.get("label", "") for h in s3_hints if h.get("kind") == 1]
+            assert any("@obligation" in lbl for lbl in s3_labels), s3_hints
+            assert any("@no_send" in lbl for lbl in s3_labels), s3_hints
+
+            s3_src_v2 = s3_src.replace("$unused_m := 5\n", "unused_m := 5\n")
+            client.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": s3_uri, "version": 2},
+                    "contentChanges": [{"text": s3_src_v2}],
+                },
+            )
+            diag_s3_v2 = client.wait_notification("textDocument/publishDiagnostics", uri=s3_uri)
+            warn_codes_v2 = {d.get("code") for d in diag_s3_v2["params"]["diagnostics"] if d.get("severity") == 2}
+            assert "XL001" not in warn_codes_v2 and "XL004" in warn_codes_v2, diag_s3_v2
+            assert list(ws.glob(".xu-lsp-live-*")) == []
+            print("PASS stage3 hover/inlayHint/lint warnings")
+
+            # 19. shutdown + 20. exit
             shut_res = client.request("shutdown", None)
             assert shut_res is None, shut_res
             print("PASS shutdown")
@@ -627,6 +843,83 @@ def run_tests(lsp_bin: str, compiler_bin: str) -> None:
         except Exception:
             client.proc.kill()
             raise
+
+    # 21. Single-resident introspect process verification (didOpen + diagnostic + hover + def + inlayHint + didChange + hover)
+    with tempfile.TemporaryDirectory(prefix="xu-lsp-resident-") as tmpdir2:
+        ws2 = Path(tmpdir2)
+        log_file = ws2 / "invocations.log"
+        wrapper = ws2 / "xu_wrapper.sh"
+        wrapper.write_text(
+            f"#!/bin/sh\n"
+            f'printf "%s\\n" "$*" >> "{log_file}"\n'
+            f'exec "{compiler_path}" "$@"\n',
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+        env2 = dict(env)
+        env2["XU"] = str(wrapper)
+
+        res_file = ws2 / "res.xu"
+        res_src = (
+            "@main\n"
+            "fn inc(v int) int {\n"
+            "    << v + 1\n"
+            "}\n"
+            "fn main() int {\n"
+            "    $x := inc(10)\n"
+            "    << x\n"
+            "}\n"
+        )
+        res_uri = res_file.as_uri()
+        client2 = LspClient(str(lsp_path), env=env2)
+        try:
+            _ = client2.request("initialize", {"processId": os.getpid(), "rootUri": ws2.as_uri(), "capabilities": {}})
+            client2.notify("initialized", {})
+            client2.notify(
+                "textDocument/didOpen",
+                {"textDocument": {"uri": res_uri, "languageId": "xu", "version": 1, "text": res_src}},
+            )
+            d1 = client2.wait_notification("textDocument/publishDiagnostics", uri=res_uri)
+            assert any(d.get("code") == "XL001" for d in d1["params"]["diagnostics"]), d1
+
+            pull1 = client2.request("textDocument/diagnostic", {"textDocument": {"uri": res_uri}})
+            assert any(d.get("code") == "XL001" for d in pull1["items"]), pull1
+
+            hov1 = client2.request("textDocument/hover", {"textDocument": {"uri": res_uri}, "position": {"line": 5, "character": 5}})
+            assert hov1 and "int" in hov1["contents"]["value"], hov1
+
+            def1 = client2.request("textDocument/definition", {"textDocument": {"uri": res_uri}, "position": {"line": 5, "character": 11}})
+            assert def1 and def1["range"]["start"]["line"] == 1, def1
+
+            ih1 = client2.request(
+                "textDocument/inlayHint",
+                {"textDocument": {"uri": res_uri}, "range": {"start": {"line": 4, "character": 0}, "end": {"line": 7, "character": 0}}},
+            )
+            assert any(h.get("kind") == 1 for h in ih1), ih1
+
+            res_src_v2 = res_src.replace("$x := inc(10)", "x := inc(10)")
+            client2.notify(
+                "textDocument/didChange",
+                {"textDocument": {"uri": res_uri, "version": 2}, "contentChanges": [{"text": res_src_v2}]},
+            )
+            d2 = client2.wait_notification("textDocument/publishDiagnostics", uri=res_uri)
+            assert d2["params"]["diagnostics"] == [], d2
+
+            hov2 = client2.request("textDocument/hover", {"textDocument": {"uri": res_uri}, "position": {"line": 6, "character": 7}})
+            assert hov2 and "int" in hov2["contents"]["value"], hov2
+
+            _ = client2.request("shutdown", None)
+            client2.notify("exit", None)
+            rc2 = client2.close()
+            assert rc2 == 0, rc2
+        except Exception:
+            client2.proc.kill()
+            raise
+
+        invocations = [ln.strip() for ln in log_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert invocations == ["introspect --jsonl --lint"], f"Expected 1 resident introspect call, got: {invocations}"
+        assert list(ws2.glob(".xu-lsp-live-*")) == []
+        print("PASS resident introspect --jsonl --lint single-process reuse")
 
 
 def main() -> int:

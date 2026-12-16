@@ -206,7 +206,7 @@ def main(argv: list[str]) -> int:
         shutil.rmtree(dest)
     out_root.mkdir(parents=True, exist_ok=True)
     shutil.copytree(src, dest, symlinks=False,
-                    ignore=shutil.ignore_patterns("*.xin", "*.exe", "*.o", "*.a"))
+                    ignore=shutil.ignore_patterns("*.exe", "*.o", "*.a"))
 
     rng = random.Random(args.random_seed)
     if args.files:

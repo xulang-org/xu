@@ -411,6 +411,314 @@ def run_part2_dwarf(compiler: Path, work: Path) -> None:
         print("SKIP lldb frame variable inspection", flush=True)
 
 
+PRETTY_SOURCE = r"""@main
+
+struct TagBox {
+    label string
+    nums []int
+}
+
+@noinline
+fn inspect_box(b TagBox) int {
+    << b.label.len + b.nums.len
+}
+
+fn main() int {
+    b := TagBox{label: "box", nums: [10, 20, 30]}
+    println(inspect_box(b))
+    << 0
+}
+"""
+
+TASKS_INSPECT_SOURCE = r"""@main
+#time
+
+fn worker(ready chan int, hold chan int) {
+    ready <- 1
+    _ := <-hold
+}
+
+@noinline
+fn inspect_tasks(hold chan int) int {
+    << 1
+}
+
+fn main() int {
+    ready := chan int{cap: 2}
+    hold := chan int{cap: 0}
+    xu worker(ready, hold)
+    xu worker(ready, hold)
+    _ := <-ready
+    _ := <-ready
+    time.sleep(20 * 1000000)
+    res := inspect_tasks(hold)
+    hold <- 1
+    hold <- 1
+    println(res)
+    << 0
+}
+"""
+
+
+def run_part3_xu_debug_runtime(compiler: Path, work: Path) -> None:
+    import re
+
+    dbg = shutil.which("lldb") or shutil.which("gdb")
+    if not dbg:
+        print("SKIP xu debug runtime helpers (no lldb/gdb)", flush=True)
+        return
+
+    pretty_src = work / "pretty_types.xu"
+    pretty_src.write_text(PRETTY_SOURCE, encoding="utf-8", newline="\n")
+
+    pretty_res = subprocess.run(
+        [
+            str(compiler),
+            "debug",
+            "--batch",
+            "-b",
+            "inspect_box",
+            "--run",
+            "-e",
+            "frame variable b",
+            "-e",
+            "kill",
+            str(pretty_src),
+        ],
+        cwd=work,
+        env=compiler_env(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    pretty_out = pretty_res.stdout + "\n" + pretty_res.stderr
+    if pretty_res.returncode != 0:
+        raise AssertionError(f"xu debug pretty-printer failed rc={pretty_res.returncode}:\n{pretty_out}")
+    if '"box" (len = 3)' not in pretty_out:
+        raise AssertionError(f"xu debug missing formatted string summary '\"box\" (len = 3)':\n{pretty_out}")
+    if "len = 3" not in pretty_out or "[10, 20, 30]" not in pretty_out:
+        raise AssertionError(f"xu debug missing slice summary 'len = 3 ... [10, 20, 30]':\n{pretty_out}")
+    print("PASS xu debug pretty-printer", flush=True)
+
+    raw_res = subprocess.run(
+        [
+            str(compiler),
+            "debug",
+            "--no-pretty",
+            "--batch",
+            "-b",
+            "inspect_box",
+            "--run",
+            "-e",
+            "frame variable b",
+            "-e",
+            "kill",
+            str(pretty_src),
+        ],
+        cwd=work,
+        env=compiler_env(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    raw_out = raw_res.stdout + "\n" + raw_res.stderr
+    if raw_res.returncode != 0:
+        raise AssertionError(f"xu debug --no-pretty failed rc={raw_res.returncode}:\n{raw_out}")
+    if '"box" (len = 3)' in raw_out:
+        raise AssertionError(f"xu debug --no-pretty unexpectedly applied string summary:\n{raw_out}")
+    print("PASS xu debug --no-pretty", flush=True)
+
+    tasks_src = work / "tasks_inspect.xu"
+    tasks_src.write_text(TASKS_INSPECT_SOURCE, encoding="utf-8", newline="\n")
+    tasks_res = subprocess.run(
+        [
+            str(compiler),
+            "debug",
+            "--batch",
+            "-b",
+            "inspect_tasks",
+            "--run",
+            "-e",
+            "xu tasks",
+            "-e",
+            "xu chan hold",
+            "-e",
+            "kill",
+            str(tasks_src),
+        ],
+        cwd=work,
+        env=compiler_env(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    tasks_out = tasks_res.stdout + "\n" + tasks_res.stderr
+    if tasks_res.returncode != 0:
+        raise AssertionError(f"xu debug tasks/chan failed rc={tasks_res.returncode}:\n{tasks_out}")
+    if "Xu Scheduler:" not in tasks_out:
+        raise AssertionError(f"xu tasks missing 'Xu Scheduler:':\n{tasks_out}")
+    m_nt = re.search(r"ntasks=(\d+)", tasks_out)
+    if not m_nt or int(m_nt.group(1)) < 3:
+        raise AssertionError(f"xu tasks expected ntasks >= 3:\n{tasks_out}")
+    m_blk = re.search(r"blocked=(\d+)", tasks_out)
+    if not m_blk or int(m_blk.group(1)) < 2:
+        raise AssertionError(f"xu tasks expected blocked >= 2:\n{tasks_out}")
+    if "task 0x" not in tasks_out:
+        raise AssertionError(f"xu tasks expected at least one task line:\n{tasks_out}")
+    if "Xu Channel 0x" not in tasks_out:
+        raise AssertionError(f"xu chan hold missing 'Xu Channel 0x':\n{tasks_out}")
+    recv_waits = re.findall(r"task 0x[0-9a-f]+ \[recv-wait\].*sp=0x[0-9a-f]+", tasks_out)
+    if len(recv_waits) < 2:
+        raise AssertionError(f"xu chan hold expected >= 2 recv-wait tasks, got {len(recv_waits)}:\n{tasks_out}")
+    print("PASS xu debug xu tasks & xu chan inspection", flush=True)
+
+    # --cfg conditional compilation inside xu debug
+    cfg_dir = work / "cfg_dbg_proj"
+    cfg_dir.mkdir(exist_ok=True)
+    (cfg_dir / "xu.xun").write_text(
+        "module: cfgdbg\nversion: !ver 0.1.0\nxu: !ver 0.18.8\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (cfg_dir / "main.xu").write_text(
+        "@main\nfn main() int {\n    println(cfg_probe())\n    << 0\n}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (cfg_dir / "probe_on.xu").write_text(
+        "@main\n$cfg(extra_dbg)\nfn cfg_probe() int {\n    secret := 777\n    << secret\n}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    cfg_res = subprocess.run(
+        [
+            str(compiler),
+            "debug",
+            "--cfg",
+            "extra_dbg",
+            "--batch",
+            "-b",
+            "cfg_probe",
+            "--run",
+            "-e",
+            "frame variable secret",
+            "-e",
+            "kill",
+            str(cfg_dir),
+        ],
+        cwd=work,
+        env=compiler_env(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    cfg_out = cfg_res.stdout + "\n" + cfg_res.stderr
+    if cfg_res.returncode != 0 or "777" not in cfg_out:
+        raise AssertionError(f"xu debug --cfg extra_dbg failed rc={cfg_res.returncode}:\n{cfg_out}")
+    print("PASS xu debug --cfg", flush=True)
+
+    # --offline and --frozen (including --run before --frozen) enforcement
+    dep_dir = work / "dep_dbg_proj"
+    dep_dir.mkdir(exist_ok=True)
+    (dep_dir / "xu.xun").write_text(
+        'module: dbgapp\nversion: !ver 0.1.0\nrequire:\n  "rempkg": https://invalid.example/rempkg.xu\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (dep_dir / "main.xu").write_text(
+        '@main\nlib #"rempkg"\nfn main() int {\n    println(lib.answer())\n    << 0\n}\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    dep_env = compiler_env()
+    dep_env["XU_CACHE"] = str(work / "dep_cache")
+    dep_env["XUPATH"] = ""
+    off_res = subprocess.run(
+        [str(compiler), "debug", "--offline", "--batch", str(dep_dir / "main.xu")],
+        cwd=dep_dir,
+        env=dep_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if off_res.returncode == 0 or "offline" not in (off_res.stderr + off_res.stdout):
+        raise AssertionError(f"xu debug --offline should reject uncached dep:\n{off_res.stdout}\n{off_res.stderr}")
+    frz_res = subprocess.run(
+        [str(compiler), "debug", "--run", "--frozen", "--batch", str(dep_dir / "main.xu")],
+        cwd=dep_dir,
+        env=dep_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if frz_res.returncode == 0 or "existing xu.lock" not in (frz_res.stderr + frz_res.stdout):
+        raise AssertionError(f"xu debug --run --frozen should reject missing lock:\n{frz_res.stdout}\n{frz_res.stderr}")
+    print("PASS xu debug --offline & --frozen", flush=True)
+
+    # -run without --test must be rejected
+    bad_run = subprocess.run(
+        [str(compiler), "debug", "-run", "test_target", str(pretty_src)],
+        cwd=work,
+        env=compiler_env(),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if bad_run.returncode == 0 or "-run requires --test" not in bad_run.stderr:
+        raise AssertionError(f"xu debug -run without --test must fail:\n{bad_run.stdout}\n{bad_run.stderr}")
+
+    # --test -run PATTERN debugging a single test_* function
+    test_src = work / "test.sample.xu"
+    test_src.write_text(
+        "@main\n"
+        "fn helper_double(v int) int {\n"
+        "    << v * 2\n"
+        "}\n"
+        "fn test_target() {\n"
+        "    probe_val := helper_double(21)\n"
+        "    assert(probe_val == 42)\n"
+        "    println(\"RAN_TARGET\")\n"
+        "}\n"
+        "fn test_other() {\n"
+        "    println(\"RAN_OTHER\")\n"
+        "    assert(true)\n"
+        "}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    tdbg_res = subprocess.run(
+        [
+            str(compiler),
+            "debug",
+            "--test",
+            "-run",
+            "test_target",
+            "--batch",
+            "-b",
+            "test_target",
+            "--run",
+            "-e",
+            "bt",
+            "-e",
+            "c",
+            str(test_src),
+        ],
+        cwd=work,
+        env=compiler_env(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    tdbg_out = tdbg_res.stdout + "\n" + tdbg_res.stderr
+    if tdbg_res.returncode != 0:
+        raise AssertionError(f"xu debug --test -run test_target failed rc={tdbg_res.returncode}:\n{tdbg_out}")
+    if "test_target" not in tdbg_out or "RAN_TARGET" not in tdbg_out:
+        raise AssertionError(f"xu debug --test did not hit test_target:\n{tdbg_out}")
+    if "RAN_OTHER" in tdbg_out:
+        raise AssertionError(f"xu debug --test -run test_target unexpectedly ran test_other:\n{tdbg_out}")
+    print("PASS xu debug --test -run PATTERN", flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=default_xu_path(), help="Path to xu compiler")
@@ -425,6 +733,7 @@ def main() -> int:
     try:
         run_part1_backtrace(compiler, tmpdir)
         run_part2_dwarf(compiler, tmpdir)
+        run_part3_xu_debug_runtime(compiler, tmpdir)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 

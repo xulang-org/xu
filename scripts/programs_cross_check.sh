@@ -87,25 +87,25 @@ for prog in tests/gen1/programs/*.xu; do
         skipped=$((skipped + 1))
         continue
     fi
-    if ! compile_a "$prog" -o "$tmp/${name}_a.xin" 2> "$tmp/${name}_ea_err"; then
+    if ! compile_a "$prog" -o "$tmp/${name}_a" 2> "$tmp/${name}_ea_err"; then
         echo "FAIL $name (compiler A compile failed)"
         fail=$((fail + 1))
         continue
     fi
-    if ! compile_b "$prog" -o "$tmp/${name}_b.xin" 2> "$tmp/${name}_eb_err"; then
+    if ! compile_b "$prog" -o "$tmp/${name}_b" 2> "$tmp/${name}_eb_err"; then
         echo "FAIL $name (compiler B compile failed)"
         fail=$((fail + 1))
         continue
     fi
-    chmod +x "$tmp/${name}_a.xin" "$tmp/${name}_b.xin"
+    chmod +x "$tmp/${name}_a" "$tmp/${name}_b"
     run_arg=""
     [ "$name" = "p14_args" ] && run_arg="probe"
-    if "$tmp/${name}_a.xin" $run_arg > "$tmp/${name}_oa" 2> "$tmp/${name}_ea"; then
+    if "$tmp/${name}_a" $run_arg > "$tmp/${name}_oa" 2> "$tmp/${name}_ea"; then
         ea=0
     else
         ea=$?
     fi
-    if "$tmp/${name}_b.xin" $run_arg > "$tmp/${name}_ob" 2> "$tmp/${name}_eb"; then
+    if "$tmp/${name}_b" $run_arg > "$tmp/${name}_ob" 2> "$tmp/${name}_eb"; then
         eb=0
     else
         eb=$?
