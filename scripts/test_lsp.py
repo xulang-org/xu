@@ -601,7 +601,8 @@ def run_tests(lsp_bin: str, compiler_bin: str) -> None:
             # 15. textDocument/inlayHint
             # main.xu line 26: "    total := add(alpha, 20)"
             # alpha == param[0] ("alpha") -> skipped!
-            # 20 != param[1] ("beta") -> emitted as "beta:"!
+            # 20 != param[1] ("beta") -> emitted as "beta:" (kind 2)!
+            # total / raw / parts inferred types -> emitted as ": <ty>" (kind 1)!
             hints = client.request(
                 "textDocument/inlayHint",
                 {
@@ -609,10 +610,13 @@ def run_tests(lsp_bin: str, compiler_bin: str) -> None:
                     "range": {"start": {"line": 24, "character": 0}, "end": {"line": 31, "character": 0}},
                 },
             )
-            assert len(hints) == 1, hints
-            assert hints[0]["label"] == "beta:" and hints[0]["kind"] == 2, hints[0]
-            assert hints[0]["position"] == {"line": 26, "character": 24}, hints[0]
-            assert hints[0]["paddingRight"] is True, hints[0]
+            param_hints = [h for h in hints if h.get("kind") == 2]
+            type_hints = [h for h in hints if h.get("kind") == 1]
+            assert len(param_hints) == 1, hints
+            assert param_hints[0]["label"] == "beta:", param_hints[0]
+            assert param_hints[0]["position"] == {"line": 26, "character": 24}, param_hints[0]
+            assert param_hints[0]["paddingRight"] is True, param_hints[0]
+            assert any(h.get("label") == ": int" and h["position"]["line"] == 26 for h in type_hints), type_hints
             print("PASS textDocument/inlayHint")
 
             # 16. Borrow timeline relatedInformation (push + pull diagnostics)
@@ -736,7 +740,84 @@ def run_tests(lsp_bin: str, compiler_bin: str) -> None:
             )
             print("PASS non-exhaustive match quickfix")
 
-            # 18. shutdown + 19. exit
+            # 18. Stage 3 semantic inlay hints (ownership/@obligation/@no_send), hover badges, & lint warnings
+            s3_file = ws / "stage3_dx.xu"
+            s3_src = (
+                "@main\n"
+                "#errors\n"
+                "@obligation\n"
+                "struct Obl {\n"
+                "    v int\n"
+                "}\n"
+                "@release\n"
+                "fn close_obl(o Obl) {\n"
+                "    _ := o.v\n"
+                "}\n"
+                "@no_send\n"
+                "struct Tok {\n"
+                "    id int\n"
+                "}\n"
+                "fn bg() { }\n"
+                "fn may_fail(k int) int {\n"
+                "    if k < 0 { >> errors.new(\"neg\") }\n"
+                "    << k\n"
+                "}\n"
+                "fn main() int {\n"
+                "    x := may_fail(1) >>> (err) { << 0 }\n"
+                "    ob := Obl{v: 1}\n"
+                "    tk := Tok{id: 2}\n"
+                "    $unused_m := 5\n"
+                "    _ := unused_m\n"
+                "    _ := tk.id\n"
+                "    _ := x\n"
+                "    $i := 0\n"
+                "    while i < 1 {\n"
+                "        xu bg()\n"
+                "        i += 1\n"
+                "    }\n"
+                "    close_obl(ob)\n"
+                "    << 0\n"
+                "}\n"
+            )
+            s3_file.write_text(s3_src, encoding="utf-8")
+            s3_uri = s3_file.as_uri()
+            client.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": s3_uri,
+                        "languageId": "xu",
+                        "version": 1,
+                        "text": s3_src,
+                    }
+                },
+            )
+            diag_s3 = client.wait_notification("textDocument/publishDiagnostics", uri=s3_uri)
+            s3_diags = diag_s3["params"]["diagnostics"]
+            warn_codes = {d.get("code") for d in s3_diags if d.get("severity") == 2}
+            assert "XL001" in warn_codes, s3_diags
+            assert "XL004" in warn_codes, s3_diags
+            assert "XL005" in warn_codes, s3_diags
+
+            hov_ob = client.request(
+                "textDocument/hover",
+                {"textDocument": {"uri": s3_uri}, "position": {"line": 21, "character": 5}},
+            )
+            assert hov_ob and "@obligation" in hov_ob["contents"]["value"] and "owned" in hov_ob["contents"]["value"], hov_ob
+
+            s3_hints = client.request(
+                "textDocument/inlayHint",
+                {
+                    "textDocument": {"uri": s3_uri},
+                    "range": {"start": {"line": 19, "character": 0}, "end": {"line": 25, "character": 0}},
+                },
+            )
+            s3_labels = [h.get("label", "") for h in s3_hints if h.get("kind") == 1]
+            assert any("@obligation" in lbl for lbl in s3_labels), s3_hints
+            assert any("@no_send" in lbl for lbl in s3_labels), s3_hints
+            print("PASS stage3 hover/inlayHint/lint warnings")
+
+            # 19. shutdown + 20. exit
             shut_res = client.request("shutdown", None)
             assert shut_res is None, shut_res
             print("PASS shutdown")
