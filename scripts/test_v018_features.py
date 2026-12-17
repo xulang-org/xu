@@ -1088,6 +1088,12 @@ def run_review_regression_cli_checks(xu: Path, tmpdir: Path, name_filter: str) -
             "    us.push(u32(3))\n"
             "    us.push(u32(4))\n"
             "    pair_u32_write($&us, u32(0x80000002), u32(0xffffffff))\n"
+            "    $ul := []u32{}\n"
+            "    $ui := 0\n"
+            "    while ui < 32 {\n"
+            "        ul.push(u32(0x80000000) + u32(ui + 1))\n"
+            "        ui += 1\n"
+            "    }\n"
             "    $ivals := []i32{}\n"
             "    ivals.push(i32(-1))\n"
             "    ivals.push(i32(-2147483647 - 1))\n"
@@ -1096,6 +1102,7 @@ def run_review_regression_cli_checks(xu: Path, tmpdir: Path, name_filter: str) -
             "    fs.push(f32(2.25))\n"
             "    mn := 0 - 9223372036854775807 - 1\n"
             "    println(pair_u32_sum(&us))\n"
+            "    println(pair_u32_sum(&ul))\n"
             "    println(pair_i32_sum(&ivals))\n"
             "    println(int(pair_f32_sum(&fs)))\n"
             "    println(countdown_sum(100))\n"
@@ -1117,7 +1124,7 @@ def run_review_regression_cli_checks(xu: Path, tmpdir: Path, name_filter: str) -
             if pr.returncode != 0:
                 return f"arm64_ldp32 ({mode or 'default'}) run failed: rc={pr.returncode} {pr.stderr}"
             outs[mode] = pr.stdout.replace("\r\n", "\n")
-        if outs[""] != outs["--no-opt"] or outs[""].strip().splitlines() != ["6442450952", "-2147483649", "3", "5050", "1"]:
+        if outs[""] != outs["--no-opt"] or outs[""].strip().splitlines() != ["6442450952", "8589934602", "-2147483649", "3", "5050", "1"]:
             return f"arm64_ldp32 output mismatch: opt={outs['']!r} noopt={outs['--no-opt']!r}"
         if sys.platform == "darwin" and platform.machine() == "arm64":
             otool = shutil.which("otool")
