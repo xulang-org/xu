@@ -1376,6 +1376,113 @@ def run_review_regression_cli_checks(xu: Path, tmpdir: Path, name_filter: str) -
     check_case("x64_div_bypass", check_x64_div_bypass)
     check_case("warm_xu_cache_generic_recv_throw", check_warm_xu_cache_generic_recv_throw)
     check_case("non_wasm_export_entry_const_arg_prop", check_non_wasm_export_entry_const_arg_prop)
+    def check_r45_opt_pillars() -> Optional[str]:
+        rdir = tmpdir / "r45_opt_pillars"
+        rdir.mkdir(parents=True, exist_ok=True)
+        src_p = rdir / "r45_canary.xu"
+        src_p.write_text("""@main
+
+fn tiny_sext12(v int) int {
+    if (v & 2048) != 0 { << v - 4096 }
+    << v
+}
+
+fn step4(src &[]int, k int) []int {
+    $out := []int{}
+    out.push((src[0] ^ (k & 255)) & 255)
+    out.push((src[1] ^ ((k + 1) & 255)) & 255)
+    out.push((src[2] ^ ((k + 2) & 255)) & 255)
+    out.push((src[3] ^ ((k + 3) & 255)) & 255)
+    << out
+}
+
+fn run_pingpong(rounds int) int {
+    $seed := []int{}
+    for i in 0:32 {
+        seed.push(i & 255)
+    }
+    $blk := []int{}
+    for i in 0:16 {
+        blk.push(i * 17)
+    }
+    for it in 0:rounds {
+        blk = step4(&blk, it)
+    }
+    $tag := make_string(2)
+    $res := seed[31] + int(tag.len)
+    for j in 0:16 {
+        tag[j & 1] = 65 + (blk[j & 3] & 15)
+        res += blk[j & 3]
+    }
+    << res
+}
+
+fn newton_isqrt(n int) int {
+    if n <= 0 { << 0 }
+    $x := n
+    $y := (x + 1) >> 1
+    while y < x {
+        x = y
+        y = (x + n / x) >> 1
+    }
+    << x
+}
+
+fn main() int {
+    scale := 1.0 / f64(512)
+    $u_arr := []int{}
+    for i in 0:512 {
+        u_arr.push((i * 97) & 511)
+    }
+    $col := []int{}
+    for _ in 0:512 {
+        col.push(0)
+    }
+    for i in 0:512 {
+        col[i] = u_arr[511 - i]
+    }
+    $vals := []f64{}
+    for i in 0:512 {
+        vals.push(f64(i) * scale)
+    }
+    $acc_f := 0.0
+    for e in 0:512 {
+        acc_f += vals[col[e]]
+    }
+    $acc := run_pingpong(200)
+    for it in 0:200 {
+        acc += tiny_sext12((it * 37) & 4095) + newton_isqrt(it * it + 15)
+    }
+    if int(acc_f) != 255 { << 1 }
+    println(acc)
+    << 0
+}
+""")
+        bin_opt = rdir / "r45_opt"
+        bin_no = rdir / "r45_noopt"
+        denv = dict(os.environ, XU_STDLIB_ROOT=str(Path(__file__).resolve().parents[1] / "src"), XU_VERIFY_MIR="1", XU_DUMP_MIR="_xu_main")
+        p1 = subprocess.run([str(xu), "build", "-o", str(bin_opt), str(src_p)], capture_output=True, text=True, env=denv, timeout=60)
+        if p1.returncode != 0:
+            return f"r45 opt build failed: {p1.stdout}\n{p1.stderr}"
+        p2 = subprocess.run([str(xu), "build", "--no-opt", "-o", str(bin_no), str(src_p)], capture_output=True, text=True, env=dict(denv, XU_DUMP_MIR=""), timeout=60)
+        if p2.returncode != 0:
+            return f"r45 no-opt build failed: {p2.stdout}\n{p2.stderr}"
+        r1 = subprocess.run([str(bin_opt)], capture_output=True, text=True, env=dict(os.environ, XU_DEBUG_FREE="1"), timeout=30)
+        r2 = subprocess.run([str(bin_no)], capture_output=True, text=True, timeout=30)
+        if r1.returncode != 0 or r2.returncode != 0 or r1.stdout != r2.stdout:
+            return f"r45 parity mismatch: opt=({r1.returncode},{r1.stdout!r}) noopt=({r2.returncode},{r2.stdout!r})"
+        mir = p1.stdout + "\n" + p1.stderr
+        if "call _xu_main_tiny_sext12" in mir:
+            return "r45 Pillar A: tiny_sext12 was not inlined into _xu_main"
+        if ".pp_alt" not in mir:
+            return "r45 Pillar B: non-entry pingpong fixed-slice reuse (.pp_alt) did not fire"
+        if "load2" not in mir:
+            return "r45 Pillar C: u_arr/col did not narrow to u16 (load2) under MI_UN"
+        if "; u32" not in mir:
+            return "r45 Pillar D: newton_isqrt division was not proven u32"
+        return None
+
+    check_case("r45_opt_pillars", check_r45_opt_pillars)
     return results
 
 
