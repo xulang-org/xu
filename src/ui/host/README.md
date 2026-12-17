@@ -13,13 +13,11 @@ host(+webview).o  →  ar  →  libxu_ui_host.a  →  link with Xu .o  →  one 
 
 辅助：[`scripts/ar_xu_host.py`](../../../scripts/ar_xu_host.py)、[`xuobj_to_macho_o.py`](../../../scripts/xuobj_to_macho_o.py) / [`xuobj_to_coff_o.py`](../../../scripts/xuobj_to_coff_o.py) / [`xuobj_to_elf_o.py`](../../../scripts/xuobj_to_elf_o.py)。
 
-## Xu 侧（编译期 `$` 标记）
+## Xu 侧（编译期 `if const @target_*` 单源分支）
 
-| File | Tag | Role |
-|------|-----|------|
-| `../host_open_macos.xu` | `$macos` | 仅同进程 `ui_host_run`；未链 host（stub=127）报错 |
-| `../host_open_linux.xu` | `$linux` | 同上 |
-| `../host_open_windows.xu` | `$windows` | 同上 |
+| File | Mechanism | Role |
+|------|-----------|------|
+| `../host_open.xu` | `if const @target_os` / `@target_profile` | 跨目标单源实现（hosted 走同进程 `ui_host_run`；未链 host stub=127 报错；wasi / xuos / 非宿主直接报明确错误） |
 
 `App.run()` → `open_native_window` → `ui_host_run`。内容槽经 `register_content_plugin` 写 TMP bootstrap（供静态链插件注册）。
 

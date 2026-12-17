@@ -1153,6 +1153,215 @@ def run_review_regression_cli_checks(xu: Path, tmpdir: Path, name_filter: str) -
                     return f"arm64_ldp32 x64 parity mismatch: arm64={outs['']!r} x64={prx.stdout!r}"
         return None
 
+    def check_warm_xu_cache_generic_recv_throw() -> Optional[str]:
+        warm_cache = rdir / "warm_xu_cache"
+        warm_cache.mkdir(parents=True, exist_ok=True)
+        wenv = dict(env)
+        wenv["XU_CACHE"] = str(warm_cache)
+
+        hal_src = rdir / "warm_hal_i2c.xu"
+        hal_src.write_text(
+            "@main\n"
+            "#embedded/hal\n\n"
+            "fn main() {\n"
+            "    $bus := hal.new_mock_i2c_bus()\n"
+            "    bus.attach_device(72) >>> (err) { << }\n"
+            "    $sensor := hal.new_i2c_reg_device(bus, 72) >>> (err) {\n"
+            "        println(err.msg())\n"
+            "        <<\n"
+            "    }\n"
+            "    _ := sensor.write_u8(1, 96) >>> (err) { << }\n"
+            "    _ := sensor.update_bits_u8(1, 7, 5) >>> (err) { << }\n"
+            "    cfg := sensor.read_u8(1) >>> (err) { << }\n"
+            "    $adc := hal.new_mock_adc(12, 3300, 2048)\n"
+            "    mv := hal.adc_read_mv($&adc) >>> (err) { << }\n"
+            '    println("reg=" + str(cfg) + " adc_mv=" + str(mv))\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        brotli_src = rdir / "warm_brotli_stream.xu"
+        brotli_src.write_text(
+            "@main\n"
+            "#compress/brotli\n"
+            "#io\n"
+            "#strings\n\n"
+            "fn main() {\n"
+            '    unit := "Xu native Brotli RFC 7932 stream codec! "\n'
+            "    plain := strings.repeat(&unit, 16)\n"
+            "    packed := brotli.compress_level(&plain, 6) >>> (err) { << }\n"
+            "    restored := brotli.decompress(&packed) >>> (err) { << }\n"
+            "    $enc := brotli.new_stream_encoder_level(io.buffer(), 4) >>> (err) { << }\n"
+            '    _ := enc.write_str("stream-") >>> (err) { << }\n'
+            '    _ := enc.write_str("roundtrip") >>> (err) { << }\n'
+            "    _ := enc.close() >>> (err) { << }\n"
+            "    stream_wire := enc.inner().bytes()\n"
+            "    $dec := brotli.new_stream_decoder(io.cursor(stream_wire)) >>> (err) { << }\n"
+            "    out := dec.read_n(64) >>> (err) { << }\n"
+            '    println("match=" + str(restored == plain) + " smaller=" + str(packed.len < plain.len) + " stream=" + out)\n'
+            "}\n",
+            encoding="utf-8",
+        )
+
+        cases = [
+            ("hal", hal_src, "reg=101 adc_mv=1650\n"),
+            ("brotli", brotli_src, "match=true smaller=true stream=stream-roundtrip\n"),
+        ]
+        for round_idx in range(1, 4):
+            for label, spath, expected in cases:
+                pr = subprocess.run(
+                    [str(xu), "run", str(spath)],
+                    capture_output=True,
+                    text=True,
+                    env=wenv,
+                    timeout=60,
+                )
+                if pr.returncode != 0:
+                    return f"warm_xu_cache ({label} round {round_idx}) failed rc={pr.returncode}: {pr.stdout}\n{pr.stderr}"
+                got = pr.stdout.replace("\r\n", "\n")
+                if got != expected:
+                    return f"warm_xu_cache ({label} round {round_idx}) mismatch: got={got!r} want={expected!r}"
+        return None
+
+    def check_non_wasm_export_entry_const_arg_prop() -> Optional[str]:
+        src_path = rdir / "canary_entry_const_arg_prop.xu"
+        src_path.write_text(
+            "@main\n"
+            "#os\n\n"
+            "struct@ ExtDriver {\n"
+            "    fn step(int) int\n"
+            "}\n\n"
+            "struct MockDrv {\n"
+            "    mul int\n"
+            "}\n\n"
+            "fn (m MockDrv) step(x int) int {\n"
+            "    << m.mul * x\n"
+            "}\n\n"
+            "pub struct Program {\n"
+            "    pub base int\n"
+            "}\n\n"
+            "pub struct Replay {\n"
+            "    pub ticks int\n"
+            "}\n\n"
+            "pub fn playground_drive(program &Program, replay $&Replay, drv ExtDriver, resume int) int {\n"
+            "    if resume == 0 {\n"
+            "        replay.ticks += program.base + drv.step(1)\n"
+            "        << 107 + replay.ticks\n"
+            "    }\n"
+            "    replay.ticks += program.base + drv.step(resume * 10)\n"
+            "    << 209 + replay.ticks\n"
+            "}\n\n"
+            "pub fn host_scalar_step(replay $&Replay, resume int) int {\n"
+            "    if resume == 0 {\n"
+            "        replay.ticks += 1\n"
+            "        << 10 + replay.ticks\n"
+            "    }\n"
+            "    replay.ticks += resume * 10\n"
+            "    << 200 + replay.ticks\n"
+            "}\n\n"
+            "fn internal_drive(program &Program, replay $&Replay, drv ExtDriver, resume int) int {\n"
+            "    if resume == 0 {\n"
+            "        << 311 + program.base + replay.ticks + drv.step(1)\n"
+            "    }\n"
+            "    << 9919 + program.base + replay.ticks\n"
+            "}\n\n"
+            "fn main() int {\n"
+            "    prog := Program{ base: 3 }\n"
+            "    $rep := Replay{ ticks: 5 }\n"
+            "    drv := MockDrv{ mul: 2 }\n"
+            "    if os.argv().len > 100 {\n"
+            "        println(playground_drive(&prog, $&rep, drv, 0))\n"
+            "        println(host_scalar_step($&rep, 0))\n"
+            "    }\n"
+            "    drv2 := MockDrv{ mul: 4 }\n"
+            "    v := internal_drive(&prog, $&rep, drv2, 0)\n"
+            "    if v != 323 {\n"
+            "        << 1\n"
+            "    }\n"
+            "    << 0\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        def extract_mir_fn(dump_text: str, fn_label: str) -> Optional[str]:
+            lines = dump_text.splitlines()
+            buf: list[str] = []
+            in_fn = False
+            for ln in lines:
+                if ln.startswith(f"fn {fn_label}(") or ln.startswith(f"fn {fn_label} "):
+                    in_fn = True
+                    buf.append(ln)
+                elif in_fn:
+                    buf.append(ln)
+                    if ln == "}":
+                        break
+            return "\n".join(buf) if buf else None
+
+        denv = dict(env)
+        denv["XU_DUMP_MIR"] = "_xu_main_"
+        native_bin = rdir / "canary_entry_const_arg_prop_bin"
+        pb = subprocess.run(
+            [str(xu), "build", str(src_path), "-o", str(native_bin)],
+            capture_output=True,
+            text=True,
+            env=denv,
+            timeout=60,
+        )
+        if pb.returncode != 0:
+            return f"entry_const_arg_prop native build failed: {pb.stdout}\n{pb.stderr}"
+        pr = subprocess.run([str(native_bin)], capture_output=True, text=True, timeout=30)
+        if pr.returncode != 0:
+            return f"entry_const_arg_prop native run failed: rc={pr.returncode} {pr.stderr}"
+
+        mir_text = pb.stdout + "\n" + pb.stderr
+        drive_mir = extract_mir_fn(mir_text, "_xu_main_playground_drive")
+        if drive_mir is None:
+            return "entry_const_arg_prop: _xu_main_playground_drive missing from post-DFE MIR"
+        if "107" not in drive_mir or "209" not in drive_mir:
+            return f"entry_const_arg_prop: playground_drive constant-folded resume=0:\n{drive_mir}"
+
+        scalar_mir = extract_mir_fn(mir_text, "_xu_main_host_scalar_step")
+        if scalar_mir is None:
+            return "entry_const_arg_prop: _xu_main_host_scalar_step missing from post-DFE MIR (inlined away)"
+        if "10" not in scalar_mir or "200" not in scalar_mir:
+            return f"entry_const_arg_prop: host_scalar_step constant-folded resume=0:\n{scalar_mir}"
+
+        priv_mir = extract_mir_fn(mir_text, "_xu_main_internal_drive")
+        if priv_mir is not None and "9919" in priv_mir:
+            return f"entry_const_arg_prop: private internal_drive lost whole-program const_arg_prop:\n{priv_mir}"
+
+        wasm_bin = rdir / "canary_entry_const_arg_prop.wasm"
+        pw = subprocess.run(
+            [str(xu), "build", "--target", "wasm32-wasi", str(src_path), "-o", str(wasm_bin)],
+            capture_output=True,
+            text=True,
+            env=denv,
+            timeout=60,
+        )
+        if pw.returncode != 0:
+            return f"entry_const_arg_prop wasm32 build failed: {pw.stdout}\n{pw.stderr}"
+        wmir_text = pw.stdout + "\n" + pw.stderr
+        wdrive_mir = extract_mir_fn(wmir_text, "_xu_main_playground_drive")
+        if wdrive_mir is None or "107" not in wdrive_mir or "209" not in wdrive_mir:
+            return f"entry_const_arg_prop wasm32 folded or stripped _xu_main_playground_drive:\n{wdrive_mir}"
+        if b"_xu_main_playground_drive" not in wasm_bin.read_bytes():
+            return "entry_const_arg_prop wasm32 binary missing _xu_main_playground_drive in name section"
+
+        obj_out = rdir / "canary_entry_const_arg_prop.o"
+        po = subprocess.run(
+            [str(xu), "build", "--emit-obj", str(src_path), "-o", str(obj_out)],
+            capture_output=True,
+            text=True,
+            env=denv,
+            timeout=60,
+        )
+        if po.returncode != 0:
+            return f"entry_const_arg_prop --emit-obj failed: {po.stdout}\n{po.stderr}"
+        omir_text = po.stdout + "\n" + po.stderr
+        oscalar_mir = extract_mir_fn(omir_text, "_xu_main_host_scalar_step")
+        if oscalar_mir is None or "10" not in oscalar_mir or "200" not in oscalar_mir:
+            return f"entry_const_arg_prop --emit-obj folded _xu_main_host_scalar_step:\n{oscalar_mir}"
+        return None
+
     check_case("json_diag_parse_error", check_json_diag_parse_error)
     check_case("introspect_jsonl_parse_recovery", check_introspect_jsonl_survives_parse_error)
     check_case("smt_verifier_introduced_trap", check_smt_trap_detection)
@@ -1165,6 +1374,8 @@ def run_review_regression_cli_checks(xu: Path, tmpdir: Path, name_filter: str) -
     check_case("ra_callee_saved_loop_call", check_ra_callee_saved_loop_call)
     check_case("arm64_ldp32_and_countdown", check_arm64_ldp32_and_countdown)
     check_case("x64_div_bypass", check_x64_div_bypass)
+    check_case("warm_xu_cache_generic_recv_throw", check_warm_xu_cache_generic_recv_throw)
+    check_case("non_wasm_export_entry_const_arg_prop", check_non_wasm_export_entry_const_arg_prop)
     return results
 
 
