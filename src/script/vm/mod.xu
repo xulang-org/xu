@@ -2,7 +2,6 @@
 
 bc #script/bytecode
 #errors
-#math
 
 pub const DEFAULT_BUDGET = 4096
 const MAX_BUDGET = 100000
@@ -21,6 +20,8 @@ pub struct SignalEvent {
 pub struct Instance {
     program bc.Module
     values []f64
+    vectors [][]f64
+    vec_cow_shared []bool
     retired []int
     retired_signals []int
     retired_handlers []int
@@ -28,45 +29,185 @@ pub struct Instance {
     signals []SignalEvent
     epoch int
     calls int
+    rng_state int
     scratch_regs []f64
     scratch_stamps []int
     reg_stamp int
     scratch_state []f64
+    scratch_vecs [][]f64
+    scratch_vec_dirty []bool
     sync_fibers []Fiber
+    sandbox_enabled bool
+    speculative_fork bool
+    sandbox_policy bc.CapabilityPolicy
+    fuel_configured bool
+    fuel_quota FuelQuota
+    tracing bool
+    last_trace ExecTrace
+    last_trap_code int
+    last_trap_pc int
+    tape_mode int
+    host_tape []HostTapeEntry
+    tape_cursor int
+    host_ics []HostCallIC
+    ic_hits int
+    ic_misses int
+    generations []GenerationEntry
+    fn_calls []int
+    fn_backedges []int
+    total_backedges int
+    tier1_fns []Tier1Fn
+    tier1_call_threshold int
+    tier1_backedge_threshold int
+    tier1_promoted_count int
+    tier1_deopt_count int
 }
 
 fn init_scratch_regs(count int) []f64 {
     $out := []f64{}
+    out.reserve(count)
     for _ in 0:count { out.push(0.0) }
     << out
 }
 
 fn init_scratch_stamps(count int) []int {
     $out := []int{}
+    out.reserve(count)
+    for _ in 0:count { out.push(0) }
+    << out
+}
+
+fn init_zero_ints(count int) []int {
+    $out := []int{}
+    out.reserve(count)
     for _ in 0:count { out.push(0) }
     << out
 }
 
 pub fn instantiate(program bc.Module) Instance {
     program.check() >>>
+    field_n := program.field_count()
     $values := []f64{}
     $s_state := []f64{}
-    for i in 0:program.field_count() {
+    values.reserve(field_n)
+    s_state.reserve(field_n)
+    for i in 0:field_n {
         field := program.field(i) >>>
         values.push(field.initial)
         s_state.push(field.initial)
     }
+    vec_n := program.vector_count()
+    $vecs := [][]f64{}
+    $vec_cow := []bool{}
+    $s_vecs := [][]f64{}
+    $s_vdirty := []bool{}
+    vecs.reserve(vec_n)
+    vec_cow.reserve(vec_n)
+    s_vecs.reserve(vec_n)
+    s_vdirty.reserve(vec_n)
+    for i in 0:vec_n {
+        v := program.vector(i) >>>
+        $buf := []f64{}
+        $sbuf := []f64{}
+        buf.reserve(v.length)
+        sbuf.reserve(v.length)
+        for _ in 0:v.length {
+            buf.push(v.initial)
+            sbuf.push(0.0)
+        }
+        vecs.push(buf)
+        vec_cow.push(false)
+        s_vecs.push(sbuf)
+        s_vdirty.push(false)
+    }
     reg_n := program.register_count()
-    << Instance{program: program, values: values, retired: []int{}, retired_signals: []int{}, retired_handlers: []int{}, retired_coroutines: []int{},
-        signals: []SignalEvent{}, epoch: 1, calls: 0,
-        scratch_regs: init_scratch_regs(reg_n), scratch_stamps: init_scratch_stamps(reg_n),
-        reg_stamp: 0, scratch_state: s_state, sync_fibers: []Fiber{}}
+    fn_n := program.function_count()
+    cs_n := program.host_callsite_count()
+    << Instance{
+        program: program,
+        values: values,
+        vectors: vecs,
+        vec_cow_shared: vec_cow,
+        retired: []int{},
+        retired_signals: []int{},
+        retired_handlers: []int{},
+        retired_coroutines: []int{},
+        signals: []SignalEvent{},
+        epoch: 1,
+        calls: 0,
+        rng_state: 1,
+        scratch_regs: init_scratch_regs(reg_n),
+        scratch_stamps: init_scratch_stamps(reg_n),
+        reg_stamp: 0,
+        scratch_state: s_state,
+        scratch_vecs: s_vecs,
+        scratch_vec_dirty: s_vdirty,
+        sync_fibers: []Fiber{},
+        sandbox_enabled: false,
+        speculative_fork: false,
+        sandbox_policy: bc.unrestricted_policy(),
+        fuel_configured: false,
+        fuel_quota: default_fuel(DEFAULT_BUDGET),
+        tracing: false,
+        last_trace: empty_trace(),
+        last_trap_code: TRAP_NONE,
+        last_trap_pc: -1,
+        tape_mode: TAPE_OFF,
+        host_tape: []HostTapeEntry{},
+        tape_cursor: 0,
+        host_ics: init_host_ics(cs_n),
+        ic_hits: 0,
+        ic_misses: 0,
+        generations: []GenerationEntry{},
+        fn_calls: init_zero_ints(fn_n),
+        fn_backedges: init_zero_ints(fn_n),
+        total_backedges: 0,
+        tier1_fns: init_tier1_table(fn_n),
+        tier1_call_threshold: DEFAULT_TIER1_CALLS,
+        tier1_backedge_threshold: DEFAULT_TIER1_BACKEDGES,
+        tier1_promoted_count: 0,
+        tier1_deopt_count: 0
+    }
+}
+
+fn (instance $&Instance) ensure_runtime_buffers() {
+    req_regs := instance.program.register_count()
+    while instance.scratch_regs.len < req_regs {
+        instance.scratch_regs.push(0.0)
+        instance.scratch_stamps.push(0)
+    }
+    while instance.scratch_state.len < instance.values.len {
+        instance.scratch_state.push(0.0)
+    }
+    vec_n := instance.vectors.len
+    while instance.scratch_vecs.len < vec_n {
+        instance.scratch_vecs.push([]f64{})
+        instance.scratch_vec_dirty.push(false)
+    }
+    for i in 0:vec_n {
+        need := instance.vectors[i].len
+        while instance.scratch_vecs[i].len < need {
+            instance.scratch_vecs[i].push(0.0)
+        }
+    }
+}
+
+fn (instance $&Instance) reset_tier_and_ic_state() {
+    fn_n := instance.program.function_count()
+    instance.host_ics = init_host_ics(instance.program.host_callsite_count())
+    instance.fn_calls = init_zero_ints(fn_n)
+    instance.fn_backedges = init_zero_ints(fn_n)
+    instance.tier1_fns = init_tier1_table(fn_n)
 }
 
 pub fn (instance &Instance) epoch() int { << instance.epoch }
 pub fn (instance &Instance) calls() int { << instance.calls }
 pub fn (instance &Instance) fingerprint() string { << instance.program.fingerprint() }
+pub fn (instance &Instance) module_ref() &bc.Module { << &instance.program }
 pub fn (instance &Instance) field_count() int { << instance.values.len }
+pub fn (instance &Instance) vector_count() int { << instance.vectors.len }
+pub fn (instance &Instance) has_vector(id int) bool { << instance.program.vector_index(id) >= 0 }
+pub fn (instance &Instance) vector_id(name string) int { << instance.program.vector_id(name) >>> }
 pub fn (instance &Instance) has_signal(id int) bool { << instance.program.signal_index(id) >= 0 }
 pub fn (instance &Instance) signal_id(name string) int { << instance.program.signal_id(name) >>> }
 pub fn (instance &Instance) has_handler(id int) bool { << instance.program.handler_index(id) >= 0 }
@@ -99,11 +240,49 @@ pub fn (instance $&Instance) set_state(id int, value f64) int {
     << 0
 }
 
+pub fn (instance &Instance) vector_len(id int) int {
+    index := instance.program.vector_index(id)
+    if index < 0 { >> errors.new("XuScript: unknown state vector ID") }
+    << instance.vectors[index].len
+}
+
+pub fn (instance &Instance) vector_at(id int, elem_index int) f64 {
+    index := instance.program.vector_index(id)
+    if index < 0 { >> errors.new("XuScript: unknown state vector ID") }
+    if elem_index < 0 || elem_index >= instance.vectors[index].len {
+        >> errors.new("XuScript: vector element index out of range")
+    }
+    << instance.vectors[index][elem_index]
+}
+
+pub fn (instance $&Instance) set_vector_at(id int, elem_index int, value f64) int {
+    index := instance.program.vector_index(id)
+    if index < 0 || !bc.valid_scalar(value) { >> errors.new("XuScript: invalid vector write") }
+    if elem_index < 0 || elem_index >= instance.vectors[index].len {
+        >> errors.new("XuScript: vector element index out of range")
+    }
+    if instance.vec_cow_shared[index] {
+        instance.vectors[index] = clone_f64_slice(&instance.vectors[index])
+        instance.vec_cow_shared[index] = false
+    }
+    instance.vectors[index][elem_index] = value
+    << 0
+}
+
+pub fn (instance &Instance) vector_snapshot(id int) []f64 {
+    index := instance.program.vector_index(id)
+    if index < 0 { >> errors.new("XuScript: unknown state vector ID") }
+    << clone_f64_slice(&instance.vectors[index])
+}
+
 // Synchronous, no callbacks or suspension. Candidate validation has completed
 // before this call; prepare all state/history before replacing the live program.
 pub fn (instance $&Instance) reload(candidate bc.Module) int {
     if instance.epoch < 1 { >> errors.new("XuScript: uninitialized VM instance") }
     candidate.check() >>>
+    if instance.sandbox_enabled {
+        candidate.verify_capabilities(&instance.sandbox_policy) >>>
+    }
     if candidate.name() != instance.program.name() || candidate.class_name() != instance.program.class_name() {
         >> errors.new("XuScript: candidate module/class identity differs")
     }
@@ -159,295 +338,31 @@ pub fn (instance $&Instance) reload(candidate bc.Module) int {
         retired_handlers.len > MAX_RETIRED_IDS || retired_coroutines.len > MAX_RETIRED_IDS {
         >> errors.new("XuScript: field/signal/handler retirement history limit exceeded")
     }
+    $next_vecs := [][]f64{}
+    $next_cow := []bool{}
+    for i in 0:candidate.vector_count() {
+        v := candidate.vector(i) >>>
+        old_v := instance.program.vector_index(v.id)
+        if old_v >= 0 && instance.vectors[old_v].len == v.length {
+            next_vecs.push(clone_f64_slice(&instance.vectors[old_v]))
+        } else {
+            $fresh := []f64{}
+            fresh.reserve(v.length)
+            for _ in 0:v.length { fresh.push(v.initial) }
+            next_vecs.push(fresh)
+        }
+        next_cow.push(false)
+    }
     instance.program = candidate
     instance.values = next
+    instance.vectors = next_vecs
+    instance.vec_cow_shared = next_cow
     instance.retired = retired
     instance.retired_signals = retired_signals
     instance.retired_handlers = retired_handlers
     instance.retired_coroutines = retired_coroutines
     instance.epoch = instance.epoch + 1
-    req_regs := instance.program.register_count()
-    while instance.scratch_regs.len < req_regs {
-        instance.scratch_regs.push(0.0)
-        instance.scratch_stamps.push(0)
-    }
-    while instance.scratch_state.len < instance.values.len {
-        instance.scratch_state.push(0.0)
-    }
+    instance.ensure_runtime_buffers()
+    instance.reset_tier_and_ic_state()
     << 1
-}
-
-fn failure(program &bc.Module, instruction bc.Instruction, message string) string {
-    << "XuScript " + program.name() + ":" + str(instruction.line) + ":" + str(instruction.col) + ": " + message
-}
-
-fn read_stamped(
-    registers &[]f64,
-    stamps &[]int,
-    stamp int,
-    index int,
-    program &bc.Module,
-    instruction bc.Instruction
-) f64 {
-    if stamps[index] != stamp { >> errors.new(failure(program, instruction, "read of uninitialized register")) }
-    << registers[index]
-}
-
-fn validate_entry_args(epoch int, arg_a f64, arg_b f64, budget int, result_limit f64) int {
-    if epoch < 1 { >> errors.new("XuScript: uninitialized VM instance") }
-    if !bc.valid_scalar(arg_a) || !bc.valid_scalar(arg_b) || budget < 1 || budget > MAX_BUDGET ||
-        !bc.valid_scalar(result_limit) || result_limit <= 0.0 {
-        >> errors.new("XuScript: invalid callback arguments/budget/result bound")
-    }
-    << 0
-}
-
-fn eval_alu_op(
-    program &bc.Module,
-    instruction bc.Instruction,
-    regs &[]f64,
-    stamps &[]int,
-    stamp int,
-    state &[]f64
-) f64 {
-    op := instruction.op
-    $value := 0.0
-    if op == bc.CONSTANT {
-        value = program.constant(instruction.a) >>>
-    } else if op == bc.BOOLEAN {
-        value = f64(instruction.a)
-    } else if op == bc.LOAD_FIELD {
-        value = state[instruction.a]
-    } else if op == bc.MATH_UNARY {
-        x := read_stamped(regs, stamps, stamp, instruction.b, program, instruction) >>>
-        if instruction.a == bc.MATH_ABS {
-            value = math.abs(x)
-        } else if instruction.a == bc.MATH_SQRT {
-            if x < 0.0 { >> errors.new(failure(program, instruction, "sqrt of negative scalar")) }
-            value = math.sqrt(x)
-        } else if instruction.a == bc.MATH_SIN {
-            value = math.sin(x)
-        } else if instruction.a == bc.MATH_COS {
-            value = math.cos(x)
-        } else if instruction.a == bc.MATH_FLOOR {
-            value = math.floor(x)
-        } else if instruction.a == bc.MATH_CEIL {
-            value = math.ceil(x)
-        }
-    } else if op == bc.MIN || op == bc.MAX {
-        a := read_stamped(regs, stamps, stamp, instruction.a, program, instruction) >>>
-        b := read_stamped(regs, stamps, stamp, instruction.b, program, instruction) >>>
-        if op == bc.MIN { value = math.min(a, b) } else { value = math.max(a, b) }
-    } else if op >= bc.HOST_ARG {
-        >> errors.new(failure(program, instruction, "host calls and coroutines require fiber runtime"))
-    } else {
-        a := read_stamped(regs, stamps, stamp, instruction.a, program, instruction) >>>
-        if op == bc.MOVE {
-            value = a
-        } else if op == bc.NEGATE {
-            value = -a
-        } else if op == bc.NOT {
-            if a == 0.0 { value = 1.0 }
-        } else {
-            b := read_stamped(regs, stamps, stamp, instruction.b, program, instruction) >>>
-            if op == bc.ADD {
-                value = a + b
-            } else if op == bc.SUBTRACT {
-                value = a - b
-            } else if op == bc.MULTIPLY {
-                value = a * b
-            } else if op == bc.DIVIDE {
-                if b == 0.0 { >> errors.new(failure(program, instruction, "division by zero")) }
-                value = a / b
-            } else if op == bc.EQUAL {
-                if a == b { value = 1.0 }
-            } else if op == bc.NOT_EQUAL {
-                if a != b { value = 1.0 }
-            } else if op == bc.LESS {
-                if a < b { value = 1.0 }
-            } else if op == bc.LESS_EQUAL {
-                if a <= b { value = 1.0 }
-            } else if op == bc.GREATER {
-                if a > b { value = 1.0 }
-            } else if op == bc.GREATER_EQUAL {
-                if a >= b { value = 1.0 }
-            }
-        }
-    }
-    if !bc.valid_scalar(value) { >> errors.new(failure(program, instruction, "non-finite or out-of-range scalar result")) }
-    << value
-}
-
-pub fn (instance $&Instance) execute(arg_a f64, arg_b f64, budget int, result_limit f64) f64 {
-    if instance.epoch < 1 { >> errors.new("XuScript: uninitialized VM instance") }
-    index := instance.program.primary_index()
-    if index < 0 { >> errors.new("XuScript: module has no primary callback") }
-    << instance.execute_entry(index, arg_a, arg_b, budget, result_limit) >>>
-}
-
-pub fn (instance $&Instance) invoke_handler(id int, value f64, budget int, result_limit f64) f64 {
-    if instance.epoch < 1 { >> errors.new("XuScript: uninitialized VM instance") }
-    index := instance.program.handler_index(id)
-    if index < 0 { >> errors.new("XuScript: unknown signal handler ID") }
-    << instance.execute_entry(index, value, 0.0, budget, result_limit) >>>
-}
-
-fn (instance $&Instance) execute_entry(index int, argument_a f64, argument_b f64, budget int, result_limit f64) f64 {
-    validate_entry_args(instance.epoch, argument_a, argument_b, budget, result_limit) >>>
-    req_regs := instance.program.register_count()
-    while instance.scratch_regs.len < req_regs {
-        instance.scratch_regs.push(0.0)
-        instance.scratch_stamps.push(0)
-    }
-    state_len := instance.values.len
-    while instance.scratch_state.len < state_len {
-        instance.scratch_state.push(0.0)
-    }
-    if instance.reg_stamp >= 2000000000 {
-        for i in 0:instance.scratch_stamps.len { instance.scratch_stamps[i] = 0 }
-        instance.reg_stamp = 0
-    }
-    instance.reg_stamp += 1
-    stamp := instance.reg_stamp
-    function := instance.program.function(index) >>>
-    instance.scratch_regs[0] = argument_a
-    instance.scratch_stamps[0] = stamp
-    if function.kind == bc.PRIMARY_FUNCTION {
-        instance.scratch_regs[1] = argument_b
-        instance.scratch_stamps[1] = stamp
-    }
-    for i in 0:state_len {
-        instance.scratch_state[i] = instance.values[i]
-    }
-    code := instance.program.code_slice()
-    consts := instance.program.constants_slice()
-    fn_entry := function.entry
-    fn_end := function.end
-    $signals := []SignalEvent{}
-    $pc := fn_entry
-    $remaining := budget
-    while true {
-        if pc < fn_entry || pc >= fn_end { >> errors.new("XuScript: callback escaped function range") }
-        instruction := code[pc]
-        if remaining <= 0 { >> errors.new(failure(&instance.program, instruction, "instruction budget exhausted")) }
-        remaining -= 1
-        pc += 1
-        op := instruction.op
-        if op == bc.CONSTANT {
-            dst := instruction.dst
-            instance.scratch_regs[dst] = consts[instruction.a]
-            instance.scratch_stamps[dst] = stamp
-            ->
-        }
-        if op == bc.LOAD_FIELD {
-            dst := instruction.dst
-            instance.scratch_regs[dst] = instance.scratch_state[instruction.a]
-            instance.scratch_stamps[dst] = stamp
-            ->
-        }
-        if op == bc.STORE_FIELD {
-            ra := instruction.a
-            if instance.scratch_stamps[ra] != stamp { >> errors.new(failure(&instance.program, instruction, "read of uninitialized register")) }
-            instance.scratch_state[instruction.dst] = instance.scratch_regs[ra]
-            ->
-        }
-        if op == bc.MOVE {
-            ra := instruction.a
-            if instance.scratch_stamps[ra] != stamp { >> errors.new(failure(&instance.program, instruction, "read of uninitialized register")) }
-            dst := instruction.dst
-            instance.scratch_regs[dst] = instance.scratch_regs[ra]
-            instance.scratch_stamps[dst] = stamp
-            ->
-        }
-        if op >= bc.ADD && op <= bc.DIVIDE {
-            ra := instruction.a
-            rb := instruction.b
-            if instance.scratch_stamps[ra] != stamp || instance.scratch_stamps[rb] != stamp {
-                >> errors.new(failure(&instance.program, instruction, "read of uninitialized register"))
-            }
-            a := instance.scratch_regs[ra]
-            b := instance.scratch_regs[rb]
-            $val := 0.0
-            if op == bc.ADD {
-                val = a + b
-            } else if op == bc.SUBTRACT {
-                val = a - b
-            } else if op == bc.MULTIPLY {
-                val = a * b
-            } else {
-                if b == 0.0 { >> errors.new(failure(&instance.program, instruction, "division by zero")) }
-                val = a / b
-            }
-            if !(val >= -1000000000.0 && val <= 1000000000.0) {
-                >> errors.new(failure(&instance.program, instruction, "non-finite or out-of-range scalar result"))
-            }
-            dst := instruction.dst
-            instance.scratch_regs[dst] = val
-            instance.scratch_stamps[dst] = stamp
-            ->
-        }
-        if op >= bc.EQUAL && op <= bc.GREATER_EQUAL {
-            ra := instruction.a
-            rb := instruction.b
-            if instance.scratch_stamps[ra] != stamp || instance.scratch_stamps[rb] != stamp {
-                >> errors.new(failure(&instance.program, instruction, "read of uninitialized register"))
-            }
-            a := instance.scratch_regs[ra]
-            b := instance.scratch_regs[rb]
-            $cv := 0.0
-            if op == bc.LESS {
-                if a < b { cv = 1.0 }
-            } else if op == bc.GREATER {
-                if a > b { cv = 1.0 }
-            } else if op == bc.LESS_EQUAL {
-                if a <= b { cv = 1.0 }
-            } else if op == bc.GREATER_EQUAL {
-                if a >= b { cv = 1.0 }
-            } else if op == bc.EQUAL {
-                if a == b { cv = 1.0 }
-            } else {
-                if a != b { cv = 1.0 }
-            }
-            dst := instruction.dst
-            instance.scratch_regs[dst] = cv
-            instance.scratch_stamps[dst] = stamp
-            ->
-        }
-        if op == bc.JUMP {
-            pc = instruction.dst
-            ->
-        }
-        if op == bc.BRANCH_FALSE {
-            ra := instruction.a
-            if instance.scratch_stamps[ra] != stamp { >> errors.new(failure(&instance.program, instruction, "read of uninitialized register")) }
-            if instance.scratch_regs[ra] == 0.0 { pc = instruction.dst }
-            ->
-        }
-        if op == bc.RETURN {
-            ra := instruction.a
-            if instance.scratch_stamps[ra] != stamp { >> errors.new(failure(&instance.program, instruction, "read of uninitialized register")) }
-            result := instance.scratch_regs[ra]
-            if !(result >= -1000000000.0 && result <= 1000000000.0) || math.abs(result) > result_limit {
-                >> errors.new(failure(&instance.program, instruction, "callback result outside host bound"))
-            }
-            if instance.calls >= 9223372036854775806 { >> errors.new("XuScript: callback counter exhausted") }
-            for i in 0:state_len { instance.values[i] = instance.scratch_state[i] }
-            instance.calls += 1
-            for event in signals { instance.signals.push(event) }
-            << result
-        }
-        if op == bc.EMIT_SIGNAL {
-            if signals.len >= MAX_SIGNALS_PER_CALL || instance.signals.len + signals.len >= MAX_PENDING_SIGNALS {
-                >> errors.new(failure(&instance.program, instruction, "signal outbox limit exceeded"))
-            }
-            value := read_stamped(&instance.scratch_regs, &instance.scratch_stamps, stamp, instruction.a, &instance.program, instruction) >>>
-            signal := instance.program.signal(instruction.dst) >>>
-            signals.push(SignalEvent{id: signal.id, value: value, epoch: instance.epoch, call: instance.calls + 1})
-            ->
-        }
-        value := eval_alu_op(&instance.program, instruction, &instance.scratch_regs, &instance.scratch_stamps, stamp, &instance.scratch_state) >>>
-        instance.scratch_regs[instruction.dst] = value
-        instance.scratch_stamps[instruction.dst] = stamp
-    }
-    >> errors.new("XuScript: callback did not return")
 }
