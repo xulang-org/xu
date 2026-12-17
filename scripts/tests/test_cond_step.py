@@ -4,13 +4,16 @@ import subprocess
 import tempfile
 
 def main():
-    xu_bin = os.path.abspath("bin/xu.exe")
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    default_xu = os.path.join(repo_root, "bin", "xu.exe" if sys.platform == "win32" else "xu")
+    xu_bin = os.path.abspath(os.environ.get("XU") or default_xu)
     if not os.path.exists(xu_bin):
         print(f"Error: {xu_bin} not found", file=sys.stderr)
         return 1
 
-    os.environ["XU_STDLIB_ROOT"] = os.path.abspath("src")
-    os.environ["XU_ROOT"] = os.path.abspath(".")
+    os.environ["XU_STDLIB_ROOT"] = os.path.join(repo_root, "src")
+    os.environ["XU_ROOT"] = repo_root
+    os.environ["XUPATH"] = ""
 
     test_src = """@main
 #sync
@@ -237,10 +240,12 @@ fn main() {
         with open(scratch_path, "w", encoding="utf-8") as f:
             f.write(test_src)
         
-        exe_path = os.path.abspath("scratch_cond_test.exe")
+        exe_name = "scratch_cond_test.exe" if sys.platform == "win32" else "scratch_cond_test"
+        exe_path = os.path.abspath(exe_name)
         env = os.environ.copy()
-        env["XU_STDLIB_ROOT"] = os.path.abspath("src")
-        env["XU_ROOT"] = os.path.abspath(".")
+        env["XU_STDLIB_ROOT"] = os.path.join(repo_root, "src")
+        env["XU_ROOT"] = repo_root
+        env["XUPATH"] = ""
         
         bld = subprocess.run([xu_bin, "build", "-o", exe_path, scratch_path], capture_output=True, text=True, env=env)
         if bld.returncode != 0:

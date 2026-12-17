@@ -230,7 +230,9 @@ def main() -> int:
     host = native_target()
     exe_ext = ".exe" if os.name == "nt" else ""
     env = dict(os.environ)
-    env.setdefault("XU_STDLIB_ROOT", str(ROOT / "src"))
+    env["XU_ROOT"] = str(ROOT)
+    env["XU_STDLIB_ROOT"] = str(ROOT / "src")
+    env["XUPATH"] = ""
 
     with tempfile.TemporaryDirectory(prefix="xu-script-agent-aot-") as tmp:
         work = Path(tmp)
