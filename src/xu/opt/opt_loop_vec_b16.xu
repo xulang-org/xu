@@ -5,7 +5,8 @@
 // Fast native 16-byte/iter (VF = 16, 16xu8) SIMD path for counted unit-stride
 // byte-equality counting reductions: `while i < hi { if ptr[i] == ch { cnt += 1 }; i += 1 }`.
 // Uses BIN_V16B_EQ (cmeq.16b / pcmpeqb) + BIN_V16B_SUB (0 - (-1) = +1) + MI_VEXTRACT(d=4)
-// (uaddlv.16b / psadbw). Guards trips in [16, 255] so 8-bit lane accumulators never overflow;
+// (uaddlv.16b / psadbw). Runs in outer batches of up to 255 vector iterations (4,080 bytes)
+// so 8-bit lane accumulators never overflow (max 255 per lane) for arbitrarily large trips;
 // any remaining (trips & 15) elements run through the scalar tail.
 fn lv32_try_emit_b16_eq_cnt(
     f $&mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, def_cnt &[]int, def_ii &[]int,
@@ -13,7 +14,7 @@ fn lv32_try_emit_b16_eq_cnt(
 ) bool {
     if !plan.has_red || !plan.red_nonneg_fast || plan.red_swap_sel { << false }
     if plan.al_fi1.len != 0 { << false }
-    if has_ctrips && (ctrips < 16 || ctrips > 255) { << false }
+    if has_ctrips && ctrips < 16 { << false }
     // Require red_term_t to be constant 1.
     $term_v := 0
     if !lv32_const_val(f, def_cnt, def_ii, plan.red_term_t, $&term_v) || term_v != 1 {
@@ -105,16 +106,15 @@ fn lv32_try_emit_b16_eq_cnt(
 
     g := f.blocks.len
     vinit := g + 1
-    ub := g + 2
-    u_exit := g + 3
-    f.blocks.push(mir.mblock_new())
-    f.blocks.push(mir.mblock_new())
-    f.blocks.push(mir.mblock_new())
-    f.blocks.push(mir.mblock_new())
-    f.blocks[g].line = line
-    f.blocks[vinit].line = line
-    f.blocks[ub].line = line
-    f.blocks[u_exit].line = line
+    b_hdr := g + 2
+    ub := g + 3
+    b_flush := g + 4
+    u_exit := g + 5
+    for _ in 0:6 {
+        bi := f.blocks.len
+        f.blocks.push(mir.mblock_new())
+        f.blocks[bi].line = line
+    }
 
     for ei in 0:ext_preds.len {
         lp_redirect_exit(f, ext_preds[ei], h, g)
@@ -154,14 +154,10 @@ fn lv32_try_emit_b16_eq_cnt(
 
     $bad := -1
     if !has_ctrips {
-        // Unsigned check: (trips - 16) >u (255 - 16) catches trips < 16 and trips > 255 in one compare.
-        t_adj := mir.alloc_temp(f)
-        add_instr(f, g, new_instr(mir.MI_BIN, t_adj, mir.BIN_SUB, trips, c_16, line))
-        t_rng := mir.alloc_temp(f)
-        $uins := new_instr(mir.MI_BIN, t_rng, mir.BIN_GT, t_adj, mir.alloc_const(f, 239), line)
-        uins.sym = mir.mfn_intern_sval_str(f, "u")
-        add_instr(f, g, uins)
-        bad = t_rng
+        // Only require trips >= 16; outer batching caps each u8 accumulator batch at 255 iters (4,080 bytes).
+        t_lt := mir.alloc_temp(f)
+        add_instr(f, g, new_instr(mir.MI_BIN, t_lt, mir.BIN_LT, trips, c_16, line))
+        bad = t_lt
     }
 
     $ch_scalar := -1
@@ -198,17 +194,29 @@ fn lv32_try_emit_b16_eq_cnt(
         f.blocks[g].tc = vinit
     }
 
-    // Block vinit: compute v_iters = trips >> 4, v_elems = v_iters << 4, splat ch & zero acc.
-    v_iters := mir.alloc_temp(f)
-    add_instr(f, vinit, new_instr(mir.MI_BIN, v_iters, mir.BIN_SHR, trips, c_4, line))
+    // Block vinit: compute total_iters = trips >> 4, v_elems = total_iters << 4, splat ch.
+    c_255 := mir.alloc_const(f, 255)
+    total_iters := mir.alloc_temp(f)
+    add_instr(f, vinit, new_instr(mir.MI_BIN, total_iters, mir.BIN_SHR, trips, c_4, line))
     v_elems := mir.alloc_temp(f)
-    add_instr(f, vinit, new_instr(mir.MI_BIN, v_elems, mir.BIN_SHL, v_iters, c_4, line))
-    red_vacc := slp_alloc_vtemp(f)
-    add_instr(f, vinit, new_instr(mir.MI_VPACK128, red_vacc, c_zero, c_zero, 2, line))
+    add_instr(f, vinit, new_instr(mir.MI_BIN, v_elems, mir.BIN_SHL, total_iters, c_4, line))
     v_ch := slp_alloc_vtemp(f)
     add_instr(f, vinit, new_instr(mir.MI_VPACK128, v_ch, ch_scalar, ch_scalar, 3, line))
     f.blocks[vinit].tkind = mir.TKIND_JUMP
-    f.blocks[vinit].ta = ub
+    f.blocks[vinit].ta = b_hdr
+
+    // Block b_hdr: take chunk = min(total_iters, 255), subtract from total_iters, zero acc.
+    is_big := mir.alloc_temp(f)
+    add_instr(f, b_hdr, new_instr(mir.MI_BIN, is_big, mir.BIN_GT, total_iters, c_255, line))
+    chunk := mir.alloc_temp(f)
+    add_instr(f, b_hdr, new_instr(mir.MI_SELECT, chunk, is_big, c_255, total_iters, line))
+    tot_nx := mir.alloc_temp(f)
+    add_instr(f, b_hdr, new_instr(mir.MI_BIN, tot_nx, mir.BIN_SUB, total_iters, chunk, line))
+    add_instr(f, b_hdr, new_instr(mir.MI_COPY, total_iters, tot_nx, 0, 0, line))
+    red_vacc := slp_alloc_vtemp(f)
+    add_instr(f, b_hdr, new_instr(mir.MI_VPACK128, red_vacc, c_zero, c_zero, 2, line))
+    f.blocks[b_hdr].tkind = mir.TKIND_JUMP
+    f.blocks[b_hdr].ta = ub
 
     // Block ub: 16 bytes per iteration using native cmeq.16b + sub.16b.
     ptr_cur := mir.alloc_temp(f)
@@ -222,23 +230,29 @@ fn lv32_try_emit_b16_eq_cnt(
     add_instr(f, ub, new_instr(mir.MI_BIN, ptr_nx, mir.BIN_ADD, ptr_cur, c_16, line))
     add_instr(f, ub, new_instr(mir.MI_STORE_LOCAL, fwds[ptr_fi].loc, ptr_nx, 0, 0, line))
     rem_nx := mir.alloc_temp(f)
-    add_instr(f, ub, new_instr(mir.MI_BIN, rem_nx, mir.BIN_SUB, v_iters, c_1, line))
-    add_instr(f, ub, new_instr(mir.MI_COPY, v_iters, rem_nx, 0, 0, line))
+    add_instr(f, ub, new_instr(mir.MI_BIN, rem_nx, mir.BIN_SUB, chunk, c_1, line))
+    add_instr(f, ub, new_instr(mir.MI_COPY, chunk, rem_nx, 0, 0, line))
     cont := mir.alloc_temp(f)
     add_instr(f, ub, new_instr(mir.MI_BIN, cont, mir.BIN_NE, rem_nx, c_zero, line))
     f.blocks[ub].tkind = mir.TKIND_BRANCH
     f.blocks[ub].ta = cont
     f.blocks[ub].tb = ub
-    f.blocks[ub].tc = u_exit
+    f.blocks[ub].tc = b_flush
 
-    // Block u_exit: horizontal sum of 16 unsigned bytes + writeback.
+    // Block b_flush: flush 16-byte horizontal sum into plan.red_loc and loop if more batches remain.
     hsum := mir.alloc_temp(f)
-    add_instr(f, u_exit, new_instr(mir.MI_VEXTRACT, hsum, red_vacc, -1, 4, line))
+    add_instr(f, b_flush, new_instr(mir.MI_VEXTRACT, hsum, red_vacc, -1, 4, line))
     acc0 := mir.alloc_temp(f)
-    add_instr(f, u_exit, new_instr(mir.MI_LOAD_LOCAL, acc0, plan.red_loc, 0, 0, line))
+    add_instr(f, b_flush, new_instr(mir.MI_LOAD_LOCAL, acc0, plan.red_loc, 0, 0, line))
     acc1 := mir.alloc_temp(f)
-    add_instr(f, u_exit, new_instr(mir.MI_BIN, acc1, mir.BIN_ADD, acc0, hsum, line))
-    add_instr(f, u_exit, new_instr(mir.MI_STORE_LOCAL, plan.red_loc, acc1, 0, 0, line))
+    add_instr(f, b_flush, new_instr(mir.MI_BIN, acc1, mir.BIN_ADD, acc0, hsum, line))
+    add_instr(f, b_flush, new_instr(mir.MI_STORE_LOCAL, plan.red_loc, acc1, 0, 0, line))
+    more := mir.alloc_temp(f)
+    add_instr(f, b_flush, new_instr(mir.MI_BIN, more, mir.BIN_NE, total_iters, c_zero, line))
+    f.blocks[b_flush].tkind = mir.TKIND_BRANCH
+    f.blocks[b_flush].ta = more
+    f.blocks[b_flush].tb = b_hdr
+    f.blocks[b_flush].tc = u_exit
 
     if has_ctrips && !spec.inclusive && (ctrips & 15) == 0 {
         add_instr(f, u_exit, new_instr(mir.MI_STORE_LOCAL, spec.iv, h_val, 0, 0, line))
