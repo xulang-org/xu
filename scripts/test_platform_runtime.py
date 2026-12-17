@@ -1559,22 +1559,29 @@ def check_windows_memory(binary: Path, work: Path, env: dict[str, str]) -> None:
     def guarded_stacks(handle: int) -> set[int]:
         stack_size = 1024**2
         guard_size = 16 * 1024
-        mem_reserve, mem_commit, page_readwrite = 0x2000, 0x1000, 4
-        stacks = set()
-        guard = None
+        mem_reserve, mem_commit, page_readwrite, page_guard = 0x2000, 0x1000, 4, 0x100
+        allocs: dict[int, list[tuple[int, int, int, int]]] = {}
         address = 0
         region = MemoryRegion()
         while query(handle, address, ctypes.byref(region), ctypes.sizeof(region)):
             base = region.base or 0
-            # A Xu stack is a reserved guard followed by writable pages in
-            # the same allocation.
-            if guard is not None and guard == region.allocation and base == guard + guard_size:
-                if region.state == mem_commit and region.protect == page_readwrite and region.size == stack_size - guard_size:
-                    stacks.add(guard)
-            guard = None
-            if region.state == mem_reserve and region.size == guard_size and base == region.allocation:
-                guard = base
+            alloc = region.allocation or 0
+            if alloc and region.size:
+                allocs.setdefault(alloc, []).append((base, region.size, region.state, region.protect))
             address = base + region.size
+        stacks = set()
+        for alloc, parts in allocs.items():
+            parts.sort()
+            if parts[0][0] != alloc or parts[0][2] != mem_reserve:
+                continue
+            total_sz = sum(sz for _, sz, _, _ in parts)
+            if total_sz != stack_size:
+                continue
+            committed = sum(sz for _, sz, st, _ in parts if st == mem_commit)
+            has_rw = any(st == mem_commit and prot == page_readwrite for _, _, st, prot in parts)
+            has_guard = any(st == mem_commit and (prot & page_guard) != 0 for _, _, st, prot in parts)
+            if has_rw and 0 < committed <= stack_size - guard_size and (has_guard or parts[0][1] == guard_size):
+                stacks.add(alloc)
         return stacks
 
     with subprocess.Popen(
