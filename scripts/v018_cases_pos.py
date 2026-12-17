@@ -1820,4 +1820,72 @@ fn main() int {
 """,
         expect_stdout="STDLIB_SCRIPT=PASS\n",
     ),
+    PosCase(
+        name="r47_opt_pillars",
+        code="""@main
+#container/heap
+
+struct Pair {
+    a []int
+    b []int
+}
+
+fn sum_pair(p &Pair, n int) int {
+    $s := 0
+    for i in 0:n {
+        if p.a[i] >= 0 {
+            s += p.b[i]
+        }
+    }
+    << s
+}
+
+fn less_desc(a &int, b &int) bool {
+    << *a > *b
+}
+
+fn run() int {
+    $h := heap.new_indexed_ints()
+    s0 := h.push(50)
+    s1 := h.push(20)
+    s2 := h.push(40)
+    _ := h.decrease_key(s0, 10)
+    _ := h.update(s2, 5)
+    assert(h.contains(s1) && (h.peek() >>>) == 5 && (h.peek_slot() >>>) == s2)
+    v0 := h.pop() >>>
+    v1 := h.remove_slot(s1) >>>
+    s3 := h.push(15)
+    v2 := h.pop() >>>
+    v3 := h.pop() >>>
+    assert(v0 == 5 && v1 == 20 && v2 == 10 && v3 == 15 && h.is_empty() && !h.contains(s3))
+
+    $gh := heap.new_indexed_heap#int(less_desc)
+    gs0 := gh.push(12)
+    gs1 := gh.push(30)
+    _ := gh.update(gs0, 45)
+    assert((gh.peek() >>>) == 45 && (gh.pop_slot() >>>) == gs0 && (gh.pop() >>>) == 30 && !gh.contains(gs1))
+
+    $p := Pair{a: []int{}, b: []int{}}
+    for i in 0:16 {
+        p.a.push(i & 7)
+        p.b.push(250 + i * 3)
+    }
+    $acc := sum_pair(&p, 16)
+    for i in 0:16 {
+        d := p.b[p.a[i]]
+        acc += (i * 1000) / d
+    }
+    println(acc)
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        println("ERR:" + err.msg())
+        << 1
+    }
+}
+""",
+        expect_stdout="4810\n",
+    ),
 ]
