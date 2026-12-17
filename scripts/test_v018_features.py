@@ -1483,6 +1483,132 @@ fn main() int {
         return None
 
     check_case("r45_opt_pillars", check_r45_opt_pillars)
+
+    def check_r46_opt_pillars() -> Optional[str]:
+        rdir = tmpdir / "r46_opt_pillars"
+        rdir.mkdir(parents=True, exist_ok=True)
+        src_p = rdir / "r46_canary.xu"
+        src_p.write_text("""@main
+
+struct MixBox {
+    pub b_u8 []int
+    pub s_i16 []int
+    pub w_i32 []int
+    pub count int
+}
+
+fn new_mix_box(cap int) MixBox {
+    $u := []int{}
+    $s := []int{}
+    $w := []int{}
+    $i := 0
+    while i < cap {
+        u.push(i & 255)
+        s.push((i & 511) - 256)
+        w.push(0)
+        i += 1
+    }
+    << MixBox{b_u8: u, s_i16: s, w_i32: w, count: cap}
+}
+
+fn (m $&MixBox) mix_put(idx int, k int) {
+    m.w_i32[idx] = k + int(m.b_u8[idx]) + int(m.s_i16[idx])
+}
+
+fn lut_code(c int) int {
+    if c == 10 { << 31 }
+    if c == 11 { << 37 }
+    if c == 12 { << 41 }
+    if c == 13 { << 43 }
+    if c == 14 { << 47 }
+    if c == 15 { << 53 }
+    << 7
+}
+
+fn gf_xtime(v int) int {
+    s := (v << 1) & 255
+    if (v & 128) != 0 {
+        << s ^ 27
+    }
+    << s
+}
+
+fn gf_inv_col(s0 int, s1 int, s2 int, s3 int) int {
+    a2 := gf_xtime(s0)
+    a4 := gf_xtime(a2)
+    a8 := gf_xtime(a4)
+    b2 := gf_xtime(s1)
+    b4 := gf_xtime(b2)
+    b8 := gf_xtime(b4)
+    r0 := a8 ^ a4 ^ a2 ^ b8 ^ b2 ^ b1_id(s1) ^ s2 ^ s3
+    r1 := s0 ^ a8 ^ b8 ^ b4 ^ b2 ^ s2 ^ s3
+    r2 := s0 ^ a8 ^ a2 ^ s1 ^ b8 ^ b4 ^ s3
+    r3 := a8 ^ a4 ^ s0 ^ b8 ^ s1 ^ s2 ^ s3
+    << (r0 & 255) + ((r1 & 255) << 8) + ((r2 & 255) << 16) + ((r3 & 255) << 24)
+}
+
+fn b1_id(v int) int {
+    << v
+}
+
+fn rec_ways(amt int, idx int) int {
+    if amt == 0 { << 1 }
+    if amt < 0 || idx <= 0 { << 0 }
+    $step := 1
+    if idx == 2 { step = 5 }
+    else if idx == 3 { step = 10 }
+    << rec_ways(amt, idx - 1) + rec_ways(amt - step, idx)
+}
+
+fn main() int {
+    $mb := new_mix_box(64)
+    $seed := 1234567
+    for i in 0:64 {
+        seed = (seed * 1103515245 + 12345) & 2147483647
+        k := seed % 100000
+        mb.mix_put(i, k)
+    }
+    $acc := 0
+    for i in 0:64 {
+        acc += mb.w_i32[i] + lut_code(8 + (i & 15))
+        acc = acc ^ gf_inv_col((i * 17) & 255, (i * 31) & 255, (i * 43) & 255, (i * 59) & 255)
+    }
+    acc += rec_ways(45, 3)
+    println(acc)
+    << 0
+}
+""")
+        bin_opt = rdir / "r46_opt"
+        bin_no = rdir / "r46_noopt"
+        denv = dict(
+            os.environ,
+            XU_STDLIB_ROOT=str(Path(__file__).resolve().parents[1] / "src"),
+            XU_CACHE=str(rdir / "xcache"),
+            XU_VERIFY_MIR="1",
+            XU_DUMP_MIR="_xu_main",
+        )
+        p1 = subprocess.run([str(xu), "build", "-o", str(bin_opt), str(src_p)], capture_output=True, text=True, env=denv, timeout=60)
+        if p1.returncode != 0:
+            return f"r46 opt build failed: {p1.stdout}\n{p1.stderr}"
+        p2 = subprocess.run([str(xu), "build", "--no-opt", "-o", str(bin_no), str(src_p)], capture_output=True, text=True, env=dict(denv, XU_DUMP_MIR=""), timeout=60)
+        if p2.returncode != 0:
+            return f"r46 no-opt build failed: {p2.stdout}\n{p2.stderr}"
+        r1 = subprocess.run([str(bin_opt)], capture_output=True, text=True, env=dict(os.environ, XU_DEBUG_FREE="1"), timeout=30)
+        r2 = subprocess.run([str(bin_no)], capture_output=True, text=True, timeout=30)
+        if r1.returncode != 0 or r2.returncode != 0 or r1.stdout != r2.stdout:
+            return f"r46 parity mismatch: opt=({r1.returncode},{r1.stdout!r}) noopt=({r2.returncode},{r2.stdout!r})"
+        mir = p1.stdout + "\n" + p1.stderr
+        if ", 63" not in mir:
+            return "r46 Pillar A: chained bit-test conditional XOR (`shr ..., 63`) did not fire"
+        if "load1" not in mir or "load-2" not in mir or "load-4" not in mir:
+            return "r46 Pillar B: mixed struct slice multi-width narrowing (u8/i16/i32) did not fire"
+        if "call _xu_main_MixBox_mix_put" in mir:
+            return "r46 Pillar C: MixBox.mix_put helper was not inlined into _xu_main"
+        if "rec_ways" in mir and mir.count("call _xu_main_rec_ways") < 2:
+            return "r46 Pillar D: 1-level self-recursive call peeling did not expand rec_ways"
+        return None
+
+    check_case("r46_opt_pillars", check_r46_opt_pillars)
     return results
 
 
