@@ -13,11 +13,12 @@ import tempfile
 from pathlib import Path
 
 from companion_repos import xllm_source_root
-from test_llm_engine import (
-    CFG, bits_to_f32, generate_weight_dict, parse_bench, parse_verify, write_gguf_q4_0, write_safetensors,
-)
 from test_tensor_dynamic import mir_functions
 from test_tensor_fusion import build, run
+
+
+def bits_to_f32(bits):
+    return struct.unpack("<f", struct.pack("<I", bits & 0xFFFFFFFF))[0]
 
 
 FP8_FORMATS = {
@@ -467,6 +468,8 @@ def assert_verify_close(ref, got, tol=1e-5):
 
 
 def check_gguf(engine, env, work, cfg, tensors):
+    from test_llm_engine import parse_verify, write_gguf_q4_0
+
     compact_path = work / "mixed.gguf"
     reference_path = work / "canonical.gguf"
     layouts = [(1, "f16"), (30, "bf16"), (43, "fp8_e4m3fn")]
@@ -495,6 +498,10 @@ def check_gguf(engine, env, work, cfg, tensors):
 
 
 def check_model(compiler, env, work, source):
+    from test_llm_engine import (
+        CFG, generate_weight_dict, parse_bench, parse_verify, write_safetensors,
+    )
+
     cfg = dict(CFG, dim=64, hidden_dim=96, n_layers=2, n_heads=2, n_kv_heads=1, vocab_size=64)
     tensors = generate_weight_dict(cfg)
     compact_path = work / "mixed.safetensors"
@@ -1337,6 +1344,7 @@ def check_ops(compiler, env, work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", required=True, type=Path)
+    parser.add_argument("--no-model", action="store_true", help="skip standalone xllm end-to-end model checks")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory() as directory:
@@ -1345,7 +1353,13 @@ def main():
                    XU_MIR_BORROW_GATE="1", XU_TENSOR_FUSION="0", XU_TENSOR_FAST_MATH="0", XU_TASK_POLL="0")
         check_scalars(args.compiler.resolve(), env, work)
         check_ops(args.compiler.resolve(), env, work)
-        check_model(args.compiler.resolve(), env, work, xllm_source_root() / "main.xu")
+        xllm_root = xllm_source_root()
+        xllm_main = xllm_root / "main.xu"
+        xllm_test = xllm_root / "scripts" / "test_xllm.py"
+        if not args.no_model and xllm_main.is_file() and xllm_test.is_file():
+            check_model(args.compiler.resolve(), env, work, xllm_main)
+        else:
+            print("SKIP: check_model (standalone xllm checkout not present)")
 
 
 if __name__ == "__main__":
