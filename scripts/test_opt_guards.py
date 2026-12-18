@@ -433,6 +433,88 @@ fn main() int {
     print("  PASS slp_prov_alias")
 
 
+def test_slim_stubs_and_stp_ldp(compiler: str, td: Path, is_arm64: bool) -> None:
+    pos = """@main
+struct Pair {
+    a int
+    b int
+    c int
+    d int
+}
+
+fn mix_spill(x int, y int, z int, w int) int {
+    $p := Pair{ a: x + 1, b: y + 2, c: z + 3, d: w + 4 }
+    $r0 := p.a ^ (p.b << 1)
+    $r1 := p.b ^ (p.c << 2)
+    $r2 := p.c ^ (p.d << 3)
+    $r3 := p.d ^ (p.a << 4)
+    $acc := 0
+    $i := 0
+    while i < 6 {
+        p.a = p.a + r0 + i
+        p.b = p.b + r1 + (i << 1)
+        p.c = p.c + r2 + (i * 3)
+        p.d = p.d + r3 + (i * 5)
+        r0 = (r0 + p.d) ^ (p.a >> 1)
+        r1 = (r1 + p.a) ^ (p.b >> 1)
+        r2 = (r2 + p.b) ^ (p.c >> 1)
+        r3 = (r3 + p.c) ^ (p.d >> 1)
+        acc += (r0 ^ r1) + (r2 ^ r3)
+        i += 1
+    }
+    << acc + p.a + p.b + p.c + p.d
+}
+
+fn main() int {
+    println(mix_spill(3, 7, 11, 13))
+    << 0
+}
+"""
+    neg = """@main
+fn worker(ch chan int, n int) {
+    $s := 0
+    $i := 1
+    while i <= n {
+        s += i
+        i += 1
+    }
+    ch <- s
+}
+
+fn main() int {
+    ch := chan int{ cap: 1 }
+    xu worker(ch, 10)
+    println(<-ch)
+    << 0
+}
+"""
+    pos_opt, neg_opt, _, _ = check_pair(compiler, td, "slim_stubs_stp_ldp", pos, neg)
+
+    pos_xu = td / "slim_stubs_stp_ldp_pos.xu"
+    pos_sa = td / "slim_stubs_stp_ldp_pos.sa"
+    run([compiler, "build", "--size-aggressive", "-o", str(pos_sa), str(pos_xu)])
+    rp_opt = run([str(pos_opt)])
+    rp_sa = run([str(pos_sa)])
+    assert rp_opt.stdout == rp_sa.stdout, (
+        f"[slim_stubs_stp_ldp] --size-aggressive mismatch: opt={rp_opt.stdout!r} sa={rp_sa.stdout!r}"
+    )
+
+    if is_arm64:
+        nm_pos = run(["nm", "-n", str(pos_opt)]).stdout
+        assert "___xu_task_switch" not in nm_pos, (
+            "[slim_stubs_stp_ldp] expected non-concurrent binary to omit ___xu_task_switch"
+        )
+        nm_neg = run(["nm", "-n", str(neg_opt)]).stdout
+        assert "___xu_task_switch" in nm_neg, (
+            "[slim_stubs_stp_ldp] expected concurrent binary to emit ___xu_task_switch"
+        )
+        asm_pos = run(["objdump", "-d", str(pos_opt)]).stdout
+        assert "\tstp\t" in asm_pos or " stp " in asm_pos, (
+            "[slim_stubs_stp_ldp] expected ARM64 stp pair emission in pos binary"
+        )
+    print("  PASS slim_stubs_stp_ldp")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default="./bin/xu")
@@ -448,6 +530,7 @@ def main() -> int:
         test_r62_const_stack_arr,
         test_r61b_peephole_redundant_cmp,
         test_slp_prov_alias_guard,
+        test_slim_stubs_and_stp_ldp,
     ]
     print(f"test_opt_guards: compiler={compiler} arm64_asm={is_arm64}")
     with tempfile.TemporaryDirectory(prefix="xu_opt_guards_") as tmp:
