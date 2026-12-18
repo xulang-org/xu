@@ -1,0 +1,249 @@
+@script/pcc
+// Proof-Carrying Skills (#script/pcc) runtime verifier & atomic hot-swap gate.
+//
+// Decodes and cryptographically/structurally verifies 64-byte `XUPCC001` binary
+// proof certificates emitted by `xu build --emit-pcc`, enforcing:
+//   1. Magic (`"XUPCC001"`), version (`1`), and 128-bit structural integrity tag
+//   2. Mandatory static safety & liveness proofs (`PCC_NO_OOB | PCC_BOUNDED_HALT | PCC_NO_ESCALATION`)
+//   3. Capability ceiling (`(cert.cap_mask & ~policy.allowed_caps) == 0`)
+//   4. Step budget ceiling (`cert_concrete_steps <= policy.max_steps`)
+//   5. Exact function identity (`hash_fn_name(expected_fn) == cert.label_hash`)
+// before permitting `#script/vm` atomic hot-swap (`hot_swap_with_pcc`).
+
+#errors
+bc #script/bytecode
+vm #script/vm
+
+pub const CERT_SIZE = 64
+pub const CERT_VERSION = 1
+
+pub const PCC_NO_OOB = 1
+pub const PCC_BOUNDED_HALT = 2
+pub const PCC_NO_ESCALATION = 4
+pub const PCC_ALL_PROVEN = 7
+pub const PCC_PARAMETRIC_BIT = 4611686018427387904
+
+pub struct ProofCert {
+    pub version int
+    pub proof_mask int
+    pub cap_mask int
+    pub nparams int
+    pub ret_ty int
+    pub max_steps int
+    pub label_hash int
+    pub mir_hash int
+    pub tag_lo int
+    pub tag_hi int
+}
+
+pub struct GatePolicy {
+    pub required_proofs int
+    pub allowed_caps int
+    pub max_steps int
+    pub allow_parametric_bound bool
+    pub expected_nparams int
+    pub expected_ret_ty int
+}
+
+pub fn strict_gate_policy(max_steps int) GatePolicy {
+    << GatePolicy{
+        required_proofs: PCC_ALL_PROVEN,
+        allowed_caps: 0,
+        max_steps: max_steps,
+        allow_parametric_bound: true,
+        expected_nparams: -1,
+        expected_ret_ty: -1
+    }
+}
+
+fn mix32(h int, v int, prime int) int {
+    << ((h ^ (v & 0xffffffff)) * prime) & 0xffffffff
+}
+
+pub fn hash_fn_name(name &string) int {
+    $h0 := 0x811c9dc5
+    $h1 := 0x9e3779b1
+    h0 = mix32(h0, name.len, 16777619)
+    h1 = mix32(h1, name.len ^ 0x5bd1e995, 16777633)
+    for i in 0:name.len {
+        b := (*name)[i] & 255
+        h0 = mix32(h0, b, 16777619)
+        h1 = mix32(h1, b + (i & 255), 16777633)
+    }
+    << ((h0 & 0xffffffff) << 32) | (h1 & 0xffffffff)
+}
+
+pub fn compute_cert_tags(
+    version int,
+    proof_mask int,
+    cap_mask int,
+    arity_ret int,
+    max_steps int,
+    label_hash int,
+    mir_hash int,
+    out_lo $&int,
+    out_hi $&int
+) {
+    $a := 0x736f6d65
+    $b := 0x646f7261
+    $c := 0x6c796765
+    $d := 0x74656462
+    words := [
+        version & 0xffffffff,
+        proof_mask & 0xffffffff,
+        cap_mask & 0xffffffff,
+        arity_ret & 0xffffffff,
+        max_steps & 0xffffffff,
+        (max_steps >> 32) & 0xffffffff,
+        label_hash & 0xffffffff,
+        (label_hash >> 32) & 0xffffffff,
+        mir_hash & 0xffffffff,
+        (mir_hash >> 32) & 0xffffffff
+    ]
+    for i in 0:words.len {
+        w := words[i]
+        a = mix32(a, w ^ (i * 0x9e3779b1), 16777619)
+        b = mix32(b, w + (a & 0xffff), 16777633)
+        c = mix32(c, (w >> 8) ^ b, 16777639)
+        d = mix32(d, w ^ c ^ 0x85ebca6b, 16777669)
+    }
+    *out_lo = ((a & 0xffffffff) << 32) | (b & 0xffffffff)
+    *out_hi = ((c & 0xffffffff) << 32) | (d & 0xffffffff)
+}
+
+fn rd_u32_le(raw &string, off int) int {
+    b0 := (*raw)[off] & 255
+    b1 := (*raw)[off + 1] & 255
+    b2 := (*raw)[off + 2] & 255
+    b3 := (*raw)[off + 3] & 255
+    << b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn rd_u64_le(raw &string, off int) int {
+    lo := rd_u32_le(raw, off) & 0xffffffff
+    hi := rd_u32_le(raw, off + 4) & 0xffffffff
+    << (hi << 32) | lo
+}
+
+pub fn decode_cert_at(bundle &string, index int) ProofCert {
+    if index < 0 || index >= bundle.len / CERT_SIZE {
+        >> errors.new("pcc: certificate index out of bounds")
+    }
+    off := index * CERT_SIZE
+    if (*bundle)[off:off + 8] != "XUPCC001" {
+        >> errors.new("pcc: invalid certificate magic (expected XUPCC001)")
+    }
+    ver := rd_u32_le(bundle, off + 8)
+    if ver != CERT_VERSION {
+        >> errors.new("pcc: unsupported certificate version " + str(ver))
+    }
+    pmask := rd_u32_le(bundle, off + 12)
+    cmask := rd_u32_le(bundle, off + 16)
+    arity_ret := rd_u32_le(bundle, off + 20)
+    msteps := rd_u64_le(bundle, off + 24)
+    lhash := rd_u64_le(bundle, off + 32)
+    mhash := rd_u64_le(bundle, off + 40)
+    tlo := rd_u64_le(bundle, off + 48)
+    thi := rd_u64_le(bundle, off + 56)
+
+    $exp_lo := 0
+    $exp_hi := 0
+    compute_cert_tags(ver, pmask, cmask, arity_ret, msteps, lhash, mhash, $&exp_lo, $&exp_hi)
+    if ((tlo ^ exp_lo) | (thi ^ exp_hi)) != 0 {
+        >> errors.new("pcc: certificate integrity tag mismatch (tampered or corrupted proof)")
+    }
+
+    << ProofCert{
+        version: ver,
+        proof_mask: pmask,
+        cap_mask: cmask,
+        nparams: arity_ret & 0xffff,
+        ret_ty: (arity_ret >> 16) & 0xffff,
+        max_steps: msteps,
+        label_hash: lhash,
+        mir_hash: mhash,
+        tag_lo: tlo,
+        tag_hi: thi
+    }
+}
+
+pub fn decode_bundle(bundle &string) []ProofCert {
+    if bundle.len == 0 || (bundle.len % CERT_SIZE) != 0 {
+        >> errors.new("pcc: invalid certificate bundle byte length " + str(bundle.len))
+    }
+    cnt := bundle.len / CERT_SIZE
+    $out := []ProofCert{}
+    out.reserve(cnt)
+    for i in 0:cnt {
+        c := decode_cert_at(bundle, i) >>>
+        out.push(c)
+    }
+    << out
+}
+
+pub fn (c &ProofCert) is_parametric() bool {
+    << (c.max_steps & PCC_PARAMETRIC_BIT) != 0
+}
+
+pub fn (c &ProofCert) step_cost() int {
+    if (c.max_steps & PCC_PARAMETRIC_BIT) != 0 {
+        << c.max_steps & 0x3fffffff
+    }
+    << c.max_steps
+}
+
+pub fn verify_cert_for_fn(cert &ProofCert, fn_name &string, policy &GatePolicy) int {
+    req := policy.required_proofs
+    if (cert.proof_mask & req) != req {
+        >> errors.new("pcc gate denied: missing required proof bits for '" + *fn_name + "'")
+    }
+    if (cert.cap_mask & (0 - 1 - policy.allowed_caps)) != 0 {
+        >> errors.new("pcc gate denied: skill '" + *fn_name + "' exceeds capability mask")
+    }
+    if fn_name.len > 0 && cert.label_hash != hash_fn_name(fn_name) {
+        >> errors.new("pcc gate denied: certificate function hash mismatch for '" + *fn_name + "'")
+    }
+    if cert.is_parametric() && !policy.allow_parametric_bound {
+        >> errors.new("pcc gate denied: parametric loop bound disallowed by strict constant-step policy")
+    }
+    if cert.step_cost() < 0 {
+        >> errors.new("pcc gate denied: negative proven step cost")
+    }
+    if policy.max_steps > 0 && cert.step_cost() > policy.max_steps {
+        >> errors.new("pcc gate denied: proven step cost " + str(cert.step_cost()) + " exceeds limit " + str(policy.max_steps))
+    }
+    if policy.expected_nparams >= 0 && cert.nparams != policy.expected_nparams {
+        >> errors.new("pcc gate denied: arity mismatch (got " + str(cert.nparams) + ", expected " + str(policy.expected_nparams) + ")")
+    }
+    if policy.expected_ret_ty >= 0 && cert.ret_ty != policy.expected_ret_ty {
+        >> errors.new("pcc gate denied: return type tag mismatch")
+    }
+    << 1
+}
+
+pub fn verify_bundle_for_fn(bundle &string, fn_name string, policy &GatePolicy) ProofCert {
+    certs := decode_bundle(bundle) >>>
+    want_h := hash_fn_name(&fn_name)
+    for i in 0:certs.len {
+        if certs[i].label_hash == want_h {
+            _ := verify_cert_for_fn(&certs[i], &fn_name, policy) >>>
+            << certs[i]
+        }
+    }
+    >> errors.new("pcc gate denied: no certificate found for '" + fn_name + "'")
+}
+
+// Atomic Proof-Carrying Hot-Swap Gate over `#script/vm`:
+// Verifies the candidate skill's `XUPCC001` proof certificate against `pcc_policy`
+// BEFORE delegating to `Instance.hot_swap_verified(candidate, abi_contract)`.
+pub fn hot_swap_with_pcc(
+    instance $&vm.Instance,
+    candidate bc.Module,
+    abi_contract &vm.AbiContract,
+    cert_bundle &string,
+    skill_fn_name string,
+    pcc_policy &GatePolicy
+) int {
+    _ := verify_bundle_for_fn(cert_bundle, skill_fn_name, pcc_policy) >>>
+    << instance.hot_swap_verified(candidate, abi_contract) >>>
+}

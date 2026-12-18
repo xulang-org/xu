@@ -6,6 +6,28 @@
 
 ---
 
+## Xu 0.19.0
+
+- **语言特性、编译器与元编程**：
+  - 新增一等公民可移植 128 位 SIMD 类型与 WebAssembly SIMD128 后端指令生成及标准库内核。
+  - 新增 `const` 泛型、`@layout` 布局视图与视图边界检查消除（BCE）、接口去虚化与守卫去虚化（GDV）、只读宽参数消除、跨目标 `comptime` 查询、`xu size` 产物/模块体积分析与 Wasm `--strip` 符号脱敏。
+  - 新增自动微分 MIR（`@grad` / `@custom_vjp`）、携带证明代码证书（`@pcc`）及完备性加固、`@kernel`（MSL / SPIR-V）GPU 着色器发射器、`#gpu/ukernel` 与 `#xacp` 模块。
+  - 完成分拆标准库统一与惰性/IPO 边界加固；强化 `ast_cache` 并发一致性，并同步 `xu` CLI 帮助与 Shell 自动补全（`strip`、`run`、`size`、`pcc`、`kernel`）。
+- **XUSCRIPT-2 脚本容器与沙箱**：
+  - 升级 `XUSCRIPT-2` 二进制容器，支持单遍 StackMap 校验、安全点 / IC / 分层 AOT 去优化、写时复制（COW）分叉、确定性重放、四维燃料（4D Fuel）沙箱、已验证热切换回滚与有界向量。
+- **运行时、并发、GPU 与内存管理**：
+  - 新增带物理内存收缩的三级弹性协程栈、Windows 延迟提交 TEB / `chkstk` 探测、Arena 池化与 MIR 有界分层分析。
+  - 新增零拷贝主机 GPU 缓冲区绑定、共享缓冲区指针、`ComputePass.write_buffer` 与 `Mapping.advise_dontneed`。
+  - 为 `core/sync` `WaitQueue` 新增中止门（Abort Gate）、$O(1)$ 批量摘除与分路唤醒机制。
+- **标准库与生态整合**：
+  - 新增 `ByteSet`/`SearchValues`、`FrozenMap`/`FrozenSet`、`BytePipe`、`RefSpan`、编译期 JSON/HTTP 编解码与静态路由、`IoStep`、`IndexedHeap`，并将 LLM 推理/基准测试入口衔接至独立仓库 `xulang-org/xllm`。
+- **优化器与代码生成专项（R43–R53）**：
+  - 落地 16B `sret` 双寄存器（`reg2`）ABI、页凸集 LICM、过程间只读提升、只读字符串参数借用与 POD 切片生命周期复用、热叶子内联预算、XOR 树因式分解、混合结构体与直方图切片窄化、余归纳与 Arena 边界许可 VRP/BCE、`BIN_V32_SHUFFLE` SLP 融合、原生 `VF=16` `BIN_V16B_EQ` 字节相等计数规约发射器（ARM64 `uaddlv` / x64 `psadbw`）及 Z3 死陷阱探测。
+- **全仓代码质量审计与六波段去重**：
+  - 通过 22 笔重构与修复提交集中合并优化器、代码生成、运行时内核、`crypto`（`field25519`/`sm4`/`gmtls`/`sm9`）、`net/http2`、`internal/platform`、`ui/widgets`、`core/{pci,ahci,nvme,xhci}`、`io`、`bufio`、`regexp`、`maps`、`math/big`、`compress/flate` 与 `media/xumbridge` 中的重复逻辑（累计净减少 `5,611` 行；全仓 20 行净窗口克隆率由 `2.70%` 降至 `1.77%`，12 行结构重复函数冗余行减少 `57.7%`）。
+
+---
+
 ## Xu 0.18.6
 
 - **优化器与性能改进**：

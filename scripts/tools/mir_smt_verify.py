@@ -11,6 +11,7 @@ bounded loop unrolling up to `--unroll K`), and invokes `/opt/homebrew/bin/z3`
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -24,10 +25,16 @@ DEFAULT_Z3_PATH = "/opt/homebrew/bin/z3"
 INT64_MIN_S = -(1 << 63)
 BV64_ZERO = "#x0000000000000000"
 BV64_ONE = "#x0000000000000001"
+BV64_MAX_SLICE_LEN = "#x1000000000000000"
 BV64_INT_MIN = "#x8000000000000000"
 BV64_NEG_ONE = "#xffffffffffffffff"
 BV64_MASK_63 = "#x000000000000003f"
 BV32_MASK_31 = "#x0000001f"
+TRAP_CALLEES = {
+    "_xu_runtime_core_rt_panic",
+    "_xu_runtime_core_index_panic",
+    "_xu_runtime_core_assert_fail",
+}
 
 
 @dataclass
@@ -38,6 +45,7 @@ class MirInstr:
     local: Optional[Tuple[int, int]] = None  # (local_id, word_offset)
     val: Optional[str] = None
     madd_raw: Optional[Tuple[int, int, int, int]] = None
+    is_bounds: bool = False
 
 
 @dataclass
@@ -63,12 +71,17 @@ FN_HDR_RE = re.compile(
 BB_RE = re.compile(r"^\s*bb(\d+):\s*$")
 LOAD_RE = re.compile(r"^t(\d+)\s*=\s*load\s+l(\d+)(?:\([^)]*\))?\+(\d+)\s*$")
 STORE_RE = re.compile(r"^store\s+l(\d+)(?:\([^)]*\))?\+(\d+),\s*(\S+)\s*$")
+LOAD_PTR_RE = re.compile(r"^t(\d+)\s*=\s*load(-?\d+)\s+\[([^+\]]+)([+-]\d+)?\](?:\s+@\d+)?\s*$")
+STORE_PTR_RE = re.compile(r"^store(-?\d+)\s+\[([^+\]]+)([+-]\d+)?\],\s*(\S+)(?:\s+@\d+)?\s*$")
+ADDR_RE = re.compile(r"^t(\d+)\s*=\s*addr\s+l(\d+)(?:\([^)]*\))?(?:\+(\d+))?\s*$")
+STR_RE = re.compile(r"^t(\d+)\s*=\s*str\s+(\d+)\s+bytes\s*$")
 SELECT_RE = re.compile(r"^t(\d+)\s*=\s*select\s+(\S+),\s*(\S+),\s*(\S+)\s*$")
-BIN_RE = re.compile(r"^t(\d+)\s*=\s*([a-z0-9_]+)\s+(\S+),\s*(\S+)(?:\s*;.*)?\s*$")
+BIN_RE = re.compile(r"^t(\d+)\s*=\s*([a-z0-9_]+)\s+(\S+),\s*(\S+)(\s*;.*)?\s*$")
 UN_RE = re.compile(r"^t(\d+)\s*=\s*un(\d+)\s+(\S+)\s*$")
 COPY_RE = re.compile(r"^t(\d+)\s*=\s*(\S+)\s*$")
 KIND_RE = re.compile(r"^kind(\d+)\s+a=(-?\d+)\s+b=(-?\d+)\s+c=(-?\d+)\s+d=(-?\d+)\s*$")
 CALL_RE = re.compile(r"^t(\d+)(?:,\s*t(\d+))?\s*=\s*call\s+(\S+)\(([^)]*)\)\s*$")
+VOID_CALL_RE = re.compile(r"^call\s+(\S+)\(([^)]*)\)\s*$")
 BR_RE = re.compile(r"^br\s+(\S+),\s*bb(\d+),\s*bb(\d+)\s*$")
 JUMP_RE = re.compile(r"^jump\s+bb(\d+)\s*$")
 RET_RE = re.compile(r"^ret\s+(\S+)\s*$")
@@ -140,6 +153,53 @@ def parse_mir_functions(text: str) -> Dict[str, MirFunc]:
                     val=m.group(3),
                 )
             )
+        elif m := LOAD_PTR_RE.match(line):
+            cur_bb.instrs.append(
+                MirInstr(
+                    op="load_ptr",
+                    dst=int(m.group(1)),
+                    args=(m.group(3).strip(), m.group(4) or "0", m.group(2)),
+                )
+            )
+        elif m := STORE_PTR_RE.match(line):
+            cur_bb.instrs.append(
+                MirInstr(
+                    op="store_ptr",
+                    args=(m.group(2).strip(), m.group(3) or "0", m.group(1), m.group(4)),
+                )
+            )
+        elif m := ADDR_RE.match(line):
+            cur_bb.instrs.append(
+                MirInstr(
+                    op="addr",
+                    dst=int(m.group(1)),
+                    local=(int(m.group(2)), int(m.group(3) or "0")),
+                )
+            )
+        elif m := STR_RE.match(line):
+            cur_bb.instrs.append(
+                MirInstr(
+                    op="str_const",
+                    dst=int(m.group(1)),
+                    val=m.group(2),
+                )
+            )
+        elif m := CALL_RE.match(line):
+            callee = m.group(3)
+            if callee in TRAP_CALLEES:
+                cur_bb.instrs.append(
+                    MirInstr(op="trap", dst=int(m.group(1)), val=m.group(4))
+                )
+            else:
+                raise ValueError(f"unsupported call in scalar MIR: {line}")
+        elif m := VOID_CALL_RE.match(line):
+            callee = m.group(1)
+            if callee in TRAP_CALLEES:
+                cur_bb.instrs.append(
+                    MirInstr(op="trap", val=m.group(2))
+                )
+            else:
+                raise ValueError(f"unsupported void call in scalar MIR: {line}")
         elif m := SELECT_RE.match(line):
             cur_bb.instrs.append(
                 MirInstr(
@@ -149,23 +209,17 @@ def parse_mir_functions(text: str) -> Dict[str, MirFunc]:
                 )
             )
         elif m := BIN_RE.match(line):
+            comment = m.group(5) or ""
             cur_bb.instrs.append(
                 MirInstr(
                     op=m.group(2),
                     dst=int(m.group(1)),
                     args=(m.group(3), m.group(4)),
+                    is_bounds="bounds" in comment,
                 )
             )
         elif m := UN_RE.match(line):
             raise ValueError(f"unsupported unary op un{m.group(2)} in scalar MIR: {line}")
-        elif m := CALL_RE.match(line):
-            callee = m.group(3)
-            if callee == "_xu_runtime_core_rt_panic":
-                cur_bb.instrs.append(
-                    MirInstr(op="trap", dst=int(m.group(1)), val=m.group(4))
-                )
-            else:
-                raise ValueError(f"unsupported call in scalar MIR: {line}")
         elif m := COPY_RE.match(line):
             cur_bb.instrs.append(
                 MirInstr(op="copy", dst=int(m.group(1)), val=m.group(2))
@@ -208,7 +262,26 @@ class SmtBuilder:
     def __init__(self, prefix: str):
         self.prefix = prefix
         self.decls: List[str] = []
+        self.mem_decls: List[str] = []
+        self.ro_mem_syms: Dict[Tuple[str, int, int], str] = {}
+        self.ro_mem_names: set = set()
+        self.assumptions: List[str] = []
+        self._seen_assumptions: set = set()
         self._id = 0
+
+    def declare_ro_mem(self, key: Tuple[str, int, int]) -> str:
+        if key in self.ro_mem_syms:
+            return self.ro_mem_syms[key]
+        name = f"{self.prefix}_mem_{len(self.mem_decls)}"
+        self.mem_decls.append(f"(declare-const {name} (_ BitVec 64))")
+        self.ro_mem_syms[key] = name
+        self.ro_mem_names.add(name)
+        return name
+
+    def add_assumption(self, expr: str) -> None:
+        if expr not in self._seen_assumptions:
+            self._seen_assumptions.add(expr)
+            self.assumptions.append(expr)
 
     def let_bv(self, expr: str, hint: str = "v") -> str:
         self._id += 1
@@ -296,15 +369,57 @@ def compute_rpo_and_backedges(fn: MirFunc) -> Tuple[List[int], set]:
 
 
 def encode_mir_func(
-    fn: MirFunc, b: SmtBuilder, param_syms: List[str], unroll: int
+    fn: MirFunc,
+    b: SmtBuilder,
+    param_syms: List[str],
+    unroll: int,
+    trap_out: Optional[List[Dict[str, str]]] = None,
+    abstract_ro_mem: bool = False,
+    trunc_out: Optional[Dict[str, str]] = None,
 ) -> Tuple[str, str, str]:
     """Encode MIR function execution up to `unroll` back-edge iterations.
 
     Returns `(terminated_bool, ret_bv64, non_trap_bool)`.
     """
+    addr_def: Dict[str, int] = {}
+    read_locals = set()
+    load_ptr_bases = set()
+    for bb in fn.blocks.values():
+        for ins in bb.instrs:
+            if ins.op == "addr" and ins.dst is not None and ins.local is not None:
+                addr_def[f"t{ins.dst}"] = ins.local[0]
+            elif ins.op == "load" and ins.local is not None:
+                read_locals.add(ins.local[0])
+            elif ins.op == "load_ptr" and ins.args:
+                load_ptr_bases.add(ins.args[0])
+
+    def is_scratch_store(ins: MirInstr) -> bool:
+        return (
+            ins.op == "store_ptr"
+            and bool(ins.args)
+            and ins.args[0] in addr_def
+            and addr_def[ins.args[0]] not in read_locals
+            and ins.args[0] not in load_ptr_bases
+        )
+
+    for bb in fn.blocks.values():
+        for ins in bb.instrs:
+            if ins.op == "store_ptr" and not is_scratch_store(ins):
+                raise ValueError(
+                    f"unsupported non-scratch store_ptr in scalar MIR of {fn.label}"
+                )
+
     rpo, back_edges = compute_rpo_and_backedges(fn)
     has_loops = len(back_edges) > 0
     rounds = (unroll + 1) if has_loops else 1
+    trap_reach: Dict[Tuple[int, str], str] = {}
+
+    def record_trap(bid: int, kind: str, cond: str) -> None:
+        if trap_out is None or cond == "false":
+            return
+        k = (bid, kind)
+        prev = trap_reach.get(k, "false")
+        trap_reach[k] = b.smt_or(prev, cond)
 
     init_locals: Dict[Tuple[int, int], str] = {
         (i, 0): param_syms[i] for i in range(fn.nparams)
@@ -445,9 +560,27 @@ def encode_mir_func(
                 if ins.op == "nop":
                     continue
                 elif ins.op == "trap":
+                    record_trap(bid, "panic", reach)
                     bb_nt = b.smt_and(bb_nt, b.smt_not(reach))
                     reach = "false"
                     break
+                elif ins.op == "load_ptr":
+                    if not abstract_ro_mem:
+                        raise ValueError(f"load_ptr requires abstract_ro_mem=True in {fn.label}")
+                    assert ins.dst is not None
+                    base_bv = eval_val(ins.args[0], temps)
+                    key = (base_bv, int(ins.args[1]), int(ins.args[2]))
+                    temps[ins.dst] = b.declare_ro_mem(key)
+                elif ins.op == "store_ptr":
+                    if not is_scratch_store(ins):
+                        raise ValueError(f"unsupported store_ptr in scalar MIR: {fn.label}")
+                    continue
+                elif ins.op == "addr":
+                    assert ins.dst is not None and ins.local is not None
+                    temps[ins.dst] = bv64_const(0x10000 + ins.local[0] * 256 + ins.local[1])
+                elif ins.op == "str_const":
+                    assert ins.dst is not None
+                    temps[ins.dst] = bv64_const(0x20000 + ins.dst)
                 elif ins.op == "load":
                     assert ins.dst is not None and ins.local is not None
                     temps[ins.dst] = locs.get(ins.local, BV64_ZERO)
@@ -480,8 +613,14 @@ def encode_mir_func(
                     assert ins.dst is not None
                     lhs = eval_val(ins.args[0], temps)
                     rhs = eval_val(ins.args[1], temps)
+                    if ins.is_bounds and ins.op == "ge" and rhs in b.ro_mem_names:
+                        b.add_assumption(
+                            f"(and (bvsge {rhs} {BV64_ZERO}) (bvsle {rhs} {BV64_MAX_SLICE_LEN}))"
+                        )
                     res, step_nt = eval_bin(ins.op, lhs, rhs, reach)
                     temps[ins.dst] = res
+                    if step_nt != "true":
+                        record_trap(bid, f"{ins.op}_trap", b.smt_not(step_nt))
                     bb_nt = b.smt_and(bb_nt, step_nt)
 
             if reach == "false":
@@ -520,6 +659,16 @@ def encode_mir_func(
         cur_round_in = next_round_in
         if not cur_round_in:
             break
+
+    if trunc_out is not None:
+        trunc_expr = "false"
+        for st_r, _, _, _ in cur_round_in.values():
+            trunc_expr = b.smt_or(trunc_expr, st_r)
+        trunc_out["truncated"] = trunc_expr
+
+    if trap_out is not None:
+        for (bid, kind), r_expr in sorted(trap_reach.items()):
+            trap_out.append({"bid": str(bid), "kind": kind, "reach": r_expr})
 
     return ret_cond, ret_val, total_nt
 
@@ -575,6 +724,101 @@ def check_equivalence(
     raise RuntimeError(
         f"unexpected Z3 response (rc={proc.returncode}): stdout={out!r} stderr={err!r}"
     )
+
+
+def _run_z3_reach_query(
+    z3_bin: str,
+    param_syms: List[str],
+    b: SmtBuilder,
+    target_expr: str,
+    timeout_ms: int,
+    want_model: bool = True,
+) -> Tuple[str, str]:
+    lines: List[str] = [f"(set-option :timeout {timeout_ms})", "(set-logic QF_BV)"]
+    for pname in param_syms:
+        lines.append(f"(declare-const {pname} (_ BitVec 64))")
+    lines.extend(b.mem_decls)
+    lines.extend(b.decls)
+    for asm in b.assumptions:
+        lines.append(f"(assert {asm})")
+    lines.append(f"(assert {target_expr})")
+    lines.append("(check-sat)")
+    if want_model:
+        lines.append("(get-model)")
+    smt_script = "\n".join(lines) + "\n"
+    proc = subprocess.run(
+        [z3_bin, "-smt2", "-in"],
+        input=smt_script,
+        capture_output=True,
+        text=True,
+        timeout=max(5.0, timeout_ms / 1000.0 + 5.0),
+    )
+    out = (proc.stdout or "").strip()
+    first_line = out.splitlines()[0].strip() if out else ""
+    if first_line == "unsat":
+        return "unsat", ""
+    if first_line == "sat":
+        return "sat", out
+    return "unknown", out or (proc.stderr or "").strip()
+
+
+def find_dead_traps(
+    fn: MirFunc,
+    unroll: int = 8,
+    z3_bin: Optional[str] = None,
+    timeout_ms: int = 2000,
+    abstract_ro_mem: bool = True,
+) -> List[Dict[str, object]]:
+    """Bounded-latency SMT audit of all trap/panic sites in a MIR function."""
+    if z3_bin is None:
+        z3_bin = find_z3()
+    b = SmtBuilder("t")
+    param_syms = [f"p{i}" for i in range(fn.nparams)]
+    traps: List[Dict[str, str]] = []
+    trunc_info: Dict[str, str] = {}
+    encode_mir_func(
+        fn,
+        b,
+        param_syms,
+        unroll=unroll,
+        trap_out=traps,
+        abstract_ro_mem=abstract_ro_mem,
+        trunc_out=trunc_info,
+    )
+    trunc_expr = trunc_info.get("truncated", "false")
+    trunc_checked = False
+    trunc_unsat = trunc_expr == "false"
+
+    results: List[Dict[str, object]] = []
+    for item in traps:
+        bid = int(item["bid"])
+        kind = item["kind"]
+        reach_expr = item["reach"]
+        st, model = _run_z3_reach_query(
+            z3_bin, param_syms, b, reach_expr, timeout_ms=timeout_ms, want_model=True
+        )
+        if st == "unsat":
+            if not trunc_unsat and not trunc_checked:
+                trunc_st, _ = _run_z3_reach_query(
+                    z3_bin, param_syms, b, trunc_expr, timeout_ms=timeout_ms, want_model=False
+                )
+                trunc_unsat = trunc_st == "unsat"
+                trunc_checked = True
+            status = "dead_trap_proven" if trunc_unsat else "bounded_unsat_only"
+        elif st == "sat":
+            status = "reachable"
+        else:
+            status = "unknown"
+        results.append(
+            {
+                "bid": bid,
+                "kind": kind,
+                "status": status,
+                "z3_result": st,
+                "model": model if st == "sat" else "",
+            }
+        )
+    return results
 
 
 def dump_mir_for_mode(
@@ -684,16 +928,95 @@ fn _xu_main_ret7 params=1 scalar locals=1 temps=2
         print(f"FAIL self-test introduced trap expected sat, got {res_trap}")
         return 1
     print(f"mir_smt_verify self-test PASS (z3={z3_bin}; valid=unsat, buggy=sat, trap=sat)")
+
+    dead_trap_mir = """
+fn _xu_main_dead_trap_check params=2 scalar locals=2 temps=8
+  bb0:
+    t0 = load l0(a)+0
+    t1 = load l1(b)+0
+    t2 = gt t0, t1
+    br t2, bb1, bb4
+  bb1:
+    t3 = ge t1, 0
+    br t3, bb2, bb4
+  bb2:
+    t4 = eq t0, 0
+    br t4, bb3, bb4
+  bb3:
+    t5 = call _xu_runtime_core_rt_panic(1)
+    ret 0
+  bb4:
+    ret 0
+"""
+    f_dead = parse_mir_functions(dead_trap_mir)["_xu_main_dead_trap_check"]
+    dead_res = find_dead_traps(f_dead, unroll=8, z3_bin=z3_bin)
+    if len(dead_res) != 1 or dead_res[0]["status"] != "dead_trap_proven":
+        print(f"FAIL self-test dead_trap_check expected dead_trap_proven, got {dead_res}")
+        return 1
+
+    reach_trap_mir = """
+fn _xu_main_reach_trap_check params=2 scalar locals=2 temps=6
+  bb0:
+    t0 = load l0(x)+0
+    t1 = load l1(n)+0
+    t2 = le t0, t1
+    br t2, bb1, bb3
+  bb1:
+    t3 = ge t0, t1
+    br t3, bb2, bb3
+  bb2:
+    t4 = call _xu_runtime_core_rt_panic(1)
+    ret 0
+  bb3:
+    ret 0
+"""
+    f_reach = parse_mir_functions(reach_trap_mir)["_xu_main_reach_trap_check"]
+    reach_res = find_dead_traps(f_reach, unroll=8, z3_bin=z3_bin)
+    if len(reach_res) != 1 or reach_res[0]["status"] != "reachable":
+        print(f"FAIL self-test reach_trap_check expected reachable, got {reach_res}")
+        return 1
+
+    wrap_trap_mir = """
+fn _xu_main_wrap_trap_check params=2 locals=2 temps=8
+  bb0:
+    t0 = load l0(arr)+0
+    t1 = load l1(i)+0
+    t2 = ge t1, 0
+    br t2, bb1, bb4
+  bb1:
+    t3 = add t1, 2
+    t4 = load8 [t0+8]
+    t5 = lt t3, t4
+    br t5, bb2, bb4
+  bb2:
+    t6 = ge t1, t4 ; bounds
+    br t6, bb3, bb4
+  bb3:
+    t7 = call _xu_runtime_core_rt_panic(1)
+    ret 0
+  bb4:
+    ret 0
+"""
+    f_wrap = parse_mir_functions(wrap_trap_mir)["_xu_main_wrap_trap_check"]
+    wrap_res = find_dead_traps(f_wrap, unroll=8, z3_bin=z3_bin)
+    if len(wrap_res) != 1 or wrap_res[0]["status"] != "reachable":
+        print(f"FAIL self-test wrap_trap_check expected reachable (INT64_MAX wrap), got {wrap_res}")
+        return 1
+
+    print("mir_smt_verify dead-trap probe self-test PASS (dead=unsat, reach=sat, int64_wrap=sat)")
     return 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify scalar MIR optimization equivalence via Z3 QF_BV.")
     ap.add_argument("--self-test", action="store_true", help="Run built-in Z3 QF_BV sanity checks")
+    ap.add_argument("--find-dead-traps", action="store_true", help="Audit trap/panic reachability with Z3")
+    ap.add_argument("--timeout-ms", type=int, default=2000, help="Per-query Z3 timeout in ms (default 2000)")
+    ap.add_argument("--json", action="store_true", help="Emit JSON report (with --find-dead-traps)")
     ap.add_argument("--xu", help="Path to xu compiler binary")
     ap.add_argument("--src", help="Path to .xu source file")
     ap.add_argument("--fn", help="Function name substring to verify")
-    ap.add_argument("--opt", choices=("default", "fast"), default="default")
+    ap.add_argument("--opt", choices=("no-opt", "default", "fast"), default="default")
     ap.add_argument("--unroll", type=int, default=8)
     args = ap.parse_args()
 
@@ -702,6 +1025,21 @@ def main() -> int:
 
     if not args.xu or not args.src or not args.fn:
         ap.error("--xu, --src, and --fn are required unless --self-test is set")
+
+    if args.find_dead_traps:
+        mir_dump = dump_mir_for_mode(args.xu, args.src, args.fn, args.opt)
+        f_target = select_matching_func(parse_mir_functions(mir_dump), args.fn)
+        traps = find_dead_traps(f_target, unroll=args.unroll, timeout_ms=args.timeout_ms)
+        if args.json:
+            print(json.dumps({"fn": f_target.label, "opt": args.opt, "traps": traps}, indent=2))
+        else:
+            print(f"TRAP_AUDIT {f_target.label} ({args.opt}): {len(traps)} trap site(s)")
+            for t in traps:
+                print(f"  bb{t['bid']} [{t['kind']}]: {t['status']}")
+        return 0
+
+    if args.opt == "no-opt":
+        ap.error("--opt cannot be no-opt when comparing against no-opt")
 
     unopt_dump = dump_mir_for_mode(args.xu, args.src, args.fn, "no-opt")
     opt_dump = dump_mir_for_mode(args.xu, args.src, args.fn, args.opt)

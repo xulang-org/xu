@@ -5,8 +5,8 @@ import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PROJECTS = {"examples": "examples", "bench": "bench", "site": "xulang-org", "packages": "packages", "vscode": "vscode"}
-LEGACY_NAMES = {"examples": "xu-examples", "bench": "xu-bench", "site": "xu-site", "packages": "xu-packages", "vscode": "xu-vscode"}
+PROJECTS = {"examples": "examples", "bench": "bench", "site": "xulang-org", "packages": "packages", "vscode": "vscode", "xllm": "xllm"}
+LEGACY_NAMES = {"examples": "xu-examples", "bench": "xu-bench", "site": "xu-site", "packages": "xu-packages", "vscode": "xu-vscode", "xllm": "xllm"}
 EXAMPLES_SKIP_NAMES = {
     ".git",
     ".github",
@@ -38,6 +38,19 @@ def examples_source_root(checkout: Path | None = None, *, core_root: Path | None
     root = project_root("examples", core_root=core_root) if checkout is None else checkout
     legacy = root / "examples"
     return legacy if legacy.is_dir() else root
+
+
+def xllm_source_root(checkout: Path | None = None, *, core_root: Path | None = None) -> Path:
+    """Return the xllm repository root, falling back to legacy examples/llm_engine if present."""
+    if checkout is not None:
+        return checkout
+    root = project_root("xllm", core_root=core_root)
+    if (root / "main.xu").is_file():
+        return root
+    legacy = examples_source_root(core_root=core_root) / "llm_engine"
+    if (legacy / "main.xu").is_file():
+        return legacy
+    return root
 
 def project_root(project: str, *, core_root: Path | None = None) -> Path:
     root = ROOT if core_root is None else core_root

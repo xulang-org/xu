@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-COMPILER = ROOT / "bin" / "xu.exe"
+COMPILER = Path(os.environ.get("XU") or str(ROOT / "bin" / ("xu.exe" if sys.platform == "win32" else "xu")))
 
 TEST_CODE = r'''@main
 
@@ -131,10 +131,11 @@ def main() -> int:
     env = os.environ.copy()
     env["XU_STDLIB_ROOT"] = str(ROOT / "src")
     env["XU_ROOT"] = str(ROOT)
+    env["XUPATH"] = ""
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         src = Path(td) / "test_cipher.xu"
-        exe = Path(td) / "test_cipher.exe"
+        exe = Path(td) / ("test_cipher.exe" if sys.platform == "win32" else "test_cipher")
         src.write_text(TEST_CODE, encoding="utf-8")
 
         build_cmd = [str(COMPILER), "build", str(src), "-o", str(exe)]

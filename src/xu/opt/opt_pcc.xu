@@ -1,0 +1,1145 @@
+@xu/opt
+// Proof-Carrying Skills (@pcc) static MIR verifier & 64B XUPCC001 certificate encoder.
+//
+// Proves three post-optimization safety & liveness properties on @pcc functions
+// and their transitive MIR call closure before code emission or hot-swap:
+//   1. PCC_NO_OOB        (bit 0): Zero reachable panic/bounds/assert/div-zero traps
+//   2. PCC_BOUNDED_HALT  (bit 1): Acyclic call DAG + proven monotone bounded loops
+//   3. PCC_NO_ESCALATION (bit 2): Zero asm, volatile MMIO, FFI, concurrency, or host IO
+
+core #runtime/core
+#xu/mir
+#xu/rtabi
+
+pub const PCC_NO_OOB = 1
+pub const PCC_BOUNDED_HALT = 2
+pub const PCC_NO_ESCALATION = 4
+pub const PCC_ALL_PROVEN = 7
+pub const PCC_CERT_SIZE = 64
+pub const PCC_PARAMETRIC_BIT = 4611686018427387904
+
+pub struct PccCert {
+    pub fn_name string
+    pub fn_label string
+    pub proof_mask int
+    pub cap_mask int
+    pub nparams int
+    pub ret_ty int
+    pub max_steps int
+    pub label_hash int
+    pub mir_hash int
+}
+
+fn pcc_has_prefix(s &string, pfx string) bool {
+    if s.len < pfx.len { << false }
+    << (*s)[0:pfx.len] == pfx
+}
+
+fn pcc_is_trap_callee(callee &string) bool {
+    if *callee == rtabi.RT_INDEX_PANIC ||
+       *callee == rtabi.RT_RT_PANIC ||
+       *callee == rtabi.RT_INTRIN_ASSERT_FAIL ||
+       *callee == rtabi.RT_INTRIN_FATAL ||
+       *callee == rtabi.RT_IFACE_TAG_PANIC ||
+       *callee == rtabi.RT_FATAL_NO_MEMORY {
+        << true
+    }
+    if pcc_has_prefix(callee, rtabi.CORE_PREFIX) {
+        tail := (*callee)[rtabi.CORE_PREFIX.len:callee.len]
+        if tail == "assert_fail" || tail == "type_assert_fail" || tail == "fnval_error_panic" {
+            << true
+        }
+    }
+    << false
+}
+
+fn pcc_is_escalation_callee(callee &string) bool {
+    if mir.dfe_is_sched_trigger(callee) ||
+       mir.dfe_is_ffi_trigger(callee) ||
+       mir.dfe_is_xacp_trigger(callee) {
+        << true
+    }
+    if *callee == rtabi.RT_EXIT_PROCESS ||
+       *callee == rtabi.RT_WASI_SYS ||
+       *callee == rtabi.RT_XUOS_SYS ||
+       *callee == rtabi.RT_FFI_CALL ||
+       *callee == rtabi.RT_FFI_LOADER ||
+       *callee == rtabi.RT_CHAN_NEW ||
+       *callee == rtabi.RT_CHAN_SEND ||
+       *callee == rtabi.RT_CHAN_RECV ||
+       *callee == rtabi.RT_CHAN_CLOSE ||
+       *callee == rtabi.RT_WRITE_FD {
+        << true
+    }
+    if pcc_has_prefix(callee, rtabi.CORE_PREFIX) {
+        tail := (*callee)[rtabi.CORE_PREFIX.len:callee.len]
+        if pcc_has_prefix(&tail, "host_") || pcc_has_prefix(&tail, "chan_") || pcc_has_prefix(&tail, "task_") || pcc_has_prefix(&tail, "sched_") || pcc_has_prefix(&tail, "print_") {
+            << true
+        }
+    }
+    << false
+}
+
+fn pcc_is_allowed_runtime_leaf(callee &string) bool {
+    if *callee == rtabi.RT_MEM_COPY ||
+       *callee == rtabi.RT_MEM_ZERO ||
+       *callee == rtabi.RT_MEM_EQ ||
+       *callee == rtabi.RT_STR_EQ ||
+       *callee == rtabi.RT_STR_LESS ||
+       *callee == rtabi.RT_FLOAT64_BITS ||
+       *callee == rtabi.RT_FLOAT64_FROM_BITS ||
+       *callee == rtabi.RT_INTRIN_TRAILING_ZEROS ||
+       *callee == rtabi.RT_COUNT_BYTE_SIMD ||
+       *callee == rtabi.RT_FIND_BYTE_SIMD {
+        << true
+    }
+    if pcc_has_prefix(callee, "_xu_math_") || pcc_has_prefix(callee, "__xu_simd_") || pcc_has_prefix(callee, "__xu_vec_") {
+        << true
+    }
+    if pcc_has_prefix(callee, rtabi.CORE_PREFIX) {
+        tail := (*callee)[rtabi.CORE_PREFIX.len:callee.len]
+        if pcc_has_prefix(&tail, "intrin_simd_") || pcc_has_prefix(&tail, "sf_") || tail == "u64_div" {
+            << true
+        }
+    }
+    << false
+}
+
+fn pcc_compute_temp_def_counts(f &mir.MFn) []int {
+    nt := f.temps.len
+    $cnt := []int{}
+    cnt.resize_zero(nt)
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if mir.instr_defines_a(ins.kind) && ins.a >= 0 && ins.a < nt {
+                cnt[ins.a] = cnt[ins.a] + 1
+            }
+            ii = ins.next
+        }
+    }
+    for t in 0:f.nparams {
+        if t < nt { cnt[t] = 2 }
+    }
+    << cnt
+}
+
+fn pcc_compute_reachable_blocks(f &mir.MFn) []bool {
+    nb := f.blocks.len
+    $reach := []bool{}
+    reach.resize_zero(nb)
+    if nb == 0 { << reach }
+
+    nt := f.temps.len
+    def_cnt := pcc_compute_temp_def_counts(f)
+    $t_known := []bool{}
+    $t_cval := []int{}
+    t_known.resize_zero(nt)
+    t_cval.resize_zero(nt)
+
+    // Pre-scan simple single-definition constant defs for dead-branch pruning.
+    for bi in 0:nb {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind == mir.MI_COPY && ins.a >= 0 && ins.a < nt && def_cnt[ins.a] == 1 {
+                $cok := false
+                cv := opt_const_val(f, ins.b, $&cok)
+                if cok {
+                    t_known[ins.a] = true
+                    t_cval[ins.a] = cv
+                }
+            } else if ins.kind == mir.MI_BIN && ins.a >= 0 && ins.a < nt && def_cnt[ins.a] == 1 {
+                $lok := false
+                $rok := false
+                $lv := opt_const_val(f, ins.c, $&lok)
+                $rv := opt_const_val(f, ins.d, $&rok)
+                if !lok && ins.c >= 0 && ins.c < nt && t_known[ins.c] {
+                    lok = true
+                    lv = t_cval[ins.c]
+                }
+                if !rok && ins.d >= 0 && ins.d < nt && t_known[ins.d] {
+                    rok = true
+                    rv = t_cval[ins.d]
+                }
+                if lok && rok {
+                    $folded := false
+                    $fv := 0
+                    if ins.b == mir.BIN_EQ { folded = true  if lv == rv { fv = 1 } }
+                    else if ins.b == mir.BIN_NE { folded = true  if lv != rv { fv = 1 } }
+                    else if ins.b == mir.BIN_LT { folded = true  if lv < rv { fv = 1 } }
+                    else if ins.b == mir.BIN_LE { folded = true  if lv <= rv { fv = 1 } }
+                    else if ins.b == mir.BIN_GT { folded = true  if lv > rv { fv = 1 } }
+                    else if ins.b == mir.BIN_GE { folded = true  if lv >= rv { fv = 1 } }
+                    else if ins.b == mir.BIN_OR { folded = true  fv = lv | rv }
+                    else if ins.b == mir.BIN_AND { folded = true  fv = lv & rv }
+                    if folded {
+                        t_known[ins.a] = true
+                        t_cval[ins.a] = fv
+                    }
+                }
+            }
+            ii = ins.next
+        }
+    }
+
+    $q := []int{}
+    reach[0] = true
+    q.push(0)
+    $qh := 0
+    while qh < q.len {
+        bi := q[qh]
+        qh += 1
+        blk := &f.blocks[bi]
+        if blk.tkind == mir.TKIND_JUMP {
+            if blk.ta >= 0 && blk.ta < nb && !reach[blk.ta] {
+                reach[blk.ta] = true
+                q.push(blk.ta)
+            }
+        } else if blk.tkind == mir.TKIND_BRANCH {
+            $cok := false
+            $cv := opt_const_val(f, blk.ta, $&cok)
+            if !cok && blk.ta >= 0 && blk.ta < nt && t_known[blk.ta] {
+                cok = true
+                cv = t_cval[blk.ta]
+            }
+            if cok {
+                $tgt := blk.tc
+                if cv != 0 { tgt = blk.tb }
+                if tgt >= 0 && tgt < nb && !reach[tgt] {
+                    reach[tgt] = true
+                    q.push(tgt)
+                }
+            } else {
+                if blk.tb >= 0 && blk.tb < nb && !reach[blk.tb] {
+                    reach[blk.tb] = true
+                    q.push(blk.tb)
+                }
+                if blk.tc >= 0 && blk.tc < nb && !reach[blk.tc] {
+                    reach[blk.tc] = true
+                    q.push(blk.tc)
+                }
+            }
+        } else if blk.tkind == mir.TKIND_SWITCH {
+            succs := mir.switch_succs(f, bi)
+            for si in 0:succs.len {
+                st := succs[si]
+                if st >= 0 && st < nb && !reach[st] {
+                    reach[st] = true
+                    q.push(st)
+                }
+            }
+        }
+    }
+    << reach
+}
+
+fn pcc_collect_natural_loop(f &mir.MFn, reach &[]bool, hdr int, back int) []bool {
+    nb := f.blocks.len
+    $in_loop := []bool{}
+    in_loop.resize_zero(nb)
+    in_loop[hdr] = true
+    if back == hdr {
+        << in_loop
+    }
+    in_loop[back] = true
+    $work := []int{}
+    work.push(back)
+    while work.len > 0 {
+        cur := work[work.len - 1]
+        work = work[0:work.len - 1]
+        for pbi in 0:nb {
+            if !reach[pbi] || in_loop[pbi] { -> }
+            pb := &f.blocks[pbi]
+            $has_edge := false
+            if pb.tkind == mir.TKIND_JUMP && pb.ta == cur {
+                has_edge = true
+            } else if pb.tkind == mir.TKIND_BRANCH && (pb.tb == cur || pb.tc == cur) {
+                has_edge = true
+            } else if pb.tkind == mir.TKIND_SWITCH {
+                succs := mir.switch_succs(f, pbi)
+                for si in 0:succs.len {
+                    if succs[si] == cur { has_edge = true  <- }
+                }
+            }
+            if has_edge {
+                in_loop[pbi] = true
+                work.push(pbi)
+            }
+        }
+    }
+    << in_loop
+}
+
+// Prove that natural loop `in_loop` around `hdr` terminates in finitely many steps.
+// Returns > 0 concrete bound, or (PCC_PARAMETRIC_BIT | body_cost) for input-bounded loops,
+// or -1 when termination cannot be proven.
+fn pcc_prove_loop_bound(f &mir.MFn, in_loop &[]bool) int {
+    nb := f.blocks.len
+    $has_exit := false
+    $exit_cond_temps := []int{}
+    $exit_on_true := []bool{}
+    $body_instrs := 0
+    for bi in 0:nb {
+        if !in_loop[bi] { -> }
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            body_instrs += 1
+            ii = f.instrs[ii].next
+        }
+        blk := &f.blocks[bi]
+        if blk.tkind == mir.TKIND_BRANCH {
+            tb_out := blk.tb >= 0 && blk.tb < nb && !in_loop[blk.tb]
+            tc_out := blk.tc >= 0 && blk.tc < nb && !in_loop[blk.tc]
+            if tb_out != tc_out {
+                has_exit = true
+                if blk.ta >= 0 {
+                    exit_cond_temps.push(blk.ta)
+                    exit_on_true.push(tb_out)
+                }
+            }
+        } else if blk.tkind == mir.TKIND_RETURN {
+            // Single-pass guard block that unconditionally returns is trivial.
+            has_exit = true
+        }
+    }
+    if !has_exit || exit_cond_temps.len == 0 {
+        << -1
+    }
+
+    // Track local-slot and temp monotone updates inside `in_loop`:
+    //   1) Local slot `l`: exactly 1 store in loop of form `l = load(l) + c` (c > 0)
+    //      or `l = load(l) - c` (c > 0).
+    //   2) Register-promoted loop-carry temp `t`: `t_next = t + c` / `t - c`
+    //      copied back into `t` inside the loop, and compared against a loop-invariant bound!
+    nl := f.locals.len
+    nt := f.temps.len
+    $loc_stores := []int{}
+    $loc_store_val := []int{}
+    loc_stores.resize_zero(nl)
+    loc_store_val.resize_zero(nl)
+
+    $temp_defs_in_loop := []int{}
+    $temp_def_ins := []int{}
+    temp_defs_in_loop.resize_zero(nt)
+    core.p28_sym_init_table_raw($&temp_def_ins, nt)
+    $loop_has_mem_write := false
+
+    for bi in 0:nb {
+        if !in_loop[bi] { -> }
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind == mir.MI_STORE_LOCAL && ins.a >= 0 && ins.a < nl {
+                loc_stores[ins.a] = loc_stores[ins.a] + 1
+                if ins.c == 0 {
+                    loc_store_val[ins.a] = ins.b
+                } else {
+                    loc_stores[ins.a] = loc_stores[ins.a] + 1
+                }
+            }
+            if ins.kind == mir.MI_ADDR && ins.b >= 0 && ins.b < nl {
+                // Address-taken local inside loop might be mutated indirectly.
+                loc_stores[ins.b] = loc_stores[ins.b] + 2
+            }
+            if ins.kind == mir.MI_STORE_PTR || ins.kind == mir.MI_STORE_BUF_PTR ||
+               ins.kind == mir.MI_STORE_FIELD || ins.kind == mir.MI_STORE_INDEX ||
+               ins.kind == mir.MI_INDEX_RMW || ins.kind == mir.MI_FIELD_RMW ||
+               ins.kind == mir.MI_ARR_PUSH || ins.kind == mir.MI_ARR_PUSH4 ||
+               ins.kind == mir.MI_CALL || ins.kind == mir.MI_CALL_IND ||
+               ins.kind == mir.MI_VOLATILE_STORE || ins.kind == mir.MI_DROP ||
+               ins.kind == mir.MI_DROP_FIELD || ins.kind == mir.MI_DROP_PTR_FIELD ||
+               ins.kind == mir.MI_DROP_BUF_FIELD {
+                loop_has_mem_write = true
+            }
+            if mir.instr_defines_a(ins.kind) && ins.a >= 0 && ins.a < nt {
+                temp_defs_in_loop[ins.a] = temp_defs_in_loop[ins.a] + 1
+                temp_def_ins[ins.a] = ii
+            }
+            ii = ins.next
+        }
+    }
+
+    // Helper: trace a temp back through MI_COPY inside loop to a local load or binop.
+    for ei in 0:exit_cond_temps.len {
+        ct := exit_cond_temps[ei]
+        if ct < 0 || ct >= nt || temp_defs_in_loop[ct] != 1 { -> }
+        cii := temp_def_ins[ct]
+        if cii < 0 { -> }
+        cins := &f.instrs[cii]
+        if cins.kind != mir.MI_BIN { -> }
+        cop := cins.b
+        if cop < mir.BIN_EQ || cop > mir.BIN_GE { -> }
+        ex_on_true := exit_on_true[ei]
+
+        // Check both (lhs=iv, rhs=bound) and (lhs=bound, rhs=iv).
+        for side in 0:2 {
+            $iv_op := cins.d
+            $bnd_op := cins.c
+            if side == 0 {
+                iv_op = cins.c
+                bnd_op = cins.d
+            }
+            if iv_op < 0 || iv_op >= nt { -> }
+
+            // Verify bound is loop-invariant (constant, temp defined outside loop, or load of unmodified local).
+            $bnd_inv := false
+            $bnd_const_ok := false
+            $bnd_const := opt_const_val(f, bnd_op, $&bnd_const_ok)
+            if bnd_const_ok {
+                bnd_inv = true
+            } else if bnd_op >= 0 && bnd_op < nt {
+                if temp_defs_in_loop[bnd_op] == 0 {
+                    bnd_inv = true
+                } else if temp_defs_in_loop[bnd_op] == 1 && temp_def_ins[bnd_op] >= 0 {
+                    b_ii := temp_def_ins[bnd_op]
+                    bins := &f.instrs[b_ii]
+                    if bins.kind == mir.MI_LOAD_LOCAL && bins.c == 0 && bins.b >= 0 && bins.b < nl && loc_stores[bins.b] == 0 {
+                        bnd_inv = true
+                    } else if !loop_has_mem_write && bins.kind == mir.MI_LOAD_PTR && bins.b >= 0 && bins.b < nt && temp_defs_in_loop[bins.b] == 0 {
+                        // Loading slice `.len` from an immutable descriptor temp when loop performs no memory writes.
+                        bnd_inv = true
+                    }
+                }
+            }
+            if !bnd_inv { -> }
+
+            // Case A: `iv_op` loads a local `l` (or is the result of `l + step` stored to `l`).
+            $iv_loc := -1
+            $iv_cur := iv_op
+            for _ in 0:4 {
+                if iv_cur >= 0 && iv_cur < nt && temp_defs_in_loop[iv_cur] == 1 && temp_def_ins[iv_cur] >= 0 {
+                    d_ii := temp_def_ins[iv_cur]
+                    dins := &f.instrs[d_ii]
+                    if dins.kind == mir.MI_COPY && dins.b >= 0 {
+                        iv_cur = dins.b
+                    } else if dins.kind == mir.MI_LOAD_LOCAL && dins.c == 0 {
+                        iv_loc = dins.b
+                        <-
+                    } else {
+                        <-
+                    }
+                } else {
+                    <-
+                }
+            }
+
+            if iv_loc < 0 && iv_cur >= 0 && iv_cur < nt && temp_defs_in_loop[iv_cur] == 1 && temp_def_ins[iv_cur] >= 0 {
+                d_ii2 := temp_def_ins[iv_cur]
+                dins2 := &f.instrs[d_ii2]
+                if dins2.kind == mir.MI_BIN && (dins2.b == mir.BIN_ADD || dins2.b == mir.BIN_SUB) && dins2.c >= 0 {
+                    $lhs_t := dins2.c
+                    $cand_loc := -1
+                    for _ in 0:4 {
+                        if lhs_t >= 0 && lhs_t < nt && temp_defs_in_loop[lhs_t] == 1 && temp_def_ins[lhs_t] >= 0 {
+                            l_ii := temp_def_ins[lhs_t]
+                            lins := &f.instrs[l_ii]
+                            if lins.kind == mir.MI_COPY && lins.b >= 0 {
+                                lhs_t = lins.b
+                            } else if lins.kind == mir.MI_LOAD_LOCAL && lins.c == 0 {
+                                cand_loc = lins.b
+                                <-
+                            } else {
+                                <-
+                            }
+                        } else {
+                            <-
+                        }
+                    }
+                    if cand_loc >= 0 && cand_loc < nl && loc_stores[cand_loc] == 1 {
+                        $st_t := loc_store_val[cand_loc]
+                        for _ in 0:4 {
+                            if st_t >= 0 && st_t < nt && temp_defs_in_loop[st_t] == 1 && temp_def_ins[st_t] >= 0 {
+                                st_ii := temp_def_ins[st_t]
+                                st_ins := &f.instrs[st_ii]
+                                if st_ins.kind == mir.MI_COPY && st_ins.b >= 0 {
+                                    st_t = st_ins.b
+                                } else {
+                                    <-
+                                }
+                            } else {
+                                <-
+                            }
+                        }
+                        if st_t == iv_cur {
+                            iv_loc = cand_loc
+                        }
+                    }
+                }
+            }
+
+            $step_dir := 0 // +1 increasing, -1 decreasing
+            $step_mag := 0
+            if iv_loc >= 0 && iv_loc < nl && loc_stores[iv_loc] == 1 {
+                sv := loc_store_val[iv_loc]
+                $scur := sv
+                for _ in 0:4 {
+                    if scur >= 0 && scur < nt && temp_defs_in_loop[scur] == 1 && temp_def_ins[scur] >= 0 && f.instrs[temp_def_ins[scur]].kind == mir.MI_COPY {
+                        scur = f.instrs[temp_def_ins[scur]].b
+                    } else {
+                        <-
+                    }
+                }
+                if scur >= 0 && scur < nt && temp_defs_in_loop[scur] == 1 && temp_def_ins[scur] >= 0 {
+                    u_ii := temp_def_ins[scur]
+                    uins := &f.instrs[u_ii]
+                    if uins.kind == mir.MI_BIN {
+                        $sok := false
+                        sval := opt_const_val(f, uins.d, $&sok)
+                        $ulhs := uins.c
+                        if ulhs >= 0 && ulhs < nt && temp_defs_in_loop[ulhs] == 1 && temp_def_ins[ulhs] >= 0 && f.instrs[temp_def_ins[ulhs]].kind == mir.MI_LOAD_LOCAL && f.instrs[temp_def_ins[ulhs]].c == 0 && f.instrs[temp_def_ins[ulhs]].b == iv_loc {
+                            if sok && sval > 0 {
+                                if uins.b == mir.BIN_ADD { step_dir = 1  step_mag = sval }
+                                else if uins.b == mir.BIN_SUB { step_dir = -1  step_mag = sval }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Case B: `opt_loop_promote` / `opt_loop_carry` promoted `iv` to a register temp!
+            // In MIR, a promoted induction temp `t_iv` is defined once outside loop (init) and once
+            // inside loop (`t_iv = copy(t_next)` with `t_next = t_iv +/- step`).
+            if step_dir == 0 && iv_cur >= 0 && iv_cur < nt && temp_defs_in_loop[iv_cur] == 1 {
+                // Subcase B1: `iv_cur` is `t_next = t_iv +/- step`; verify `t_iv` is defined once in loop by `MI_COPY(t_iv, iv_cur)`.
+                if temp_def_ins[iv_cur] >= 0 {
+                    u_ii2 := temp_def_ins[iv_cur]
+                    uins := &f.instrs[u_ii2]
+                    if uins.kind == mir.MI_BIN && uins.c >= 0 && uins.c < nt && temp_defs_in_loop[uins.c] == 1 && temp_def_ins[uins.c] >= 0 {
+                        c_ii := temp_def_ins[uins.c]
+                        carry_ins := &f.instrs[c_ii]
+                        if carry_ins.kind == mir.MI_COPY && carry_ins.a == uins.c && carry_ins.b == iv_cur {
+                            $sok := false
+                            sval := opt_const_val(f, uins.d, $&sok)
+                            if sok && sval > 0 {
+                                if uins.b == mir.BIN_ADD { step_dir = 1  step_mag = sval }
+                                else if uins.b == mir.BIN_SUB { step_dir = -1  step_mag = sval }
+                            }
+                        }
+                    }
+                }
+                // Subcase B2: `iv_cur` is `t_iv`, updated once by `MI_COPY(iv_cur, t_step)` where `t_step = iv_cur +/- step`.
+                if step_dir == 0 && temp_def_ins[iv_cur] >= 0 {
+                    c_ii2 := temp_def_ins[iv_cur]
+                    c_ins := &f.instrs[c_ii2]
+                    if c_ins.kind == mir.MI_COPY && c_ins.a == iv_cur && c_ins.b >= 0 && c_ins.b < nt &&
+                       temp_defs_in_loop[c_ins.b] == 1 && temp_def_ins[c_ins.b] >= 0 {
+                        u_ii3 := temp_def_ins[c_ins.b]
+                        uins := &f.instrs[u_ii3]
+                        if uins.kind == mir.MI_BIN && uins.c == iv_cur {
+                            $sok := false
+                            sval := opt_const_val(f, uins.d, $&sok)
+                            if sok && sval > 0 {
+                                if uins.b == mir.BIN_ADD { step_dir = 1  step_mag = sval }
+                                else if uins.b == mir.BIN_SUB { step_dir = -1  step_mag = sval }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if step_dir != 0 && step_mag > 0 {
+                // Normalize comparison into `iv <norm_op> bound` and enforce exit polarity.
+                $norm_op := cop
+                if side == 1 {
+                    if cop == mir.BIN_LT { norm_op = mir.BIN_GT }
+                    else if cop == mir.BIN_LE { norm_op = mir.BIN_GE }
+                    else if cop == mir.BIN_GT { norm_op = mir.BIN_LT }
+                    else if cop == mir.BIN_GE { norm_op = mir.BIN_LE }
+                }
+                $dir_ok := false
+                if !ex_on_true {
+                    // Loop continues when condition is TRUE, exits when FALSE.
+                    if step_dir > 0 {
+                        dir_ok = norm_op == mir.BIN_LT || norm_op == mir.BIN_LE
+                    } else {
+                        dir_ok = norm_op == mir.BIN_GT || norm_op == mir.BIN_GE
+                    }
+                } else {
+                    // Loop exits when condition is TRUE, continues when FALSE.
+                    if step_dir > 0 {
+                        dir_ok = norm_op == mir.BIN_GT || norm_op == mir.BIN_GE
+                    } else {
+                        dir_ok = norm_op == mir.BIN_LT || norm_op == mir.BIN_LE
+                    }
+                }
+                if dir_ok {
+                    $cost := body_instrs
+                    if cost < 1 { cost = 1 }
+                    if bnd_const_ok && bnd_const >= 0 && bnd_const <= 16777216 && step_dir > 0 {
+                        trips := (bnd_const / step_mag) + 1
+                        << trips * cost
+                    }
+                    << PCC_PARAMETRIC_BIT | (cost & 0x3fffffff)
+                }
+            }
+        }
+    }
+    << -1
+}
+
+// 32-bit lane deterministic FNV/Murmur hash helpers (identical across 32/64-bit targets).
+fn pcc_mix32(h int, v int, prime int) int {
+    << ((h ^ (v & 0xffffffff)) * prime) & 0xffffffff
+}
+
+fn pcc_hash_str64(s &string) int {
+    $h0 := 0x811c9dc5
+    $h1 := 0x9e3779b1
+    h0 = pcc_mix32(h0, s.len, 16777619)
+    h1 = pcc_mix32(h1, s.len ^ 0x5bd1e995, 16777633)
+    for i in 0:s.len {
+        b := (*s)[i] & 255
+        h0 = pcc_mix32(h0, b, 16777619)
+        h1 = pcc_mix32(h1, b + (i & 255), 16777633)
+    }
+    << ((h0 & 0xffffffff) << 32) | (h1 & 0xffffffff)
+}
+
+fn pcc_hash_mir_fn64(f &mir.MFn, reach &[]bool) int {
+    $h0 := 0x243f6a88
+    $h1 := 0x85a308d3
+    h0 = pcc_mix32(h0, f.nparams, 16777619)
+    h1 = pcc_mix32(h1, f.ret, 16777633)
+    for bi in 0:f.blocks.len {
+        if !reach[bi] { -> }
+        blk := &f.blocks[bi]
+        h0 = pcc_mix32(h0, blk.tkind + (bi << 4), 16777619)
+        h1 = pcc_mix32(h1, (blk.ta & 0xffff) ^ ((blk.tb & 0xffff) << 8), 16777633)
+        $ii := blk.head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind != mir.MI_NOP {
+                h0 = pcc_mix32(h0, ins.kind ^ ((ins.b & 0xffff) << 8), 16777619)
+                h1 = pcc_mix32(h1, (ins.a & 0xffff) ^ ((ins.c & 0xffff) << 8) ^ ((ins.d & 0xffff) << 16), 16777633)
+            }
+            ii = ins.next
+        }
+    }
+    << ((h0 & 0xffffffff) << 32) | (h1 & 0xffffffff)
+}
+
+fn pcc_verify_single_fn(
+    unit &mir.Mir,
+    fi int,
+    root_name &string,
+    lbl_idx &mir.LabelIndex,
+    vis_state $&[]int,
+    fn_cost $&[]int,
+    errs $&[]string
+) bool {
+    if vis_state[fi] == 1 {
+        errs.push("@pcc proof failed in '" + *root_name + "': recursive call cycle involving '" + unit.fns[fi].name + "' violates PCC_BOUNDED_HALT")
+        << false
+    }
+    if vis_state[fi] == 2 {
+        << true
+    }
+    vis_state[fi] = 1
+
+    f := &unit.fns[fi]
+    if f.is_extern || f.is_naked || f.blocks.len == 0 {
+        errs.push("@pcc proof failed in '" + *root_name + "': extern or naked function '" + f.name + "' cannot carry a static proof")
+        vis_state[fi] = 3
+        << false
+    }
+
+    reach := pcc_compute_reachable_blocks(f)
+    nb := f.blocks.len
+    nt := f.temps.len
+    nl := f.locals.len
+    def_cnt := pcc_compute_temp_def_counts(f)
+
+    $loc_addr_taken := []bool{}
+    loc_addr_taken.resize_zero(nl)
+    for bi in 0:nb {
+        if !reach[bi] { -> }
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind == mir.MI_ADDR && ins.b >= 0 && ins.b < nl {
+                loc_addr_taken[ins.b] = true
+            }
+            ii = ins.next
+        }
+    }
+
+    // Track single-definition temps proven non-zero (constants != 0, bitwise OR with nonzero const).
+    $nz_temp := []bool{}
+    nz_temp.resize_zero(nt)
+    for bi in 0:nb {
+        if !reach[bi] { -> }
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind == mir.MI_COPY && ins.a >= 0 && ins.a < nt && def_cnt[ins.a] == 1 {
+                $cok := false
+                cv := opt_const_val(f, ins.b, $&cok)
+                if (cok && cv != 0) || (ins.b >= 0 && ins.b < nt && nz_temp[ins.b]) {
+                    nz_temp[ins.a] = true
+                }
+            } else if ins.kind == mir.MI_BIN && ins.b == mir.BIN_OR && ins.a >= 0 && ins.a < nt && def_cnt[ins.a] == 1 {
+                $lok := false
+                $rok := false
+                lv := opt_const_val(f, ins.c, $&lok)
+                rv := opt_const_val(f, ins.d, $&rok)
+                if (lok && lv != 0) || (rok && rv != 0) {
+                    nz_temp[ins.a] = true
+                }
+            }
+            ii = ins.next
+        }
+    }
+    // Single-predecessor branch refinement: `if x == 0 { ret ... } else { ... / x }` or `if x != 0 { ... / x }`.
+    $pred_cnt := []int{}
+    $pred_src := []int{}
+    pred_cnt.resize_zero(nb)
+    core.p28_sym_init_table_raw($&pred_src, nb)
+    for bi in 0:nb {
+        if !reach[bi] { -> }
+        blk := &f.blocks[bi]
+        if blk.tkind == mir.TKIND_JUMP && blk.ta >= 0 && blk.ta < nb {
+            pred_cnt[blk.ta] = pred_cnt[blk.ta] + 1
+            pred_src[blk.ta] = bi
+        } else if blk.tkind == mir.TKIND_BRANCH {
+            if blk.tb >= 0 && blk.tb < nb {
+                pred_cnt[blk.tb] = pred_cnt[blk.tb] + 1
+                pred_src[blk.tb] = bi
+            }
+            if blk.tc >= 0 && blk.tc < nb && blk.tc != blk.tb {
+                pred_cnt[blk.tc] = pred_cnt[blk.tc] + 1
+                pred_src[blk.tc] = bi
+            }
+        }
+    }
+
+    dt := dom_tree_build(f)
+
+    $imm_nz_temp := []int{}
+    $imm_nz_loc := []int{}
+    core.p28_sym_init_table_raw($&imm_nz_temp, nb)
+    core.p28_sym_init_table_raw($&imm_nz_loc, nb)
+    $dom_t_blk := []int{}
+    $dom_t_val := []int{}
+    $dom_l_blk := []int{}
+    $dom_l_val := []int{}
+
+    for succ in 0:nb {
+        if !reach[succ] || pred_cnt[succ] != 1 || pred_src[succ] < 0 { -> }
+        pbi := pred_src[succ]
+        pblk := &f.blocks[pbi]
+        if pblk.tkind != mir.TKIND_BRANCH || pblk.ta < 0 { -> }
+        // Find the LAST defining instruction of `pblk.ta` inside `pbi`.
+        $last_ta_ii := -1
+        $pii := pblk.head
+        while pii >= 0 {
+            pins := &f.instrs[pii]
+            if mir.instr_defines_a(pins.kind) && pins.a == pblk.ta {
+                last_ta_ii = pii
+            }
+            pii = pins.next
+        }
+        if last_ta_ii < 0 { -> }
+        pins := &f.instrs[last_ta_ii]
+        if pins.kind != mir.MI_BIN { -> }
+        $cand_t := -1
+        $zc_ok := false
+        zv := opt_const_val(f, pins.d, $&zc_ok)
+        if zc_ok && zv == 0 && pins.c >= 0 {
+            if (pins.b == mir.BIN_NE && pblk.tb == succ) ||
+               (pins.b == mir.BIN_EQ && pblk.tc == succ) ||
+               (pins.b == mir.BIN_GT && pblk.tb == succ) ||
+               (pins.b == mir.BIN_LT && pblk.tb == succ) {
+                cand_t = pins.c
+            }
+        } else if zc_ok && zv >= 1 && pins.c >= 0 && pins.b == mir.BIN_GE && pblk.tb == succ {
+            cand_t = pins.c
+        }
+        if cand_t < 0 || cand_t >= nt { -> }
+        // Verify `cand_t` was not overwritten after `last_ta_ii` in `pbi`.
+        $t_clobbered := false
+        $rii := pins.next
+        while rii >= 0 {
+            rins := &f.instrs[rii]
+            if mir.instr_defines_a(rins.kind) && rins.a == cand_t {
+                t_clobbered = true
+                <-
+            }
+            rii = rins.next
+        }
+        if t_clobbered { -> }
+        imm_nz_temp[succ] = cand_t
+        // Allow dominator-tree propagation of `cand_t` if no reachable dominated block redefines it.
+        $t_written_in_dom := false
+        for b2 in 0:nb {
+            if !reach[b2] || !dt.dominates(succ, b2) { -> }
+            $wii := f.blocks[b2].head
+            while wii >= 0 {
+                wins := &f.instrs[wii]
+                if mir.instr_defines_a(wins.kind) && wins.a == cand_t {
+                    t_written_in_dom = true
+                    <-
+                }
+                wii = wins.next
+            }
+            if t_written_in_dom { <- }
+        }
+        if !t_written_in_dom {
+            dom_t_blk.push(succ)
+            dom_t_val.push(cand_t)
+        }
+        // Find the LAST definition of `cand_t` before `last_ta_ii` in `pbi`.
+        $last_c_ii := -1
+        $qii := pblk.head
+        while qii >= 0 && qii != last_ta_ii {
+            qins := &f.instrs[qii]
+            if mir.instr_defines_a(qins.kind) && qins.a == cand_t {
+                last_c_ii = qii
+            }
+            qii = qins.next
+        }
+        if last_c_ii < 0 { -> }
+        qins := &f.instrs[last_c_ii]
+        if qins.kind != mir.MI_LOAD_LOCAL || qins.c != 0 || qins.b < 0 || qins.b >= nl || loc_addr_taken[qins.b] { -> }
+        // Ensure `qins.b` is not overwritten after `last_c_ii` inside `pbi`.
+        $loc_clobbered := false
+        $sii := qins.next
+        while sii >= 0 {
+            sins := &f.instrs[sii]
+            if sins.kind == mir.MI_STORE_LOCAL && sins.a == qins.b {
+                loc_clobbered = true
+                <-
+            }
+            sii = sins.next
+        }
+        if loc_clobbered { -> }
+        cand_loc := qins.b
+        imm_nz_loc[succ] = cand_loc
+        // Allow dominator-tree propagation of `cand_loc` only if no dominated block writes it.
+        $written_in_dom := false
+        for b2 in 0:nb {
+            if !reach[b2] || !dt.dominates(succ, b2) { -> }
+            $wii := f.blocks[b2].head
+            while wii >= 0 {
+                wins := &f.instrs[wii]
+                if wins.kind == mir.MI_STORE_LOCAL && wins.a == cand_loc {
+                    written_in_dom = true
+                    <-
+                }
+                wii = wins.next
+            }
+            if written_in_dom { <- }
+        }
+        if !written_in_dom {
+            dom_l_blk.push(succ)
+            dom_l_val.push(cand_loc)
+        }
+    }
+
+    $ok := true
+    $flat_steps := 0
+    $callee_parametric := false
+    $blk_nz_temps := []bool{}
+    $blk_nz_locs := []bool{}
+    blk_nz_temps.resize_zero(nt)
+    blk_nz_locs.resize_zero(nl)
+
+    for bi in 0:nb {
+        if !reach[bi] { -> }
+        for ti in 0:nt { blk_nz_temps[ti] = false }
+        for li in 0:nl { blk_nz_locs[li] = false }
+        if imm_nz_temp[bi] >= 0 && imm_nz_temp[bi] < nt {
+            it_v := imm_nz_temp[bi]
+            blk_nz_temps[it_v] = true
+        }
+        for di in 0:dom_t_blk.len {
+            if dt.dominates(dom_t_blk[di], bi) {
+                dt_v := dom_t_val[di]
+                blk_nz_temps[dt_v] = true
+            }
+        }
+        if imm_nz_loc[bi] >= 0 && imm_nz_loc[bi] < nl {
+            il_v := imm_nz_loc[bi]
+            blk_nz_locs[il_v] = true
+        }
+        for di in 0:dom_l_blk.len {
+            if dt.dominates(dom_l_blk[di], bi) {
+                dl_v := dom_l_val[di]
+                blk_nz_locs[dl_v] = true
+            }
+        }
+
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            ik := ins.kind
+            if ik != mir.MI_NOP {
+                flat_steps += 1
+            }
+            if ik == mir.MI_ASM || ik == mir.MI_VOLATILE_LOAD || ik == mir.MI_VOLATILE_STORE {
+                errs.push("@pcc proof failed in '" + *root_name + "' (line " + str(ins.line) + "): inline assembly / volatile MMIO violates PCC_NO_ESCALATION")
+                ok = false
+            } else if ik == mir.MI_CALL_IND || ik == mir.MI_MAKE_CLOSURE || ik == mir.MI_INTERFACE_METHOD {
+                errs.push("@pcc proof failed in '" + *root_name + "' (line " + str(ins.line) + "): indirect/dynamic call violates PCC_BOUNDED_HALT & PCC_NO_ESCALATION")
+                ok = false
+            } else if ik == mir.MI_XU || ik == mir.MI_CHAN_NEW || ik == mir.MI_CHAN_SEND ||
+                      ik == mir.MI_CHAN_RECV || ik == mir.MI_CHAN_TRY_SEND || ik == mir.MI_CHAN_TRY_RECV ||
+                      ik == mir.MI_CHAN_CLOSE {
+                errs.push("@pcc proof failed in '" + *root_name + "' (line " + str(ins.line) + "): task spawn or channel concurrency violates PCC_NO_ESCALATION")
+                ok = false
+            } else if ik == mir.MI_BIN && (ins.b == mir.BIN_DIV || ins.b == mir.BIN_MOD) {
+                $dok := false
+                dv := opt_const_val(f, ins.d, $&dok)
+                $rhs_nz := dok && dv != 0
+                if !rhs_nz && ins.d >= 0 && ins.d < nt {
+                    if nz_temp[ins.d] || blk_nz_temps[ins.d] {
+                        rhs_nz = true
+                    }
+                }
+                if !rhs_nz {
+                    errs.push("@pcc proof failed in '" + *root_name + "' (line " + str(ins.line) + "): division/modulo divisor is not proven non-zero (violates PCC_NO_OOB)")
+                    ok = false
+                }
+            } else if ik == mir.MI_CALL {
+                callee := mir.mfn_sval_ref(f, ins.sym)
+                if pcc_is_trap_callee(callee) {
+                    errs.push("@pcc proof failed in '" + *root_name + "' (line " + str(ins.line) + "): unproven bounds/panic trap (" + *callee + ") remains reachable (violates PCC_NO_OOB)")
+                    ok = false
+                } else if pcc_is_escalation_callee(callee) {
+                    errs.push("@pcc proof failed in '" + *root_name + "' (line " + str(ins.line) + "): privileged runtime call '" + *callee + "' violates PCC_NO_ESCALATION")
+                    ok = false
+                } else {
+                    cfi := lbl_idx.get(callee)
+                    if cfi >= 0 {
+                        if !pcc_verify_single_fn(unit, cfi, root_name, lbl_idx, vis_state, fn_cost, errs) {
+                            ok = false
+                        } else {
+                            cc := fn_cost[cfi]
+                            if (cc & PCC_PARAMETRIC_BIT) != 0 {
+                                callee_parametric = true
+                                flat_steps += (cc & 0x3fffffff)
+                            } else {
+                                flat_steps += cc
+                            }
+                        }
+                    } else if !pcc_is_allowed_runtime_leaf(callee) {
+                        errs.push("@pcc proof failed in '" + *root_name + "' (line " + str(ins.line) + "): unverified external call '" + *callee + "' violates PCC_NO_ESCALATION")
+                        ok = false
+                    }
+                }
+            }
+            if mir.instr_defines_a(ik) && ins.a >= 0 && ins.a < nt {
+                blk_nz_temps[ins.a] = false
+            }
+            if ik == mir.MI_LOAD_LOCAL && ins.c == 0 && ins.b >= 0 && ins.b < nl && blk_nz_locs[ins.b] && ins.a >= 0 && ins.a < nt {
+                blk_nz_temps[ins.a] = true
+            }
+            if ik == mir.MI_STORE_LOCAL && ins.a >= 0 && ins.a < nl {
+                blk_nz_locs[ins.a] = false
+            }
+            ii = ins.next
+        }
+    }
+
+    // DFS over reachable blocks to detect all CFG back-edges and prove bounded halting.
+    $color := []int{} // 0=white, 1=gray, 2=black
+    color.resize_zero(nb)
+    $stk_bb := []int{}
+    $stk_idx := []int{}
+    $back_src := []int{}
+    $back_hdr := []int{}
+
+    color[0] = 1
+    stk_bb.push(0)
+    stk_idx.push(0)
+    while stk_bb.len > 0 {
+        top := stk_bb.len - 1
+        u := stk_bb[top]
+        si := stk_idx[top]
+        $succs := []int{}
+        blk := &f.blocks[u]
+        if blk.tkind == mir.TKIND_JUMP {
+            if blk.ta >= 0 && blk.ta < nb && reach[blk.ta] { succs.push(blk.ta) }
+        } else if blk.tkind == mir.TKIND_BRANCH {
+            if blk.tb >= 0 && blk.tb < nb && reach[blk.tb] { succs.push(blk.tb) }
+            if blk.tc >= 0 && blk.tc < nb && reach[blk.tc] && blk.tc != blk.tb { succs.push(blk.tc) }
+        } else if blk.tkind == mir.TKIND_SWITCH {
+            raw_s := mir.switch_succs(f, u)
+            for k in 0:raw_s.len {
+                if raw_s[k] >= 0 && raw_s[k] < nb && reach[raw_s[k]] { succs.push(raw_s[k]) }
+            }
+        }
+        if si < succs.len {
+            stk_idx[top] = si + 1
+            v := succs[si]
+            if color[v] == 1 {
+                back_src.push(u)
+                back_hdr.push(v)
+            } else if color[v] == 0 {
+                color[v] = 1
+                stk_bb.push(v)
+                stk_idx.push(0)
+            }
+        } else {
+            color[u] = 2
+            stk_bb = stk_bb[0:top]
+            stk_idx = stk_idx[0:top]
+        }
+    }
+
+    $total_cost := flat_steps
+    $is_param := callee_parametric
+    for bi in 0:back_hdr.len {
+        hdr := back_hdr[bi]
+        src := back_src[bi]
+        loop_mask := pcc_collect_natural_loop(f, &reach, hdr, src)
+        lb := pcc_prove_loop_bound(f, &loop_mask)
+        if lb < 0 {
+            errs.push("@pcc proof failed in '" + *root_name + "': loop at bb" + str(hdr) + " lacks a proven monotone termination bound (violates PCC_BOUNDED_HALT)")
+            ok = false
+        } else if (lb & PCC_PARAMETRIC_BIT) != 0 {
+            is_param = true
+            total_cost += (lb & 0x3fffffff)
+        } else {
+            total_cost += lb
+        }
+    }
+
+    if !ok {
+        vis_state[fi] = 3
+        << false
+    }
+    if total_cost < 1 { total_cost = 1 }
+    if is_param {
+        if total_cost > 0x3fffffff { total_cost = 0x3fffffff }
+        fn_cost[fi] = PCC_PARAMETRIC_BIT | total_cost
+    } else {
+        fn_cost[fi] = total_cost
+    }
+    vis_state[fi] = 2
+    << true
+}
+
+pub fn pcc_cert_compute_tags(
+    version int,
+    proof_mask int,
+    cap_mask int,
+    arity_ret int,
+    max_steps int,
+    label_hash int,
+    mir_hash int,
+    tag_lo $&int,
+    tag_hi $&int
+) {
+    $a := 0x736f6d65
+    $b := 0x646f7261
+    $c := 0x6c796765
+    $d := 0x74656462
+    words := [
+        version & 0xffffffff,
+        proof_mask & 0xffffffff,
+        cap_mask & 0xffffffff,
+        arity_ret & 0xffffffff,
+        max_steps & 0xffffffff,
+        (max_steps >> 32) & 0xffffffff,
+        label_hash & 0xffffffff,
+        (label_hash >> 32) & 0xffffffff,
+        mir_hash & 0xffffffff,
+        (mir_hash >> 32) & 0xffffffff
+    ]
+    for i in 0:words.len {
+        w := words[i]
+        a = pcc_mix32(a, w ^ (i * 0x9e3779b1), 16777619)
+        b = pcc_mix32(b, w + (a & 0xffff), 16777633)
+        c = pcc_mix32(c, (w >> 8) ^ b, 16777639)
+        d = pcc_mix32(d, w ^ c ^ 0x85ebca6b, 16777669)
+    }
+    *tag_lo = ((a & 0xffffffff) << 32) | (b & 0xffffffff)
+    *tag_hi = ((c & 0xffffffff) << 32) | (d & 0xffffffff)
+}
+
+fn pcc_push_u32_le(out $&string, v int) {
+    out.push_byte(v & 255)
+    out.push_byte((v >> 8) & 255)
+    out.push_byte((v >> 16) & 255)
+    out.push_byte((v >> 24) & 255)
+}
+
+fn pcc_push_u64_le(out $&string, v int) {
+    pcc_push_u32_le(out, v & 0xffffffff)
+    pcc_push_u32_le(out, (v >> 32) & 0xffffffff)
+}
+
+pub fn encode_pcc_certs(certs &[]PccCert) string {
+    $out := ""
+    core.str_reserve($&out, certs.len * PCC_CERT_SIZE)
+    for i in 0:certs.len {
+        c := &certs[i]
+        arity_ret := (c.nparams & 0xffff) | ((c.ret_ty & 0xffff) << 16)
+        $tlo := 0
+        $thi := 0
+        pcc_cert_compute_tags(1, c.proof_mask, c.cap_mask, arity_ret, c.max_steps, c.label_hash, c.mir_hash, $&tlo, $&thi)
+        out.push_str("XUPCC001")                  // 0..8   magic
+        pcc_push_u32_le($&out, 1)                 // 8..12  version = 1
+        pcc_push_u32_le($&out, c.proof_mask)      // 12..16 proof_mask
+        pcc_push_u32_le($&out, c.cap_mask)        // 16..20 cap_mask
+        pcc_push_u32_le($&out, arity_ret)         // 20..24 param_arity | (ret_ty << 16)
+        pcc_push_u64_le($&out, c.max_steps)       // 24..32 max_step_bound
+        pcc_push_u64_le($&out, c.label_hash)      // 32..40 fn_label_hash
+        pcc_push_u64_le($&out, c.mir_hash)        // 40..48 mir_body_hash
+        pcc_push_u64_le($&out, tlo)               // 48..56 cert_tag_lo
+        pcc_push_u64_le($&out, thi)               // 56..64 cert_tag_hi
+    }
+    << out
+}
+
+pub fn verify_pcc_unit(unit &mir.Mir, errs $&[]string, certs $&[]PccCert) bool {
+    nf := unit.fns.len
+    $has_any := false
+    for fi in 0:nf {
+        if unit.fns[fi].is_pcc {
+            has_any = true
+            <-
+        }
+    }
+    if !has_any {
+        << true
+    }
+
+    $lbl_idx := mir.label_index_new(nf + 8)
+    for fi in 0:nf {
+        lbl_idx.put(&unit.fns[fi].label, fi)
+    }
+
+    $all_ok := true
+    for fi in 0:nf {
+        if !unit.fns[fi].is_pcc { -> }
+        $vis_state := []int{}
+        $fn_cost := []int{}
+        vis_state.resize_zero(nf)
+        fn_cost.resize_zero(nf)
+        $rname := unit.fns[fi].label + ""
+        if unit.fns[fi].name.len > 0 { rname = unit.fns[fi].name + "" }
+        if !pcc_verify_single_fn(unit, fi, &rname, &lbl_idx, $&vis_state, $&fn_cost, errs) {
+            all_ok = false
+        } else {
+            mf := &unit.fns[fi]
+            reach := pcc_compute_reachable_blocks(mf)
+            $canon_name := mf.name + ""
+            if canon_name.len == 0 { canon_name = mf.label + "" }
+            certs.push(PccCert{
+                fn_name: canon_name + "",
+                fn_label: mf.label + "",
+                proof_mask: PCC_ALL_PROVEN,
+                cap_mask: 0,
+                nparams: mf.nparams,
+                ret_ty: mf.ret,
+                max_steps: fn_cost[fi],
+                label_hash: pcc_hash_str64(&canon_name),
+                mir_hash: pcc_hash_mir_fn64(mf, &reach)
+            })
+        }
+    }
+    << all_ok
+}

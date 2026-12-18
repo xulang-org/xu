@@ -21,6 +21,7 @@ pub const ONCE_DONE = 2
 pub const WAIT_IDLE = 0
 pub const WAIT_QUEUED = 1
 pub const WAIT_WOKEN = 2
+pub const WAIT_ABORTED = 3
 
 pub fn compiler_fence() {
     arch.compiler_fence()
@@ -1088,6 +1089,15 @@ pub struct WaitQueue {
     pub head *raw WaitNode
     pub tail *raw WaitNode
     pub count usize
+    pub abort_epoch u32
+    pub pad_epoch u32
+}
+
+@repr("C")
+pub struct WaitChainSplit {
+    pub first *raw WaitNode
+    pub second *raw WaitNode
+    pub total usize
 }
 
 pub fn wait_queue_new() WaitQueue {
@@ -1095,7 +1105,9 @@ pub fn wait_queue_new() WaitQueue {
         lock: irq_spinlock_new(),
         head: 0 as *raw WaitNode,
         tail: 0 as *raw WaitNode,
-        count: usize(0)
+        count: usize(0),
+        abort_epoch: u32(0),
+        pad_epoch: u32(0)
     }
 }
 
@@ -1229,4 +1241,179 @@ pub fn (wq $&WaitQueue) len() usize {
 
 pub fn (wq $&WaitQueue) is_empty() bool {
     << wq.len() == usize(0)
+}
+
+pub fn (wq $&WaitQueue) abort_epoch() u32 {
+    unsafe {
+        << arch.atomic_load_u32((&wq.abort_epoch) as *raw u32)
+    }
+}
+
+pub fn (wq $&WaitQueue) bump_abort_epoch() u32 {
+    unsafe {
+        << arch.atomic_fetch_add_u32((&wq.abort_epoch) as *raw u32, u32(1)) + u32(1)
+    }
+}
+
+pub fn (wq $&WaitQueue) enqueue_checked(node *raw WaitNode, task_id u64, expected_epoch u32) u32 {
+    if node == 0 as *raw WaitNode {
+        << u32(WAIT_IDLE)
+    }
+    unsafe {
+        ep_ptr := (&wq.abort_epoch) as *raw u32
+        // Pre-lock Abort Gate: reject enqueue in O(1) without touching wq.lock when aborted.
+        if arch.atomic_load_u32(ep_ptr) != expected_epoch {
+            (*node).state = u32(WAIT_ABORTED)
+            << u32(WAIT_ABORTED)
+        }
+        lp := (&wq.lock) as *raw IrqSpinlock
+        (*lp).lock()
+        if (*node).state == u32(WAIT_QUEUED) {
+            (*lp).unlock()
+            << u32(WAIT_IDLE)
+        }
+        if arch.atomic_load_u32(ep_ptr) != expected_epoch {
+            (*node).state = u32(WAIT_ABORTED)
+            (*lp).unlock()
+            << u32(WAIT_ABORTED)
+        }
+        (*node).task_id = task_id
+        (*node).wake_arg = u64(0)
+        (*node).state = u32(WAIT_QUEUED)
+        (*node).next = 0 as *raw WaitNode
+        (*node).prev = wq.tail
+        if wq.tail != 0 as *raw WaitNode {
+            (*wq.tail).next = node
+        } else {
+            wq.head = node
+        }
+        wq.tail = node
+        wq.count += usize(1)
+        (*lp).unlock()
+    }
+    << u32(WAIT_QUEUED)
+}
+
+pub fn (wq $&WaitQueue) unlink_node_locked(node *raw WaitNode) {
+    if node == 0 as *raw WaitNode {
+        <<
+    }
+    unsafe {
+        prv := (*node).prev
+        nxt := (*node).next
+        if prv != 0 as *raw WaitNode {
+            (*prv).next = nxt
+        } else {
+            wq.head = nxt
+        }
+        if nxt != 0 as *raw WaitNode {
+            (*nxt).prev = prv
+        } else {
+            wq.tail = prv
+        }
+        (*node).next = 0 as *raw WaitNode
+        (*node).prev = 0 as *raw WaitNode
+        if wq.count > usize(0) {
+            wq.count -= usize(1)
+        }
+    }
+}
+
+pub fn (wq $&WaitQueue) detach_all() *raw WaitNode {
+    $cur := 0 as *raw WaitNode
+    unsafe {
+        lp := (&wq.lock) as *raw IrqSpinlock
+        (*lp).lock()
+        cur = wq.head
+        wq.head = 0 as *raw WaitNode
+        wq.tail = 0 as *raw WaitNode
+        wq.count = usize(0)
+        (*lp).unlock()
+    }
+    << cur
+}
+
+pub fn (wq $&WaitQueue) abort_and_detach_all() *raw WaitNode {
+    // Advance abort_epoch before acquiring wq.lock so incoming waiters trip the Abort Gate immediately.
+    _ := wq.bump_abort_epoch()
+    << wq.detach_all()
+}
+
+pub fn wait_chain_split(head *raw WaitNode) WaitChainSplit {
+    if head == 0 as *raw WaitNode {
+        << WaitChainSplit{first: 0 as *raw WaitNode, second: 0 as *raw WaitNode, total: usize(0)}
+    }
+    $total := usize(0)
+    $cur := head
+    unsafe {
+        while cur != 0 as *raw WaitNode {
+            total += usize(1)
+            cur = (*cur).next
+        }
+        if total < usize(2) {
+            << WaitChainSplit{first: head, second: 0 as *raw WaitNode, total: total}
+        }
+        mid_steps := (total / usize(2)) - usize(1)
+        $mid_tail := head
+        $i := usize(0)
+        while i < mid_steps && (*mid_tail).next != 0 as *raw WaitNode {
+            mid_tail = (*mid_tail).next
+            i += usize(1)
+        }
+        second := (*mid_tail).next
+        (*mid_tail).next = 0 as *raw WaitNode
+        if second != 0 as *raw WaitNode {
+            (*second).prev = 0 as *raw WaitNode
+        }
+        << WaitChainSplit{first: head, second: second, total: total}
+    }
+}
+
+pub fn (wq $&WaitQueue) abort_and_wake_all(wake_arg u64, on_wake fn(*raw WaitNode)) usize {
+    $cur := wq.abort_and_detach_all()
+    $woken := usize(0)
+    unsafe {
+        while cur != 0 as *raw WaitNode {
+            nxt := (*cur).next
+            (*cur).next = 0 as *raw WaitNode
+            (*cur).prev = 0 as *raw WaitNode
+            (*cur).wake_arg = wake_arg
+            (*cur).state = u32(WAIT_WOKEN)
+            on_wake(cur)
+            woken += usize(1)
+            cur = nxt
+        }
+    }
+    << woken
+}
+
+pub fn (wq $&WaitQueue) wake_all_split(wake_arg u64, on_wake_first fn(*raw WaitNode), on_wake_second fn(*raw WaitNode)) usize {
+    head := wq.abort_and_detach_all()
+    sp := wait_chain_split(head)
+    $woken := usize(0)
+    unsafe {
+        $cur1 := sp.first
+        while cur1 != 0 as *raw WaitNode {
+            nxt := (*cur1).next
+            (*cur1).next = 0 as *raw WaitNode
+            (*cur1).prev = 0 as *raw WaitNode
+            (*cur1).wake_arg = wake_arg
+            (*cur1).state = u32(WAIT_WOKEN)
+            on_wake_first(cur1)
+            woken += usize(1)
+            cur1 = nxt
+        }
+        $cur2 := sp.second
+        while cur2 != 0 as *raw WaitNode {
+            nxt := (*cur2).next
+            (*cur2).next = 0 as *raw WaitNode
+            (*cur2).prev = 0 as *raw WaitNode
+            (*cur2).wake_arg = wake_arg
+            (*cur2).state = u32(WAIT_WOKEN)
+            on_wake_second(cur2)
+            woken += usize(1)
+            cur2 = nxt
+        }
+    }
+    << woken
 }

@@ -1763,7 +1763,8 @@ fn run() int {
     assert(compile_err_contains("@demo/probe\n'bad'\n", schema_err + "", "probe.xus:2:1: error:"))
     assert(compile_err_contains("@demo/probe\nstruct Probe {", schema_err + "", "error:"))
     assert(compile_err_contains("module demo", schema_err + "", "probe.xus:1:1: error:"))
-    assert(compile_err_contains("@demo/probe\nstruct Probe {\n    acc f64\n}\nfn (self $&Probe) tick(a f64, b f64) f64 {\n    emit_signal#f64(\"moved\", 1.0)\n    << a\n}\n", schema_err + "", "error:"))
+    assert(compile_err_contains("@demo/probe\nstruct Probe {\n    acc f64\n}\nfn (self $&Probe) tick(a f64, b f64) f64 {\n    emit_signal#f64(\"moved\", 1.0)\n    << a\n}\n", schema_err + "", "outside the scalar script profile"))
+    assert(compile_err_contains("@demo/probe\nstruct Probe {\n    acc f64\n}\nfn (self $&Probe) tick(a f64, b f64) f64 {\n    emit_signal#(\"moved\", 1.0)\n    << a\n}\n", schema_err + "", "error:"))
 
     bad_coro := "@demo/probe\nstruct Probe {\n    acc f64\n}\nfn (self $&Probe) tick(a f64, b f64) f64 {\n    << a + b\n}\nfn (self $&Probe) on_hit(v f64) f64 {\n    << v\n}\nfn (self $&Probe) co_run() f64 {\n    << 0.0\n}\n"
     assert(compile_err_contains(bad_coro, schema_err + "", "coroutine callback requires one immutable f64 argument"))
@@ -1818,5 +1819,173 @@ fn main() int {
 }
 """,
         expect_stdout="STDLIB_SCRIPT=PASS\n",
+    ),
+    PosCase(
+        name="r47_opt_pillars",
+        code="""@main
+#container/heap
+
+struct Pair {
+    a []int
+    b []int
+}
+
+fn sum_pair(p &Pair, n int) int {
+    $s := 0
+    for i in 0:n {
+        if p.a[i] >= 0 {
+            s += p.b[i]
+        }
+    }
+    << s
+}
+
+fn less_desc(a &int, b &int) bool {
+    << *a > *b
+}
+
+fn run() int {
+    $h := heap.new_indexed_ints()
+    s0 := h.push(50)
+    s1 := h.push(20)
+    s2 := h.push(40)
+    _ := h.decrease_key(s0, 10)
+    _ := h.update(s2, 5)
+    assert(h.contains(s1) && (h.peek() >>>) == 5 && (h.peek_slot() >>>) == s2)
+    v0 := h.pop() >>>
+    v1 := h.remove_slot(s1) >>>
+    s3 := h.push(15)
+    v2 := h.pop() >>>
+    v3 := h.pop() >>>
+    assert(v0 == 5 && v1 == 20 && v2 == 10 && v3 == 15 && h.is_empty() && !h.contains(s3))
+
+    $gh := heap.new_indexed_heap#int(less_desc)
+    gs0 := gh.push(12)
+    gs1 := gh.push(30)
+    _ := gh.update(gs0, 45)
+    assert((gh.peek() >>>) == 45 && (gh.pop_slot() >>>) == gs0 && (gh.pop() >>>) == 30 && !gh.contains(gs1))
+
+    $p := Pair{a: []int{}, b: []int{}}
+    for i in 0:16 {
+        p.a.push(i & 7)
+        p.b.push(250 + i * 3)
+    }
+    $acc := sum_pair(&p, 16)
+    for i in 0:16 {
+        d := p.b[p.a[i]]
+        acc += (i * 1000) / d
+    }
+    println(acc)
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        println("ERR:" + err.msg())
+        << 1
+    }
+}
+""",
+        expect_stdout="4810\n",
+    ),
+    PosCase(
+        name="r48_opt_pillars",
+        code="""@main
+
+struct ArenaTree {
+    vals []int
+    lefts []int
+    rights []int
+    count int
+    root int
+}
+
+fn tree_new(cap int) ArenaTree {
+    $v := []int{}
+    $l := []int{}
+    $r := []int{}
+    $i := 0
+    while i < cap {
+        v.push(0)
+        l.push(-1)
+        r.push(-1)
+        i += 1
+    }
+    << ArenaTree{ vals: ~v, lefts: ~l, rights: ~r, count: 0, root: -1 }
+}
+
+fn tree_alloc(t $&ArenaTree, x int) int {
+    nid := t.count
+    t.count = nid + 1
+    t.vals[nid] = x
+    t.lefts[nid] = -1
+    t.rights[nid] = -1
+    << nid
+}
+
+fn tree_sum_chain(t &ArenaTree) int {
+    $cur := t.root
+    $acc := 0
+    while cur != -1 {
+        acc += t.vals[cur]
+        cur = t.rights[cur]
+    }
+    << acc
+}
+
+fn l2_sq16(a &[]int, oa int, b &[]int, ob int) int {
+    $s := 0
+    $k := 0
+    while k < 16 {
+        d := a[oa + k] - b[ob + k]
+        s += d * d
+        k += 1
+    }
+    << s
+}
+
+fn main() {
+    $t := tree_new(32)
+    n0 := tree_alloc($&t, 10)
+    n1 := tree_alloc($&t, 25)
+    n2 := tree_alloc($&t, 40)
+    t.root = n0
+    t.rights[n0] = n1
+    t.rights[n1] = n2
+    println(tree_sum_chain(&t))
+
+    $va := []int{}
+    $vb := []int{}
+    $hist := []int{}
+    for _ in 0:4 { hist.push(0) }
+    $i := 0
+    while i < 64 {
+        va.push((i * 7 - 50) & 127)
+        vb.push((i * 3 - 20) & 127)
+        hist[i & 3] += 1
+        i += 1
+    }
+    println(l2_sq16(&va, 0, &vb, 16))
+
+    $classes := 1
+    $rk := []int{}
+    for _ in 0:64 { rk.push(0) }
+    $j := 1
+    while j < 64 {
+        if (va[j] & 3) != (va[j - 1] & 3) { classes += 1 }
+        rk[j] = classes - 1
+        j += 1
+    }
+    $eq_cnt := 0
+    $idx := 53 & (0 - 32)
+    target := hist[0] & 3
+    while idx < 53 {
+        if (va[idx] & 3) == target { eq_cnt += 1 }
+        idx += 1
+    }
+    println(rk[63] + hist[0] + eq_cnt)
+}
+""",
+        expect_stdout_lines=("75", "42304", "84"),
     ),
 ]

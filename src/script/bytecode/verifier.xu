@@ -1,0 +1,676 @@
+@script/bytecode
+
+#errors
+
+pub const EFFECT_PURE = 0
+pub const EFFECT_STATE = 1
+pub const EFFECT_EXTERNAL = 2
+const FRAME_WORDS = 5
+const BITS_PER_WORD = 60
+
+pub struct CapabilityPolicy {
+    pub max_effect int
+    pub max_mem_bytes int
+    pub allow_signals bool
+    pub allow_yield bool
+    pub allow_rand bool
+    pub allow_all_hosts bool
+    pub allowed_hosts []int
+}
+
+pub struct FnPlan {
+    pub bb_starts []int
+    pub bb_ends []int
+    pub bb_costs []int
+    pub bb_reach []bool
+    pub bb_frames []int
+    pub verified_clean bool
+    pub has_host_call bool
+    pub has_yield bool
+    pub max_effect int
+    pub first_uninit_pc int
+}
+
+pub fn fail_closed_policy() CapabilityPolicy {
+    << CapabilityPolicy{
+        max_effect: EFFECT_PURE,
+        max_mem_bytes: 2048,
+        allow_signals: false,
+        allow_yield: false,
+        allow_rand: false,
+        allow_all_hosts: false,
+        allowed_hosts: []int{}
+    }
+}
+
+pub fn state_sandbox_policy(max_mem_bytes int, allow_signals bool, allow_rand bool) CapabilityPolicy {
+    << CapabilityPolicy{
+        max_effect: EFFECT_STATE,
+        max_mem_bytes: max_mem_bytes,
+        allow_signals: allow_signals,
+        allow_yield: false,
+        allow_rand: allow_rand,
+        allow_all_hosts: false,
+        allowed_hosts: []int{}
+    }
+}
+
+pub fn host_allowlist_policy(
+    max_mem_bytes int,
+    allow_signals bool,
+    allow_yield bool,
+    allow_rand bool,
+    allowed_hosts []int
+) CapabilityPolicy {
+    $hosts := []int{}
+    for id in allowed_hosts { hosts.push(id) }
+    << CapabilityPolicy{
+        max_effect: EFFECT_EXTERNAL,
+        max_mem_bytes: max_mem_bytes,
+        allow_signals: allow_signals,
+        allow_yield: allow_yield,
+        allow_rand: allow_rand,
+        allow_all_hosts: false,
+        allowed_hosts: hosts
+    }
+}
+
+pub fn unrestricted_policy() CapabilityPolicy {
+    << CapabilityPolicy{
+        max_effect: EFFECT_EXTERNAL,
+        max_mem_bytes: (MAX_REGISTERS + MAX_FIELDS + MAX_TOTAL_VECTOR_ELEMS) * 8,
+        allow_signals: true,
+        allow_yield: true,
+        allow_rand: true,
+        allow_all_hosts: true,
+        allowed_hosts: []int{}
+    }
+}
+
+pub fn (p &CapabilityPolicy) clone() CapabilityPolicy {
+    $hosts := []int{}
+    hosts.reserve(p.allowed_hosts.len)
+    for id in p.allowed_hosts { hosts.push(id) }
+    << CapabilityPolicy{
+        max_effect: p.max_effect,
+        max_mem_bytes: p.max_mem_bytes,
+        allow_signals: p.allow_signals,
+        allow_yield: p.allow_yield,
+        allow_rand: p.allow_rand,
+        allow_all_hosts: p.allow_all_hosts,
+        allowed_hosts: hosts
+    }
+}
+
+pub fn pack_inst(op int, dst int, a int, b int, aux int) int {
+    << (op & 255) | ((dst & 65535) << 8) | ((a & 65535) << 24) | ((b & 255) << 40) | ((aux & 16383) << 48)
+}
+
+pub fn inst_op(w int) int { << w & 255 }
+pub fn inst_dst(w int) int { << (w >> 8) & 65535 }
+pub fn inst_a(w int) int { << (w >> 24) & 65535 }
+pub fn inst_b(w int) int { << (w >> 40) & 255 }
+pub fn inst_aux(w int) int { << (w >> 48) & 16383 }
+
+pub fn pack_loc(line int, col int) int { << (line << 17) | (col & 131071) }
+pub fn loc_line(loc int) int { << loc >> 17 }
+pub fn loc_col(loc int) int { << loc & 131071 }
+
+// 256 registers packed into 5 x 60-bit non-negative words (300 bits capacity, zero sign-bit shift hazard).
+
+fn frame_get(buf &[]int, base int, reg int) bool {
+    w := reg / BITS_PER_WORD
+    bit := reg % BITS_PER_WORD
+    << ((buf[base + w] >> bit) & 1) != 0
+}
+
+fn frame_set(buf $&[]int, base int, reg int) {
+    w := reg / BITS_PER_WORD
+    bit := reg % BITS_PER_WORD
+    buf[base + w] = buf[base + w] | (1 << bit)
+}
+
+fn frame_is_subset(sub &[]int, sub_base int, sup &[]int, sup_base int) bool {
+    for k in 0:FRAME_WORDS {
+        s := sub[sub_base + k]
+        if (s & sup[sup_base + k]) != s { << false }
+    }
+    << true
+}
+
+pub fn op_writes_reg(op int) bool {
+    << op == CONSTANT || op == BOOLEAN || op == LOAD_FIELD || op == MOVE ||
+        (op >= ADD && op <= NOT) || op == MATH_UNARY || op == MIN || op == MAX ||
+        op == CALL_HOST || op == YIELD_SIGNAL || op == RAND_F64 ||
+        op == VEC_LEN || op == VEC_LOAD || op == VEC_DOT || op == VEC_REDUCE
+}
+
+pub fn op_reads_reg_a(op int) bool {
+    << op == BRANCH_FALSE || op == RETURN || op == EMIT_SIGNAL || op == STORE_FIELD ||
+        op == MOVE || (op >= ADD && op <= NOT) || op == MIN || op == MAX ||
+        op == HOST_ARG || op == YIELD_SECONDS || op == YIELD_SIGNAL ||
+        op == VEC_STORE || op == VEC_FILL
+}
+
+pub fn op_reads_reg_b(op int) bool {
+    << (op >= ADD && op <= DIVIDE) || (op >= EQUAL && op <= GREATER_EQUAL) ||
+        op == MATH_UNARY || op == MIN || op == MAX ||
+        op == VEC_LOAD || op == VEC_STORE
+}
+
+fn op_effect_level(op int) int {
+    if op == CALL_HOST || (op >= YIELD_FRAME && op <= YIELD_SIGNAL) {
+        << EFFECT_EXTERNAL
+    }
+    if op == STORE_FIELD || op == EMIT_SIGNAL || op == RAND_F64 ||
+        op == VEC_STORE || op == VEC_FILL || op == VEC_COPY {
+        << EFFECT_STATE
+    }
+    << EFFECT_PURE
+}
+
+fn op_terminates_bb(op int) bool {
+    << op == JUMP || op == BRANCH_FALSE || op == RETURN ||
+        op == CALL_HOST || (op >= YIELD_FRAME && op <= YIELD_SIGNAL)
+}
+
+fn push_unique_int(list $&[]int, val int) {
+    for i in 0:list.len {
+        if list[i] == val { << }
+    }
+    list.push(val)
+}
+
+fn init_dense_map() []int {
+    $m := []int{}
+    m.reserve(256)
+    for _ in 0:256 { m.push(-1) }
+    << m
+}
+
+// Single-pass verification over basic blocks given candidate `bb_frames` (either loaded
+// directly from XUSCRIPT-2 StackMap section or derived during v1 load).
+fn verify_function_single_pass(
+    program &Module,
+    f &Function,
+    bb_starts &[]int,
+    bb_ends &[]int,
+    bb_reach &[]bool,
+    bb_frames &[]int,
+    local_pc_to_bb &[]int,
+    enforce_frame_transitions bool
+) []int {
+    // Returns [verified_clean (0/1), first_uninit_pc, has_host (0/1), has_yield (0/1), max_effect]
+    bb_n := bb_starts.len
+    reg_n := program.registers.len
+    $cur := [0, 0, 0, 0, 0]
+
+    // Verify entry BB0 frame does not claim uninitialized non-arg registers.
+    if bb_n > 0 && enforce_frame_transitions {
+        $entry_valid := [0, 0, 0, 0, 0]
+        frame_set($&entry_valid, 0, 0)
+        if f.kind == PRIMARY_FUNCTION { frame_set($&entry_valid, 0, 1) }
+        if !frame_is_subset(bb_frames, 0, &entry_valid, 0) {
+            >> errors.new("XuScript: invalid entry StackMap frame in function " + f.name)
+        }
+    }
+
+    $clean := 1
+    $first_uninit := -1
+    $has_host := 0
+    $has_yield := 0
+    $max_eff := EFFECT_PURE
+
+    for b in 0:bb_n {
+        b_start := bb_starts[b]
+        b_end := bb_ends[b]
+        fbase := b * FRAME_WORDS
+        for k in 0:FRAME_WORDS { cur[k] = bb_frames[fbase + k] }
+        // Ensure no bits >= reg_n are spuriously set in StackMap.
+        if enforce_frame_transitions {
+            for r in reg_n:(FRAME_WORDS * BITS_PER_WORD) {
+                if frame_get(&cur, 0, r) {
+                    >> errors.new("XuScript: out-of-range register bit in StackMap frame")
+                }
+            }
+        }
+        reachable := bb_reach[b]
+        for pc in b_start:b_end {
+            ins := program.code[pc]
+            op := ins.op
+            eff := op_effect_level(op)
+            if eff > max_eff { max_eff = eff }
+            if op == CALL_HOST || op == HOST_ARG { has_host = 1 }
+            if op >= YIELD_FRAME && op <= YIELD_SIGNAL { has_yield = 1 }
+
+            if reachable {
+                if op_reads_reg_a(op) && !frame_get(&cur, 0, ins.a) {
+                    clean = 0
+                    if first_uninit < 0 { first_uninit = pc }
+                }
+                if op_reads_reg_b(op) && !frame_get(&cur, 0, ins.b) {
+                    clean = 0
+                    if first_uninit < 0 { first_uninit = pc }
+                }
+            }
+            if op_writes_reg(op) {
+                frame_set($&cur, 0, ins.dst)
+            }
+        }
+        if reachable {
+            last_pc := b_end - 1
+            last_ins := program.code[last_pc]
+            lop := last_ins.op
+            $s0 := -1
+            $s1 := -1
+            if lop == JUMP {
+                s0 = local_pc_to_bb[last_ins.dst - f.entry]
+            } else if lop == BRANCH_FALSE {
+                s0 = local_pc_to_bb[last_ins.dst - f.entry]
+                if b + 1 >= bb_n { >> errors.new("XuScript: branch fallthrough escaped function range") }
+                s1 = b + 1
+            } else if lop == RETURN {
+                // Terminal
+            } else {
+                if b + 1 >= bb_n { >> errors.new("XuScript: basic block fallthrough escaped function range") }
+                s0 = b + 1
+            }
+            if s0 >= 0 {
+                if !bb_reach[s0] && enforce_frame_transitions {
+                    >> errors.new("XuScript: reachable block jumps to unreachable StackMap block")
+                }
+                if enforce_frame_transitions && !frame_is_subset(bb_frames, s0 * FRAME_WORDS, &cur, 0) {
+                    >> errors.new("XuScript: invalid StackMap frame transition at BB " + str(b) + " -> " + str(s0))
+                }
+            }
+            if s1 >= 0 {
+                if !bb_reach[s1] && enforce_frame_transitions {
+                    >> errors.new("XuScript: reachable block falls through to unreachable StackMap block")
+                }
+                if enforce_frame_transitions && !frame_is_subset(bb_frames, s1 * FRAME_WORDS, &cur, 0) {
+                    >> errors.new("XuScript: invalid StackMap frame transition at BB " + str(b) + " -> " + str(s1))
+                }
+            }
+        }
+    }
+    << [clean, first_uninit, has_host, has_yield, max_eff]
+}
+
+fn derive_bb_frames(
+    program &Module,
+    f &Function,
+    bb_starts &[]int,
+    bb_ends &[]int,
+    local_pc_to_bb &[]int,
+    out_reach $&[]bool
+) []int {
+    bb_n := bb_starts.len
+    reg_n := program.registers.len
+    $succ0 := []int{}
+    $succ1 := []int{}
+    succ0.reserve(bb_n)
+    succ1.reserve(bb_n)
+    for b in 0:bb_n {
+        last_ins := program.code[bb_ends[b] - 1]
+        $s0 := -1
+        $s1 := -1
+        if last_ins.op == JUMP {
+            s0 = local_pc_to_bb[last_ins.dst - f.entry]
+        } else if last_ins.op == BRANCH_FALSE {
+            s0 = local_pc_to_bb[last_ins.dst - f.entry]
+            if b + 1 < bb_n { s1 = b + 1 }
+        } else if last_ins.op != RETURN {
+            if b + 1 < bb_n { s0 = b + 1 }
+        }
+        succ0.push(s0)
+        succ1.push(s1)
+    }
+
+    out_reach.reserve(bb_n)
+    for _ in 0:bb_n { out_reach.push(false) }
+    $q := []int{}
+    if bb_n > 0 {
+        out_reach[0] = true
+        q.push(0)
+    }
+    $qh := 0
+    while qh < q.len {
+        u := q[qh]
+        qh += 1
+        s0 := succ0[u]
+        if s0 >= 0 && !out_reach[s0] {
+            out_reach[s0] = true
+            q.push(s0)
+        }
+        s1 := succ1[u]
+        if s1 >= 0 && !out_reach[s1] {
+            out_reach[s1] = true
+            q.push(s1)
+        }
+    }
+
+    // All-ones mask limited to [0..reg_n)
+    $all_mask := [0, 0, 0, 0, 0]
+    for r in 0:reg_n { frame_set($&all_mask, 0, r) }
+
+    $in_f := []int{}
+    $out_f := []int{}
+    in_f.reserve(bb_n * FRAME_WORDS)
+    out_f.reserve(bb_n * FRAME_WORDS)
+    for b in 0:bb_n {
+        if b == 0 {
+            $e0 := [0, 0, 0, 0, 0]
+            frame_set($&e0, 0, 0)
+            if f.kind == PRIMARY_FUNCTION { frame_set($&e0, 0, 1) }
+            for k in 0:FRAME_WORDS {
+                in_f.push(e0[k])
+                out_f.push(e0[k])
+            }
+        } else if out_reach[b] {
+            for k in 0:FRAME_WORDS {
+                in_f.push(all_mask[k])
+                out_f.push(all_mask[k])
+            }
+        } else {
+            for _ in 0:FRAME_WORDS {
+                in_f.push(0)
+                out_f.push(0)
+            }
+        }
+    }
+
+    $cur := [0, 0, 0, 0, 0]
+    $changed := true
+    while changed {
+        changed = false
+        for b in 0:bb_n {
+            if !out_reach[b] { -> }
+            fbase := b * FRAME_WORDS
+            if b > 0 {
+                $meet := [all_mask[0], all_mask[1], all_mask[2], all_mask[3], all_mask[4]]
+                $had_pred := false
+                for p in 0:bb_n {
+                    if !out_reach[p] { -> }
+                    if succ0[p] == b || succ1[p] == b {
+                        had_pred = true
+                        pbase := p * FRAME_WORDS
+                        for k in 0:FRAME_WORDS {
+                            meet[k] = meet[k] & out_f[pbase + k]
+                        }
+                    }
+                }
+                if !had_pred {
+                    for k in 0:FRAME_WORDS { meet[k] = 0 }
+                }
+                for k in 0:FRAME_WORDS {
+                    if in_f[fbase + k] != meet[k] {
+                        in_f[fbase + k] = meet[k]
+                        changed = true
+                    }
+                }
+            }
+            for k in 0:FRAME_WORDS { cur[k] = in_f[fbase + k] }
+            for pc in bb_starts[b]:bb_ends[b] {
+                ins := program.code[pc]
+                if op_writes_reg(ins.op) {
+                    frame_set($&cur, 0, ins.dst)
+                }
+            }
+            for k in 0:FRAME_WORDS {
+                if out_f[fbase + k] != cur[k] {
+                    out_f[fbase + k] = cur[k]
+                    changed = true
+                }
+            }
+        }
+    }
+    << in_f
+}
+
+fn (program $&Module) build_verified_plans(
+    has_supplied_frames bool,
+    supplied_bb_starts &[]int,
+    supplied_bb_reach &[]bool,
+    supplied_bb_frames &[]int
+) int {
+    code_n := program.code.len
+    $packed := []int{}
+    $locs := []int{}
+    $pc_bb := []int{}
+    packed.reserve(code_n)
+    locs.reserve(code_n)
+    pc_bb.reserve(code_n)
+    for pc in 0:code_n {
+        ins := program.code[pc]
+        packed.push(pack_inst(ins.op, ins.dst, ins.a, ins.b, 0))
+        locs.push(pack_loc(ins.line, ins.col))
+        pc_bb.push(0)
+    }
+
+    $plans := []FnPlan{}
+    plans.reserve(program.functions.len)
+    $callsites := 0
+    $mod_effect := EFFECT_PURE
+    $host_fns := []int{}
+    $supplied_cursor := 0
+
+    for fi in 0:program.functions.len {
+        f := program.functions[fi]
+        fn_len := f.end - f.entry
+        $leaders := []bool{}
+        leaders.reserve(fn_len)
+        for _ in 0:fn_len { leaders.push(false) }
+        leaders[0] = true
+
+        for pc in f.entry:f.end {
+            ins := program.code[pc]
+            op := ins.op
+            if op == JUMP || op == BRANCH_FALSE {
+                leaders[ins.dst - f.entry] = true
+            }
+            if op_terminates_bb(op) && pc + 1 < f.end {
+                leaders[pc + 1 - f.entry] = true
+            }
+        }
+
+        $bb_starts := []int{}
+        $bb_ends := []int{}
+        $bb_costs := []int{}
+        $local_pc_to_bb := []int{}
+        local_pc_to_bb.reserve(fn_len)
+        for pc in f.entry:f.end {
+            off := pc - f.entry
+            if leaders[off] {
+                if bb_starts.len > 0 {
+                    prev_s := bb_starts[bb_starts.len - 1]
+                    bb_ends.push(pc)
+                    bb_costs.push(pc - prev_s)
+                }
+                bb_starts.push(pc)
+            }
+            bb_idx := bb_starts.len - 1
+            local_pc_to_bb.push(bb_idx)
+            pc_bb[pc] = bb_idx
+        }
+        if bb_starts.len > 0 {
+            prev_s := bb_starts[bb_starts.len - 1]
+            bb_ends.push(f.end)
+            bb_costs.push(f.end - prev_s)
+        }
+        bb_n := bb_starts.len
+
+        // Patch aux words on packed instructions: target_bb for jumps, callsite_id for CALL_HOST.
+        for pc in f.entry:f.end {
+            ins := program.code[pc]
+            if ins.op == JUMP || ins.op == BRANCH_FALSE {
+                tbb := local_pc_to_bb[ins.dst - f.entry]
+                packed[pc] = pack_inst(ins.op, ins.dst, ins.a, ins.b, tbb)
+            } else if ins.op == CALL_HOST {
+                cs := callsites
+                callsites += 1
+                packed[pc] = pack_inst(ins.op, ins.dst, ins.a, ins.b, cs)
+                push_unique_int($&host_fns, ins.a)
+            }
+        }
+
+        $bb_reach := []bool{}
+        $bb_frames := []int{}
+        if has_supplied_frames {
+            if supplied_cursor + bb_n > supplied_bb_starts.len {
+                >> errors.new("XuScript: truncated StackMap frame table")
+            }
+            bb_reach.reserve(bb_n)
+            bb_frames.reserve(bb_n * FRAME_WORDS)
+            for b in 0:bb_n {
+                if supplied_bb_starts[supplied_cursor + b] != bb_starts[b] {
+                    >> errors.new("XuScript: StackMap basic block boundary mismatch")
+                }
+                bb_reach.push(supplied_bb_reach[supplied_cursor + b])
+                sbase := (supplied_cursor + b) * FRAME_WORDS
+                for k in 0:FRAME_WORDS {
+                    bb_frames.push(supplied_bb_frames[sbase + k])
+                }
+            }
+            // Verify reachability consistency in single pass: BB0 must be reachable!
+            if bb_n > 0 && !bb_reach[0] {
+                >> errors.new("XuScript: StackMap marks entry BB0 unreachable")
+            }
+            supplied_cursor += bb_n
+        } else {
+            bb_frames = derive_bb_frames(program, &f, &bb_starts, &bb_ends, &local_pc_to_bb, $&bb_reach)
+        }
+
+        res := verify_function_single_pass(
+            program,
+            &f,
+            &bb_starts,
+            &bb_ends,
+            &bb_reach,
+            &bb_frames,
+            &local_pc_to_bb,
+            true
+        ) >>>
+        if res[4] > mod_effect { mod_effect = res[4] }
+        plans.push(FnPlan{
+            bb_starts: bb_starts,
+            bb_ends: bb_ends,
+            bb_costs: bb_costs,
+            bb_reach: bb_reach,
+            bb_frames: bb_frames,
+            verified_clean: res[0] == 1,
+            has_host_call: res[2] == 1,
+            has_yield: res[3] == 1,
+            max_effect: res[4],
+            first_uninit_pc: res[1]
+        })
+    }
+
+    if has_supplied_frames && supplied_cursor != supplied_bb_starts.len {
+        >> errors.new("XuScript: trailing entries in StackMap frame table")
+    }
+
+    // Build O(1) dense ID lookup tables for IDs in 0..255.
+    $df := init_dense_map()
+    for i in 0:program.fields.len {
+        id := program.fields[i].id
+        if id >= 0 && id < 256 { df[id] = i }
+    }
+    $dv := init_dense_map()
+    $vec_elems := 0
+    for i in 0:program.vectors.len {
+        id := program.vectors[i].id
+        if id >= 0 && id < 256 { dv[id] = i }
+        vec_elems += program.vectors[i].length
+    }
+    $ds := init_dense_map()
+    for i in 0:program.signals.len {
+        id := program.signals[i].id
+        if id >= 0 && id < 256 { ds[id] = i }
+    }
+    $dh := init_dense_map()
+    $dc := init_dense_map()
+    for i in 0:program.functions.len {
+        fk := program.functions[i].kind
+        id := program.functions[i].id
+        if fk == SIGNAL_FUNCTION && id >= 0 && id < 256 { dh[id] = i }
+        if fk == COROUTINE_FUNCTION && id >= 0 && id < 256 { dc[id] = i }
+    }
+
+    program.packed_code = packed
+    program.debug_locs = locs
+    program.pc_to_bb = pc_bb
+    program.fn_plans = plans
+    program.host_callsites = callsites
+    program.total_vector_elems = vec_elems
+    program.required_mem_bytes = (program.registers.len + program.fields.len + vec_elems) * 8
+    program.max_effect = mod_effect
+    program.used_host_fns = host_fns
+    program.dense_fields = df
+    program.dense_vectors = dv
+    program.dense_signals = ds
+    program.dense_handlers = dh
+    program.dense_coroutines = dc
+    << 0
+}
+
+// Strict JVM-style definite-assignment check: rejects any module that has a
+// statically unproved register read on any reachable control-flow path.
+pub fn (program &Module) verify_strict() int {
+    program.verify() >>>
+    for fi in 0:program.fn_plans.len {
+        plan := &program.fn_plans[fi]
+        if !plan.verified_clean {
+            pc := plan.first_uninit_pc
+            $loc_str := ""
+            if pc >= 0 && pc < program.code.len {
+                ins := program.code[pc]
+                loc_str = " at " + program.name + ":" + str(ins.line) + ":" + str(ins.col)
+            }
+            >> errors.new("XuScript VerifyError: definite-assignment check failed in callback " +
+                program.functions[fi].name + loc_str)
+        }
+    }
+    << 0
+}
+
+pub fn host_policy_allows(policy &CapabilityPolicy, fn_id int) bool {
+    if policy.max_effect < EFFECT_EXTERNAL { << false }
+    if policy.allow_all_hosts { << true }
+    for allowed in policy.allowed_hosts {
+        if allowed == fn_id { << true }
+    }
+    << false
+}
+
+// Fail-closed load-time capability verification before untrusted/evolved bytecode ever runs.
+pub fn (program &Module) verify_capabilities(policy &CapabilityPolicy) int {
+    program.verify() >>>
+    if policy.max_mem_bytes > 0 && program.required_mem_bytes > policy.max_mem_bytes {
+        >> errors.new("XuScript capability denied: module static memory " +
+            str(program.required_mem_bytes) + "B exceeds quota " + str(policy.max_mem_bytes) + "B")
+    }
+    if program.max_effect > policy.max_effect {
+        >> errors.new("XuScript capability denied: module effect level " +
+            str(program.max_effect) + " exceeds sandbox policy " + str(policy.max_effect))
+    }
+    for pc in 0:program.packed_code.len {
+        w := program.packed_code[pc]
+        op := inst_op(w)
+        if op == EMIT_SIGNAL && !policy.allow_signals {
+            >> errors.new("XuScript capability denied: emit_signal forbidden by sandbox policy")
+        }
+        if op >= YIELD_FRAME && op <= YIELD_SIGNAL && !policy.allow_yield {
+            >> errors.new("XuScript capability denied: coroutine yield forbidden by sandbox policy")
+        }
+        if op == RAND_F64 && !policy.allow_rand {
+            >> errors.new("XuScript capability denied: rand_f64 forbidden by sandbox policy")
+        }
+        if op == CALL_HOST {
+            fn_id := inst_a(w)
+            if !host_policy_allows(policy, fn_id) {
+                >> errors.new("XuScript capability denied: host_call ID " + str(fn_id) + " not in allowlist")
+            }
+        }
+    }
+    << 0
+}

@@ -31,6 +31,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -235,7 +236,123 @@ def ensure_tool_built(xu_bin: Path, target: str, tool_name: str, src_dir: str, c
     return cached_tool
 
 
+def find_prebuilt_archive(prebuilt_dir: Path, target: str, version: str) -> Path | None:
+    ext = ".zip" if target.startswith("windows-") else ".tar.gz"
+    name = f"xu-v{version}-{target}{ext}"
+    candidates = [
+        prebuilt_dir / f"xu-sdk-product-{target}" / "dist" / "sdk-ci" / name,
+        prebuilt_dir / name,
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _extract_archive_members(archive_path: Path, prefix: str, wanted: set[str]) -> dict[str, bytes]:
+    found: dict[str, bytes] = {}
+    if archive_path.suffix == ".zip":
+        with zipfile.ZipFile(archive_path) as zf:
+            for member in wanted:
+                full = prefix + member
+                try:
+                    with zf.open(full) as src:
+                        found[member] = src.read()
+                except KeyError:
+                    pass
+    else:
+        with tarfile.open(archive_path, "r:gz") as tf:
+            for entry in tf:
+                if not entry.isfile() or not entry.name.startswith(prefix):
+                    continue
+                rel = entry.name[len(prefix):]
+                if rel in wanted:
+                    with tf.extractfile(entry) as src:
+                        if src is not None:
+                            found[rel] = src.read()
+    return found
+
+
+def import_prebuilt_sdks(
+    prebuilt_dir: Path,
+    targets: list[str],
+    version: str,
+    cache_dir: Path,
+    provenance_meta: dict | None,
+    build_flags: list[str],
+) -> list[str]:
+    """Verify and import prebuilt native product SDK binaries into cache_dir."""
+    if provenance_meta is None:
+        raise ValueError("--prebuilt-sdk-dir requires --lane product with verified provenance")
+    if build_flags:
+        raise ValueError("--prebuilt-sdk-dir cannot be combined with custom --opt-size or --strip flags")
+    if not prebuilt_dir.is_dir():
+        raise FileNotFoundError(f"Prebuilt SDK directory not found: {prebuilt_dir}")
+
+    imported: list[str] = []
+    expected_closure = provenance_meta["source_closure_sha256"]
+    prefix = f"xu-v{version}/"
+
+    for target in targets:
+        archive_path = find_prebuilt_archive(prebuilt_dir, target, version)
+        if archive_path is None:
+            continue
+        is_windows = target.startswith("windows-")
+        exe_suffix = ".exe" if is_windows else ""
+        expected_bins = [f"xu{exe_suffix}"] + [f"{tool_name}{exe_suffix}" for tool_name, _ in SIBLING_TOOLS]
+        wanted = {"bundle.json"} | {f"bin/{name}" for name in expected_bins}
+        blobs = _extract_archive_members(archive_path, prefix, wanted)
+        if "bundle.json" not in blobs:
+            raise ValueError(f"Prebuilt archive missing bundle.json: {archive_path}")
+        metadata = json.loads(blobs["bundle.json"])
+        if metadata.get("lane") != "product":
+            raise ValueError(f"Prebuilt SDK lane mismatch for {target}: {metadata.get('lane')!r}")
+        if metadata.get("version") != version or metadata.get("target") != target:
+            raise ValueError(f"Prebuilt SDK version/target mismatch for {target}: {metadata.get('version')!r}/{metadata.get('target')!r}")
+        prov = metadata.get("provenance") or {}
+        if prov.get("source_closure_sha256") != expected_closure:
+            raise ValueError(
+                f"Prebuilt SDK closure mismatch for {target}: "
+                f"{prov.get('source_closure_sha256')!r} != {expected_closure!r}"
+            )
+        if prov.get("fixed_point_pair") not in ("gen2_gen3", "gen3_gen4"):
+            raise ValueError(f"Prebuilt SDK fixed-point pair invalid for {target}: {prov.get('fixed_point_pair')!r}")
+
+        bin_hashes = metadata.get("binaries") or {}
+        target_cache = cache_dir / target
+        target_cache.mkdir(parents=True, exist_ok=True)
+        for name in expected_bins:
+            rel = f"bin/{name}"
+            if name not in bin_hashes or rel not in blobs:
+                raise ValueError(f"Prebuilt SDK for {target} missing binary {name}")
+            raw = blobs[rel]
+            actual_sha = hashlib.sha256(raw).hexdigest()
+            if actual_sha != bin_hashes[name]:
+                raise ValueError(f"Prebuilt SDK SHA-256 mismatch for {target}/{name}: {actual_sha} != {bin_hashes[name]}")
+            fd, tmp_name = tempfile.mkstemp(prefix=f".prebuilt-{name}-", dir=target_cache)
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(raw)
+                tmp_path.chmod(0o755)
+                validate_binary(tmp_path, target)
+                os.replace(tmp_path, target_cache / name)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+        print(f"  [prebuilt] Verified & imported {len(expected_bins)} native binaries for {target}")
+        imported.append(target)
+
+    return imported
+
+
 def sign_macos_executable(path: Path) -> None:
+    if subprocess.run(
+        ["codesign", "--verify", "--strict", str(path)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode == 0:
+        return
     subprocess.run(["codesign", "--force", "--sign", "-", str(path)], check=True)
     subprocess.run(["codesign", "--verify", "--strict", str(path)], check=True)
 
@@ -520,6 +637,7 @@ def main():
     parser.add_argument("--lane", choices=("product", "oracle"), default="product", help="Evidence lane; oracle archives are CI diagnostics")
     parser.add_argument("--strip", action="store_true", help="Pass --strip when building bundled binaries")
     parser.add_argument("--opt-size", choices=("s", "z"), default=None, help="Pass --opt-size when building bundled binaries")
+    parser.add_argument("--prebuilt-sdk-dir", type=Path, default=None, help="Directory of verified Stage-1 xu-sdk-product-* archives to reuse")
     args = parser.parse_args()
     build_flags: list[str] = []
     if args.opt_size:
@@ -603,6 +721,26 @@ def main():
 
     out_dir.mkdir(parents=True, exist_ok=True)
     generated_archives = []
+
+    if args.prebuilt_sdk_dir is not None:
+        import_prebuilt_sdks(
+            args.prebuilt_sdk_dir.resolve(),
+            targets_to_build,
+            version,
+            cache_dir,
+            provenance_meta,
+            build_flags,
+        )
+
+    missing_compilers = [
+        t for t in targets_to_build
+        if t != host_target and not (cache_dir / t / ("xu.exe" if t.startswith("windows-") else "xu")).is_file()
+    ]
+    if len(missing_compilers) > 1:
+        with ThreadPoolExecutor(max_workers=min(2, len(missing_compilers))) as pool:
+            futs = [pool.submit(ensure_compiler_built, xu_bin, t, cache_dir, build_flags) for t in missing_compilers]
+            for fut in futs:
+                fut.result()
 
     for target in targets_to_build:
         kind = "compiler seed archive" if args.seeds_only else "development environment bundle"

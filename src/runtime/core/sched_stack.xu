@@ -1,0 +1,307 @@
+@runtime/core
+// Elastic coroutine stack management: configurable full-stack reservations,
+// virtual arena pooling, 16 KiB / 64 KiB bounded slabs, Windows PAGE_GUARD + TEB
+// lazy commit, and cross-platform physical page shrinking on idle/spilled stacks.
+
+fn sched_stack_parse_env_size() int {
+    $k := "XU_CORO_STACK_SIZE"
+    p := host_env_find(rt_addr(&k))
+    if p == 0 { << 0 }
+    $v := 0
+    $i := 0
+    while true {
+        b := rt_load(p + i, 1)
+        if b < 48 || b > 57 { <- }
+        if v <= 67108864 {
+            v = v * 10 + (b - 48)
+        }
+        i += 1
+    }
+    if i == 0 || v <= 0 { << 0 }
+    suf := rt_load(p + i, 1)
+    if suf == 75 || suf == 107 { // 'K' / 'k'
+        if v > 65536 { v = 65536 }
+        v = v * 1024
+        i += 1
+    } else if suf == 77 || suf == 109 { // 'M' / 'm'
+        if v > 64 { v = 64 }
+        v = v * 1048576
+        i += 1
+    }
+    if rt_load(p + i, 1) != 0 { << 0 }
+    if v < 65536 { v = 65536 }
+    if v > 67108864 { v = 67108864 }
+    << (v + 65535) & -65536
+}
+
+// Bare-metal boards have a few MiB of RAM in all.
+fn task_stack() int {
+    os := xu_target_os()
+    if os == OS_NONE {
+        << 65536
+    }
+    if os == OS_XUOS {
+        << 262144
+    }
+    s := gword(G_SCHED)
+    if s != 0 {
+        cached := atomic_load(c_ptr(s + S_TASK_STACK_CFG))
+        if cached > 0 { << cached }
+        $sz := TASK_STACK
+        if os == OS_MACOS || os == OS_LINUX || os == OS_WINDOWS {
+            env_sz := sched_stack_parse_env_size()
+            if env_sz > 0 { sz = env_sz }
+        }
+        atomic_store(c_ptr(s + S_TASK_STACK_CFG), sz)
+        << sz
+    }
+    << TASK_STACK
+}
+
+fn task_stack_cache_limit() int {
+    if xu_target_os() == OS_WINDOWS { << 8 }
+    << TASK_STACK_CACHE_LIMIT
+}
+
+fn xuos_stack_slab_enabled() bool {
+    << xu_target_os() == OS_XUOS && (xu_target_arch() == ARCH_X64 || xu_target_arch() == ARCH_ARM64)
+}
+
+fn sched_stack_mprotect_guard(addr int) {
+    $mret := 0
+    if xu_target_os() == OS_MACOS {
+        mret = rt_syscall(74, addr, TASK_STACK_GUARD, 0, 0, 0, 0)
+    } else if xu_target_os() == OS_LINUX {
+        mret = rt_syscall(226, addr, TASK_STACK_GUARD, 0, 0, 0, 0)
+    }
+    if mret < 0 && mret > -4096 {
+        fatal_no_memory()
+    }
+}
+
+fn map_task_stack() int {
+    size := task_stack()
+    os := xu_target_os()
+    if xuos_stack_slab_enabled() {
+        s := sched()
+        mt := rt_mt_active()
+        if mt {
+            spin_lock(G_SCHED_LOCK)
+        }
+        $cur := ld(s + S_STACK_SLAB_CUR)
+        $end := ld(s + S_STACK_SLAB_END)
+        if cur == 0 || cur + size > end {
+            $pre_end := 0
+            $slab := 0
+            if cur == 0 {
+                slab = xuos_consume_prewarm_stack(false, size, $&pre_end)
+            }
+            if slab > 4096 && pre_end >= slab + size {
+                cur = slab
+                end = pre_end
+            } else {
+                slab = map_pages(XUOS_STACK_SLAB)
+                cur = slab
+                end = slab + XUOS_STACK_SLAB
+            }
+            st(s + S_STACK_SLAB_END, end)
+        }
+        st(s + S_STACK_SLAB_CUR, cur + size)
+        if mt {
+            spin_unlock(G_SCHED_LOCK)
+        }
+        << cur
+    }
+    if host_win() {
+        // Reserve the entire stack and commit only the hot 16 KiB top plus one
+        // 4 KiB PAGE_GUARD page directly underneath; Windows grows it on demand.
+        stk := win_call(W_VIRTUAL_ALLOC, 0, size, 0x2000, 1, 0, 0) // MEM_RESERVE, PAGE_NOACCESS
+        if stk == 0 {
+            fatal_no_memory()
+        }
+        top_commit := win_call(W_VIRTUAL_ALLOC, stk + size - WIN_INIT_COMMIT, WIN_INIT_COMMIT, 0x1000, 4, 0, 0) // MEM_COMMIT, PAGE_READWRITE
+        if top_commit == 0 {
+            unmap_pages(stk, size)
+            fatal_no_memory()
+        }
+        guard := win_call(W_VIRTUAL_ALLOC, stk + size - WIN_INIT_COMMIT - 4096, 4096, 0x1000, 0x104, 0, 0) // MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD
+        if guard == 0 {
+            unmap_pages(stk, size)
+            fatal_no_memory()
+        }
+        << stk
+    }
+    if (os == OS_MACOS || os == OS_LINUX) && size <= 4194304 {
+        s := sched()
+        mt := rt_mt_active()
+        if mt {
+            spin_lock(G_SCHED_LOCK)
+        }
+        $cur := ld(s + S_ARENA_CUR)
+        $end := ld(s + S_ARENA_END)
+        if cur == 0 || cur + size > end {
+            $arena_sz := STACK_ARENA_SLAB
+            if size * 4 > arena_sz {
+                arena_sz = size * 4
+            }
+            arena := map_pages(arena_sz)
+            cur = arena
+            end = arena + arena_sz
+            st(s + S_ARENA_END, end)
+        }
+        st(s + S_ARENA_CUR, cur + size)
+        if mt {
+            spin_unlock(G_SCHED_LOCK)
+        }
+        sched_stack_mprotect_guard(cur)
+        << cur
+    }
+    stk := map_pages(size)
+    if os == OS_MACOS || os == OS_LINUX {
+        sched_stack_mprotect_guard(stk)
+    }
+    << stk
+}
+
+fn sched_stack_slab_alloc(size int, slab_bytes int, cur_off int, end_off int, is_tiny bool) int {
+    os := xu_target_os()
+    if os == OS_MACOS || os == OS_LINUX || os == OS_WINDOWS || os == OS_XUOS {
+        guarded_unix := os == OS_MACOS || os == OS_LINUX
+        $stride := size
+        if guarded_unix {
+            stride = size + TASK_STACK_GUARD
+        }
+        s := sched()
+        mt := rt_mt_active()
+        if mt {
+            spin_lock(G_SCHED_LOCK)
+        }
+        $cur := ld(s + cur_off)
+        $end := ld(s + end_off)
+        if cur == 0 || cur + stride > end {
+            $pre_end := 0
+            $slab := 0
+            if is_tiny && cur == 0 && os == OS_XUOS {
+                slab = xuos_consume_prewarm_stack(true, size, $&pre_end)
+            }
+            if slab > 4096 && pre_end >= slab + stride {
+                cur = slab
+                end = pre_end
+            } else {
+                slab = map_pages(slab_bytes)
+                cur = slab
+                end = slab + slab_bytes
+            }
+            st(s + end_off, end)
+        }
+        st(s + cur_off, cur + stride)
+        if mt {
+            spin_unlock(G_SCHED_LOCK)
+        }
+        if guarded_unix {
+            sched_stack_mprotect_guard(cur)
+            << cur + TASK_STACK_GUARD
+        }
+        << cur
+    }
+    << map_pages(size)
+}
+
+fn map_tiny_stack() int {
+    << sched_stack_slab_alloc(TASK_TINY_STACK, TINY_STACK_SLAB, S_TINY_SLAB_CUR, S_TINY_SLAB_END, true)
+}
+
+fn sched_stack_map_med() int {
+    << sched_stack_slab_alloc(TASK_MED_STACK, MED_STACK_SLAB, S_MED_SLAB_CUR, S_MED_SLAB_END, false)
+}
+
+fn sched_stack_init_teb(t int, stk int, stack_size int, tier int) {
+    if !host_win() { << }
+    st(t + T_TEB_BASE, stk + stack_size)
+    if tier == STACK_TIER_FULL {
+        st(t + T_TEB_LIMIT, stk + stack_size - WIN_INIT_COMMIT)
+    } else {
+        st(t + T_TEB_LIMIT, stk)
+    }
+    st(t + T_TEB_DEALLOC, stk)
+}
+
+fn sched_stack_init_g0_teb(g0 int, g0_stk int, g0_size int) {
+    if !host_win() { << }
+    st(g0 + T_TEB_BASE, g0_stk + g0_size)
+    st(g0 + T_TEB_LIMIT, g0_stk)
+    st(g0 + T_TEB_DEALLOC, g0_stk)
+}
+
+// Reclaim cold physical pages on an inactive full-tier stack while retaining its
+// virtual address range and hot top window. Must NEVER run on the active task's stack.
+fn sched_stack_shrink_task(s int, t int) {
+    if t == 0 || ld(t + T_IS_TINY) != STACK_TIER_FULL { << }
+    st(t + T_STACK_FLAGS, ld(t + T_STACK_FLAGS) & (-1 ^ STACK_FLAG_DIRTY))
+    stk := ld(t + T_STACK)
+    sz := ld(t + T_STACK_SIZE)
+    if stk == 0 || sz <= TASK_STACK_GUARD + STACK_SHRINK_KEEP { << }
+    os := xu_target_os()
+    if os == OS_MACOS {
+        start := stk + TASK_STACK_GUARD
+        len := sz - TASK_STACK_GUARD - STACK_SHRINK_KEEP
+        if len > 0 {
+            $r := rt_syscall(75, start, len, 7, 0, 0, 0) // MADV_FREE_REUSABLE
+            if r < 0 {
+                _ := rt_syscall(75, start, len, 5, 0, 0, 0) // MADV_FREE
+            }
+            if rt_mt_active() {
+                _ := atomic_add(c_ptr(s + S_SHRINK_COUNT), 1)
+            } else {
+                st(s + S_SHRINK_COUNT, ld(s + S_SHRINK_COUNT) + 1)
+            }
+        }
+        <<
+    }
+    if os == OS_LINUX {
+        start := stk + TASK_STACK_GUARD
+        len := sz - TASK_STACK_GUARD - STACK_SHRINK_KEEP
+        if len > 0 {
+            _ := rt_syscall(233, start, len, 4, 0, 0, 0) // MADV_DONTNEED
+            if rt_mt_active() {
+                _ := atomic_add(c_ptr(s + S_SHRINK_COUNT), 1)
+            } else {
+                st(s + S_SHRINK_COUNT, ld(s + S_SHRINK_COUNT) + 1)
+            }
+        }
+        <<
+    }
+    if os == OS_WINDOWS {
+        base := ld(t + T_TEB_BASE)
+        lim := ld(t + T_TEB_LIMIT)
+        if base > lim && base - lim > STACK_SHRINK_KEEP {
+            decommit_end := stk + sz - WIN_INIT_COMMIT
+            guard_addr := decommit_end - 4096
+            if decommit_end > stk && guard_addr >= stk {
+                r_free := win_call(W_VIRTUAL_FREE, stk, decommit_end - stk, 0x4000, 0, 0, 0) // MEM_DECOMMIT
+                if r_free != 0 {
+                    r_guard := win_call(W_VIRTUAL_ALLOC, guard_addr, 4096, 0x1000, 0x104, 0, 0) // PAGE_READWRITE | PAGE_GUARD
+                    if r_guard == 0 {
+                        fatal_no_memory()
+                    }
+                    st(t + T_TEB_LIMIT, decommit_end)
+                    if rt_mt_active() {
+                        _ := atomic_add(c_ptr(s + S_SHRINK_COUNT), 1)
+                    } else {
+                        st(s + S_SHRINK_COUNT, ld(s + S_SHRINK_COUNT) + 1)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn sched_stack_shrink_m_local(s int, ms int) {
+    $cur := ld(ms + MT_M_GFREE_HEAD)
+    while cur != 0 {
+        if (ld(cur + T_STACK_FLAGS) & STACK_FLAG_DIRTY) != 0 {
+            sched_stack_shrink_task(s, cur)
+        }
+        cur = ld(cur + T_NEXT)
+    }
+}

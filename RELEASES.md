@@ -6,6 +6,28 @@
 
 ---
 
+## Xu 0.19.0
+
+- **Language, Compiler & Metaprogramming**:
+  - Added first-class portable 128-bit SIMD types and WebAssembly SIMD128 backend lowering alongside stdlib kernels.
+  - Added `const` generics, `@layout` deterministic memory views, view bounds-check elimination, interface devirtualization / guarded devirtualization (GDV), read-only wide-parameter elision, cross-target `comptime` queries, `xu size` binary/module size reporting, and `--strip` Wasm symbol redaction.
+  - Added automatic differentiation MIR (`@grad` / `@custom_vjp`), proof-carrying code certificates (`@pcc`) with soundness hardening, GPU kernel emitters (`@kernel` targeting MSL and SPIR-V), `#gpu/ukernel`, and `#xacp` perception primitives.
+  - Unified split stdlib modules and hardened lazy initialization and IPO boundaries; expanded AST cache concurrency hardening and CLI help/shell completions (`strip`, `run`, `size`, `pcc`, `kernel`).
+- **XUSCRIPT-2 & Sandboxing**:
+  - Upgraded the scripting container/runtime to `XUSCRIPT-2` with single-pass StackMap verification, safepoint/IC/tiered AOT deoptimization, copy-on-write (`COW`) forking, deterministic replay, 4D fuel sandboxing, verified hot-swap rollback, and bounded vectors.
+- **Runtime, Concurrency, GPU & Memory**:
+  - Added a 3-tier elastic coroutine stack with physical memory shrinking, Windows lazy-commit TEB/`chkstk` guard probing, arena pooling, and MIR bounded stack tiering.
+  - Added zero-copy host GPU buffer binding, shared buffer pointers, `ComputePass.write_buffer`, and `Mapping.advise_dontneed`.
+  - Added Abort Gate, $O(1)$ bulk detach, and split wake-up to `core/sync` `WaitQueue`.
+- **Standard Library & Companion Ecosystem**:
+  - Added `ByteSet`/`SearchValues`, `FrozenMap`/`FrozenSet`, `BytePipe`, `RefSpan`, comptime JSON/HTTP codec and static router, `IoStep`, `IndexedHeap`, and standalone `xulang-org/xllm` integration for LLM inference/benchmarking scripts.
+- **Optimizer & Codegen Rounds (R43–R53)**:
+  - Implemented 16B `sret` two-register (`reg2`) ABI, page-convex LICM, IPA read-only argument promotion & borrow elision, POD slice lifecycle reuse, hot-leaf inline budgets, XOR tree factoring, mixed-struct & histogram slice narrowing, co-inductive and arena bounds-licensed VRP/BCE, `BIN_V32_SHUFFLE` SLP vector fusion, native `VF=16` `BIN_V16B_EQ` byte-equality count reduction emitters (`ARM64` `uaddlv` / `x86-64` `psadbw`), and Z3-backed dead-trap probes.
+- **Code Quality & Deduplication Audit (Waves 1–6)**:
+  - Consolidated duplicate implementations across compiler optimizer passes (`src/xu/opt`), codegen/MIR/checker, `runtime/core`, `crypto` (`field25519`, `sm4/gcm`, `gmtls`, `sm9`), `net/http2`, `internal/platform` (window event queues, audio dummy drains, Metal LUT, GPU stats), `ui/widgets`, `core/{pci,ahci,nvme,xhci}`, `io`, `bufio`, `regexp`, `maps`, `math/big`, `compress/flate`, and `media/xumbridge` across 22 refactoring/fix commits (net `-5,611` lines; 20-line clone coverage reduced from `2.70%` to `1.77%`, structural function duplicates reduced by `-57.7%`).
+
+---
+
 ## Xu 0.18.6
 
 - **Optimizer & Performance Fixes**:

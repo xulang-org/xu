@@ -1,0 +1,573 @@
+@xacp
+// Zero-Copy Multimodal Perception Pipeline (`#xacp` — `xu/src/xacp/perception.xu`).
+//
+// Unified 64-byte-aligned triple-buffered lock-free Seqlock perception ring
+// (`XUPERCP1` binary ABI) shared across `xuos`, `horizon`, `nexus`, and `xu` agents:
+//   - Header  (`0..64`):   magic `"XUPERCP1"`, version `1`, 3-slot triple buffer config
+//   - Slots   (`64..256`): 3 x 64-byte seqlock descriptors (`odd` = writing, `even` = committed)
+//   - Plane 0 (Visual):    raw RGBA8 / BGRA8 scanline view (zero PNG / Base64 encoding)
+//   - Plane 1 (DOM/Scene): flattened 32-byte SoA-friendly `PerceptionDomNode` array (zero JSON)
+//   - Plane 2 (Audio):     IEEE-754 `f32` interleaved PCM ring slice
+//   - Plane 3 (Sensors):   32-byte `PerceptionSensorSample` stream (pointer, touch, IMU, gamepad)
+
+#errors
+#math
+
+pub const PERCEPTION_MAGIC = "XUPERCP1"
+pub const PERCEPTION_VERSION = 1
+pub const PERCEPTION_RING_SLOTS = 3
+pub const PERCEPTION_HEADER_BYTES = 64
+pub const PERCEPTION_SLOT_DESC_BYTES = 64
+pub const PERCEPTION_DATA_BASE = 256
+pub const PERCEPTION_DOM_NODE_BYTES = 32
+pub const PERCEPTION_SENSOR_BYTES = 32
+
+pub const PIXEL_FMT_RGBA8 = 1
+pub const PIXEL_FMT_BGRA8 = 2
+
+pub const PERCEPTION_SRC_XUOS = 1
+pub const PERCEPTION_SRC_HORIZON = 2
+pub const PERCEPTION_SRC_NEXUS = 3
+
+pub const DOM_FLAG_VISIBLE = 1
+pub const DOM_FLAG_INTERACTIVE = 2
+pub const DOM_FLAG_FOCUSED = 4
+pub const DOM_FLAG_DIRTY = 8
+
+pub const SENSOR_KIND_POINTER = 1
+pub const SENSOR_KIND_TOUCH = 2
+pub const SENSOR_KIND_KEY = 3
+pub const SENSOR_KIND_SCROLL = 4
+pub const SENSOR_KIND_IMU_ACCEL = 5
+pub const SENSOR_KIND_GAMEPAD = 6
+
+pub struct PerceptionDomNode {
+    pub node_id int
+    pub parent_idx int
+    pub role_kind int
+    pub flags int
+    pub text_hash int
+    pub bbox_x int
+    pub bbox_y int
+    pub bbox_w int
+    pub bbox_h int
+}
+
+pub struct PerceptionSensorSample {
+    pub kind int
+    pub device_id int
+    pub ts_offset_us int
+    pub v0 f64
+    pub v1 f64
+    pub v2 f64
+    pub v3 f64
+}
+
+pub struct PerceptionFrameView {
+    pub slot_index int
+    pub seqlock int
+    pub write_epoch int
+    pub timestamp_ns int
+    pub source_tag int
+    pub width int
+    pub height int
+    pub pixel_format int
+    pub pixel_stride int
+    pub dom_node_count int
+    pub audio_sample_count int
+    pub audio_sample_rate int
+    pub audio_channels int
+    pub sensor_sample_count int
+    pub pixel_byte_off int
+    pub pixel_byte_len int
+    pub dom_byte_off int
+    pub audio_byte_off int
+    pub sensor_byte_off int
+}
+
+pub struct PerceptionArena {
+    pub buf []u8
+    pub max_pixel_bytes int
+    pub max_dom_nodes int
+    pub max_audio_samples int
+    pub max_sensor_samples int
+    pub off_pixels int
+    pub off_dom int
+    pub off_audio int
+    pub off_sensor int
+    pub slot_stride int
+}
+
+fn pc_align64(n int) int {
+    rem := n & 63
+    if rem == 0 { << n }
+    << n + (64 - rem)
+}
+
+fn pc_put_u16_le(buf $&[]u8, off int, v int) {
+    buf[off] = u8(v & 255)
+    buf[off + 1] = u8((v >> 8) & 255)
+}
+
+fn pc_put_u32_le(buf $&[]u8, off int, v int) {
+    buf[off] = u8(v & 255)
+    buf[off + 1] = u8((v >> 8) & 255)
+    buf[off + 2] = u8((v >> 16) & 255)
+    buf[off + 3] = u8((v >> 24) & 255)
+}
+
+fn pc_put_u64_le(buf $&[]u8, off int, v int) {
+    pc_put_u32_le(buf, off, v & 0xffffffff)
+    pc_put_u32_le(buf, off + 4, (v >> 32) & 0xffffffff)
+}
+
+pub fn pc_rd_u16_le(buf &[]u8, off int) int {
+    << (int(buf[off]) & 255) | ((int(buf[off + 1]) & 255) << 8)
+}
+
+pub fn pc_rd_u32_le(buf &[]u8, off int) int {
+    b0 := int(buf[off]) & 255
+    b1 := int(buf[off + 1]) & 255
+    b2 := int(buf[off + 2]) & 255
+    b3 := int(buf[off + 3]) & 255
+    << b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pub fn pc_rd_i32_le(buf &[]u8, off int) int {
+    u := pc_rd_u32_le(buf, off)
+    if (u & 0x80000000) != 0 {
+        << u - 4294967296
+    }
+    << u
+}
+
+pub fn pc_rd_u64_le(buf &[]u8, off int) int {
+    lo := pc_rd_u32_le(buf, off) & 0xffffffff
+    hi := pc_rd_u32_le(buf, off + 4) & 0xffffffff
+    << (hi << 32) | lo
+}
+
+// Pure integer IEEE-754 f64 <-> f32 bit conversion for zero-FFI PCM/sensor planes.
+pub fn f64_to_f32_bits(val f64) int {
+    bits64 := math.float64_bits(val)
+    sign := ((bits64 >> 63) & 1) << 31
+    exp64 := (bits64 >> 52) & 0x7ff
+    mant64 := bits64 & 0xfffffffffffff
+    if exp64 == 0 { << sign & 0xffffffff }
+    if exp64 == 0x7ff {
+        m := (mant64 >> 29) & 0x7fffff
+        $payload := m
+        if mant64 != 0 && payload == 0 { payload = 1 }
+        << (sign | (0xff << 23) | payload) & 0xffffffff
+    }
+    $exp32 := exp64 - 1023 + 127
+    if exp32 <= 0 { << sign & 0xffffffff }
+    if exp32 >= 255 { << (sign | (0xff << 23)) & 0xffffffff }
+    $mant32 := (mant64 + 0x10000000) >> 29
+    if mant32 >= 0x800000 {
+        mant32 = 0
+        exp32 += 1
+        if exp32 >= 255 { << (sign | (0xff << 23)) & 0xffffffff }
+    }
+    << (sign | (exp32 << 23) | (mant32 & 0x7fffff)) & 0xffffffff
+}
+
+pub fn f32_bits_to_f64(bits32 int) f64 {
+    b := bits32 & 0xffffffff
+    sign64 := ((b >> 31) & 1) << 63
+    exp32 := (b >> 23) & 0xff
+    mant32 := b & 0x7fffff
+    if exp32 == 0 {
+        if mant32 == 0 {
+            << math.float64_from_bits(sign64)
+        }
+        // Subnormal f32
+        $m := mant32
+        $e := -126
+        while (m & 0x800000) == 0 {
+            m = m << 1
+            e -= 1
+        }
+        m = m & 0x7fffff
+        exp64 := (e + 1023) & 0x7ff
+        << math.float64_from_bits(sign64 | (exp64 << 52) | (m << 29))
+    }
+    if exp32 == 0xff {
+        << math.float64_from_bits(sign64 | (0x7ff << 52) | (mant32 << 29))
+    }
+    exp64 := (exp32 - 127 + 1023) & 0x7ff
+    << math.float64_from_bits(sign64 | (exp64 << 52) | (mant32 << 29))
+}
+
+pub fn perception_hash_text(s &string) int {
+    $h := 0x811c9dc5
+    for i in 0:s.len {
+        b := (*s)[i] & 255
+        h = ((h ^ b) * 16777619) & 0xffffffff
+    }
+    << h
+}
+
+fn pc_slot_checksum(buf &[]u8, desc_off int) int {
+    $h0 := 0x243f6a88
+    $h1 := 0x85a308d3
+    for i in 8:56 {
+        b := int(buf[desc_off + i]) & 255
+        h0 = ((h0 ^ b) * 16777619) & 0xffffffff
+        h1 = ((h1 ^ (b + i)) * 16777633) & 0xffffffff
+    }
+    << ((h0 & 0x7fffffff) << 32) | (h1 & 0xffffffff)
+}
+
+pub fn new_perception_arena(
+    max_pixel_bytes int,
+    max_dom_nodes int,
+    max_audio_samples int,
+    max_sensor_samples int
+) PerceptionArena {
+    $mp := max_pixel_bytes
+    $md := max_dom_nodes
+    $ma := max_audio_samples
+    $ms := max_sensor_samples
+    if mp < 64 { mp = 64 }
+    if md < 1 { md = 1 }
+    if ma < 0 { ma = 0 }
+    if ms < 0 { ms = 0 }
+
+    off_px := 0
+    off_dom := pc_align64(off_px + mp)
+    off_aud := pc_align64(off_dom + md * PERCEPTION_DOM_NODE_BYTES)
+    off_sen := pc_align64(off_aud + ma * 4)
+    stride := pc_align64(off_sen + ms * PERCEPTION_SENSOR_BYTES)
+    total := PERCEPTION_DATA_BASE + PERCEPTION_RING_SLOTS * stride
+
+    $buf := []u8{}
+    buf.reserve(total)
+    for _ in 0:total { buf.push(u8(0)) }
+
+    magic := PERCEPTION_MAGIC
+    for i in 0:8 { buf[i] = u8(magic[i] & 255) }
+    pc_put_u32_le($&buf, 8, PERCEPTION_VERSION)
+    pc_put_u32_le($&buf, 12, PERCEPTION_RING_SLOTS)
+    pc_put_u32_le($&buf, 16, 0)      // published_slot
+    pc_put_u32_le($&buf, 20, stride) // slot_stride_bytes
+    pc_put_u64_le($&buf, 24, 0)      // write_epoch
+    pc_put_u32_le($&buf, 32, mp)
+    pc_put_u32_le($&buf, 36, md)
+    pc_put_u32_le($&buf, 40, ma)
+    pc_put_u32_le($&buf, 44, ms)
+    pc_put_u32_le($&buf, 48, PERCEPTION_DATA_BASE)
+
+    << PerceptionArena{
+        buf: buf,
+        max_pixel_bytes: mp,
+        max_dom_nodes: md,
+        max_audio_samples: ma,
+        max_sensor_samples: ms,
+        off_pixels: off_px,
+        off_dom: off_dom,
+        off_audio: off_aud,
+        off_sensor: off_sen,
+        slot_stride: stride
+    }
+}
+
+pub fn attach_perception_bytes(raw []u8) PerceptionArena {
+    if raw.len < PERCEPTION_DATA_BASE {
+        >> errors.new("xacp/perception: buffer shorter than 256-byte ring header")
+    }
+    magic := PERCEPTION_MAGIC
+    for i in 0:8 {
+        if int(raw[i]) != (magic[i] & 255) {
+            >> errors.new("xacp/perception: invalid XUPERCP1 magic")
+        }
+    }
+    ver := pc_rd_u32_le(&raw, 8)
+    slots := pc_rd_u32_le(&raw, 12)
+    stride := pc_rd_u32_le(&raw, 20)
+    mp := pc_rd_u32_le(&raw, 32)
+    md := pc_rd_u32_le(&raw, 36)
+    ma := pc_rd_u32_le(&raw, 40)
+    ms := pc_rd_u32_le(&raw, 44)
+    dbase := pc_rd_u32_le(&raw, 48)
+    if ver != PERCEPTION_VERSION || slots != PERCEPTION_RING_SLOTS || dbase != PERCEPTION_DATA_BASE {
+        >> errors.new("xacp/perception: incompatible ring header layout")
+    }
+    if raw.len < PERCEPTION_DATA_BASE + PERCEPTION_RING_SLOTS * stride {
+        >> errors.new("xacp/perception: buffer smaller than declared 3-slot arena")
+    }
+    off_px := 0
+    off_dom := pc_align64(off_px + mp)
+    off_aud := pc_align64(off_dom + md * PERCEPTION_DOM_NODE_BYTES)
+    off_sen := pc_align64(off_aud + ma * 4)
+    << PerceptionArena{
+        buf: raw,
+        max_pixel_bytes: mp,
+        max_dom_nodes: md,
+        max_audio_samples: ma,
+        max_sensor_samples: ms,
+        off_pixels: off_px,
+        off_dom: off_dom,
+        off_audio: off_aud,
+        off_sensor: off_sen,
+        slot_stride: stride
+    }
+}
+
+// Begins a lock-free write into the next triple-buffer slot (`(published + 1) % 3`),
+// advancing its seqlock to an ODD sequence number so concurrent readers never observe torn data.
+pub fn (a $&PerceptionArena) begin_write_slot(source_tag int, timestamp_ns int) int {
+    cur_pub := pc_rd_u32_le(&a.buf, 16)
+    slot := (cur_pub + 1) % PERCEPTION_RING_SLOTS
+    desc_off := PERCEPTION_HEADER_BYTES + slot * PERCEPTION_SLOT_DESC_BYTES
+    prev_seq := pc_rd_u64_le(&a.buf, desc_off)
+    odd_seq := (prev_seq & (0 - 2)) + 1
+    pc_put_u64_le($&a.buf, desc_off + 0, odd_seq)
+    pc_put_u64_le($&a.buf, desc_off + 8, timestamp_ns)
+    pc_put_u32_le($&a.buf, desc_off + 16, 0)
+    pc_put_u32_le($&a.buf, desc_off + 20, 0)
+    pc_put_u32_le($&a.buf, desc_off + 24, PIXEL_FMT_RGBA8)
+    pc_put_u32_le($&a.buf, desc_off + 28, 0)
+    pc_put_u32_le($&a.buf, desc_off + 32, 0)
+    pc_put_u32_le($&a.buf, desc_off + 36, 0)
+    pc_put_u32_le($&a.buf, desc_off + 40, 0)
+    pc_put_u32_le($&a.buf, desc_off + 44, 0)
+    pc_put_u32_le($&a.buf, desc_off + 48, source_tag)
+    pc_put_u32_le($&a.buf, desc_off + 52, 0)
+    << slot
+}
+
+pub fn (a $&PerceptionArena) write_visual_plane(
+    slot int,
+    width int,
+    height int,
+    pixel_format int,
+    stride int,
+    pixels &[]u8
+) int {
+    if slot < 0 || slot >= PERCEPTION_RING_SLOTS { >> errors.new("xacp/perception: invalid slot") }
+    need := height * stride
+    if width <= 0 || height <= 0 || stride < width * 4 || need > a.max_pixel_bytes || pixels.len < need {
+        >> errors.new("xacp/perception: visual plane dimensions exceed arena capacity")
+    }
+    pbase := PERCEPTION_DATA_BASE + slot * a.slot_stride + a.off_pixels
+    for i in 0:need {
+        a.buf[pbase + i] = pixels[i]
+    }
+    desc_off := PERCEPTION_HEADER_BYTES + slot * PERCEPTION_SLOT_DESC_BYTES
+    pc_put_u32_le($&a.buf, desc_off + 16, width)
+    pc_put_u32_le($&a.buf, desc_off + 20, height)
+    pc_put_u32_le($&a.buf, desc_off + 24, pixel_format)
+    pc_put_u32_le($&a.buf, desc_off + 28, stride)
+    << need
+}
+
+pub fn (a $&PerceptionArena) write_dom_nodes(slot int, nodes &[]PerceptionDomNode) int {
+    if slot < 0 || slot >= PERCEPTION_RING_SLOTS { >> errors.new("xacp/perception: invalid slot") }
+    if nodes.len > a.max_dom_nodes {
+        >> errors.new("xacp/perception: DOM/Scene node count exceeds arena capacity")
+    }
+    dbase := PERCEPTION_DATA_BASE + slot * a.slot_stride + a.off_dom
+    for i in 0:nodes.len {
+        n := &nodes[i]
+        noff := dbase + i * PERCEPTION_DOM_NODE_BYTES
+        pc_put_u32_le($&a.buf, noff + 0, n.node_id)
+        pc_put_u32_le($&a.buf, noff + 4, n.parent_idx)
+        pc_put_u16_le($&a.buf, noff + 8, n.role_kind)
+        pc_put_u16_le($&a.buf, noff + 10, n.flags)
+        pc_put_u32_le($&a.buf, noff + 12, n.text_hash)
+        pc_put_u32_le($&a.buf, noff + 16, n.bbox_x)
+        pc_put_u32_le($&a.buf, noff + 20, n.bbox_y)
+        pc_put_u32_le($&a.buf, noff + 24, n.bbox_w)
+        pc_put_u32_le($&a.buf, noff + 28, n.bbox_h)
+    }
+    desc_off := PERCEPTION_HEADER_BYTES + slot * PERCEPTION_SLOT_DESC_BYTES
+    pc_put_u32_le($&a.buf, desc_off + 32, nodes.len)
+    << nodes.len
+}
+
+pub fn (a $&PerceptionArena) write_audio_pcm(
+    slot int,
+    sample_rate int,
+    channels int,
+    pcm_samples &[]f64
+) int {
+    if slot < 0 || slot >= PERCEPTION_RING_SLOTS { >> errors.new("xacp/perception: invalid slot") }
+    if pcm_samples.len > a.max_audio_samples {
+        >> errors.new("xacp/perception: audio sample count exceeds arena capacity")
+    }
+    abase := PERCEPTION_DATA_BASE + slot * a.slot_stride + a.off_audio
+    for i in 0:pcm_samples.len {
+        fb := f64_to_f32_bits(pcm_samples[i])
+        pc_put_u32_le($&a.buf, abase + i * 4, fb)
+    }
+    desc_off := PERCEPTION_HEADER_BYTES + slot * PERCEPTION_SLOT_DESC_BYTES
+    pc_put_u32_le($&a.buf, desc_off + 36, pcm_samples.len)
+    pc_put_u32_le($&a.buf, desc_off + 40, sample_rate)
+    pc_put_u32_le($&a.buf, desc_off + 52, channels)
+    << pcm_samples.len
+}
+
+pub fn (a $&PerceptionArena) write_sensor_stream(slot int, samples &[]PerceptionSensorSample) int {
+    if slot < 0 || slot >= PERCEPTION_RING_SLOTS { >> errors.new("xacp/perception: invalid slot") }
+    if samples.len > a.max_sensor_samples {
+        >> errors.new("xacp/perception: sensor sample count exceeds arena capacity")
+    }
+    sbase := PERCEPTION_DATA_BASE + slot * a.slot_stride + a.off_sensor
+    for i in 0:samples.len {
+        s := &samples[i]
+        soff := sbase + i * PERCEPTION_SENSOR_BYTES
+        pc_put_u32_le($&a.buf, soff + 0, s.kind)
+        pc_put_u32_le($&a.buf, soff + 4, s.device_id)
+        pc_put_u64_le($&a.buf, soff + 8, s.ts_offset_us)
+        pc_put_u32_le($&a.buf, soff + 16, f64_to_f32_bits(s.v0))
+        pc_put_u32_le($&a.buf, soff + 20, f64_to_f32_bits(s.v1))
+        pc_put_u32_le($&a.buf, soff + 24, f64_to_f32_bits(s.v2))
+        pc_put_u32_le($&a.buf, soff + 28, f64_to_f32_bits(s.v3))
+    }
+    desc_off := PERCEPTION_HEADER_BYTES + slot * PERCEPTION_SLOT_DESC_BYTES
+    pc_put_u32_le($&a.buf, desc_off + 44, samples.len)
+    << samples.len
+}
+
+// Seals `slot` with its header digest, flips its seqlock from ODD -> EVEN,
+// bumps the ring's `write_epoch`, and publishes `slot` as the latest readable frame.
+pub fn (a $&PerceptionArena) commit_write_slot(slot int) int {
+    if slot < 0 || slot >= PERCEPTION_RING_SLOTS { >> errors.new("xacp/perception: invalid slot") }
+    desc_off := PERCEPTION_HEADER_BYTES + slot * PERCEPTION_SLOT_DESC_BYTES
+    odd_seq := pc_rd_u64_le(&a.buf, desc_off)
+    if (odd_seq & 1) == 0 {
+        >> errors.new("xacp/perception: commit_write_slot called on non-writing slot")
+    }
+    csum := pc_slot_checksum(&a.buf, desc_off)
+    pc_put_u64_le($&a.buf, desc_off + 56, csum)
+    even_seq := odd_seq + 1
+    pc_put_u64_le($&a.buf, desc_off + 0, even_seq)
+
+    next_epoch := pc_rd_u64_le(&a.buf, 24) + 1
+    pc_put_u64_le($&a.buf, 24, next_epoch)
+    pc_put_u32_le($&a.buf, 16, slot)
+    << next_epoch
+}
+
+// Acquires a zero-copy `PerceptionFrameView` over the latest committed triple-buffer
+// slot, validating seqlock quiescence (even & > 0) and descriptor integrity.
+pub fn (a &PerceptionArena) acquire_latest_view() PerceptionFrameView {
+    epoch := pc_rd_u64_le(&a.buf, 24)
+    if epoch <= 0 {
+        >> errors.new("xacp/perception: no committed frame in ring")
+    }
+    slot := pc_rd_u32_le(&a.buf, 16)
+    if slot < 0 || slot >= PERCEPTION_RING_SLOTS {
+        >> errors.new("xacp/perception: corrupted published_slot index")
+    }
+    desc_off := PERCEPTION_HEADER_BYTES + slot * PERCEPTION_SLOT_DESC_BYTES
+    seq0 := pc_rd_u64_le(&a.buf, desc_off + 0)
+    if seq0 <= 0 || (seq0 & 1) != 0 {
+        >> errors.new("xacp/perception: published slot is mid-write (seqlock odd)")
+    }
+    csum := pc_rd_u64_le(&a.buf, desc_off + 56)
+    if csum != pc_slot_checksum(&a.buf, desc_off) {
+        >> errors.new("xacp/perception: slot descriptor checksum mismatch")
+    }
+
+    ts := pc_rd_u64_le(&a.buf, desc_off + 8)
+    w := pc_rd_u32_le(&a.buf, desc_off + 16)
+    h := pc_rd_u32_le(&a.buf, desc_off + 20)
+    pfmt := pc_rd_u32_le(&a.buf, desc_off + 24)
+    pstride := pc_rd_u32_le(&a.buf, desc_off + 28)
+    ndom := pc_rd_u32_le(&a.buf, desc_off + 32)
+    naud := pc_rd_u32_le(&a.buf, desc_off + 36)
+    arate := pc_rd_u32_le(&a.buf, desc_off + 40)
+    nsen := pc_rd_u32_le(&a.buf, desc_off + 44)
+    stag := pc_rd_u32_le(&a.buf, desc_off + 48)
+    achan := pc_rd_u32_le(&a.buf, desc_off + 52)
+
+    sbase := PERCEPTION_DATA_BASE + slot * a.slot_stride
+    seq1 := pc_rd_u64_le(&a.buf, desc_off + 0)
+    if seq1 != seq0 {
+        >> errors.new("xacp/perception: seqlock changed concurrently during header read")
+    }
+
+    << PerceptionFrameView{
+        slot_index: slot,
+        seqlock: seq0,
+        write_epoch: epoch,
+        timestamp_ns: ts,
+        source_tag: stag,
+        width: w,
+        height: h,
+        pixel_format: pfmt,
+        pixel_stride: pstride,
+        dom_node_count: ndom,
+        audio_sample_count: naud,
+        audio_sample_rate: arate,
+        audio_channels: achan,
+        sensor_sample_count: nsen,
+        pixel_byte_off: sbase + a.off_pixels,
+        pixel_byte_len: h * pstride,
+        dom_byte_off: sbase + a.off_dom,
+        audio_byte_off: sbase + a.off_audio,
+        sensor_byte_off: sbase + a.off_sensor
+    }
+}
+
+pub fn (a &PerceptionArena) verify_view_quiescent(view &PerceptionFrameView) bool {
+    desc_off := PERCEPTION_HEADER_BYTES + view.slot_index * PERCEPTION_SLOT_DESC_BYTES
+    cur_seq := pc_rd_u64_le(&a.buf, desc_off)
+    << cur_seq == view.seqlock && (cur_seq & 1) == 0
+}
+
+// Zero-copy typed readers directly over `a.buf` using offsets in `PerceptionFrameView`.
+pub fn (a &PerceptionArena) view_pixel_rgba(view &PerceptionFrameView, x int, y int) int {
+    if x < 0 || x >= view.width || y < 0 || y >= view.height { << 0 }
+    off := view.pixel_byte_off + y * view.pixel_stride + x * 4
+    r := int(a.buf[off]) & 255
+    g := int(a.buf[off + 1]) & 255
+    b := int(a.buf[off + 2]) & 255
+    al := int(a.buf[off + 3]) & 255
+    if view.pixel_format == PIXEL_FMT_BGRA8 {
+        << (b << 24) | (g << 16) | (r << 8) | al
+    }
+    << (r << 24) | (g << 16) | (b << 8) | al
+}
+
+pub fn (a &PerceptionArena) view_dom_node(view &PerceptionFrameView, idx int) PerceptionDomNode {
+    if idx < 0 || idx >= view.dom_node_count {
+        >> errors.new("xacp/perception: DOM node index out of range")
+    }
+    noff := view.dom_byte_off + idx * PERCEPTION_DOM_NODE_BYTES
+    << PerceptionDomNode{
+        node_id: pc_rd_u32_le(&a.buf, noff + 0),
+        parent_idx: pc_rd_i32_le(&a.buf, noff + 4),
+        role_kind: pc_rd_u16_le(&a.buf, noff + 8),
+        flags: pc_rd_u16_le(&a.buf, noff + 10),
+        text_hash: pc_rd_u32_le(&a.buf, noff + 12),
+        bbox_x: pc_rd_i32_le(&a.buf, noff + 16),
+        bbox_y: pc_rd_i32_le(&a.buf, noff + 20),
+        bbox_w: pc_rd_i32_le(&a.buf, noff + 24),
+        bbox_h: pc_rd_i32_le(&a.buf, noff + 28)
+    }
+}
+
+pub fn (a &PerceptionArena) view_audio_sample(view &PerceptionFrameView, idx int) f64 {
+    if idx < 0 || idx >= view.audio_sample_count { << 0.0 }
+    bits32 := pc_rd_u32_le(&a.buf, view.audio_byte_off + idx * 4)
+    << f32_bits_to_f64(bits32)
+}
+
+pub fn (a &PerceptionArena) view_sensor_sample(view &PerceptionFrameView, idx int) PerceptionSensorSample {
+    if idx < 0 || idx >= view.sensor_sample_count {
+        >> errors.new("xacp/perception: sensor sample index out of range")
+    }
+    soff := view.sensor_byte_off + idx * PERCEPTION_SENSOR_BYTES
+    << PerceptionSensorSample{
+        kind: pc_rd_u32_le(&a.buf, soff + 0),
+        device_id: pc_rd_u32_le(&a.buf, soff + 4),
+        ts_offset_us: pc_rd_u64_le(&a.buf, soff + 8),
+        v0: f32_bits_to_f64(pc_rd_u32_le(&a.buf, soff + 16)),
+        v1: f32_bits_to_f64(pc_rd_u32_le(&a.buf, soff + 20)),
+        v2: f32_bits_to_f64(pc_rd_u32_le(&a.buf, soff + 24)),
+        v3: f32_bits_to_f64(pc_rd_u32_le(&a.buf, soff + 28))
+    }
+}

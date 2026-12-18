@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 XU = ROOT / "bin" / "xu"
 
 sys.path.insert(0, str(ROOT / "scripts"))
-from companion_repos import examples_source_root  # noqa: E402
+from companion_repos import xllm_source_root  # noqa: E402
 from test_llm_engine import (  # noqa: E402
     CFG,
     bits_to_f32,
@@ -182,7 +182,8 @@ fn main() int {
     exe = work / "atomic_stress"
     build(exe, src, env)
     if platform.system() == "Darwin" and platform.machine().lower() in ("arm64", "aarch64"):
-        asm = run(["otool", "-tV", str(exe)], env)
+        otool_bin = "/usr/bin/otool" if Path("/usr/bin/otool").is_file() else "otool"
+        asm = run([otool_bin, "-tV", str(exe)], env)
         for sym, insns in [
             ("___xu_atomic_load_i64", ["ldar"]),
             ("___xu_atomic_store_i64", ["stlr"]),
@@ -202,7 +203,7 @@ fn main() int {
 
 def check_llm_engine_parity_and_bench(work: Path, env: dict[str, str]) -> None:
     exe = work / "llm_engine_mt"
-    build(exe, examples_source_root() / "llm_engine" / "main.xu", env)
+    build(exe, xllm_source_root() / "main.xu", env)
 
     base_tensors = generate_weight_dict(CFG)
     st_path = work / "mt_f32.safetensors"

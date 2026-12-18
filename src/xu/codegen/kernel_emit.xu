@@ -1,0 +1,1294 @@
+@xu/codegen
+// Unified Heterogeneous Compute Kernel Emitter (@kernel).
+//
+// Validates portable SPMD `@kernel` MIR functions and lowers a single Xu
+// `@kernel` source simultaneously to:
+//   1. Native CPU SIMD (ARM64 NEON / x86_64 AVX2-SSE via main MIR pipeline)
+//   2. WebAssembly SIMD128 (wasm32-wasi via wasm_simd128 backend)
+//   3. Apple Metal Compute Shading Language (`.metal` C++14 source)
+//   4. Khronos Vulkan Compute SPIR-V 1.0 (`.spv` binary module + validator)
+
+core #runtime/core
+#xu/mc
+#xu/mir
+#xu/rtabi
+
+pub const SPV_MAGIC_NUM = 0x07230203
+pub const SPV_VERSION_1_0 = 0x00010000
+pub const SPV_GENERATOR_XU_KERNEL = 0x00585501
+
+fn ke_sel_int(c bool, a int, b int) int {
+    if c { << a }
+    << b
+}
+
+fn ke_has_prefix(s &string, pfx string) bool {
+    if s.len < pfx.len { << false }
+    << (*s)[0:pfx.len] == pfx
+}
+
+fn ke_is_trap_callee(callee &string) bool {
+    << *callee == rtabi.RT_INDEX_PANIC ||
+       *callee == rtabi.RT_RT_PANIC ||
+       *callee == rtabi.RT_INTRIN_ASSERT_FAIL ||
+       *callee == rtabi.RT_INTRIN_FATAL
+}
+
+fn ke_const_val(f &mir.MFn, op int, ok $&bool) int {
+    if op <= -2 {
+        ci := 0 - op - 2
+        if ci >= 0 && ci < f.consts.len {
+            *ok = true
+            << f.consts[ci]
+        }
+    }
+    *ok = false
+    << 0
+}
+
+pub fn kernel_unpack_threads(packed int, tx $&int, ty $&int, tz $&int) {
+    $x := packed & 65535
+    $y := (packed >> 16) & 65535
+    $z := (packed >> 32) & 65535
+    if x <= 0 { x = 64 }
+    if y <= 0 { y = 1 }
+    if z <= 0 { z = 1 }
+    *tx = x
+    *ty = y
+    *tz = z
+}
+
+// Bit-exact IEEE-754 binary64 -> binary32 conversion in pure integer arithmetic.
+pub fn ke_f64_bits_to_f32_bits(bits64 int) int {
+    sign := ((bits64 >> 63) & 1) << 31
+    exp64 := (bits64 >> 52) & 0x7ff
+    mant64 := bits64 & 0xfffffffffffff
+    if exp64 == 0 {
+        << sign & 0xffffffff
+    }
+    if exp64 == 0x7ff {
+        m := (mant64 >> 29) & 0x7fffff
+        $payload := m
+        if mant64 != 0 && payload == 0 { payload = 1 }
+        << (sign | (0xff << 23) | payload) & 0xffffffff
+    }
+    $exp32 := exp64 - 1023 + 127
+    if exp32 <= 0 {
+        << sign & 0xffffffff
+    }
+    if exp32 >= 255 {
+        << (sign | (0xff << 23)) & 0xffffffff
+    }
+    $mant32 := (mant64 + 0x10000000) >> 29
+    if mant32 >= 0x800000 {
+        mant32 = 0
+        exp32 += 1
+        if exp32 >= 255 {
+            << (sign | (0xff << 23)) & 0xffffffff
+        }
+    }
+    << (sign | (exp32 << 23) | (mant32 & 0x7fffff)) & 0xffffffff
+}
+
+fn ke_hex_u32(v int) string {
+    $out := "0x"
+    $sh := 28
+    while sh >= 0 {
+        nib := (v >> sh) & 15
+        if nib < 10 { out.push_byte(48 + nib) }
+        else { out.push_byte(97 + (nib - 10)) }
+        sh -= 4
+    }
+    out.push_byte(117) // 'u'
+    << out
+}
+
+fn ke_param_is_supported(code int) bool {
+    if code == 1 || code == 4 || code == 8 || code == 9 || code == 13 || code == 14 {
+        << true
+    }
+    if code == 301 || code == 401 || code == 304 || code == 404 ||
+       code == 308 || code == 408 || code == 309 || code == 409 ||
+       code == 314 || code == 414 {
+        << true
+    }
+    << false
+}
+
+fn ke_param_is_slice(code int) bool {
+    << code >= 300 && code < 500
+}
+
+fn ke_param_is_mut_slice(code int) bool {
+    << code >= 400 && code < 500
+}
+
+fn ke_param_elem_ty(code int) int {
+    if code >= 400 { << code - 400 }
+    if code >= 300 { << code - 300 }
+    << code
+}
+
+pub fn validate_kernel_fn(f &mir.MFn, errs $&[]string) bool {
+    $kname := f.label + ""
+    if f.name.len > 0 { kname = f.name + "" }
+    if f.ret != 0 {
+        errs.push("@kernel error in '" + kname + "': compute kernel must return void")
+        << false
+    }
+    if f.nparams <= 0 || f.ami_param_tys.len != f.nparams {
+        errs.push("@kernel error in '" + kname + "': compute kernel requires at least one buffer parameter")
+        << false
+    }
+    $has_mut_out := false
+    for pi in 0:f.nparams {
+        pt := f.ami_param_tys[pi]
+        if !ke_param_is_supported(pt) {
+            errs.push("@kernel error in '" + kname + "': parameter " + str(pi + 1) + " uses unsupported non-device type (expected &[](f32|i32|u32|f64|int), $&[](...), or scalar)")
+            << false
+        }
+        if ke_param_is_mut_slice(pt) {
+            has_mut_out = true
+        }
+    }
+    if !has_mut_out {
+        errs.push("@kernel error in '" + kname + "': compute kernel requires at least one mutable output slice ($&[]T)")
+        << false
+    }
+    for ii in 0:f.instrs.len {
+        ins := &f.instrs[ii]
+        ik := ins.kind
+        if ik == mir.MI_ASM || ik == mir.MI_CALL_IND || ik == mir.MI_MAKE_CLOSURE ||
+           ik == mir.MI_XU || ik == mir.MI_CHAN_NEW || ik == mir.MI_CHAN_SEND || ik == mir.MI_CHAN_RECV {
+            errs.push("@kernel error in '" + kname + "' (line " + str(ins.line) + "): forbidden host/dynamic instruction in @kernel")
+            << false
+        }
+        if ik == mir.MI_CALL {
+            callee := mir.mfn_sval_ref(f, ins.sym)
+            if !ke_is_trap_callee(callee) && !ke_has_prefix(callee, "_xu_math_") {
+                errs.push("@kernel error in '" + kname + "' (line " + str(ins.line) + "): unsupported host/heap call '" + *callee + "' in @kernel")
+                << false
+            }
+        }
+    }
+    << true
+}
+
+pub fn capture_kernel_snapshots(unit &mir.Mir, out_snaps $&[]mir.MFn, errs $&[]string) bool {
+    $ok := true
+    for fi in 0:unit.fns.len {
+        if !unit.fns[fi].is_kernel { -> }
+        if !validate_kernel_fn(&unit.fns[fi], errs) {
+            ok = false
+        } else {
+            out_snaps.push(mir.mfn_copy(&unit.fns[fi]))
+        }
+    }
+    << ok
+}
+
+struct KernelAnalysis {
+    gid_loc int
+    hdr_bb int
+    latch_bb int
+    latch_inc_ins int
+    bound_param int
+    bound_const int
+    desc_p []int
+    len_p []int
+    data_p []int
+    idx_op []int
+    has_idx []bool
+    temp_ty []int
+    loc_ty []int
+    trap_bb []bool
+}
+
+fn ke_analyze_kernel(f &mir.MFn) KernelAnalysis {
+    nb := f.blocks.len
+    nt := f.temps.len
+    nl := f.locals.len
+    $trap_bb := []bool{}
+    trap_bb.resize_zero(nb)
+    for bi in 0:nb {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind == mir.MI_CALL && ke_is_trap_callee(mir.mfn_sval_ref(f, ins.sym)) {
+                trap_bb[bi] = true
+                <-
+            }
+            ii = ins.next
+        }
+    }
+
+    $loc_ty := []int{}
+    for li in 0:nl {
+        if li < f.nparams && li < f.ami_param_tys.len {
+            loc_ty.push(f.ami_param_tys[li])
+        } else {
+            $lt := f.locals[li]
+            if lt != 4 && lt != 14 && lt != 8 && lt != 9 && lt != 2 { lt = 1 }
+            loc_ty.push(lt)
+        }
+    }
+
+    $desc_p := []int{}
+    $len_p := []int{}
+    $data_p := []int{}
+    $idx_op := []int{}
+    $has_idx := []bool{}
+    $scaled_idx := []int{}
+    $has_scaled := []bool{}
+    $temp_ty := []int{}
+    core.p28_sym_init_table_raw($&desc_p, nt)
+    core.p28_sym_init_table_raw($&len_p, nt)
+    core.p28_sym_init_table_raw($&data_p, nt)
+    idx_op.resize_zero(nt)
+    has_idx.resize_zero(nt)
+    scaled_idx.resize_zero(nt)
+    has_scaled.resize_zero(nt)
+    for _ in 0:nt { temp_ty.push(1) }
+
+    $gid_loc := -1
+    $hdr_bb := -1
+    $latch_bb := -1
+    $latch_inc_ins := -1
+    $bound_param := -1
+    $bound_const := -1
+    if nb >= 2 && f.blocks[0].tkind == mir.TKIND_JUMP {
+        cand_hdr := f.blocks[0].ta
+        if cand_hdr > 0 && cand_hdr < nb && f.blocks[cand_hdr].tkind == mir.TKIND_BRANCH {
+            $init_zero_loc := []bool{}
+            init_zero_loc.resize_zero(nl)
+            $loc_from_param := []int{}
+            core.p28_sym_init_table_raw($&loc_from_param, nl)
+            $t_from_param := []int{}
+            core.p28_sym_init_table_raw($&t_from_param, nt)
+            for pi in 0:f.nparams { loc_from_param[pi] = pi }
+
+            $ii0 := f.blocks[0].head
+            while ii0 >= 0 {
+                ins0 := &f.instrs[ii0]
+                if ins0.kind == mir.MI_LOAD_LOCAL && ins0.c == 0 && ins0.a >= 0 && ins0.a < nt && ins0.b >= 0 && ins0.b < nl {
+                    t_from_param[ins0.a] = loc_from_param[ins0.b]
+                } else if ins0.kind == mir.MI_STORE_LOCAL && ins0.c == 0 && ins0.a >= f.nparams && ins0.a < nl {
+                    $zok := false
+                    zv := ke_const_val(f, ins0.b, $&zok)
+                    if zok && zv == 0 {
+                        init_zero_loc[ins0.a] = true
+                    } else if ins0.b >= 0 && ins0.b < nt && t_from_param[ins0.b] >= 0 {
+                        loc_from_param[ins0.a] = t_from_param[ins0.b]
+                    }
+                }
+                ii0 = ins0.next
+            }
+            c_ta := f.blocks[cand_hdr].ta
+            $iih := f.blocks[cand_hdr].head
+            $hdr_load_loc := []int{}
+            core.p28_sym_init_table_raw($&hdr_load_loc, nt)
+            while iih >= 0 {
+                insh := &f.instrs[iih]
+                if insh.kind == mir.MI_LOAD_LOCAL && insh.c == 0 && insh.a >= 0 && insh.a < nt {
+                    hdr_load_loc[insh.a] = insh.b
+                } else if insh.kind == mir.MI_BIN && insh.a == c_ta && insh.b == mir.BIN_LT {
+                    if insh.c >= 0 && insh.c < nt && hdr_load_loc[insh.c] >= 0 && init_zero_loc[hdr_load_loc[insh.c]] {
+                        gid_loc = hdr_load_loc[insh.c]
+                        hdr_bb = cand_hdr
+                        $bc_ok := false
+                        bcv := ke_const_val(f, insh.d, $&bc_ok)
+                        if bc_ok {
+                            bound_const = bcv
+                        } else if insh.d >= 0 && insh.d < nt && hdr_load_loc[insh.d] >= 0 {
+                            bl := hdr_load_loc[insh.d]
+                            if loc_from_param[bl] >= 0 {
+                                bound_param = loc_from_param[bl]
+                            }
+                        } else if insh.d >= 0 && insh.d < nt && t_from_param[insh.d] >= 0 {
+                            bound_param = t_from_param[insh.d]
+                        }
+                    }
+                }
+                iih = insh.next
+            }
+            if gid_loc >= 0 {
+                for lbi in 1:nb {
+                    if f.blocks[lbi].tkind == mir.TKIND_JUMP && f.blocks[lbi].ta == hdr_bb {
+                        latch_bb = lbi
+                        $iil := f.blocks[lbi].head
+                        while iil >= 0 {
+                            if f.instrs[iil].kind == mir.MI_STORE_LOCAL && f.instrs[iil].a == gid_loc {
+                                latch_inc_ins = iil
+                            }
+                            iil = f.instrs[iil].next
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for _ in 0:3 {
+        for ii in 0:f.instrs.len {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_LOAD_LOCAL && ins.c == 0 && ins.a >= 0 && ins.a < nt && ins.b >= 0 && ins.b < nl {
+                lt := loc_ty[ins.b]
+                if ke_param_is_slice(lt) {
+                    desc_p[ins.a] = ins.b
+                } else {
+                    temp_ty[ins.a] = lt
+                }
+            } else if k == mir.MI_STORE_LOCAL && ins.c == 0 && ins.a >= f.nparams && ins.a < nl && ins.b >= 0 && ins.b < nt {
+                bt := temp_ty[ins.b]
+                if bt == 14 || bt == 4 || bt == 8 || bt == 9 {
+                    loc_ty[ins.a] = bt
+                }
+            } else if k == mir.MI_COPY && ins.a >= 0 && ins.a < nt && ins.b >= 0 && ins.b < nt {
+                temp_ty[ins.a] = temp_ty[ins.b]
+                if desc_p[ins.b] >= 0 { desc_p[ins.a] = desc_p[ins.b] }
+                if len_p[ins.b] >= 0 { len_p[ins.a] = len_p[ins.b] }
+                if data_p[ins.b] >= 0 {
+                    data_p[ins.a] = data_p[ins.b]
+                    idx_op[ins.a] = idx_op[ins.b]
+                    has_idx[ins.a] = has_idx[ins.b]
+                }
+                if has_scaled[ins.b] {
+                    scaled_idx[ins.a] = scaled_idx[ins.b]
+                    has_scaled[ins.a] = true
+                }
+            } else if k == mir.MI_LOAD_PTR && ins.a >= 0 && ins.a < nt && ins.b >= 0 && ins.b < nt {
+                if desc_p[ins.b] >= 0 && ins.c == 0 && ins.d == 8 {
+                    data_p[ins.a] = desc_p[ins.b]
+                    has_idx[ins.a] = false
+                } else if desc_p[ins.b] >= 0 && ins.c == 8 && ins.d == 8 {
+                    len_p[ins.a] = desc_p[ins.b]
+                    temp_ty[ins.a] = 1
+                } else if data_p[ins.b] >= 0 {
+                    p_idx := data_p[ins.b]
+                    temp_ty[ins.a] = ke_param_elem_ty(f.ami_param_tys[p_idx])
+                }
+            } else if k == mir.MI_BIN && ins.a >= 0 && ins.a < nt {
+                op := ins.b
+                if op >= mir.BIN_F32_ADD && op <= mir.BIN_F32_DIV {
+                    temp_ty[ins.a] = 14
+                } else if op >= mir.BIN_FADD && op <= mir.BIN_FDIV {
+                    temp_ty[ins.a] = 4
+                } else if (op >= mir.BIN_EQ && op <= mir.BIN_GE) ||
+                          (op >= mir.BIN_FEQ && op <= mir.BIN_FGE) ||
+                          (op >= mir.BIN_F32_EQ && op <= mir.BIN_F32_GE) {
+                    temp_ty[ins.a] = 2
+                } else if op == mir.BIN_MUL {
+                    $rok := false
+                    rv := ke_const_val(f, ins.d, $&rok)
+                    if rok && (rv == 4 || rv == 8) {
+                        scaled_idx[ins.a] = ins.c
+                        has_scaled[ins.a] = true
+                    }
+                } else if op == mir.BIN_ADD {
+                    if ins.c >= 0 && ins.c < nt && data_p[ins.c] >= 0 {
+                        data_p[ins.a] = data_p[ins.c]
+                        if ins.d >= 0 && ins.d < nt && has_scaled[ins.d] {
+                            idx_op[ins.a] = scaled_idx[ins.d]
+                            has_idx[ins.a] = true
+                        } else {
+                            idx_op[ins.a] = ins.d
+                            has_idx[ins.a] = true
+                        }
+                    }
+                } else if op == mir.BIN_XOR {
+                    $rok := false
+                    rv := ke_const_val(f, ins.d, $&rok)
+                    if rok && rv == 2147483648 {
+                        temp_ty[ins.a] = 14
+                    } else if rok && rv == (1 << 63) {
+                        temp_ty[ins.a] = 4
+                    }
+                }
+            } else if k == mir.MI_UN && ins.a >= 0 && ins.a < nt {
+                if ins.b == mir.UN_F32_STORE { temp_ty[ins.a] = 14 }
+                else if ins.b == mir.UN_F32_LOAD || ins.b == mir.UN_FSQRT || ins.b == mir.UN_I2F { temp_ty[ins.a] = 4 }
+                else if ins.b == mir.UN_F2I { temp_ty[ins.a] = 1 }
+            } else if k == mir.MI_SELECT && ins.a >= 0 && ins.a < nt {
+                if ins.c >= 0 && ins.c < nt { temp_ty[ins.a] = temp_ty[ins.c] }
+                else if ins.d >= 0 && ins.d < nt { temp_ty[ins.a] = temp_ty[ins.d] }
+            }
+        }
+    }
+
+    << KernelAnalysis{
+        gid_loc: gid_loc,
+        hdr_bb: hdr_bb,
+        latch_bb: latch_bb,
+        latch_inc_ins: latch_inc_ins,
+        bound_param: bound_param,
+        bound_const: bound_const,
+        desc_p: desc_p,
+        len_p: len_p,
+        data_p: data_p,
+        idx_op: idx_op,
+        has_idx: has_idx,
+        temp_ty: temp_ty,
+        loc_ty: loc_ty,
+        trap_bb: trap_bb
+    }
+}
+
+// ===== Metal Shading Language (.metal) Emitter =====
+
+fn ke_msl_scalar_type(ty int) string {
+    if ty == 14 || ty == 4 { << "float" }
+    if ty == 8 { << "int" }
+    if ty == 9 { << "uint" }
+    if ty == 13 { << "ulong" }
+    if ty == 2 { << "bool" }
+    << "long"
+}
+
+fn ke_msl_param_name(f &mir.MFn, pi int) string {
+    if pi >= 0 && pi < f.local_names.len && f.local_names[pi].len > 0 && (f.local_names[pi][0] & 255) != 46 {
+        << "p_" + f.local_names[pi]
+    }
+    << "p_arg" + str(pi)
+}
+
+fn ke_msl_val(f &mir.MFn, ka &KernelAnalysis, op int, expect_ty int) string {
+    if op >= 0 && op < ka.temp_ty.len {
+        if ka.len_p[op] >= 0 {
+            // In GPU storage buffers, runtime bound check uses explicit grid bound or huge sentinel 0x3fffffffL.
+            if ka.bound_param >= 0 {
+                << "((long)" + ke_msl_param_name(f, ka.bound_param) + ")"
+            }
+            if ka.bound_const >= 0 {
+                << str(ka.bound_const) + "L"
+            }
+            << "1073741824L"
+        }
+        << "t" + str(op)
+    }
+    $cok := false
+    cv := ke_const_val(f, op, $&cok)
+    if !cok { << "0" }
+    if expect_ty == 14 {
+        << "as_type<float>(" + ke_hex_u32(cv & 0xffffffff) + ")"
+    }
+    if expect_ty == 4 {
+        << "as_type<float>(" + ke_hex_u32(ke_f64_bits_to_f32_bits(cv)) + ")"
+    }
+    if expect_ty == 2 {
+        if cv != 0 { << "true" }
+        << "false"
+    }
+    if expect_ty == 8 { << str(cv) }
+    if expect_ty == 9 { << str(cv & 0xffffffff) + "u" }
+    << str(cv) + "L"
+}
+
+fn ke_emit_one_msl(f &mir.MFn, out $&string) {
+    ka := ke_analyze_kernel(f)
+    $tx := 64
+    $ty := 1
+    $tz := 1
+    kernel_unpack_threads(f.kernel_threads, $&tx, $&ty, $&tz)
+    $kname := f.label + ""
+    if f.name.len > 0 { kname = f.name + "" }
+
+    out.push_str("// @kernel " + kname + " (threads_per_threadgroup = " + str(tx) + "x" + str(ty) + "x" + str(tz) + ")\n")
+    out.push_str("kernel void " + kname + "(\n")
+    for pi in 0:f.nparams {
+        pt := f.ami_param_tys[pi]
+        pname := ke_msl_param_name(f, pi)
+        if ke_param_is_slice(pt) {
+            et := ke_msl_scalar_type(ke_param_elem_ty(pt))
+            if ke_param_is_mut_slice(pt) {
+                out.push_str("    device " + et + "* " + pname + " [[buffer(" + str(pi) + ")]],\n")
+            } else {
+                out.push_str("    device const " + et + "* " + pname + " [[buffer(" + str(pi) + ")]],\n")
+            }
+        } else {
+            st := ke_msl_scalar_type(pt)
+            out.push_str("    constant " + st + "& " + pname + " [[buffer(" + str(pi) + ")]],\n")
+        }
+    }
+    out.push_str("    uint3 _xu_tid [[thread_position_in_grid]]\n) {\n")
+
+    // Declare locals (`0..nl-1` non-slice locals, binding `gid_loc` directly to `(long)_xu_tid.x`).
+    for li in 0:f.locals.len {
+        lt := ka.loc_ty[li]
+        if ke_param_is_slice(lt) { -> }
+        st := ke_msl_scalar_type(lt)
+        if li == ka.gid_loc {
+            out.push_str("    " + st + " l" + str(li) + " = (" + st + ")_xu_tid.x;\n")
+        } else if li < f.nparams {
+            out.push_str("    " + st + " l" + str(li) + " = " + ke_msl_param_name(f, li) + ";\n")
+        } else {
+            out.push_str("    " + st + " l" + str(li) + " = 0;\n")
+        }
+    }
+    for ti in 0:f.temps.len {
+        if ka.desc_p[ti] >= 0 || ka.data_p[ti] >= 0 || ka.len_p[ti] >= 0 { -> }
+        st := ke_msl_scalar_type(ka.temp_ty[ti])
+        out.push_str("    " + st + " t" + str(ti) + " = 0;\n")
+    }
+
+    if ka.gid_loc >= 0 {
+        if ka.bound_param >= 0 {
+            out.push_str("    if (l" + str(ka.gid_loc) + " >= (long)" + ke_msl_param_name(f, ka.bound_param) + ") { return; }\n")
+        } else if ka.bound_const >= 0 {
+            out.push_str("    if (l" + str(ka.gid_loc) + " >= " + str(ka.bound_const) + "L) { return; }\n")
+        }
+    }
+
+    // Emit non-trap blocks in linear order; SPMD outer loop header/latch turns into single-thread execution!
+    for bi in 0:f.blocks.len {
+        if ka.trap_bb[bi] { -> }
+        if bi == ka.hdr_bb || bi == ka.latch_bb { -> }
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if bi == 0 && k == mir.MI_STORE_LOCAL && ins.a == ka.gid_loc {
+                ii = ins.next
+                ->
+            }
+            if ii == ka.latch_inc_ins {
+                ii = ins.next
+                ->
+            }
+            if k == mir.MI_LOAD_LOCAL && ins.c == 0 && ins.a >= 0 && ka.desc_p[ins.a] < 0 {
+                out.push_str("    t" + str(ins.a) + " = l" + str(ins.b) + ";\n")
+            } else if k == mir.MI_STORE_LOCAL && ins.c == 0 && ins.a >= 0 && !ke_param_is_slice(ka.loc_ty[ins.a]) {
+                out.push_str("    l" + str(ins.a) + " = " + ke_msl_val(f, &ka, ins.b, ka.loc_ty[ins.a]) + ";\n")
+            } else if k == mir.MI_COPY && ins.a >= 0 && ka.desc_p[ins.a] < 0 && ka.data_p[ins.a] < 0 && ka.len_p[ins.a] < 0 {
+                out.push_str("    t" + str(ins.a) + " = " + ke_msl_val(f, &ka, ins.b, ka.temp_ty[ins.a]) + ";\n")
+            } else if k == mir.MI_LOAD_PTR && ins.a >= 0 && ins.b >= 0 && ka.data_p[ins.b] >= 0 {
+                p_idx := ka.data_p[ins.b]
+                pname := ke_msl_param_name(f, p_idx)
+                ety0 := ke_param_elem_ty(f.ami_param_tys[p_idx])
+                $idx_s := "0"
+                if ka.has_idx[ins.b] {
+                    idx_s = ke_msl_val(f, &ka, ka.idx_op[ins.b], 1)
+                }
+                esz_sh := ke_sel_int(ety0 == 14 || ety0 == 8 || ety0 == 9, 2, 3)
+                extra_i := ins.c >> esz_sh
+                if extra_i != 0 { idx_s = "(" + idx_s + " + " + str(extra_i) + "L)" }
+                out.push_str("    t" + str(ins.a) + " = " + pname + "[" + idx_s + "];\n")
+            } else if k == mir.MI_STORE_PTR && ins.a >= 0 && ka.data_p[ins.a] >= 0 {
+                p_idx := ka.data_p[ins.a]
+                pname := ke_msl_param_name(f, p_idx)
+                ety := ke_param_elem_ty(f.ami_param_tys[p_idx])
+                $idx_s := "0"
+                if ka.has_idx[ins.a] {
+                    idx_s = ke_msl_val(f, &ka, ka.idx_op[ins.a], 1)
+                }
+                esz_sh := ke_sel_int(ety == 14 || ety == 8 || ety == 9, 2, 3)
+                extra_i := ins.c >> esz_sh
+                if extra_i != 0 { idx_s = "(" + idx_s + " + " + str(extra_i) + "L)" }
+                out.push_str("    " + pname + "[" + idx_s + "] = " + ke_msl_val(f, &ka, ins.b, ety) + ";\n")
+            } else if k == mir.MI_UN && ins.a >= 0 {
+                if ins.b == mir.UN_F32_STORE {
+                    out.push_str("    t" + str(ins.a) + " = (float)" + ke_msl_val(f, &ka, ins.c, 4) + ";\n")
+                } else if ins.b == mir.UN_F32_LOAD {
+                    out.push_str("    t" + str(ins.a) + " = (float)" + ke_msl_val(f, &ka, ins.c, 14) + ";\n")
+                } else if ins.b == mir.UN_FSQRT {
+                    out.push_str("    t" + str(ins.a) + " = sqrt(" + ke_msl_val(f, &ka, ins.c, 14) + ");\n")
+                } else if ins.b == mir.UN_I2F {
+                    out.push_str("    t" + str(ins.a) + " = (float)" + ke_msl_val(f, &ka, ins.c, 1) + ";\n")
+                } else if ins.b == mir.UN_F2I {
+                    out.push_str("    t" + str(ins.a) + " = (long)" + ke_msl_val(f, &ka, ins.c, 14) + ";\n")
+                }
+            } else if k == mir.MI_SELECT && ins.a >= 0 {
+                ety := ka.temp_ty[ins.a]
+                cs := ke_msl_val(f, &ka, ins.b, 2)
+                ts := ke_msl_val(f, &ka, ins.c, ety)
+                fs := ke_msl_val(f, &ka, ins.d, ety)
+                out.push_str("    t" + str(ins.a) + " = (" + cs + ") ? (" + ts + ") : (" + fs + ");\n")
+            } else if k == mir.MI_BIN && ins.a >= 0 && ka.data_p[ins.a] < 0 {
+                op := ins.b
+                $oty := 1
+                if (op >= mir.BIN_F32_ADD && op <= mir.BIN_F32_GE) { oty = 14 }
+                else if (op >= mir.BIN_FADD && op <= mir.BIN_FGE) { oty = 4 }
+                else if ins.c >= 0 && ins.c < ka.temp_ty.len { oty = ka.temp_ty[ins.c] }
+                ls := ke_msl_val(f, &ka, ins.c, oty)
+                rs := ke_msl_val(f, &ka, ins.d, oty)
+                $sym := ""
+                if op == mir.BIN_ADD || op == mir.BIN_FADD || op == mir.BIN_F32_ADD { sym = "+" }
+                else if op == mir.BIN_SUB || op == mir.BIN_FSUB || op == mir.BIN_F32_SUB { sym = "-" }
+                else if op == mir.BIN_MUL || op == mir.BIN_FMUL || op == mir.BIN_F32_MUL { sym = "*" }
+                else if op == mir.BIN_DIV || op == mir.BIN_FDIV || op == mir.BIN_F32_DIV { sym = "/" }
+                else if op == mir.BIN_MOD { sym = "%" }
+                else if op == mir.BIN_EQ || op == mir.BIN_FEQ || op == mir.BIN_F32_EQ { sym = "==" }
+                else if op == mir.BIN_NE || op == mir.BIN_FNE || op == mir.BIN_F32_NE { sym = "!=" }
+                else if op == mir.BIN_LT || op == mir.BIN_FLT || op == mir.BIN_F32_LT { sym = "<" }
+                else if op == mir.BIN_LE || op == mir.BIN_FLE || op == mir.BIN_F32_LE { sym = "<=" }
+                else if op == mir.BIN_GT || op == mir.BIN_FGT || op == mir.BIN_F32_GT { sym = ">" }
+                else if op == mir.BIN_GE || op == mir.BIN_FGE || op == mir.BIN_F32_GE { sym = ">=" }
+                else if op == mir.BIN_AND {
+                    if oty == 2 { sym = "&&" } else { sym = "&" }
+                } else if op == mir.BIN_OR {
+                    if oty == 2 { sym = "||" } else { sym = "|" }
+                } else if op == mir.BIN_XOR {
+                    $rok := false
+                    rv := ke_const_val(f, ins.d, $&rok)
+                    if rok && (rv == 2147483648 || rv == (1 << 63)) {
+                        out.push_str("    t" + str(ins.a) + " = -(" + ls + ");\n")
+                        ii = ins.next
+                        ->
+                    }
+                    sym = "^"
+                } else if op == mir.BIN_SHL { sym = "<<" }
+                else if op == mir.BIN_SHR { sym = ">>" }
+
+                if sym.len > 0 {
+                    out.push_str("    t" + str(ins.a) + " = (" + ls + " " + sym + " " + rs + ");\n")
+                }
+            }
+            ii = ins.next
+        }
+        blk := &f.blocks[bi]
+        if blk.tkind == mir.TKIND_BRANCH && blk.ta >= 0 {
+            tb_trap := blk.tb >= 0 && blk.tb < f.blocks.len && ka.trap_bb[blk.tb]
+            tc_trap := blk.tc >= 0 && blk.tc < f.blocks.len && ka.trap_bb[blk.tc]
+            tb_exit := blk.tb == ka.latch_bb
+            tc_exit := blk.tc == ka.latch_bb
+            if tb_trap && !tc_trap {
+                out.push_str("    if (t" + str(blk.ta) + ") { return; }\n")
+            } else if tc_trap && !tb_trap {
+                out.push_str("    if (!(t" + str(blk.ta) + ")) { return; }\n")
+            } else if tc_exit && !tb_exit {
+                out.push_str("    if (!(t" + str(blk.ta) + ")) { return; }\n")
+            } else if tb_exit && !tc_exit {
+                out.push_str("    if (t" + str(blk.ta) + ") { return; }\n")
+            }
+        }
+    }
+    out.push_str("}\n\n")
+}
+
+pub fn emit_kernels_msl(snaps &[]mir.MFn, errs $&[]string) string {
+    if snaps.len == 0 {
+        errs.push("--emit-msl requires at least one @kernel function in the module")
+        << ""
+    }
+    $out := "// Generated by Xu Unified Compute Kernel Layer (@kernel -> Metal MSL)\n"
+    out.push_str("#include <metal_stdlib>\n")
+    out.push_str("using namespace metal;\n\n")
+    for i in 0:snaps.len {
+        ke_emit_one_msl(&snaps[i], $&out)
+    }
+    << out
+}
+
+// ===== Vulkan Compute SPIR-V 1.0 Binary (.spv) Emitter & Validator =====
+
+struct SpvMod {
+    next_id int
+    caps []int
+    exts []int
+    mem_model []int
+    entries []int
+    exec_modes []int
+    decorations []int
+    types_globals []int
+    funcs []int
+}
+
+fn spv_mod_new() SpvMod {
+    << SpvMod{
+        next_id: 1,
+        caps: []int{},
+        exts: []int{},
+        mem_model: []int{},
+        entries: []int{},
+        exec_modes: []int{},
+        decorations: []int{},
+        types_globals: []int{},
+        funcs: []int{}
+    }
+}
+
+fn (m $&SpvMod) alloc_id() int {
+    id := m.next_id
+    m.next_id += 1
+    << id
+}
+
+fn spv_push_op(sec $&[]int, opcode int, args &[]int) {
+    wc := 1 + args.len
+    sec.push(((wc & 0xffff) << 16) | (opcode & 0xffff))
+    for i in 0:args.len {
+        sec.push(args[i] & 0xffffffff)
+    }
+}
+
+fn spv_op0(sec $&[]int, opcode int) {
+    sec.push((1 << 16) | (opcode & 0xffff))
+}
+
+fn spv_op1(sec $&[]int, opcode int, a0 int) {
+    sec.push((2 << 16) | (opcode & 0xffff))
+    sec.push(a0 & 0xffffffff)
+}
+
+fn spv_op2(sec $&[]int, opcode int, a0 int, a1 int) {
+    sec.push((3 << 16) | (opcode & 0xffff))
+    sec.push(a0 & 0xffffffff)
+    sec.push(a1 & 0xffffffff)
+}
+
+fn spv_op3(sec $&[]int, opcode int, a0 int, a1 int, a2 int) {
+    sec.push((4 << 16) | (opcode & 0xffff))
+    sec.push(a0 & 0xffffffff)
+    sec.push(a1 & 0xffffffff)
+    sec.push(a2 & 0xffffffff)
+}
+
+fn spv_op4(sec $&[]int, opcode int, a0 int, a1 int, a2 int, a3 int) {
+    sec.push((5 << 16) | (opcode & 0xffff))
+    sec.push(a0 & 0xffffffff)
+    sec.push(a1 & 0xffffffff)
+    sec.push(a2 & 0xffffffff)
+    sec.push(a3 & 0xffffffff)
+}
+
+fn spv_op5(sec $&[]int, opcode int, a0 int, a1 int, a2 int, a3 int, a4 int) {
+    sec.push((6 << 16) | (opcode & 0xffff))
+    sec.push(a0 & 0xffffffff)
+    sec.push(a1 & 0xffffffff)
+    sec.push(a2 & 0xffffffff)
+    sec.push(a3 & 0xffffffff)
+    sec.push(a4 & 0xffffffff)
+}
+
+fn spv_pack_str_words(s &string) []int {
+    $words := []int{}
+    $i := 0
+    while i < s.len {
+        b0 := (*s)[i] & 255
+        $b1 := 0
+        $b2 := 0
+        $b3 := 0
+        if i + 1 < s.len { b1 = (*s)[i + 1] & 255 }
+        if i + 2 < s.len { b2 = (*s)[i + 2] & 255 }
+        if i + 3 < s.len { b3 = (*s)[i + 3] & 255 }
+        words.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+        i += 4
+    }
+    if (s.len & 3) == 0 {
+        words.push(0)
+    }
+    << words
+}
+
+fn spv_intern_const32(m $&SpvMod, ty_id int, bits32 int, keys $&[]int, vals $&[]int) int {
+    key := ((ty_id & 0xffff) << 32) | (bits32 & 0xffffffff)
+    for i in 0:keys.len {
+        if keys[i] == key { << vals[i] }
+    }
+    cid := m.alloc_id()
+    spv_op3($&m.types_globals, 43, ty_id, cid, bits32 & 0xffffffff) // OpConstant
+    keys.push(key)
+    vals.push(cid)
+    << cid
+}
+
+fn ke_spv_val_id(
+    f &mir.MFn,
+    ka &KernelAnalysis,
+    m $&SpvMod,
+    op int,
+    want_ty int, // 0=int32, 1=float32, 2=bool
+    ty_int int,
+    ty_flt int,
+    const_true int,
+    const_false int,
+    ckeys $&[]int,
+    cvals $&[]int,
+    temp_ids &[]int,
+    bound_id int
+) int {
+    if op >= 0 && op < temp_ids.len {
+        if ka.len_p[op] >= 0 && bound_id > 0 {
+            << bound_id
+        }
+        if temp_ids[op] > 0 {
+            << temp_ids[op]
+        }
+    }
+    $cok := false
+    $cv := ke_const_val(f, op, $&cok)
+    if !cok { cv = 0 }
+    if want_ty == 2 {
+        << ke_sel_int(cv != 0, const_true, const_false)
+    }
+    if want_ty == 1 {
+        $fb := cv & 0xffffffff
+        // Distinguish f64 bit constant vs pre-packed f32 bit constant:
+        if (cv >> 32) != 0 || cv == 0 {
+            fb = ke_f64_bits_to_f32_bits(cv)
+        }
+        << spv_intern_const32(m, ty_flt, fb, ckeys, cvals)
+    }
+    << spv_intern_const32(m, ty_int, cv & 0xffffffff, ckeys, cvals)
+}
+
+pub fn validate_kernel_spirv_bytes(bytes &[]u8) string {
+    if bytes.len < 20 { << "SPIR-V binary shorter than 20-byte header" }
+    if (bytes.len & 3) != 0 { << "SPIR-V binary byte size is not 4-byte word aligned" }
+    $words := []int{}
+    $pos := 0
+    while pos < bytes.len {
+        b0 := int(bytes[pos]) & 255
+        b1 := int(bytes[pos + 1]) & 255
+        b2 := int(bytes[pos + 2]) & 255
+        b3 := int(bytes[pos + 3]) & 255
+        words.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+        pos += 4
+    }
+    if words[0] != SPV_MAGIC_NUM { << "invalid SPIR-V magic word" }
+    if words[1] != SPV_VERSION_1_0 { << "unexpected SPIR-V version word" }
+    if words[3] <= 1 { << "invalid SPIR-V ID bound" }
+    if words[4] != 0 { << "non-zero SPIR-V reserved schema word" }
+
+    $has_cap := false
+    $has_mem := false
+    $has_entry := false
+    $has_local_size := false
+    $fn_depth := 0
+    $fn_count := 0
+    $wi := 5
+    while wi < words.len {
+        hdr := words[wi]
+        wc := (hdr >> 16) & 0xffff
+        op := hdr & 0xffff
+        if wc <= 0 || wi + wc > words.len {
+            << "truncated or zero-length SPIR-V instruction at word " + str(wi)
+        }
+        if op == 17 { has_cap = true }
+        else if op == 14 { has_mem = true }
+        else if op == 15 { has_entry = true }
+        else if op == 16 && wc >= 3 && words[wi + 2] == 17 { has_local_size = true }
+        else if op == 54 { fn_depth += 1  fn_count += 1 }
+        else if op == 56 {
+            if fn_depth <= 0 { << "unmatched OpFunctionEnd in SPIR-V module" }
+            fn_depth -= 1
+        }
+        wi += wc
+    }
+    if !has_cap { << "missing OpCapability in SPIR-V module" }
+    if !has_mem { << "missing OpMemoryModel in SPIR-V module" }
+    if !has_entry { << "missing OpEntryPoint in SPIR-V module" }
+    if !has_local_size { << "missing OpExecutionMode LocalSize in SPIR-V module" }
+    if fn_depth != 0 || fn_count <= 0 { << "unbalanced or missing OpFunction in SPIR-V module" }
+    << ""
+}
+
+pub fn emit_kernels_spirv(snaps &[]mir.MFn, out_buf $&mc.CodeBuffer, errs $&[]string) bool {
+    if snaps.len == 0 {
+        errs.push("--emit-spirv requires at least one @kernel function in the module")
+        << false
+    }
+    $m := spv_mod_new()
+    spv_op1($&m.caps, 17, 1) // Capability Shader = 1
+
+    glsl_ext := m.alloc_id()
+    glsl_name := "GLSL.std.450"
+    $ext_args := []int{}
+    ext_args.push(glsl_ext)
+    ext_str_w := spv_pack_str_words(&glsl_name)
+    for i in 0:ext_str_w.len { ext_args.push(ext_str_w[i]) }
+    spv_push_op($&m.exts, 11, &ext_args) // OpExtInstImport
+
+    spv_op2($&m.mem_model, 14, 0, 1) // Logical(0), GLSL450(1)
+
+    // Core SPIR-V scalar/vector/pointer types.
+    ty_void := m.alloc_id()
+    spv_op1($&m.types_globals, 19, ty_void)
+    ty_fn_void := m.alloc_id()
+    spv_op2($&m.types_globals, 33, ty_fn_void, ty_void)
+    ty_bool := m.alloc_id()
+    spv_op1($&m.types_globals, 20, ty_bool)
+    ty_uint := m.alloc_id()
+    spv_op3($&m.types_globals, 21, ty_uint, 32, 0)
+    ty_int := m.alloc_id()
+    spv_op3($&m.types_globals, 21, ty_int, 32, 1)
+    ty_flt := m.alloc_id()
+    spv_op2($&m.types_globals, 22, ty_flt, 32)
+    ty_uvec3 := m.alloc_id()
+    spv_op3($&m.types_globals, 23, ty_uvec3, ty_uint, 3)
+    ty_ptr_in_uvec3 := m.alloc_id()
+    spv_op3($&m.types_globals, 32, ty_ptr_in_uvec3, 1, ty_uvec3)
+    ty_ptr_in_uint := m.alloc_id()
+    spv_op3($&m.types_globals, 32, ty_ptr_in_uint, 1, ty_uint)
+
+    ty_ptr_fn_int := m.alloc_id()
+    spv_op3($&m.types_globals, 32, ty_ptr_fn_int, 7, ty_int)
+    ty_ptr_fn_flt := m.alloc_id()
+    spv_op3($&m.types_globals, 32, ty_ptr_fn_flt, 7, ty_flt)
+    ty_ptr_fn_bool := m.alloc_id()
+    spv_op3($&m.types_globals, 32, ty_ptr_fn_bool, 7, ty_bool)
+
+    ty_ptr_uni_int := m.alloc_id()
+    spv_op3($&m.types_globals, 32, ty_ptr_uni_int, 2, ty_int)
+    ty_ptr_uni_flt := m.alloc_id()
+    spv_op3($&m.types_globals, 32, ty_ptr_uni_flt, 2, ty_flt)
+
+    const_true := m.alloc_id()
+    spv_op2($&m.types_globals, 41, ty_bool, const_true) // OpConstantTrue
+    const_false := m.alloc_id()
+    spv_op2($&m.types_globals, 42, ty_bool, const_false) // OpConstantFalse
+
+    $ckeys := []int{}
+    $cvals := []int{}
+    c_u0 := spv_intern_const32($&m, ty_uint, 0, $&ckeys, $&cvals)
+    c_i0 := spv_intern_const32($&m, ty_int, 0, $&ckeys, $&cvals)
+    c_f0 := spv_intern_const32($&m, ty_flt, 0, $&ckeys, $&cvals)
+    c_big := spv_intern_const32($&m, ty_int, 1073741824, $&ckeys, $&cvals)
+
+    // GlobalInvocationID built-in input variable.
+    var_gid := m.alloc_id()
+    spv_op3($&m.types_globals, 59, ty_ptr_in_uvec3, var_gid, 1) // OpVariable Input
+    spv_op3($&m.decorations, 71, var_gid, 11, 28) // BuiltIn(11) GlobalInvocationId(28)
+
+    for ki in 0:snaps.len {
+        f := &snaps[ki]
+        ka := ke_analyze_kernel(f)
+        fn_id := m.alloc_id()
+        $kname := f.label + ""
+        if f.name.len > 0 { kname = f.name + "" }
+
+        $ep_args := []int{} // GLCompute = 5
+        ep_args.push(5)
+        ep_args.push(fn_id)
+        ep_name_w := spv_pack_str_words(&kname)
+        for wi in 0:ep_name_w.len { ep_args.push(ep_name_w[wi]) }
+        ep_args.push(var_gid)
+        spv_push_op($&m.entries, 15, &ep_args)
+
+        $tx := 64
+        $ty := 1
+        $tz := 1
+        kernel_unpack_threads(f.kernel_threads, $&tx, $&ty, $&tz)
+        spv_op5($&m.exec_modes, 16, fn_id, 17, tx, ty, tz) // LocalSize = 17
+
+        // Declare descriptor-set 0 storage buffers for slice params and uniform block for scalar params.
+        $param_var_ids := []int{}
+        $param_is_flt := []bool{}
+        $scalar_params := []int{}
+        $scalar_mems := []int{}
+        for pi in 0:f.nparams {
+            pt := f.ami_param_tys[pi]
+            if ke_param_is_slice(pt) {
+                ety := ke_param_elem_ty(pt)
+                is_f := ety == 14 || ety == 4
+                elem_spv := ke_sel_int(is_f, ty_flt, ty_int)
+                rarr_id := m.alloc_id()
+                spv_op2($&m.types_globals, 29, rarr_id, elem_spv) // OpTypeRuntimeArray
+                spv_op3($&m.decorations, 71, rarr_id, 6, 4) // ArrayStride 4
+
+                st_id := m.alloc_id()
+                spv_op2($&m.types_globals, 30, st_id, rarr_id) // OpTypeStruct
+                spv_op2($&m.decorations, 71, st_id, 3) // BufferBlock
+                spv_op4($&m.decorations, 72, st_id, 0, 35, 0) // Member 0 Offset 0
+                if !ke_param_is_mut_slice(pt) {
+                    spv_op3($&m.decorations, 72, st_id, 0, 24) // NonWritable
+                }
+
+                ptr_st := m.alloc_id()
+                spv_op3($&m.types_globals, 32, ptr_st, 2, st_id) // Uniform
+                var_id := m.alloc_id()
+                spv_op3($&m.types_globals, 59, ptr_st, var_id, 2)
+                spv_op3($&m.decorations, 71, var_id, 34, ki) // DescriptorSet = ki
+                spv_op3($&m.decorations, 71, var_id, 33, pi) // Binding = pi
+                param_var_ids.push(var_id)
+                param_is_flt.push(is_f)
+            } else {
+                param_var_ids.push(-1)
+                param_is_flt.push(pt == 14 || pt == 4)
+                scalar_mems.push(scalar_params.len)
+                scalar_params.push(pi)
+            }
+        }
+
+        $ubo_var_id := -1
+        if scalar_params.len > 0 {
+            ust_id := m.alloc_id()
+            $ust_args := []int{}
+            ust_args.push(ust_id)
+            for si in 0:scalar_params.len {
+                pi := scalar_params[si]
+                pt := f.ami_param_tys[pi]
+                ust_args.push(ke_sel_int(pt == 14 || pt == 4, ty_flt, ty_int))
+                spv_op4($&m.decorations, 72, ust_id, si, 35, si * 4)
+            }
+            spv_push_op($&m.types_globals, 30, &ust_args)
+            spv_op2($&m.decorations, 71, ust_id, 2) // Block
+            ptr_ust := m.alloc_id()
+            spv_op3($&m.types_globals, 32, ptr_ust, 2, ust_id)
+            ubo_var_id = m.alloc_id()
+            spv_op3($&m.types_globals, 59, ptr_ust, ubo_var_id, 2)
+            spv_op3($&m.decorations, 71, ubo_var_id, 34, ki)
+            spv_op3($&m.decorations, 71, ubo_var_id, 33, f.nparams)
+        }
+
+        // Emit OpFunction + entry block + Function-scoped variables.
+        spv_op4($&m.funcs, 54, ty_void, fn_id, 0, ty_fn_void)
+        lbl_entry := m.alloc_id()
+        spv_op1($&m.funcs, 248, lbl_entry)
+
+        $loc_var_ids := []int{}
+        $loc_is_flt := []bool{}
+        $loc_is_bool := []bool{}
+        for li in 0:f.locals.len {
+            lt := ka.loc_ty[li]
+            if ke_param_is_slice(lt) {
+                loc_var_ids.push(-1)
+                loc_is_flt.push(false)
+                loc_is_bool.push(false)
+            } else if lt == 14 || lt == 4 {
+                vid := m.alloc_id()
+                spv_op3($&m.funcs, 59, ty_ptr_fn_flt, vid, 7)
+                loc_var_ids.push(vid)
+                loc_is_flt.push(true)
+                loc_is_bool.push(false)
+            } else if lt == 2 {
+                vid := m.alloc_id()
+                spv_op3($&m.funcs, 59, ty_ptr_fn_bool, vid, 7)
+                loc_var_ids.push(vid)
+                loc_is_flt.push(false)
+                loc_is_bool.push(true)
+            } else {
+                vid := m.alloc_id()
+                spv_op3($&m.funcs, 59, ty_ptr_fn_int, vid, 7)
+                loc_var_ids.push(vid)
+                loc_is_flt.push(false)
+                loc_is_bool.push(false)
+            }
+        }
+
+        // Load `gid = int(gl_GlobalInvocationID.x)`.
+        gid_ptr := m.alloc_id()
+        spv_op4($&m.funcs, 65, ty_ptr_in_uint, gid_ptr, var_gid, c_u0) // OpAccessChain
+        gid_u := m.alloc_id()
+        spv_op3($&m.funcs, 61, ty_uint, gid_u, gid_ptr) // OpLoad
+        gid_i := m.alloc_id()
+        spv_op3($&m.funcs, 124, ty_int, gid_i, gid_u) // OpBitcast
+
+        // Initialize scalar parameter locals from UBO and other locals to 0 (`gid_loc` gets `gid_i`).
+        $scalar_ord := 0
+        $bound_val_id := c_big
+        for li in 0:f.locals.len {
+            vid := loc_var_ids[li]
+            if vid < 0 { -> }
+            if li == ka.gid_loc {
+                spv_op2($&m.funcs, 62, vid, gid_i) // OpStore
+            } else if li < f.nparams && ubo_var_id > 0 {
+                c_mem := spv_intern_const32($&m, ty_int, scalar_ord, $&ckeys, $&cvals)
+                scalar_ord += 1
+                is_f := loc_is_flt[li]
+                uptr := m.alloc_id()
+                spv_op4($&m.funcs, 65, ke_sel_int(is_f, ty_ptr_uni_flt, ty_ptr_uni_int), uptr, ubo_var_id, c_mem)
+                uval := m.alloc_id()
+                spv_op3($&m.funcs, 61, ke_sel_int(is_f, ty_flt, ty_int), uval, uptr)
+                spv_op2($&m.funcs, 62, vid, uval)
+                if li == ka.bound_param {
+                    bound_val_id = uval
+                }
+            } else if loc_is_flt[li] {
+                spv_op2($&m.funcs, 62, vid, c_f0)
+            } else if loc_is_bool[li] {
+                spv_op2($&m.funcs, 62, vid, const_false)
+            } else {
+                spv_op2($&m.funcs, 62, vid, c_i0)
+            }
+        }
+        if ka.bound_const >= 0 {
+            bound_val_id = spv_intern_const32($&m, ty_int, ka.bound_const, $&ckeys, $&cvals)
+        }
+
+        // Guard `if (gid >= bound) return;` via structured OpSelectionMerge!
+        if ka.gid_loc >= 0 && (ka.bound_param >= 0 || ka.bound_const >= 0) {
+            oob_id := m.alloc_id()
+            spv_op4($&m.funcs, 173, ty_bool, oob_id, gid_i, bound_val_id) // OpSGreaterThanEqual
+            lbl_ret := m.alloc_id()
+            lbl_body := m.alloc_id()
+            spv_op2($&m.funcs, 247, lbl_body, 0) // OpSelectionMerge
+            spv_op3($&m.funcs, 250, oob_id, lbl_ret, lbl_body) // OpBranchConditional
+            spv_op1($&m.funcs, 248, lbl_ret)
+            spv_op0($&m.funcs, 253) // OpReturn
+            spv_op1($&m.funcs, 248, lbl_body)
+        }
+
+        // Lower non-trap kernel body instructions into SPIR-V SSA!
+        $temp_ids := []int{}
+        temp_ids.resize_zero(f.temps.len)
+
+        for bi in 0:f.blocks.len {
+            if ka.trap_bb[bi] || bi == ka.hdr_bb || bi == ka.latch_bb { -> }
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                k := ins.kind
+                if (bi == 0 && k == mir.MI_STORE_LOCAL && ins.a == ka.gid_loc) || ii == ka.latch_inc_ins {
+                    ii = ins.next
+                    ->
+                }
+                if k == mir.MI_LOAD_LOCAL && ins.c == 0 && ins.a >= 0 && ka.desc_p[ins.a] < 0 {
+                    vid := loc_var_ids[ins.b]
+                    if vid > 0 {
+                        rid := m.alloc_id()
+                        rty := ke_sel_int(loc_is_flt[ins.b], ty_flt, ke_sel_int(loc_is_bool[ins.b], ty_bool, ty_int))
+                        spv_op3($&m.funcs, 61, rty, rid, vid)
+                        temp_ids[ins.a] = rid
+                    }
+                } else if k == mir.MI_STORE_LOCAL && ins.c == 0 && ins.a >= 0 && loc_var_ids[ins.a] > 0 {
+                    wty := ke_sel_int(loc_is_flt[ins.a], 1, ke_sel_int(loc_is_bool[ins.a], 2, 0))
+                    val_id := ke_spv_val_id(f, &ka, $&m, ins.b, wty, ty_int, ty_flt, const_true, const_false, $&ckeys, $&cvals, &temp_ids, bound_val_id)
+                    spv_op2($&m.funcs, 62, loc_var_ids[ins.a], val_id)
+                } else if k == mir.MI_COPY && ins.a >= 0 && ka.desc_p[ins.a] < 0 && ka.data_p[ins.a] < 0 && ka.len_p[ins.a] < 0 {
+                    tty := ka.temp_ty[ins.a]
+                    wty := ke_sel_int(tty == 14 || tty == 4, 1, ke_sel_int(tty == 2, 2, 0))
+                    temp_ids[ins.a] = ke_spv_val_id(f, &ka, $&m, ins.b, wty, ty_int, ty_flt, const_true, const_false, $&ckeys, $&cvals, &temp_ids, bound_val_id)
+                } else if k == mir.MI_LOAD_PTR && ins.a >= 0 && ins.b >= 0 && ka.data_p[ins.b] >= 0 {
+                    p_idx := ka.data_p[ins.b]
+                    bvar := param_var_ids[p_idx]
+                    is_f := param_is_flt[p_idx]
+                    $idx_id := c_i0
+                    if ka.has_idx[ins.b] {
+                        idx_id = ke_spv_val_id(f, &ka, $&m, ka.idx_op[ins.b], 0, ty_int, ty_flt, const_true, const_false, $&ckeys, $&cvals, &temp_ids, bound_val_id)
+                    }
+                    ac_id := m.alloc_id()
+                    spv_op5($&m.funcs, 65, ke_sel_int(is_f, ty_ptr_uni_flt, ty_ptr_uni_int), ac_id, bvar, c_i0, idx_id)
+                    ld_id := m.alloc_id()
+                    spv_op3($&m.funcs, 61, ke_sel_int(is_f, ty_flt, ty_int), ld_id, ac_id)
+                    temp_ids[ins.a] = ld_id
+                } else if k == mir.MI_STORE_PTR && ins.a >= 0 && ka.data_p[ins.a] >= 0 {
+                    p_idx := ka.data_p[ins.a]
+                    bvar := param_var_ids[p_idx]
+                    is_f := param_is_flt[p_idx]
+                    $idx_id := c_i0
+                    if ka.has_idx[ins.a] {
+                        idx_id = ke_spv_val_id(f, &ka, $&m, ka.idx_op[ins.a], 0, ty_int, ty_flt, const_true, const_false, $&ckeys, $&cvals, &temp_ids, bound_val_id)
+                    }
+                    val_id := ke_spv_val_id(f, &ka, $&m, ins.b, ke_sel_int(is_f, 1, 0), ty_int, ty_flt, const_true, const_false, $&ckeys, $&cvals, &temp_ids, bound_val_id)
+                    ac_id := m.alloc_id()
+                    spv_op5($&m.funcs, 65, ke_sel_int(is_f, ty_ptr_uni_flt, ty_ptr_uni_int), ac_id, bvar, c_i0, idx_id)
+                    spv_op2($&m.funcs, 62, ac_id, val_id)
+                } else if k == mir.MI_UN && ins.a >= 0 {
+                    if ins.b == mir.UN_F32_STORE || ins.b == mir.UN_F32_LOAD {
+                        temp_ids[ins.a] = ke_spv_val_id(f, &ka, $&m, ins.c, 1, ty_int, ty_flt, const_true, const_false, $&ckeys, $&cvals, &temp_ids, bound_val_id)
+                    } else if ins.b == mir.UN_I2F {
+                        iv := ke_spv_val_id(f, &ka, $&m, ins.c, 0, ty_int, ty_flt, const_true, const_false, $&ckeys, $&cvals, &temp_ids, bound_val_id)
+                        rid := m.alloc_id()
+                        spv_op3($&m.funcs, 111, ty_flt, rid, iv) // OpConvertSToF
+                        temp_ids[ins.a] = rid
+                    } else if ins.b == mir.UN_F2I {
+                        fv := ke_spv_val_id(f, &ka, $&m, ins.c, 1, ty_int, ty_flt, const_true, const_false, $&ckeys, $&cvals, &temp_ids, bound_val_id)
+                        rid := m.alloc_id()
+                        spv_op3($&m.funcs, 110, ty_int, rid, fv) // OpConvertFToS
+                        temp_ids[ins.a] = rid
+                    } else if ins.b == mir.UN_FSQRT {
+                        fv := ke_spv_val_id(f, &ka, $&m, ins.c, 1, ty_int, ty_flt, const_true, const_false, $&ckeys, $&cvals, &temp_ids, bound_val_id)
+                        rid := m.alloc_id()
+                        spv_op5($&m.funcs, 12, ty_flt, rid, glsl_ext, 31, fv) // OpExtInst Sqrt(31)
+                        temp_ids[ins.a] = rid
+                    }
+                } else if k == mir.MI_SELECT && ins.a >= 0 {
+                    tty := ka.temp_ty[ins.a]
+                    is_f := tty == 14 || tty == 4
+                    cid := ke_spv_val_id(f, &ka, $&m, ins.b, 2, ty_int, ty_flt, const_true, const_false, $&ckeys, $&cvals, &temp_ids, bound_val_id)
+                    tid := ke_spv_val_id(f, &ka, $&m, ins.c, ke_sel_int(is_f, 1, 0), ty_int, ty_flt, const_true, const_false, $&ckeys, $&cvals, &temp_ids, bound_val_id)
+                    fid := ke_spv_val_id(f, &ka, $&m, ins.d, ke_sel_int(is_f, 1, 0), ty_int, ty_flt, const_true, const_false, $&ckeys, $&cvals, &temp_ids, bound_val_id)
+                    rid := m.alloc_id()
+                    spv_op5($&m.funcs, 169, ke_sel_int(is_f, ty_flt, ty_int), rid, cid, tid, fid) // OpSelect
+                    temp_ids[ins.a] = rid
+                } else if k == mir.MI_BIN && ins.a >= 0 && ka.data_p[ins.a] < 0 {
+                    op := ins.b
+                    is_f := (op >= mir.BIN_FADD && op <= mir.BIN_FGE) || (op >= mir.BIN_F32_ADD && op <= mir.BIN_F32_GE)
+                    is_bool_in := (op == mir.BIN_AND || op == mir.BIN_OR) &&
+                                  ((ins.c >= 0 && ins.c < ka.temp_ty.len && ka.temp_ty[ins.c] == 2) ||
+                                   (ins.d >= 0 && ins.d < ka.temp_ty.len && ka.temp_ty[ins.d] == 2))
+                    w_in := ke_sel_int(is_f, 1, ke_sel_int(is_bool_in, 2, 0))
+                    lid := ke_spv_val_id(f, &ka, $&m, ins.c, w_in, ty_int, ty_flt, const_true, const_false, $&ckeys, $&cvals, &temp_ids, bound_val_id)
+                    if op == mir.BIN_XOR {
+                        $rok := false
+                        rv := ke_const_val(f, ins.d, $&rok)
+                        if rok && (rv == 2147483648 || rv == (1 << 63)) {
+                            flid := ke_spv_val_id(f, &ka, $&m, ins.c, 1, ty_int, ty_flt, const_true, const_false, $&ckeys, $&cvals, &temp_ids, bound_val_id)
+                            rid := m.alloc_id()
+                            spv_op3($&m.funcs, 127, ty_flt, rid, flid) // OpFNegate
+                            temp_ids[ins.a] = rid
+                            ii = ins.next
+                            ->
+                        }
+                    }
+                    rid_op := ke_spv_val_id(f, &ka, $&m, ins.d, w_in, ty_int, ty_flt, const_true, const_false, $&ckeys, $&cvals, &temp_ids, bound_val_id)
+                    $spv_op := 0
+                    $res_ty := ke_sel_int(is_f, ty_flt, ty_int)
+                    if op == mir.BIN_ADD { spv_op = 128 }
+                    else if op == mir.BIN_FADD || op == mir.BIN_F32_ADD { spv_op = 129 }
+                    else if op == mir.BIN_SUB { spv_op = 130 }
+                    else if op == mir.BIN_FSUB || op == mir.BIN_F32_SUB { spv_op = 131 }
+                    else if op == mir.BIN_MUL { spv_op = 132 }
+                    else if op == mir.BIN_FMUL || op == mir.BIN_F32_MUL { spv_op = 133 }
+                    else if op == mir.BIN_DIV { spv_op = 135 }
+                    else if op == mir.BIN_FDIV || op == mir.BIN_F32_DIV { spv_op = 136 }
+                    else if op == mir.BIN_MOD { spv_op = 139 }
+                    else if op == mir.BIN_EQ { spv_op = 170  res_ty = ty_bool }
+                    else if op == mir.BIN_NE { spv_op = 171  res_ty = ty_bool }
+                    else if op == mir.BIN_GT { spv_op = 172  res_ty = ty_bool }
+                    else if op == mir.BIN_GE { spv_op = 173  res_ty = ty_bool }
+                    else if op == mir.BIN_LT { spv_op = 176  res_ty = ty_bool }
+                    else if op == mir.BIN_LE { spv_op = 177  res_ty = ty_bool }
+                    else if op == mir.BIN_FEQ || op == mir.BIN_F32_EQ { spv_op = 180  res_ty = ty_bool }
+                    else if op == mir.BIN_FNE || op == mir.BIN_F32_NE { spv_op = 182  res_ty = ty_bool }
+                    else if op == mir.BIN_FLT || op == mir.BIN_F32_LT { spv_op = 184  res_ty = ty_bool }
+                    else if op == mir.BIN_FGT || op == mir.BIN_F32_GT { spv_op = 186  res_ty = ty_bool }
+                    else if op == mir.BIN_FLE || op == mir.BIN_F32_LE { spv_op = 188  res_ty = ty_bool }
+                    else if op == mir.BIN_FGE || op == mir.BIN_F32_GE { spv_op = 190  res_ty = ty_bool }
+                    else if op == mir.BIN_AND {
+                        spv_op = ke_sel_int(is_bool_in, 167, 199)
+                        if is_bool_in { res_ty = ty_bool }
+                    } else if op == mir.BIN_OR {
+                        spv_op = ke_sel_int(is_bool_in, 166, 197)
+                        if is_bool_in { res_ty = ty_bool }
+                    } else if op == mir.BIN_XOR { spv_op = 198 }
+                    else if op == mir.BIN_SHL { spv_op = 196 }
+                    else if op == mir.BIN_SHR { spv_op = 195 }
+
+                    if spv_op > 0 {
+                        dst_id := m.alloc_id()
+                        spv_op4($&m.funcs, spv_op, res_ty, dst_id, lid, rid_op)
+                        temp_ids[ins.a] = dst_id
+                    }
+                }
+                ii = ins.next
+            }
+        }
+
+        spv_op0($&m.funcs, 253) // OpReturn
+        spv_op0($&m.funcs, 56)  // OpFunctionEnd
+    }
+
+    // Serialize 5-word SPIR-V header + 7 logical sections in canonical spec order.
+    out_buf.emit_u32_le(SPV_MAGIC_NUM)
+    out_buf.emit_u32_le(SPV_VERSION_1_0)
+    out_buf.emit_u32_le(SPV_GENERATOR_XU_KERNEL)
+    out_buf.emit_u32_le(m.next_id)
+    out_buf.emit_u32_le(0)
+    for i in 0:m.caps.len { out_buf.emit_u32_le(m.caps[i]) }
+    for i in 0:m.exts.len { out_buf.emit_u32_le(m.exts[i]) }
+    for i in 0:m.mem_model.len { out_buf.emit_u32_le(m.mem_model[i]) }
+    for i in 0:m.entries.len { out_buf.emit_u32_le(m.entries[i]) }
+    for i in 0:m.exec_modes.len { out_buf.emit_u32_le(m.exec_modes[i]) }
+    for i in 0:m.decorations.len { out_buf.emit_u32_le(m.decorations[i]) }
+    for i in 0:m.types_globals.len { out_buf.emit_u32_le(m.types_globals[i]) }
+    for i in 0:m.funcs.len { out_buf.emit_u32_le(m.funcs[i]) }
+
+    verr := validate_kernel_spirv_bytes(&out_buf.bytes)
+    if verr.len > 0 {
+        errs.push("internal SPIR-V validation error: " + verr)
+        << false
+    }
+    << true
+}
