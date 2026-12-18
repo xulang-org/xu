@@ -15,10 +15,14 @@
 3. **正式发布的两个硬性前置要求（必须固定执行）**：
    - **版本横测（Cross-Language Benchmark Validation & Sync）**：正式版本发布前或紧随候选必须在全平台执行标准多语言基准横测，更新官网基准看板并记录可复现环境。
    - **官方发布博客与公告同步（Release Blog & Announcements）**：每个正式发布必须在官网发布中英文版本发布博客，并在多语言发行字典 `templates/releases.json` 中同步更新。
+4. **发布后全生态子仓库同步与 CI 验收（强制执行）**：
+   - 当 `xulang-org/xu` 的官方 GitHub Release（`vX.Y.Z`，非草稿、非预发布，且全平台工件已上传完备）正式发布后，**`xulang-org` 名下所有活跃配套子仓库必须同步跟进本次发布版本**：
+     - **有版本/语法更新提交的子仓库**（如需要升级 `xu.xun` 中的 `xu: !ver X.Y.Z`、CI/发布工作流中的 `XU_VERSION` / `xu_version` / 发行下载 URL、官网根 `VERSION` 与 `xu.xun`、或随新语法更新 `vscode-xu` 语法高亮与文档等）：完成本地校验后升级提交并推送至对应默认开发分支（触发 CI 验收）。
+     - **无版本更新可提交的子仓库**：禁止制造空提交，必须在远端对新版 Xu 重新执行一次 CI 工作流（通过 `workflow_dispatch` 触发或对最新运行执行 rerun）并确认通过。
 
 ---
 
-## 2. 发布标准全流程（6 个阶段）
+## 2. 发布标准全流程（7 个阶段）
 
 ```mermaid
 flowchart TD
@@ -27,6 +31,7 @@ flowchart TD
     C --> D["阶段四：多平台产物打包与数字签名"]
     D --> E["阶段五：GitHub Release 与标签发布"]
     E --> F["阶段六：分支同步闭环 (main → dev)"]
+    F --> G["阶段七：全生态子仓库升级与 CI 验收"]
 ```
 
 ### 阶段一：版本冻结与身份一致性
@@ -40,11 +45,12 @@ flowchart TD
 2. **编写结构化发布说明**：
    - 在 `xu/RELEASES.md`（英文）与 `xu/RELEASES.zh-CN.md`（中文）顶部追加新版本的完整说明。
    - 必须按模块分类：底层特性（裸机/内核/硬件契约）、编译器优化（GVN/PGO/SROA）、并发与调度、工具链与打包、破坏性变更与迁移指引。
-3. **验证版本身份一致性**：
-   执行版本自检脚本，确保清单、代码常量与编译器二进制一致无误：
-   ```sh
-   python3 scripts/check_release_identity.py --require-cli
-   ```
+3. **验证版本身份一致性与托管种子自举兼容性**：
+   - 执行版本自检脚本，确保清单、代码常量与编译器二进制一致无误：
+     ```sh
+     python3 scripts/check_release_identity.py --require-cli
+     ```
+   - 必须使用上一正式发布版本的托管二进制种子实测完成 `seed_to_gen1 -> gen2 -> gen3` 全链自举兼容验证（`Gen2 == Gen3`），确保新编译器与标准库源码可由上一正式版种子无障碍解析与编译。
 
 ---
 
@@ -150,17 +156,36 @@ flowchart TD
 
 ---
 
-## 3. 发布前强制检查清单 (Release Checklist)
+### 阶段七：全生态子仓库升级与 CI 回归验收（发布后强制执行）
 
-发布负责人在批准和触发发布前，必须逐项核对以下清单：
+**前置条件**：`xulang-org/xu` 的 `vX.Y.Z` GitHub Release 已正式发布（`draft == false`、`prerelease == false`、`published_at != null` 且多平台构建产物与 `SHA256SUMS` 均已就绪）。
+
+1. **逐仓盘点全部活跃子仓库**：
+   - 覆盖 `xulang-org` 名下全部活跃配套仓库（如 `bench`、`examples`、`packages`、`fatext`、`fatext-cli`、`horizon`、`nexus`、`vscode-xu`、`xu-ui-design`、`xudl`、`xuesp`、`xulang-org`、`xllm`、`xum`、`xun`、`xuos`、`xuplay`、`homebrew-tap` 等，已归档仓库除外）。
+2. **有版本/语法更新的子仓库（升级、本地验证并提交推送）**：
+   - 将仓库内受影响的 `xu.xun`（`xu: !ver X.Y.Z`）、CI/发布工作流中的 `XU_VERSION` / `xu_version` / 发行版下载链接、官网根 `VERSION` 与 `xu.xun` 同步升级为 `X.Y.Z`；若本次发布包含新语法或新原语，同步更新 `vscode-xu` 语法高亮与文档并递增扩展版本。
+   - 在本地使用新发布的 Xu `X.Y.Z` 编译器完成检查或构建验收，按提交规范明确暂存路径并提交推送（触发对应 CI）。
+3. **无版本更新可提交的子仓库（重跑一次 CI）**：
+   - 严禁创建空提交或无意义版本改动。
+   - 对具备 `workflow_dispatch` 的 CI 工作流直接通过 `gh workflow run` 在目标分支重新触发执行；对仅支持 push/PR 触发的工作流，使用 `gh run rerun` 重跑最新一次成功/对应基线运行，确保在新发布版本环境下再执行并验证一次 CI。
+4. **全生态验收收口**：
+   - 汇总全部活跃子仓库的升级提交哈希与远端 CI 运行链接/状态；全部通过后本次正式发布闭环方告完成。
+
+---
+
+## 3. 发布全流程强制检查清单 (Release Checklist)
+
+发布负责人在批准、触发发布及完成发布后收口时，必须逐项核对以下清单：
 
 - [ ] **[授权]** 本次发布的目标版本号明确；若为 Minor/Major 升级，已取得用户/负责人的明确批准。
 - [ ] **[版本一致性]** `xu/VERSION`、所有 `xu.xun`、`driver_help.xu`、`setup/main.xu` 与 `pack_macos.xu` 均已更新且完全一致。
 - [ ] **[发行说明]** `xu/RELEASES.md` 与 `xu/RELEASES.zh-CN.md` 已完整记录新版本变更、优化、特性与破坏性说明。
 - [ ] **[身份检查]** `python scripts/check_release_identity.py --require-cli` 运行结果为 `PASS`。
+- [ ] **[种子自举兼容]** 已使用上一正式发布版的托管二进制种子实测通过 `seed_to_gen1 -> gen2 -> gen3` 自举链验证（`Gen2 == Gen3`）。
 - [ ] **[版本横测]** 6 大主流目标平台（ARM64/x64）横测数据已完整采纳，`www/benchmarks.json` 已校验，`gen-benchmarks.py` 成功生成多语言基准页面。
 - [ ] **[发布博客]** 官网 `content/en/blog/xu-X-Y-Z.html` 与 `content/zh/blog/xu-X-Y-Z.html` 已撰写完毕，包含深度技术剖析与基准对比数据。
 - [ ] **[多语言发布项]** `templates/releases.json` 中 10 种语言的 `blog_entry` 与 `notes` 均已准确配置并校验。
 - [ ] **[官网构建]** `python scripts/build-static.py` 执行成功，全量页面构建零失效链接。
 - [ ] **[工件与签名]** 二进制产物已生成，macOS 二进制与安装器已完成签名，`SHA256SUMS` 校验清单完备。
 - [ ] **[分支闭环]** 发布完成后已规划 `main` 到 `dev` 的合并回补与下一开发版本的版本推进。
+- [ ] **[子仓升级与 CI]** `vX.Y.Z` 正式发布后，所有活跃子仓库已完成 Xu 版本/语法升级提交（有版本更新）或重跑一次 CI（无版本更新）并验收通过。
