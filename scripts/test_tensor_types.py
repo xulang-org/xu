@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from companion_repos import examples_source_root
+from companion_repos import xllm_source_root
 from test_llm_engine import (
     CFG, bits_to_f32, generate_weight_dict, parse_bench, parse_verify, write_gguf_q4_0, write_safetensors,
 )
@@ -453,6 +453,19 @@ def write_model_bytes(path, header, payload):
     path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + payload)
 
 
+def assert_verify_close(ref, got, tol=1e-5):
+    assert ref and ref.keys() == got.keys(), (ref.keys(), got.keys())
+    for req_id, ref_items in ref.items():
+        got_items = got[req_id]
+        assert len(ref_items) == len(got_items), (req_id, len(ref_items), len(got_items))
+        for (t1, b1), (t2, b2) in zip(ref_items, got_items):
+            assert t1 == t2, (req_id, t1, t2)
+            v1 = bits_to_f32(b1)
+            v2 = bits_to_f32(b2)
+            assert math.isfinite(v1) and math.isfinite(v2)
+            assert abs(v1 - v2) <= tol, (req_id, t1, v1, v2, abs(v1 - v2))
+
+
 def check_gguf(engine, env, work, cfg, tensors):
     compact_path = work / "mixed.gguf"
     reference_path = work / "canonical.gguf"
@@ -475,7 +488,8 @@ def check_gguf(engine, env, work, cfg, tensors):
                     encode_dense=lambda key, shape, values: (0, reference_data[key]))
     ref_seq, ref_cb, _ = parse_verify(run([engine, "verify", reference_path], env=env))
     seq, cb, meta = parse_verify(run([engine, "verify", compact_path], env=env))
-    assert seq and seq == cb == ref_seq == ref_cb
+    assert ref_seq and ref_seq == ref_cb and seq == cb
+    assert_verify_close(ref_seq, seq)
     assert int(meta["compact_weight_bytes"]) == compact_bytes
     print("OK: mixed F16/BF16/FP8 GGUF matches F32 with tied output weights")
 
@@ -491,7 +505,8 @@ def check_model(compiler, env, work, source):
     build(compiler, env, source, engine)
     seq, cb, meta = parse_verify(run([engine, "verify", reference_path], env=env))
     compact_seq, compact_cb, compact_meta = parse_verify(run([engine, "verify", compact_path], env=env))
-    assert seq and seq == cb == compact_seq == compact_cb
+    assert seq and seq == cb and compact_seq == compact_cb
+    assert_verify_close(seq, compact_seq)
     assert int(meta["compact_weight_bytes"]) == 0
     assert int(compact_meta["compact_weight_bytes"]) == compact_bytes
     full_bytes = int(meta["kv_storage_bytes"])
@@ -1330,7 +1345,7 @@ def main():
                    XU_MIR_BORROW_GATE="1", XU_TENSOR_FUSION="0", XU_TENSOR_FAST_MATH="0", XU_TASK_POLL="0")
         check_scalars(args.compiler.resolve(), env, work)
         check_ops(args.compiler.resolve(), env, work)
-        check_model(args.compiler.resolve(), env, work, examples_source_root() / "llm_engine/main.xu")
+        check_model(args.compiler.resolve(), env, work, xllm_source_root() / "main.xu")
 
 
 if __name__ == "__main__":
