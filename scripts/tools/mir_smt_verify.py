@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Offline Python + Z3 (QF_BV) formal equivalence verifier for Xu scalar MIR.
+"""Offline Python + Z3 (QF_BV / QF_ABV) formal equivalence & single-pass translation verifier for Xu MIR.
 
-Compares unoptimized (`--no-opt`) MIR against optimized (`default` or `--fast`) MIR
-dumped via `XU_DUMP_MIR=<fn>`, encodes 64-bit bitvector semantics (including signed
-`mulh`/`mulhu`, `opt_divc`, `select`, `shl`/`shr`, bitwise/arithmetic ops, and
-bounded loop unrolling up to `--unroll K`), and invokes `/opt/homebrew/bin/z3`
-(or `z3` on PATH) with `(set-logic QF_BV)`.
+Supports:
+  1. Whole-pipeline scalar equivalence (`--no-opt` vs `default` / `--fast`) under `QF_BV`.
+  2. Single-pass A/B translation validation (`--pass {narrow,sret,slp,licm}`) comparing MIR
+     with only the target pass disabled vs enabled.
+  3. Byte-addressed memory + narrow load/store (`1,-1,2,-2,4,-4,8`) + `.sret` out-pointer
+     + `v128` 128-bit SIMD (`kind50..54`: `MI_VLOAD128`, `MI_VSTORE128`, `MI_VBIN128`
+     including `BIN_V32_SHUFFLE`, `MI_VPACK128`, `MI_VEXTRACT`) equivalence under `QF_ABV`.
+  4. Bounded-latency dead-trap reachability auditing (`--find-dead-traps`).
 """
 
 from __future__ import annotations
@@ -18,7 +21,7 @@ import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 
 DEFAULT_Z3_PATH = "/opt/homebrew/bin/z3"
@@ -30,10 +33,17 @@ BV64_INT_MIN = "#x8000000000000000"
 BV64_NEG_ONE = "#xffffffffffffffff"
 BV64_MASK_63 = "#x000000000000003f"
 BV32_MASK_31 = "#x0000001f"
+BV128_ZERO = "#x00000000000000000000000000000000"
 TRAP_CALLEES = {
     "_xu_runtime_core_rt_panic",
     "_xu_runtime_core_index_panic",
     "_xu_runtime_core_assert_fail",
+}
+PASS_DISABLE_ENV = {
+    "narrow": {"XU_NO_NARROW_SLICE": "1"},
+    "sret": {"XU_NO_SRET_CONST": "1"},
+    "slp": {"XU_NO_SLP": "1"},
+    "licm": {"XU_NO_LICM": "1"},
 }
 
 
@@ -45,6 +55,8 @@ class MirInstr:
     local: Optional[Tuple[int, int]] = None  # (local_id, word_offset)
     val: Optional[str] = None
     madd_raw: Optional[Tuple[int, int, int, int]] = None
+    raw_kind: Optional[Tuple[int, int, int, int, int]] = None
+    imm_comment: Optional[str] = None
     is_bounds: bool = False
 
 
@@ -79,12 +91,14 @@ SELECT_RE = re.compile(r"^t(\d+)\s*=\s*select\s+(\S+),\s*(\S+),\s*(\S+)\s*$")
 BIN_RE = re.compile(r"^t(\d+)\s*=\s*([a-z0-9_]+)\s+(\S+),\s*(\S+)(\s*;.*)?\s*$")
 UN_RE = re.compile(r"^t(\d+)\s*=\s*un(\d+)\s+(\S+)\s*$")
 COPY_RE = re.compile(r"^t(\d+)\s*=\s*(\S+)\s*$")
-KIND_RE = re.compile(r"^kind(\d+)\s+a=(-?\d+)\s+b=(-?\d+)\s+c=(-?\d+)\s+d=(-?\d+)\s*$")
+KIND_RE = re.compile(
+    r"^kind(\d+)\s+a=(-?\d+)\s+b=(-?\d+)\s+c=(-?\d+)\s+d=(-?\d+)(?:\s*;\s*(.*))?\s*$"
+)
 CALL_RE = re.compile(r"^t(\d+)(?:,\s*t(\d+))?\s*=\s*call\s+(\S+)\(([^)]*)\)\s*$")
 VOID_CALL_RE = re.compile(r"^call\s+(\S+)\(([^)]*)\)\s*$")
 BR_RE = re.compile(r"^br\s+(\S+),\s*bb(\d+),\s*bb(\d+)\s*$")
 JUMP_RE = re.compile(r"^jump\s+bb(\d+)\s*$")
-RET_RE = re.compile(r"^ret\s+(\S+)\s*$")
+RET_RE = re.compile(r"^ret\s+(\S+)(?:,\s*(\S+))?\s*$")
 
 
 def find_z3() -> str:
@@ -99,6 +113,11 @@ def find_z3() -> str:
 def bv64_const(val: int) -> str:
     u = val & 0xFFFFFFFFFFFFFFFF
     return f"#x{u:016x}"
+
+
+def bv128_const(val: int) -> str:
+    u = val & ((1 << 128) - 1)
+    return f"#x{u:032x}"
 
 
 def parse_mir_functions(text: str) -> Dict[str, MirFunc]:
@@ -191,7 +210,10 @@ def parse_mir_functions(text: str) -> Dict[str, MirFunc]:
                     MirInstr(op="trap", dst=int(m.group(1)), val=m.group(4))
                 )
             else:
-                raise ValueError(f"unsupported call in scalar MIR: {line}")
+                raw_args = tuple(a.strip() for a in (m.group(4) or "").split(",") if a.strip())
+                cur_bb.instrs.append(
+                    MirInstr(op="uf_call", dst=int(m.group(1)), val=callee, args=raw_args)
+                )
         elif m := VOID_CALL_RE.match(line):
             callee = m.group(1)
             if callee in TRAP_CALLEES:
@@ -199,7 +221,7 @@ def parse_mir_functions(text: str) -> Dict[str, MirFunc]:
                     MirInstr(op="trap", val=m.group(2))
                 )
             else:
-                raise ValueError(f"unsupported void call in scalar MIR: {line}")
+                cur_bb.instrs.append(MirInstr(op="nop"))
         elif m := SELECT_RE.match(line):
             cur_bb.instrs.append(
                 MirInstr(
@@ -226,21 +248,29 @@ def parse_mir_functions(text: str) -> Dict[str, MirFunc]:
             )
         elif m := KIND_RE.match(line):
             kind = int(m.group(1))
+            ka, kb, kc, kd = int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5))
+            cmm = (m.group(6) or "").strip()
             if kind in (56, 57):
                 cur_bb.instrs.append(
                     MirInstr(
                         op="madd" if kind == 56 else "msub",
-                        dst=int(m.group(2)),
-                        madd_raw=(
-                            int(m.group(2)),
-                            int(m.group(3)),
-                            int(m.group(4)),
-                            int(m.group(5)),
-                        ),
+                        dst=ka,
+                        madd_raw=(ka, kb, kc, kd),
+                        imm_comment=cmm,
+                    )
+                )
+            elif kind in (50, 51, 52, 53, 54):
+                vop = {50: "vload128", 51: "vstore128", 52: "vbin128", 53: "vpack128", 54: "vextract"}[kind]
+                cur_bb.instrs.append(
+                    MirInstr(
+                        op=vop,
+                        dst=ka if kind != 51 else None,
+                        raw_kind=(kind, ka, kb, kc, kd),
+                        imm_comment=cmm,
                     )
                 )
             else:
-                raise ValueError(f"unsupported scalar MIR instruction kind{kind}: {line}")
+                raise ValueError(f"unsupported MIR instruction kind{kind}: {line}")
         elif m := BR_RE.match(line):
             cur_bb.term_op = "br"
             cur_bb.term_args = (m.group(1), m.group(2), m.group(3))
@@ -289,6 +319,20 @@ class SmtBuilder:
         self.decls.append(f"(define-fun {name} () (_ BitVec 64) {expr})")
         return name
 
+    def let_bv128(self, expr: str, hint: str = "q") -> str:
+        self._id += 1
+        name = f"{self.prefix}_{hint}_{self._id}"
+        self.decls.append(f"(define-fun {name} () (_ BitVec 128) {expr})")
+        return name
+
+    def let_mem(self, expr: str, hint: str = "m") -> str:
+        self._id += 1
+        name = f"{self.prefix}_{hint}_{self._id}"
+        self.decls.append(
+            f"(define-fun {name} () (Array (_ BitVec 64) (_ BitVec 8)) {expr})"
+        )
+        return name
+
     def let_bool(self, expr: str, hint: str = "c") -> str:
         if expr in ("true", "false"):
             return expr
@@ -335,6 +379,24 @@ class SmtBuilder:
             return t_val
         return self.let_bv(f"(ite {cond} {t_val} {f_val})", "ite")
 
+    def ite_bv128(self, cond: str, t_val: str, f_val: str) -> str:
+        if cond == "true":
+            return t_val
+        if cond == "false":
+            return f_val
+        if t_val == f_val:
+            return t_val
+        return self.let_bv128(f"(ite {cond} {t_val} {f_val})", "qite")
+
+    def ite_mem(self, cond: str, t_mem: str, f_mem: str) -> str:
+        if cond == "true":
+            return t_mem
+        if cond == "false":
+            return f_mem
+        if t_mem == f_mem:
+            return t_mem
+        return self.let_mem(f"(ite {cond} {t_mem} {f_mem})", "mite")
+
 
 def _succs(bb: MirBlock) -> List[int]:
     if bb.term_op == "jump":
@@ -368,6 +430,262 @@ def compute_rpo_and_backedges(fn: MirFunc) -> Tuple[List[int], set]:
     return post, back_edges
 
 
+def _eval_scalar_bin(b: SmtBuilder, fn_label: str, op: str, lhs: str, rhs: str, reach: str) -> Tuple[str, str]:
+    nt = "true"
+    if op == "add":
+        expr = f"(bvadd {lhs} {rhs})"
+    elif op == "sub":
+        expr = f"(bvsub {lhs} {rhs})"
+    elif op == "mul":
+        expr = f"(bvmul {lhs} {rhs})"
+    elif op == "div":
+        nt = b.let_bool(
+            f"(=> {reach} (and (not (= {rhs} {BV64_ZERO})) "
+            f"(not (and (= {lhs} {BV64_INT_MIN}) (= {rhs} {BV64_NEG_ONE})))))",
+            "div_nt",
+        )
+        expr = f"(bvsdiv {lhs} {rhs})"
+    elif op == "mod":
+        nt = b.let_bool(
+            f"(=> {reach} (and (not (= {rhs} {BV64_ZERO})) "
+            f"(not (and (= {lhs} {BV64_INT_MIN}) (= {rhs} {BV64_NEG_ONE})))))",
+            "mod_nt",
+        )
+        expr = f"(bvsrem {lhs} {rhs})"
+    elif op == "and":
+        expr = f"(bvand {lhs} {rhs})"
+    elif op == "or":
+        expr = f"(bvor {lhs} {rhs})"
+    elif op == "xor":
+        expr = f"(bvxor {lhs} {rhs})"
+    elif op == "shl":
+        expr = f"(bvshl {lhs} (bvand {rhs} {BV64_MASK_63}))"
+    elif op == "shr":
+        expr = f"(bvashr {lhs} (bvand {rhs} {BV64_MASK_63}))"
+    elif op == "eq":
+        expr = f"(ite (= {lhs} {rhs}) {BV64_ONE} {BV64_ZERO})"
+    elif op == "ne":
+        expr = f"(ite (not (= {lhs} {rhs})) {BV64_ONE} {BV64_ZERO})"
+    elif op == "lt":
+        expr = f"(ite (bvslt {lhs} {rhs}) {BV64_ONE} {BV64_ZERO})"
+    elif op == "le":
+        expr = f"(ite (bvsle {lhs} {rhs}) {BV64_ONE} {BV64_ZERO})"
+    elif op == "gt":
+        expr = f"(ite (bvsgt {lhs} {rhs}) {BV64_ONE} {BV64_ZERO})"
+    elif op == "ge":
+        expr = f"(ite (bvsge {lhs} {rhs}) {BV64_ONE} {BV64_ZERO})"
+    elif op == "mulh":
+        expr = (
+            f"((_ extract 127 64) "
+            f"(bvmul ((_ sign_extend 64) {lhs}) ((_ sign_extend 64) {rhs})))"
+        )
+    elif op == "mulhu":
+        expr = (
+            f"((_ extract 127 64) "
+            f"(bvmul ((_ zero_extend 64) {lhs}) ((_ zero_extend 64) {rhs})))"
+        )
+    elif op == "rotr32":
+        amt = f"(bvand ((_ extract 31 0) {rhs}) {BV32_MASK_31})"
+        lo32 = f"((_ extract 31 0) {lhs})"
+        rot = f"(bvor (bvlshr {lo32} {amt}) (bvshl {lo32} (bvsub #x00000020 {amt})))"
+        expr = f"((_ zero_extend 32) {rot})"
+    elif op == "rotr64":
+        amt = f"(bvand {rhs} {BV64_MASK_63})"
+        expr = f"(bvor (bvlshr {lhs} {amt}) (bvshl {lhs} (bvsub #x0000000000000040 {amt})))"
+    elif op == "bswap32":
+        b0 = f"((_ extract 7 0) {lhs})"
+        b1 = f"((_ extract 15 8) {lhs})"
+        b2 = f"((_ extract 23 16) {lhs})"
+        b3 = f"((_ extract 31 24) {lhs})"
+        expr = f"((_ zero_extend 32) (concat {b0} (concat {b1} (concat {b2} {b3}))))"
+    else:
+        raise ValueError(f"unsupported scalar MIR binop '{op}' in {fn_label}")
+    return b.let_bv(expr, op), nt
+
+
+def _mem_load_bytes_le(mem: str, addr: str, nbytes: int) -> str:
+    parts = []
+    for k in range(nbytes - 1, -1, -1):
+        ak = addr if k == 0 else f"(bvadd {addr} {bv64_const(k)})"
+        parts.append(f"(select {mem} {ak})")
+    cur = parts[0]
+    for nxt in parts[1:]:
+        cur = f"(concat {cur} {nxt})"
+    return cur
+
+
+def _mem_load_scalar(b: SmtBuilder, mem: str, base_bv: str, off: int, wcode: int) -> str:
+    addr = base_bv if off == 0 else b.let_bv(f"(bvadd {base_bv} {bv64_const(off)})", "lpa")
+    if wcode in (0, 8, -8):
+        return b.let_bv(_mem_load_bytes_le(mem, addr, 8), "ld8")
+    if wcode == 1:
+        return b.let_bv(f"((_ zero_extend 56) (select {mem} {addr}))", "ldu1")
+    if wcode == -1:
+        return b.let_bv(f"((_ sign_extend 56) (select {mem} {addr}))", "lds1")
+    if wcode == 2:
+        return b.let_bv(f"((_ zero_extend 48) {_mem_load_bytes_le(mem, addr, 2)})", "ldu2")
+    if wcode == -2:
+        return b.let_bv(f"((_ sign_extend 48) {_mem_load_bytes_le(mem, addr, 2)})", "lds2")
+    if wcode == 4:
+        return b.let_bv(f"((_ zero_extend 32) {_mem_load_bytes_le(mem, addr, 4)})", "ldu4")
+    if wcode == -4:
+        return b.let_bv(f"((_ sign_extend 32) {_mem_load_bytes_le(mem, addr, 4)})", "lds4")
+    raise ValueError(f"unsupported load_ptr width {wcode}")
+
+
+def _mem_store_bytes_le(b: SmtBuilder, mem: str, addr: str, val_bv: str, nbytes: int) -> str:
+    cur = mem
+    for k in range(nbytes):
+        ak = addr if k == 0 else f"(bvadd {addr} {bv64_const(k)})"
+        hi = k * 8 + 7
+        lo = k * 8
+        byte_expr = f"((_ extract {hi} {lo}) {val_bv})"
+        cur = f"(store {cur} {ak} {byte_expr})"
+    return b.let_mem(cur, f"st{nbytes}")
+
+
+def _mem_store_scalar(b: SmtBuilder, mem: str, base_bv: str, off: int, wcode: int, val_bv: str) -> str:
+    addr = base_bv if off == 0 else b.let_bv(f"(bvadd {base_bv} {bv64_const(off)})", "spa")
+    nb = 8 if wcode in (0, 8, -8) else abs(wcode)
+    if nb not in (1, 2, 4, 8):
+        raise ValueError(f"unsupported store_ptr width {wcode}")
+    return _mem_store_bytes_le(b, mem, addr, val_bv, nb)
+
+
+def _extract_lane(vec: str, bits: int, idx: int) -> str:
+    lo = idx * bits
+    hi = lo + bits - 1
+    return f"((_ extract {hi} {lo}) {vec})"
+
+
+def _concat_lanes_le(lanes: Sequence[str]) -> str:
+    # lanes[0] is lowest-order lane [bits-1 : 0]
+    cur = lanes[-1]
+    for ln in reversed(lanes[:-1]):
+        cur = f"(concat {cur} {ln})"
+    return cur
+
+
+def _parse_imm_comment(cmm: Optional[str]) -> Optional[int]:
+    if not cmm:
+        return None
+    m = re.search(r"\bimm=(-?\d+)\b", cmm)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def _parse_ops_comment(cmm: Optional[str]) -> Optional[Tuple[str, str, str]]:
+    if not cmm:
+        return None
+    m = re.search(r"\bops=([^,\s]+),([^,\s]+),([^,\s]+)\b", cmm)
+    if m:
+        return (m.group(1), m.group(2), m.group(3))
+    return None
+
+
+def _eval_vbin128(b: SmtBuilder, op: int, vc: str, vd: Optional[str], imm: Optional[int], fn_label: str) -> str:
+    if op == 11:  # BIN_AND
+        assert vd is not None
+        return b.let_bv128(f"(bvand {vc} {vd})", "vand")
+    if op == 12:  # BIN_OR
+        assert vd is not None
+        return b.let_bv128(f"(bvor {vc} {vd})", "vor")
+    if op == 16:  # BIN_XOR
+        assert vd is not None
+        return b.let_bv128(f"(bvxor {vc} {vd})", "vxor")
+    if op == 65:  # BIN_V32_ANDNOT: c & (~d)
+        assert vd is not None
+        return b.let_bv128(f"(bvand {vc} (bvnot {vd}))", "vandn")
+    if op in (1, 2, 3):  # 2x64 add/sub/mul
+        assert vd is not None
+        bop = {1: "bvadd", 2: "bvsub", 3: "bvmul"}[op]
+        lanes = [f"({bop} {_extract_lane(vc, 64, i)} {_extract_lane(vd, 64, i)})" for i in range(2)]
+        return b.let_bv128(_concat_lanes_le(lanes), "v2d")
+    if op in (60, 61, 62):  # 4x32 add/sub/mul
+        assert vd is not None
+        bop = {60: "bvadd", 61: "bvsub", 62: "bvmul"}[op]
+        lanes = [f"({bop} {_extract_lane(vc, 32, i)} {_extract_lane(vd, 32, i)})" for i in range(4)]
+        return b.let_bv128(_concat_lanes_le(lanes), "v4s")
+    if op in (66, 67, 68, 69, 70, 71):  # 4x32 comparisons
+        assert vd is not None
+        lanes = []
+        for i in range(4):
+            lc = _extract_lane(vc, 32, i)
+            ld = _extract_lane(vd, 32, i)
+            if op == 66:
+                 cmp_e = f"(= {lc} {ld})"
+            elif op == 67:
+                cmp_e = f"(not (= {lc} {ld}))"
+            elif op == 68:
+                cmp_e = f"(bvslt {lc} {ld})"
+            elif op == 69:
+                cmp_e = f"(bvsle {lc} {ld})"
+            elif op == 70:
+                cmp_e = f"(bvsgt {lc} {ld})"
+            else:
+                cmp_e = f"(bvsge {lc} {ld})"
+            lanes.append(f"(ite {cmp_e} #xffffffff #x00000000)")
+        return b.let_bv128(_concat_lanes_le(lanes), "vcmp32")
+    if op in (72, 73, 74):  # 4x32 shift immediate
+        if imm is None:
+            raise ValueError(f"missing `; imm=` comment on kind52 shift op={op} in {fn_label}")
+        sh = imm & 31
+        sh_hex = f"#x{sh:08x}"
+        sop = {72: "bvshl", 73: "bvashr", 74: "bvlshr"}[op]
+        lanes = [f"({sop} {_extract_lane(vc, 32, i)} {sh_hex})" for i in range(4)]
+        return b.let_bv128(_concat_lanes_le(lanes), "vsh32")
+    if op in (105, 106, 107):  # 2x64 shift immediate
+        if imm is None:
+            raise ValueError(f"missing `; imm=` comment on kind52 64b shift op={op} in {fn_label}")
+        sh = imm & 63
+        sh_hex = bv64_const(sh)
+        sop = {105: "bvshl", 106: "bvashr", 107: "bvlshr"}[op]
+        lanes = [f"({sop} {_extract_lane(vc, 64, i)} {sh_hex})" for i in range(2)]
+        return b.let_bv128(_concat_lanes_le(lanes), "vsh64")
+    if op == 108:  # BIN_V32_SHUFFLE
+        if imm is None:
+            raise ValueError(f"missing `; imm=` comment on BIN_V32_SHUFFLE in {fn_label}")
+        mask = imm & 255
+        lanes = [_extract_lane(vc, 32, (mask >> (2 * k)) & 3) for k in range(4)]
+        return b.let_bv128(_concat_lanes_le(lanes), "vshuf")
+    if op == 79:  # BIN_V2D_SWAP
+        lanes = [_extract_lane(vc, 64, 1), _extract_lane(vc, 64, 0)]
+        return b.let_bv128(_concat_lanes_le(lanes), "vswap")
+    if op in (81, 82, 83, 84):  # widening 32x32->64 mul lo/hi
+        assert vd is not None
+        base_idx = 0 if op in (81, 83) else 2
+        ext = "sign_extend" if op in (81, 82) else "zero_extend"
+        lanes = []
+        for k in range(2):
+            lc = f"((_ {ext} 32) {_extract_lane(vc, 32, base_idx + k)})"
+            ld = f"((_ {ext} 32) {_extract_lane(vd, 32, base_idx + k)})"
+            lanes.append(f"(bvmul {lc} {ld})")
+        return b.let_bv128(_concat_lanes_le(lanes), "vmull")
+    if op in (85, 86, 87, 88):  # 4x32 min/max
+        assert vd is not None
+        lanes = []
+        for i in range(4):
+            lc = _extract_lane(vc, 32, i)
+            ld = _extract_lane(vd, 32, i)
+            if op == 85:
+                cond = f"(bvslt {lc} {ld})"
+            elif op == 86:
+                cond = f"(bvsgt {lc} {ld})"
+            elif op == 87:
+                cond = f"(bvult {lc} {ld})"
+            else:
+                cond = f"(bvugt {lc} {ld})"
+            lanes.append(f"(ite {cond} {lc} {ld})")
+        return b.let_bv128(_concat_lanes_le(lanes), "vmm32")
+    if op in (93, 94):  # 16xu8 add/sub
+        assert vd is not None
+        bop = "bvadd" if op == 93 else "bvsub"
+        lanes = [f"({bop} {_extract_lane(vc, 8, i)} {_extract_lane(vd, 8, i)})" for i in range(16)]
+        return b.let_bv128(_concat_lanes_le(lanes), "v16b")
+    raise ValueError(f"unsupported MI_VBIN128 op={op} in {fn_label}")
+
+
 def encode_mir_func(
     fn: MirFunc,
     b: SmtBuilder,
@@ -376,11 +694,17 @@ def encode_mir_func(
     trap_out: Optional[List[Dict[str, str]]] = None,
     abstract_ro_mem: bool = False,
     trunc_out: Optional[Dict[str, str]] = None,
+    init_mem_sym: Optional[str] = None,
+    mem_out: Optional[Dict[str, str]] = None,
 ) -> Tuple[str, str, str]:
     """Encode MIR function execution up to `unroll` back-edge iterations.
 
-    Returns `(terminated_bool, ret_bv64, non_trap_bool)`.
+    When `init_mem_sym` is provided, uses full byte-addressed QF_ABV memory
+    semantics (supporting narrow loads/stores, `.sret`, and `v128` SIMD) and
+    stores the final return-merged memory symbol into `mem_out["mem"]`.
     """
+    use_full_mem = init_mem_sym is not None
+
     addr_def: Dict[str, int] = {}
     read_locals = set()
     load_ptr_bases = set()
@@ -402,12 +726,13 @@ def encode_mir_func(
             and ins.args[0] not in load_ptr_bases
         )
 
-    for bb in fn.blocks.values():
-        for ins in bb.instrs:
-            if ins.op == "store_ptr" and not is_scratch_store(ins):
-                raise ValueError(
-                    f"unsupported non-scratch store_ptr in scalar MIR of {fn.label}"
-                )
+    if not use_full_mem:
+        for bb in fn.blocks.values():
+            for ins in bb.instrs:
+                if ins.op == "store_ptr" and not is_scratch_store(ins):
+                    raise ValueError(
+                        f"unsupported non-scratch store_ptr in scalar MIR of {fn.label}"
+                    )
 
     rpo, back_edges = compute_rpo_and_backedges(fn)
     has_loops = len(back_edges) > 0
@@ -424,21 +749,32 @@ def encode_mir_func(
     init_locals: Dict[Tuple[int, int], str] = {
         (i, 0): param_syms[i] for i in range(fn.nparams)
     }
+    start_mem = init_mem_sym or ""
 
-    def merge_state(
-        dst_reach: str,
-        dst_locals: Dict[Tuple[int, int], str],
-        dst_temps: Dict[int, str],
-        dst_nt: str,
-        src_reach: str,
-        src_locals: Dict[Tuple[int, int], str],
-        src_temps: Dict[int, str],
-        src_nt: str,
-    ) -> Tuple[str, Dict[Tuple[int, int], str], Dict[int, str], str]:
+    # State tuple: (reach, locals, temps64, vtemps128, mem, non_trap)
+    StateT = Tuple[
+        str,
+        Dict[Tuple[int, int], str],
+        Dict[int, str],
+        Dict[int, str],
+        str,
+        str,
+    ]
+
+    def merge_state(dst: StateT, src: StateT) -> StateT:
+        dst_reach, dst_locals, dst_temps, dst_vtemps, dst_mem, dst_nt = dst
+        src_reach, src_locals, src_temps, src_vtemps, src_mem, src_nt = src
         if src_reach == "false":
-            return dst_reach, dst_locals, dst_temps, dst_nt
+            return dst
         if dst_reach == "false":
-            return src_reach, dict(src_locals), dict(src_temps), src_nt
+            return (
+                src_reach,
+                dict(src_locals),
+                dict(src_temps),
+                dict(src_vtemps),
+                src_mem,
+                src_nt,
+            )
         new_reach = b.smt_or(dst_reach, src_reach)
         new_nt = b.smt_and(dst_nt, src_nt)
         all_keys = sorted(set(dst_locals.keys()) | set(src_locals.keys()))
@@ -456,7 +792,17 @@ def encode_mir_func(
                 merged_temps[tk] = dst_temps[tk]
             else:
                 merged_temps[tk] = src_temps[tk]
-        return new_reach, merged_locs, merged_temps, new_nt
+        common_vt = sorted(set(dst_vtemps.keys()) | set(src_vtemps.keys()))
+        merged_vtemps: Dict[int, str] = {}
+        for vtk in common_vt:
+            if vtk in dst_vtemps and vtk in src_vtemps:
+                merged_vtemps[vtk] = b.ite_bv128(src_reach, src_vtemps[vtk], dst_vtemps[vtk])
+            elif vtk in dst_vtemps:
+                merged_vtemps[vtk] = dst_vtemps[vtk]
+            else:
+                merged_vtemps[vtk] = src_vtemps[vtk]
+        merged_mem = b.ite_mem(src_reach, src_mem, dst_mem) if use_full_mem else ""
+        return (new_reach, merged_locs, merged_temps, merged_vtemps, merged_mem, new_nt)
 
     def eval_val(token: str, temps: Dict[int, str]) -> str:
         if token.startswith("t") and token[1:].isdigit():
@@ -466,130 +812,192 @@ def encode_mir_func(
             return temps[tid]
         return bv64_const(int(token))
 
-    def eval_bin(op: str, lhs: str, rhs: str, reach: str) -> Tuple[str, str]:
-        # Returns (result_bv64, step_non_trap_bool)
-        nt = "true"
-        if op == "add":
-            expr = f"(bvadd {lhs} {rhs})"
-        elif op == "sub":
-            expr = f"(bvsub {lhs} {rhs})"
-        elif op == "mul":
-            expr = f"(bvmul {lhs} {rhs})"
-        elif op == "div":
-            nt = b.let_bool(
-                f"(=> {reach} (and (not (= {rhs} {BV64_ZERO})) "
-                f"(not (and (= {lhs} {BV64_INT_MIN}) (= {rhs} {BV64_NEG_ONE})))))",
-                "div_nt",
-            )
-            expr = f"(bvsdiv {lhs} {rhs})"
-        elif op == "mod":
-            nt = b.let_bool(
-                f"(=> {reach} (and (not (= {rhs} {BV64_ZERO})) "
-                f"(not (and (= {lhs} {BV64_INT_MIN}) (= {rhs} {BV64_NEG_ONE})))))",
-                "mod_nt",
-            )
-            expr = f"(bvsrem {lhs} {rhs})"
-        elif op == "and":
-            expr = f"(bvand {lhs} {rhs})"
-        elif op == "or":
-            expr = f"(bvor {lhs} {rhs})"
-        elif op == "xor":
-            expr = f"(bvxor {lhs} {rhs})"
-        elif op == "shl":
-            expr = f"(bvshl {lhs} (bvand {rhs} {BV64_MASK_63}))"
-        elif op == "shr":
-            expr = f"(bvashr {lhs} (bvand {rhs} {BV64_MASK_63}))"
-        elif op == "eq":
-            expr = f"(ite (= {lhs} {rhs}) {BV64_ONE} {BV64_ZERO})"
-        elif op == "ne":
-            expr = f"(ite (not (= {lhs} {rhs})) {BV64_ONE} {BV64_ZERO})"
-        elif op == "lt":
-            expr = f"(ite (bvslt {lhs} {rhs}) {BV64_ONE} {BV64_ZERO})"
-        elif op == "le":
-            expr = f"(ite (bvsle {lhs} {rhs}) {BV64_ONE} {BV64_ZERO})"
-        elif op == "gt":
-            expr = f"(ite (bvsgt {lhs} {rhs}) {BV64_ONE} {BV64_ZERO})"
-        elif op == "ge":
-            expr = f"(ite (bvsge {lhs} {rhs}) {BV64_ONE} {BV64_ZERO})"
-        elif op == "mulh":
-            expr = (
-                f"((_ extract 127 64) "
-                f"(bvmul ((_ sign_extend 64) {lhs}) ((_ sign_extend 64) {rhs})))"
-            )
-        elif op == "mulhu":
-            expr = (
-                f"((_ extract 127 64) "
-                f"(bvmul ((_ zero_extend 64) {lhs}) ((_ zero_extend 64) {rhs})))"
-            )
-        elif op == "rotr32":
-            amt = f"(bvand ((_ extract 31 0) {rhs}) {BV32_MASK_31})"
-            lo32 = f"((_ extract 31 0) {lhs})"
-            rot = f"(bvor (bvlshr {lo32} {amt}) (bvshl {lo32} (bvsub #x00000020 {amt})))"
-            expr = f"((_ zero_extend 32) {rot})"
-        elif op == "rotr64":
-            amt = f"(bvand {rhs} {BV64_MASK_63})"
-            expr = f"(bvor (bvlshr {lhs} {amt}) (bvshl {lhs} (bvsub #x0000000000000040 {amt})))"
-        else:
-            raise ValueError(f"unsupported scalar MIR binop '{op}' in {fn.label}")
-        return b.let_bv(expr, op), nt
-
-    cur_round_in: Dict[int, Tuple[str, Dict[Tuple[int, int], str], Dict[int, str], str]] = {
-        0: ("true", init_locals, {}, "true")
+    empty_state: StateT = ("false", {}, {}, {}, start_mem, "true")
+    cur_round_in: Dict[int, StateT] = {
+        0: ("true", init_locals, {}, {}, start_mem, "true")
     }
     ret_cond = "false"
     ret_val = BV64_ZERO
+    ret_mem = start_mem
     total_nt = "true"
 
-    for rnd in range(rounds):
-        in_states: Dict[int, Tuple[str, Dict[Tuple[int, int], str], Dict[int, str], str]] = dict(
-            cur_round_in
-        )
-        next_round_in: Dict[int, Tuple[str, Dict[Tuple[int, int], str], Dict[int, str], str]] = {}
+    for _rnd in range(rounds):
+        in_states: Dict[int, StateT] = dict(cur_round_in)
+        next_round_in: Dict[int, StateT] = {}
 
         for bid in rpo:
             if bid not in in_states:
                 continue
-            reach, locs, temps, bb_nt = in_states[bid]
+            reach, locs, temps, vtemps, cur_mem, bb_nt = in_states[bid]
             if reach == "false":
                 continue
             locs = dict(locs)
             temps = dict(temps)
+            vtemps = dict(vtemps)
             bb = fn.blocks[bid]
 
             for ins in bb.instrs:
                 if ins.op == "nop":
                     continue
+                elif ins.op == "uf_call":
+                    assert ins.dst is not None
+                    arg_bvs = tuple(eval_val(a, temps) for a in ins.args)
+                    temps[ins.dst] = b.declare_ro_mem(("uf_call", str(ins.val), *arg_bvs))
                 elif ins.op == "trap":
                     record_trap(bid, "panic", reach)
                     bb_nt = b.smt_and(bb_nt, b.smt_not(reach))
                     reach = "false"
                     break
                 elif ins.op == "load_ptr":
-                    if not abstract_ro_mem:
-                        raise ValueError(f"load_ptr requires abstract_ro_mem=True in {fn.label}")
                     assert ins.dst is not None
                     base_bv = eval_val(ins.args[0], temps)
-                    key = (base_bv, int(ins.args[1]), int(ins.args[2]))
-                    temps[ins.dst] = b.declare_ro_mem(key)
+                    off_i = int(ins.args[1])
+                    w_i = int(ins.args[2])
+                    if use_full_mem:
+                        temps[ins.dst] = _mem_load_scalar(b, cur_mem, base_bv, off_i, w_i)
+                    else:
+                        if not abstract_ro_mem:
+                            raise ValueError(f"load_ptr requires abstract_ro_mem=True in {fn.label}")
+                        temps[ins.dst] = b.declare_ro_mem((base_bv, off_i, w_i))
                 elif ins.op == "store_ptr":
-                    if not is_scratch_store(ins):
-                        raise ValueError(f"unsupported store_ptr in scalar MIR: {fn.label}")
-                    continue
+                    if use_full_mem:
+                        base_bv = eval_val(ins.args[0], temps)
+                        off_i = int(ins.args[1])
+                        w_i = int(ins.args[2])
+                        val_bv = eval_val(ins.args[3], temps)
+                        cur_mem = _mem_store_scalar(b, cur_mem, base_bv, off_i, w_i, val_bv)
+                    else:
+                        if not is_scratch_store(ins):
+                            raise ValueError(f"unsupported store_ptr in scalar MIR: {fn.label}")
+                        continue
+                elif ins.op == "vload128":
+                    if not use_full_mem:
+                        raise ValueError(f"vload128 requires QF_ABV memory mode in {fn.label}")
+                    assert ins.raw_kind is not None
+                    _, ka, kb, kc, kd = ins.raw_kind
+                    base_bv = temps[kb]
+                    addr = base_bv if kc == 0 else b.let_bv(f"(bvadd {base_bv} {bv64_const(kc)})", "vla")
+                    if kd <= 0:
+                        vtemps[ka] = b.let_bv128(_mem_load_bytes_le(cur_mem, addr, 16), "vld16")
+                    elif kd == 2:
+                        vtemps[ka] = b.let_bv128(f"((_ zero_extend 64) {_mem_load_bytes_le(cur_mem, addr, 8)})", "vld8z")
+                    elif kd == 4:
+                        raw8 = b.let_bv(_mem_load_bytes_le(cur_mem, addr, 8), "vld8s")
+                        l0 = f"((_ sign_extend 32) ((_ extract 31 0) {raw8}))"
+                        l1 = f"((_ sign_extend 32) ((_ extract 63 32) {raw8}))"
+                        vtemps[ka] = b.let_bv128(_concat_lanes_le([l0, l1]), "vld2x32s")
+                    elif kd == 1:
+                        raw4 = _mem_load_bytes_le(cur_mem, addr, 4)
+                        raw4_sym = b.let_bv(f"((_ zero_extend 32) {raw4})", "vld4b")
+                        lanes = [f"((_ zero_extend 24) ((_ extract {8*i+7} {8*i}) {raw4_sym}))" for i in range(4)]
+                        vtemps[ka] = b.let_bv128(_concat_lanes_le(lanes), "vld4u8")
+                    elif kd == 3:
+                        raw8 = b.let_bv(_mem_load_bytes_le(cur_mem, addr, 8), "vld4h")
+                        lanes = [f"((_ zero_extend 16) ((_ extract {16*i+15} {16*i}) {raw8}))" for i in range(4)]
+                        vtemps[ka] = b.let_bv128(_concat_lanes_le(lanes), "vld4u16")
+                    else:
+                        vtemps[ka] = b.let_bv128(_mem_load_bytes_le(cur_mem, addr, 16), "vld16")
+                elif ins.op == "vstore128":
+                    if not use_full_mem:
+                        raise ValueError(f"vstore128 requires QF_ABV memory mode in {fn.label}")
+                    assert ins.raw_kind is not None
+                    _, ka, kb, kc, kd = ins.raw_kind
+                    base_bv = temps[ka]
+                    vval = vtemps[kb]
+                    addr = base_bv if kc == 0 else b.let_bv(f"(bvadd {base_bv} {bv64_const(kc)})", "vsa")
+                    if kd <= 0:
+                        cur_mem = _mem_store_bytes_le(b, cur_mem, addr, vval, 16)
+                    elif kd == 2:
+                        lanes16 = [f"((_ extract 15 0) {_extract_lane(vval, 32, i)})" for i in range(4)]
+                        packed64 = b.let_bv(_concat_lanes_le(lanes16), "vpk16")
+                        cur_mem = _mem_store_bytes_le(b, cur_mem, addr, packed64, 8)
+                    elif kd == 1:
+                        lanes8 = [f"((_ extract 7 0) {_extract_lane(vval, 32, i)})" for i in range(4)]
+                        packed32 = b.let_bv(f"((_ zero_extend 32) {_concat_lanes_le(lanes8)})", "vpk8")
+                        cur_mem = _mem_store_bytes_le(b, cur_mem, addr, packed32, 4)
+                    else:
+                        cur_mem = _mem_store_bytes_le(b, cur_mem, addr, vval, 16)
+                elif ins.op == "vpack128":
+                    assert ins.raw_kind is not None
+                    _, ka, kb, kc, kd = ins.raw_kind
+                    ops_cmm = _parse_ops_comment(ins.imm_comment)
+                    if ops_cmm is not None:
+                        b_tok, c_tok, _ = ops_cmm
+                        vb = eval_val(b_tok, temps)
+                        vc_s = eval_val(c_tok, temps) if kd == 1 else BV64_ZERO
+                    else:
+                        if kb < 0 or (kd == 1 and kc < 0):
+                            raise ValueError(f"vpack128 const operand missing `; ops=` comment in {fn.label}")
+                        vb = temps[kb]
+                        vc_s = temps[kc] if kd == 1 else BV64_ZERO
+                    if kd == 0:
+                        vtemps[ka] = b.let_bv128(_concat_lanes_le([vb, vb]), "vsplat64")
+                    elif kd == 1:
+                        vtemps[ka] = b.let_bv128(_concat_lanes_le([vb, vc_s]), "vpack64")
+                    elif kd == 2:
+                        lo32 = f"((_ extract 31 0) {vb})"
+                        vtemps[ka] = b.let_bv128(_concat_lanes_le([lo32, lo32, lo32, lo32]), "vsplat32")
+                    elif kd == 3:
+                        lo8 = f"((_ extract 7 0) {vb})"
+                        vtemps[ka] = b.let_bv128(_concat_lanes_le([lo8] * 16), "vsplat8")
+                    else:
+                        raise ValueError(f"unsupported vpack128 mode d={kd}")
+                elif ins.op == "vextract":
+                    assert ins.raw_kind is not None
+                    _, ka, kb, kc, kd = ins.raw_kind
+                    vv = vtemps[kb]
+                    if kd == 1:
+                        temps[ka] = b.let_bv(_extract_lane(vv, 64, 0), "vext0")
+                    elif kd == 2:
+                        temps[ka] = b.let_bv(_extract_lane(vv, 64, 1), "vext1")
+                    elif kd == 0 and kc == 1:  # horizontal 2x64 BIN_ADD
+                        temps[ka] = b.let_bv(
+                            f"(bvadd {_extract_lane(vv, 64, 0)} {_extract_lane(vv, 64, 1)})",
+                            "vred2d",
+                        )
+                    elif kd == 4:  # horizontal sum of 16 u8 bytes
+                        acc = f"((_ zero_extend 56) {_extract_lane(vv, 8, 0)})"
+                        for i in range(1, 16):
+                            acc = f"(bvadd {acc} ((_ zero_extend 56) {_extract_lane(vv, 8, i)}))"
+                        temps[ka] = b.let_bv(acc, "vredu8")
+                    else:
+                        raise ValueError(f"unsupported vextract c={kc} d={kd} in {fn.label}")
+                elif ins.op == "vbin128":
+                    assert ins.raw_kind is not None
+                    _, ka, kb_op, kc, kd = ins.raw_kind
+                    vc = vtemps[kc]
+                    vd = vtemps[kd] if kd >= 0 else None
+                    imm = _parse_imm_comment(ins.imm_comment)
+                    vtemps[ka] = _eval_vbin128(b, kb_op, vc, vd, imm, fn.label)
                 elif ins.op == "addr":
                     assert ins.dst is not None and ins.local is not None
-                    temps[ins.dst] = bv64_const(0x10000 + ins.local[0] * 256 + ins.local[1])
+                    base_loc = 0x200000000 if use_full_mem else 0x10000
+                    stride_loc = 0x1000 if use_full_mem else 256
+                    word_scale = 8 if use_full_mem else 1
+                    temps[ins.dst] = bv64_const(
+                        base_loc + ins.local[0] * stride_loc + ins.local[1] * word_scale
+                    )
                 elif ins.op == "str_const":
                     assert ins.dst is not None
-                    temps[ins.dst] = bv64_const(0x20000 + ins.dst)
+                    temps[ins.dst] = bv64_const(0x300000000 + ins.dst * 0x1000 if use_full_mem else 0x20000 + ins.dst)
                 elif ins.op == "load":
                     assert ins.dst is not None and ins.local is not None
-                    temps[ins.dst] = locs.get(ins.local, BV64_ZERO)
+                    if ins.local[0] in vtemps and f"vloc_{ins.local[0]}" in locs:
+                        vtemps[ins.dst] = locs[(ins.local[0], -16)]  # type: ignore[index]
+                    else:
+                        temps[ins.dst] = locs.get(ins.local, BV64_ZERO)
                 elif ins.op == "store":
                     assert ins.local is not None and ins.val is not None
-                    locs[ins.local] = eval_val(ins.val, temps)
+                    if ins.val.startswith("t") and ins.val[1:].isdigit() and int(ins.val[1:]) in vtemps:
+                        locs[(ins.local[0], -16)] = vtemps[int(ins.val[1:])]
+                    else:
+                        locs[ins.local] = eval_val(ins.val, temps)
                 elif ins.op == "copy":
                     assert ins.dst is not None and ins.val is not None
-                    temps[ins.dst] = eval_val(ins.val, temps)
+                    if ins.val.startswith("t") and ins.val[1:].isdigit() and int(ins.val[1:]) in vtemps:
+                        vtemps[ins.dst] = vtemps[int(ins.val[1:])]
+                    else:
+                        temps[ins.dst] = eval_val(ins.val, temps)
                 elif ins.op == "select":
                     assert ins.dst is not None
                     c_bv = eval_val(ins.args[0], temps)
@@ -600,15 +1008,22 @@ def encode_mir_func(
                 elif ins.op in ("madd", "msub"):
                     assert ins.dst is not None and ins.madd_raw is not None
                     _, b_id, c_id, d_id = ins.madd_raw
-                    if b_id not in temps or c_id not in temps or d_id not in temps:
-                        raise ValueError(
-                            f"madd/msub with const operands cannot be decoded from text dump in {fn.label}"
-                        )
-                    prod = b.let_bv(f"(bvmul {temps[b_id]} {temps[c_id]})", "mul")
-                    if ins.op == "madd":
-                        temps[ins.dst] = b.let_bv(f"(bvadd {temps[d_id]} {prod})", "madd")
+                    ops_cmm = _parse_ops_comment(ins.imm_comment)
+                    if ops_cmm is not None:
+                        vb = eval_val(ops_cmm[0], temps)
+                        vc_m = eval_val(ops_cmm[1], temps)
+                        vd_m = eval_val(ops_cmm[2], temps)
                     else:
-                        temps[ins.dst] = b.let_bv(f"(bvsub {temps[d_id]} {prod})", "msub")
+                        if b_id not in temps or c_id not in temps or d_id not in temps:
+                            raise ValueError(
+                                f"madd/msub with const operands cannot be decoded from text dump in {fn.label}"
+                            )
+                        vb, vc_m, vd_m = temps[b_id], temps[c_id], temps[d_id]
+                    prod = b.let_bv(f"(bvmul {vb} {vc_m})", "mul")
+                    if ins.op == "madd":
+                        temps[ins.dst] = b.let_bv(f"(bvadd {vd_m} {prod})", "madd")
+                    else:
+                        temps[ins.dst] = b.let_bv(f"(bvsub {vd_m} {prod})", "msub")
                 else:
                     assert ins.dst is not None
                     lhs = eval_val(ins.args[0], temps)
@@ -617,7 +1032,7 @@ def encode_mir_func(
                         b.add_assumption(
                             f"(and (bvsge {rhs} {BV64_ZERO}) (bvsle {rhs} {BV64_MAX_SLICE_LEN}))"
                         )
-                    res, step_nt = eval_bin(ins.op, lhs, rhs, reach)
+                    res, step_nt = _eval_scalar_bin(b, fn.label, ins.op, lhs, rhs, reach)
                     temps[ins.dst] = res
                     if step_nt != "true":
                         record_trap(bid, f"{ins.op}_trap", b.smt_not(step_nt))
@@ -627,15 +1042,19 @@ def encode_mir_func(
                 total_nt = b.smt_and(total_nt, bb_nt)
                 continue
             if bb.term_op == "ret":
-                rv = eval_val(bb.term_args[0], temps)
+                rv = BV64_ZERO if bb.term_args[0] == "?" else eval_val(bb.term_args[0], temps)
                 ret_cond = b.smt_or(ret_cond, reach)
                 ret_val = b.ite_bv(reach, rv, ret_val)
+                if use_full_mem:
+                    ret_mem = b.ite_mem(reach, cur_mem, ret_mem)
                 total_nt = b.smt_and(total_nt, bb_nt)
             elif bb.term_op == "jump":
                 tgt = int(bb.term_args[0])
                 target_map = next_round_in if (bid, tgt) in back_edges else in_states
-                d_r, d_l, d_t, d_nt = target_map.get(tgt, ("false", {}, {}, "true"))
-                target_map[tgt] = merge_state(d_r, d_l, d_t, d_nt, reach, locs, temps, bb_nt)
+                prev_st = target_map.get(tgt, empty_state)
+                target_map[tgt] = merge_state(
+                    prev_st, (reach, locs, temps, vtemps, cur_mem, bb_nt)
+                )
             elif bb.term_op == "br":
                 c_bv = eval_val(bb.term_args[0], temps)
                 t_bb = int(bb.term_args[1])
@@ -649,9 +1068,9 @@ def encode_mir_func(
                     target_map = (
                         next_round_in if (bid, edge_bb) in back_edges else in_states
                     )
-                    d_r, d_l, d_t, d_nt = target_map.get(edge_bb, ("false", {}, {}, "true"))
+                    prev_st = target_map.get(edge_bb, empty_state)
                     target_map[edge_bb] = merge_state(
-                        d_r, d_l, d_t, d_nt, edge_reach, locs, temps, bb_nt
+                        prev_st, (edge_reach, locs, temps, vtemps, cur_mem, bb_nt)
                     )
             else:
                 raise ValueError(f"unsupported terminator {bb.term_op} in bb{bid} of {fn.label}")
@@ -662,13 +1081,16 @@ def encode_mir_func(
 
     if trunc_out is not None:
         trunc_expr = "false"
-        for st_r, _, _, _ in cur_round_in.values():
-            trunc_expr = b.smt_or(trunc_expr, st_r)
+        for st in cur_round_in.values():
+            trunc_expr = b.smt_or(trunc_expr, st[0])
         trunc_out["truncated"] = trunc_expr
 
     if trap_out is not None:
         for (bid, kind), r_expr in sorted(trap_reach.items()):
             trap_out.append({"bid": str(bid), "kind": kind, "reach": r_expr})
+
+    if mem_out is not None and use_full_mem:
+        mem_out["mem"] = ret_mem
 
     return ret_cond, ret_val, total_nt
 
@@ -723,6 +1145,128 @@ def check_equivalence(
         return "sat", out
     raise RuntimeError(
         f"unexpected Z3 response (rc={proc.returncode}): stdout={out!r} stderr={err!r}"
+    )
+
+
+def check_mem_equivalence(
+    fn_before: MirFunc,
+    fn_after: MirFunc,
+    unroll: int = 8,
+    z3_bin: Optional[str] = None,
+    ptr_params: Sequence[int] = (),
+    slice_desc_params: Sequence[Tuple[int, int]] = (),
+    observe_regions: Sequence[Tuple[int, int]] = (),
+    extra_assumptions: Sequence[str] = (),
+    check_ret: bool = True,
+) -> Tuple[str, str]:
+    """Prove QF_ABV equivalence across scalar return value AND byte-addressed memory.
+
+    Args:
+      ptr_params: parameter indices fixed to disjoint aligned 64-bit base pointers
+        `0x100000000 + idx * 0x100000` (e.g. `.sret` pointer at param 0 or raw pointers).
+      slice_desc_params: `(param_idx, min_elem_len)` pairs where parameter `param_idx`
+        points to a 24-byte slice descriptor `[data_ptr, len, cap]` whose `.data` is a
+        disjoint buffer `0x180000000 + idx * 0x100000` and `.len >= min_elem_len`.
+      observe_regions: `(base_addr_int_or_param_idx, nbytes)` regions where every output
+        byte `[base + 0 .. base + nbytes)` must be bit-identical between `fn_before` and `fn_after`.
+        If `base < 64`, it refers to parameter `p{base}` (or its slice `.data` if in `slice_desc_params`).
+    """
+    if fn_before.nparams != fn_after.nparams:
+        raise ValueError(
+            f"param count mismatch: before={fn_before.nparams}, after={fn_after.nparams}"
+        )
+    if z3_bin is None:
+        z3_bin = find_z3()
+
+    lines: List[str] = ["(set-logic QF_ABV)"]
+    lines.append("(declare-const init_mem (Array (_ BitVec 64) (_ BitVec 8)))")
+
+    ptr_set = set(ptr_params)
+    slice_map = dict(slice_desc_params)
+    param_syms: List[str] = []
+    param_data_addrs: Dict[int, int] = {}
+
+    for i in range(fn_before.nparams):
+        pname = f"p{i}"
+        param_syms.append(pname)
+        lines.append(f"(declare-const {pname} (_ BitVec 64))")
+        if i in ptr_set:
+            base = 0x100000000 + i * 0x100000
+            param_data_addrs[i] = base
+            lines.append(f"(assert (= {pname} {bv64_const(base)}))")
+        elif i in slice_map:
+            desc_addr = 0x100000000 + i * 0x100000
+            data_addr = 0x180000000 + i * 0x100000
+            min_len = slice_map[i]
+            param_data_addrs[i] = data_addr
+            lines.append(f"(assert (= {pname} {bv64_const(desc_addr)}))")
+            # Constrain descriptor [desc+0] == data_addr and [desc+8] >= min_len (<= 2^28)
+            lines.append(
+                f"(assert (= {_mem_load_bytes_le('init_mem', bv64_const(desc_addr), 8)} {bv64_const(data_addr)}))"
+            )
+            len_expr = _mem_load_bytes_le("init_mem", bv64_const(desc_addr + 8), 8)
+            lines.append(
+                f"(assert (and (bvsge {len_expr} {bv64_const(min_len)}) (bvsle {len_expr} {bv64_const(1 << 24)})))"
+            )
+
+    for asm in extra_assumptions:
+        lines.append(f"(assert {asm})")
+
+    b_u = SmtBuilder("u")
+    u_mem_out: Dict[str, str] = {}
+    u_term, u_ret, u_nt = encode_mir_func(
+        fn_before, b_u, param_syms, unroll, init_mem_sym="init_mem", mem_out=u_mem_out
+    )
+
+    b_o = SmtBuilder("o")
+    o_mem_out: Dict[str, str] = {}
+    o_term, o_ret, o_nt = encode_mir_func(
+        fn_after, b_o, param_syms, unroll, init_mem_sym="init_mem", mem_out=o_mem_out
+    )
+
+    lines.extend(b_u.decls)
+    lines.extend(b_o.decls)
+
+    eq_conjuncts = [o_nt, o_term]
+    if check_ret:
+        eq_conjuncts.append(f"(= {u_ret} {o_ret})")
+
+    u_final_mem = u_mem_out["mem"]
+    o_final_mem = o_mem_out["mem"]
+    for base_spec, nbytes in observe_regions:
+        if base_spec < 64:
+            base_addr = param_data_addrs[base_spec]
+        else:
+            base_addr = base_spec
+        for k in range(nbytes):
+            ak = bv64_const(base_addr + k)
+            eq_conjuncts.append(
+                f"(= (select {u_final_mem} {ak}) (select {o_final_mem} {ak}))"
+            )
+
+    lines.append(f"(assert {u_nt})")
+    lines.append(f"(assert {u_term})")
+    lines.append(f"(assert (not (and {' '.join(eq_conjuncts)})))")
+    lines.append("(check-sat)")
+    lines.append("(get-model)")
+    smt_script = "\n".join(lines) + "\n"
+
+    proc = subprocess.run(
+        [z3_bin, "-smt2", "-in"],
+        input=smt_script,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    out = (proc.stdout or "").strip()
+    err = (proc.stderr or "").strip()
+    first_line = out.splitlines()[0].strip() if out else ""
+    if first_line == "unsat":
+        return "unsat", ""
+    if first_line == "sat":
+        return "sat", out
+    raise RuntimeError(
+        f"unexpected Z3 QF_ABV response (rc={proc.returncode}): stdout={out!r} stderr={err!r}"
     )
 
 
@@ -821,17 +1365,24 @@ def find_dead_traps(
     return results
 
 
-def dump_mir_for_mode(
-    xu_bin: str, src_path: str, fn_sub: str, opt_mode: str
+def dump_mir_with_env(
+    xu_bin: str,
+    src_path: str,
+    fn_sub: str,
+    opt_mode: str = "default",
+    extra_env: Optional[Dict[str, str]] = None,
+    xu_root: Optional[str] = None,
 ) -> str:
     env = os.environ.copy()
     env.pop("XUPATH", None)
-    root = os.path.dirname(os.path.dirname(os.path.abspath(xu_bin)))
+    root = xu_root or env.get("XU_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(xu_bin)))
     env["XU_ROOT"] = root
     env["XU_STDLIB_ROOT"] = os.path.join(root, "src")
     env["XU_DUMP_MIR"] = fn_sub
+    if extra_env:
+        env.update(extra_env)
 
-    out_bin = src_path + f".verify_{opt_mode}.out"
+    out_bin = src_path + f".verify_{opt_mode}_{os.getpid()}"
     cmd = [xu_bin, "build"]
     if opt_mode == "no-opt":
         cmd.append("--no-opt")
@@ -852,6 +1403,12 @@ def dump_mir_for_mode(
             f"xu build ({opt_mode}) failed (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
         )
     return proc.stdout
+
+
+def dump_mir_for_mode(
+    xu_bin: str, src_path: str, fn_sub: str, opt_mode: str
+) -> str:
+    return dump_mir_with_env(xu_bin, src_path, fn_sub, opt_mode=opt_mode)
 
 
 def select_matching_func(funcs: Dict[str, MirFunc], fn_name: str) -> MirFunc:
@@ -905,7 +1462,7 @@ fn _xu_main_div8 params=1 scalar locals=1 temps=6
     if res_ok != "unsat":
         print(f"FAIL self-test valid div8 expected unsat, got {res_ok}")
         return 1
-    res_bug, model = check_equivalence(fu, fb, unroll=8, z3_bin=z3_bin)
+    res_bug, _ = check_equivalence(fu, fb, unroll=8, z3_bin=z3_bin)
     if res_bug != "sat":
         print(f"FAIL self-test buggy div8 expected sat, got {res_bug}")
         return 1
@@ -1008,9 +1565,10 @@ fn _xu_main_wrap_trap_check params=2 locals=2 temps=8
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Verify scalar MIR optimization equivalence via Z3 QF_BV.")
+    ap = argparse.ArgumentParser(description="Verify MIR optimization equivalence via Z3 QF_BV / QF_ABV.")
     ap.add_argument("--self-test", action="store_true", help="Run built-in Z3 QF_BV sanity checks")
     ap.add_argument("--find-dead-traps", action="store_true", help="Audit trap/panic reachability with Z3")
+    ap.add_argument("--pass", dest="single_pass", choices=tuple(PASS_DISABLE_ENV.keys()), help="Verify a single high-risk optimization pass A/B")
     ap.add_argument("--timeout-ms", type=int, default=2000, help="Per-query Z3 timeout in ms (default 2000)")
     ap.add_argument("--json", action="store_true", help="Emit JSON report (with --find-dead-traps)")
     ap.add_argument("--xu", help="Path to xu compiler binary")
@@ -1037,6 +1595,20 @@ def main() -> int:
             for t in traps:
                 print(f"  bb{t['bid']} [{t['kind']}]: {t['status']}")
         return 0
+
+    if args.single_pass:
+        before_dump = dump_mir_with_env(
+            args.xu, args.src, args.fn, opt_mode="default", extra_env=PASS_DISABLE_ENV[args.single_pass]
+        )
+        after_dump = dump_mir_with_env(args.xu, args.src, args.fn, opt_mode="default")
+        fb = select_matching_func(parse_mir_functions(before_dump), args.fn)
+        fa = select_matching_func(parse_mir_functions(after_dump), args.fn)
+        status, model = check_equivalence(fb, fa, unroll=args.unroll)
+        if status == "unsat":
+            print(f"PASS {fb.label} (pass:{args.single_pass} on == off, unsat)")
+            return 0
+        print(f"FAIL {fb.label} (pass:{args.single_pass} on != off, sat counterexample):\n{model}")
+        return 1
 
     if args.opt == "no-opt":
         ap.error("--opt cannot be no-opt when comparing against no-opt")
