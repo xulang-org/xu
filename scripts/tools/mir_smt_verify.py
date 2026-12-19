@@ -44,6 +44,7 @@ PASS_DISABLE_ENV = {
     "sret": {"XU_NO_SRET_CONST": "1"},
     "slp": {"XU_NO_SLP": "1"},
     "licm": {"XU_NO_LICM": "1"},
+    "gvn": {"XU_NO_GVN": "1"},
 }
 
 
@@ -86,6 +87,7 @@ STORE_RE = re.compile(r"^store\s+l(\d+)(?:\([^)]*\))?\+(\d+),\s*(\S+)\s*$")
 LOAD_PTR_RE = re.compile(r"^t(\d+)\s*=\s*load(-?\d+)\s+\[([^+\]]+)([+-]\d+)?\](?:\s+@\d+)?\s*$")
 STORE_PTR_RE = re.compile(r"^store(-?\d+)\s+\[([^+\]]+)([+-]\d+)?\],\s*(\S+)(?:\s+@\d+)?\s*$")
 ADDR_RE = re.compile(r"^t(\d+)\s*=\s*addr\s+l(\d+)(?:\([^)]*\))?(?:\+(\d+))?\s*$")
+FNADDR_RE = re.compile(r"^t(\d+)\s*=\s*fnaddr\s+(\S+)\s*$")
 STR_RE = re.compile(r"^t(\d+)\s*=\s*str\s+(\d+)\s+bytes\s*$")
 SELECT_RE = re.compile(r"^t(\d+)\s*=\s*select\s+(\S+),\s*(\S+),\s*(\S+)\s*$")
 BIN_RE = re.compile(r"^t(\d+)\s*=\s*([a-z0-9_]+)\s+(\S+),\s*(\S+)(\s*;.*)?\s*$")
@@ -193,6 +195,14 @@ def parse_mir_functions(text: str) -> Dict[str, MirFunc]:
                     op="addr",
                     dst=int(m.group(1)),
                     local=(int(m.group(2)), int(m.group(3) or "0")),
+                )
+            )
+        elif m := FNADDR_RE.match(line):
+            cur_bb.instrs.append(
+                MirInstr(
+                    op="fn_addr",
+                    dst=int(m.group(1)),
+                    val=m.group(2),
                 )
             )
         elif m := STR_RE.match(line):
@@ -977,6 +987,9 @@ def encode_mir_func(
                     temps[ins.dst] = bv64_const(
                         base_loc + ins.local[0] * stride_loc + ins.local[1] * word_scale
                     )
+                elif ins.op == "fn_addr":
+                    assert ins.dst is not None
+                    temps[ins.dst] = bv64_const(0x400000000 + ins.dst * 0x1000 if use_full_mem else 0x40000 + ins.dst)
                 elif ins.op == "str_const":
                     assert ins.dst is not None
                     temps[ins.dst] = bv64_const(0x300000000 + ins.dst * 0x1000 if use_full_mem else 0x20000 + ins.dst)
@@ -1158,6 +1171,7 @@ def check_mem_equivalence(
     observe_regions: Sequence[Tuple[int, int]] = (),
     extra_assumptions: Sequence[str] = (),
     check_ret: bool = True,
+    check_trap_parity: bool = False,
 ) -> Tuple[str, str]:
     """Prove QF_ABV equivalence across scalar return value AND byte-addressed memory.
 
@@ -1214,22 +1228,36 @@ def check_mem_equivalence(
 
     b_u = SmtBuilder("u")
     u_mem_out: Dict[str, str] = {}
+    u_trunc_out: Dict[str, str] = {}
     u_term, u_ret, u_nt = encode_mir_func(
-        fn_before, b_u, param_syms, unroll, init_mem_sym="init_mem", mem_out=u_mem_out
+        fn_before,
+        b_u,
+        param_syms,
+        unroll,
+        init_mem_sym="init_mem",
+        mem_out=u_mem_out,
+        trunc_out=u_trunc_out,
     )
 
     b_o = SmtBuilder("o")
     o_mem_out: Dict[str, str] = {}
+    o_trunc_out: Dict[str, str] = {}
     o_term, o_ret, o_nt = encode_mir_func(
-        fn_after, b_o, param_syms, unroll, init_mem_sym="init_mem", mem_out=o_mem_out
+        fn_after,
+        b_o,
+        param_syms,
+        unroll,
+        init_mem_sym="init_mem",
+        mem_out=o_mem_out,
+        trunc_out=o_trunc_out,
     )
 
     lines.extend(b_u.decls)
     lines.extend(b_o.decls)
 
-    eq_conjuncts = [o_nt, o_term]
+    val_conjuncts = [o_term]
     if check_ret:
-        eq_conjuncts.append(f"(= {u_ret} {o_ret})")
+        val_conjuncts.append(f"(= {u_ret} {o_ret})")
 
     u_final_mem = u_mem_out["mem"]
     o_final_mem = o_mem_out["mem"]
@@ -1240,13 +1268,26 @@ def check_mem_equivalence(
             base_addr = base_spec
         for k in range(nbytes):
             ak = bv64_const(base_addr + k)
-            eq_conjuncts.append(
+            val_conjuncts.append(
                 f"(= (select {u_final_mem} {ak}) (select {o_final_mem} {ak}))"
             )
 
-    lines.append(f"(assert {u_nt})")
-    lines.append(f"(assert {u_term})")
-    lines.append(f"(assert (not (and {' '.join(eq_conjuncts)})))")
+    if check_trap_parity:
+        u_tr = u_trunc_out.get("truncated", "false")
+        o_tr = o_trunc_out.get("truncated", "false")
+        if u_tr != "false":
+            lines.append(f"(assert (not {u_tr}))")
+        if o_tr != "false":
+            lines.append(f"(assert (not {o_tr}))")
+        lines.append(
+            f"(assert (not (and (= {u_nt} {o_nt}) "
+            f"(=> (and {u_nt} {u_term}) (and {' '.join(val_conjuncts)})))))"
+        )
+    else:
+        eq_conjuncts = [o_nt] + val_conjuncts
+        lines.append(f"(assert {u_nt})")
+        lines.append(f"(assert {u_term})")
+        lines.append(f"(assert (not (and {' '.join(eq_conjuncts)})))")
     lines.append("(check-sat)")
     lines.append("(get-model)")
     smt_script = "\n".join(lines) + "\n"

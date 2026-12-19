@@ -364,11 +364,154 @@ fn test_licm_tv() {
     println("PASS_TV_LICM")
 }
 
+fn build_bce_sample(guard_mode int) mir.MFn {
+    // guard_mode: 0 = valid (0 <= idx < len), 1 = off-by-one (0 <= idx <= len),
+    //             2 = missing lower (idx < len), 3 = signed wrap (0 <= idx && idx + 2 < len)
+    // bb0: load s, idx, len; check nonneg (except mode 2) -> bb1 else bb5 (ret -1)
+    // bb1: check upper -> bb2 (bounds check) else bb5
+    // bb2: full bounds check `lt(idx, 0) | ge(idx, len)` -> bb3 (panic) else bb4 (elem load)
+    $f := mir.mfn_new("bce_fn", "_xu_t_bce_fn")
+    _ := add_local($&f, "s", 1)
+    _ := add_local($&f, "idx", 1)
+    f.nparams = 2
+    t_s := mir.alloc_temp($&f)
+    t_i := mir.alloc_temp($&f)
+    t_len := mir.alloc_temp($&f)
+    t_g0 := mir.alloc_temp($&f)
+    t_ip2 := mir.alloc_temp($&f)
+    t_g1 := mir.alloc_temp($&f)
+    t_lt := mir.alloc_temp($&f)
+    t_ge := mir.alloc_temp($&f)
+    t_or := mir.alloc_temp($&f)
+    t_p := mir.alloc_temp($&f)
+    t_dp := mir.alloc_temp($&f)
+    t_off := mir.alloc_temp($&f)
+    t_ep := mir.alloc_temp($&f)
+    t_el := mir.alloc_temp($&f)
+    c0 := mir.alloc_const($&f, 0)
+    c2 := mir.alloc_const($&f, 2)
+    c3 := mir.alloc_const($&f, 3)
+    cm1 := mir.alloc_const($&f, -1)
+
+    _ := add_block($&f, mir.TKIND_BRANCH, t_g0, 1, 5)
+    _ := add_block($&f, mir.TKIND_BRANCH, t_g1, 2, 5)
+    _ := add_block($&f, mir.TKIND_BRANCH, t_or, 3, 4)
+    _ := add_block($&f, mir.TKIND_RETURN, c0, -1, -1)
+    _ := add_block($&f, mir.TKIND_RETURN, t_el, -1, -1)
+    _ := add_block($&f, mir.TKIND_RETURN, cm1, -1, -1)
+
+    $ls := mir.minstr_new(mir.MI_LOAD_LOCAL)
+    ls.a = t_s  ls.b = 0  ls.c = 0
+    _ := mir.emit_to_bb($&f, 0, ls)
+    $li := mir.minstr_new(mir.MI_LOAD_LOCAL)
+    li.a = t_i  li.b = 1  li.c = 0
+    _ := mir.emit_to_bb($&f, 0, li)
+    $ll := mir.minstr_new(mir.MI_LOAD_PTR)
+    ll.a = t_len  ll.b = t_s  ll.c = 8  ll.d = 8
+    _ := mir.emit_to_bb($&f, 0, ll)
+    if guard_mode == 2 {
+        $cp1 := mir.minstr_new(mir.MI_COPY)
+        cp1.a = t_g0  cp1.b = mir.alloc_const($&f, 1)
+        _ := mir.emit_to_bb($&f, 0, cp1)
+    } else {
+        $ige := mir.minstr_new(mir.MI_BIN)
+        ige.a = t_g0  ige.b = mir.BIN_GE  ige.c = t_i  ige.d = c0
+        _ := mir.emit_to_bb($&f, 0, ige)
+    }
+
+    if guard_mode == 3 {
+        $iadd := mir.minstr_new(mir.MI_BIN)
+        iadd.a = t_ip2  iadd.b = mir.BIN_ADD  iadd.c = t_i  iadd.d = c2
+        _ := mir.emit_to_bb($&f, 1, iadd)
+        $ilt := mir.minstr_new(mir.MI_BIN)
+        ilt.a = t_g1  ilt.b = mir.BIN_LT  ilt.c = t_ip2  ilt.d = t_len
+        _ := mir.emit_to_bb($&f, 1, ilt)
+    } else {
+        $iu := mir.minstr_new(mir.MI_BIN)
+        iu.a = t_g1
+        if guard_mode == 1 { iu.b = mir.BIN_LE } else { iu.b = mir.BIN_LT }
+        iu.c = t_i  iu.d = t_len
+        _ := mir.emit_to_bb($&f, 1, iu)
+    }
+
+    $blt := mir.minstr_new(mir.MI_BIN)
+    blt.a = t_lt  blt.b = mir.BIN_LT  blt.c = t_i  blt.d = c0
+    _ := mir.emit_to_bb($&f, 2, blt)
+    $bge := mir.minstr_new(mir.MI_BIN)
+    bge.a = t_ge  bge.b = mir.BIN_GE  bge.c = t_i  bge.d = t_len
+    _ := mir.emit_to_bb($&f, 2, bge)
+    $bor := mir.minstr_new(mir.MI_BIN)
+    bor.a = t_or  bor.b = mir.BIN_OR  bor.c = t_lt  bor.d = t_ge
+    bor.sym = mir.mfn_intern_sval_str($&f, "bounds")
+    _ := mir.emit_to_bb($&f, 2, bor)
+
+    mp := push_marg($&f, t_i, -1)
+    $icp := mir.minstr_new(mir.MI_CALL)
+    icp.a = t_p  icp.c = mp
+    icp.sym = mir.mfn_intern_sval_str($&f, "_xu_runtime_core_index_panic")
+    _ := mir.emit_to_bb($&f, 3, icp)
+
+    $ldp := mir.minstr_new(mir.MI_LOAD_PTR)
+    ldp.a = t_dp  ldp.b = t_s  ldp.c = 0  ldp.d = 8
+    _ := mir.emit_to_bb($&f, 4, ldp)
+    $ish := mir.minstr_new(mir.MI_BIN)
+    ish.a = t_off  ish.b = mir.BIN_SHL  ish.c = t_i  ish.d = c3
+    _ := mir.emit_to_bb($&f, 4, ish)
+    $iep := mir.minstr_new(mir.MI_BIN)
+    iep.a = t_ep  iep.b = mir.BIN_ADD  iep.c = t_dp  iep.d = t_off
+    _ := mir.emit_to_bb($&f, 4, iep)
+    $lel := mir.minstr_new(mir.MI_LOAD_PTR)
+    lel.a = t_el  lel.b = t_ep  lel.c = 0  lel.d = 8
+    _ := mir.emit_to_bb($&f, 4, lel)
+    << f
+}
+
+// Test 5: GVN/VRP BCE valid guard vs off-by-one, missing-nonneg, and INT64_MAX wrap faults
+fn test_bce_tv() {
+    // 5.0 Valid BCE (`0 <= idx < s.len` -> jump bb4)
+    $f_ok := build_bce_sample(0)
+    snap_ok := opt.tv_snap_gvn_bce_fn(&f_ok)
+    f_ok.blocks[2].tkind = mir.TKIND_JUMP
+    f_ok.blocks[2].ta = 4
+    $errs_ok := []string{}
+    assert(opt.tv_verify_gvn_bce_fn(&f_ok, &snap_ok, $&errs_ok))
+    assert(errs_ok.len == 0)
+
+    // Fault 5A: Off-by-one (`0 <= idx <= s.len` unsoundly folds bounds check -> caught on idx=1,len=1)
+    $f_obo := build_bce_sample(1)
+    snap_obo := opt.tv_snap_gvn_bce_fn(&f_obo)
+    f_obo.blocks[2].tkind = mir.TKIND_JUMP
+    f_obo.blocks[2].ta = 4
+    $errs_obo := []string{}
+    assert(!opt.tv_verify_gvn_bce_fn(&f_obo, &snap_obo, $&errs_obo))
+    assert(errs_obo.len > 0)
+
+    // Fault 5B: Missing non-negative guard (`idx < s.len` unsoundly folds bounds check -> caught on idx=-1,len=1)
+    $f_neg := build_bce_sample(2)
+    snap_neg := opt.tv_snap_gvn_bce_fn(&f_neg)
+    f_neg.blocks[2].tkind = mir.TKIND_JUMP
+    f_neg.blocks[2].ta = 4
+    $errs_neg := []string{}
+    assert(!opt.tv_verify_gvn_bce_fn(&f_neg, &snap_neg, $&errs_neg))
+    assert(errs_neg.len > 0)
+
+    // Fault 5C: INT64_MAX wrap (`idx >= 0 && idx + 2 < s.len` unsoundly folds bounds check -> caught on INT64_MAX)
+    $f_wrap := build_bce_sample(3)
+    snap_wrap := opt.tv_snap_gvn_bce_fn(&f_wrap)
+    f_wrap.blocks[2].tkind = mir.TKIND_JUMP
+    f_wrap.blocks[2].ta = 4
+    $errs_wrap := []string{}
+    assert(!opt.tv_verify_gvn_bce_fn(&f_wrap, &snap_wrap, $&errs_wrap))
+    assert(errs_wrap.len > 0)
+    println("PASS_TV_BCE")
+}
+
 pub fn main() {
     test_sret_tv()
     test_narrow_tv()
     test_slp_tv()
     test_licm_tv()
+    test_bce_tv()
     println("ALL_IN_COMPILER_TV_OK")
 }
 """
@@ -408,6 +551,22 @@ fn tv_licm_inv_loop(n int, a int, b int) int {
     << acc
 }
 
+@noinline
+pub fn tv_gvn_bce_guarded(s &[]int, idx int) int {
+    if idx >= 0 && idx < s.len {
+        << s[idx] ^ 0x5A5A
+    }
+    << -1
+}
+
+@noinline
+pub fn tv_gvn_bce_window2(s &[]int, idx int) int {
+    if idx >= 0 && idx < s.len - 1 {
+        << s[idx] + s[idx + 1]
+    }
+    << 0
+}
+
 fn main() {
     args := os.args()
     k := i32(args.len)
@@ -422,7 +581,9 @@ fn main() {
     r2 := tv_slp_pair64(&pa, &pb, $&pd)
 
     r3 := tv_licm_inv_loop(args.len, args.len + 11, args.len + 29)
-    println(r1 + r2 + r3 + int(sd[0]) + pd[0])
+    r4 := tv_gvn_bce_guarded(&pa, args.len - 1)
+    r5 := tv_gvn_bce_window2(&pb, 0)
+    println(r1 + r2 + r3 + r4 + r5 + int(sd[0]) + pd[0])
 }
 """
 
@@ -442,9 +603,9 @@ def run_in_compiler_tv_harness(xu_bin: str, xu_root: Path, td: Path) -> None:
     rp = subprocess.run([str(out)], capture_output=True, text=True)
     if rp.returncode != 0 or "ALL_IN_COMPILER_TV_OK" not in rp.stdout:
         raise AssertionError(f"tv_harness run failed (rc={rp.returncode}):\n{rp.stdout}\n{rp.stderr}")
-    for tag in ("PASS_TV_SRET", "PASS_TV_NARROW", "PASS_TV_SLP", "PASS_TV_LICM"):
+    for tag in ("PASS_TV_SRET", "PASS_TV_NARROW", "PASS_TV_SLP", "PASS_TV_LICM", "PASS_TV_BCE"):
         assert tag in rp.stdout, rp.stdout
-    print("PASS [1/5] In-compiler opt_pass_tv.xu positive & 5 fault-injection checks (sret/alias/narrow/slp/licm)")
+    print("PASS [1/6] In-compiler opt_pass_tv.xu positive & 8 fault-injection checks (sret/alias/narrow/slp/licm/bce)")
 
 
 def run_z3_slp_pass_proofs(xu_bin: str, xu_root: Path, z3_bin: str, td: Path) -> None:
@@ -501,7 +662,7 @@ def run_z3_slp_pass_proofs(xu_bin: str, xu_root: Path, z3_bin: str, td: Path) ->
         observe_regions=[(2, 16)],
     )
     assert st_bad == "sat", f"expected Z3 SAT counterexample on corrupted SLP shuffle mask, got {st_bad}"
-    print("PASS [2/5] Z3 QF_ABV single-pass SLP (opt_slp_la 4x32 swizzle + 2x64 pair == XU_NO_SLP, unsat; bad shuffle=sat)")
+    print("PASS [2/6] Z3 QF_ABV single-pass SLP (opt_slp_la 4x32 swizzle + 2x64 pair == XU_NO_SLP, unsat; bad shuffle=sat)")
 
 
 def run_z3_licm_pass_proofs(xu_bin: str, xu_root: Path, z3_bin: str, td: Path) -> None:
@@ -552,7 +713,7 @@ fn _xu_licm_div_guard params=3 scalar locals=4 temps=8
     fa = msv.parse_mir_functions(licm_bad_hoist)["_xu_licm_div_guard"]
     st_trap, _ = msv.check_equivalence(fb, fa, unroll=4, z3_bin=z3_bin)
     assert st_trap == "sat", f"expected Z3 SAT counterexample on speculative LICM div hoist, got {st_trap}"
-    print("PASS [3/5] Z3 QF_BV single-pass LICM (opt_licm == XU_NO_LICM, unsat; speculative div-hoist=sat)")
+    print("PASS [3/6] Z3 QF_BV single-pass LICM (opt_licm == XU_NO_LICM, unsat; speculative div-hoist=sat)")
 
 
 def run_z3_narrow_and_sret_proofs(z3_bin: str) -> None:
@@ -598,7 +759,7 @@ fn _xu_narrow_u16 params=3 locals=3 temps=10
     fn_ovf = msv.parse_mir_functions(narrow_overflow)["_xu_narrow_u16"]
     st_ovf, _ = msv.check_mem_equivalence(fw_ub, fn_ovf, unroll=2, z3_bin=z3_bin, ptr_params=[0])
     assert st_ovf == "sat", f"expected Z3 SAT counterexample on u16 narrowing overflow, got {st_ovf}"
-    print("PASS [4/5] Z3 QF_ABV R58/R59 bit-width narrowing (stride+offset scaling==wide, unsat; 17-bit->u16 overflow=sat)")
+    print("PASS [4/6] Z3 QF_ABV R58/R59 bit-width narrowing (stride+offset scaling==wide, unsat; 17-bit->u16 overflow=sat)")
 
     # 2. .sret out-pointer QF_ABV proof: valid universal .sret field fold vs poisoned branch .sret fold
     sret_unopt = """
@@ -645,7 +806,93 @@ fn _xu_sret_caller params=2 locals=2 temps=8
         fs_poison, fs_ok, unroll=2, z3_bin=z3_bin, ptr_params=[0], observe_regions=[(0, 16)]
     )
     assert st_sret_bad == "sat", f"expected Z3 SAT counterexample on .sret branch poisoning, got {st_sret_bad}"
-    print("PASS [5/5] Z3 QF_ABV .sret out-memory equivalence (universal .sret==folded, unsat; poisoned branch=sat)")
+    print("PASS [5/6] Z3 QF_ABV .sret out-memory equivalence (universal .sret==folded, unsat; poisoned branch=sat)")
+
+
+def run_z3_gvn_bce_pass_proofs(xu_bin: str, xu_root: Path, z3_bin: str, td: Path) -> None:
+    src = td / "z3_passes.xu"
+    mir_no_gvn = msv.dump_mir_with_env(
+        xu_bin, str(src), "tv_gvn_bce_", opt_mode="default",
+        extra_env={"XU_NO_GVN": "1", "XU_VERIFY_MIR": "1"}, xu_root=str(xu_root),
+    )
+    mir_with_gvn = msv.dump_mir_with_env(
+        xu_bin, str(src), "tv_gvn_bce_", opt_mode="default",
+        extra_env={"XU_VERIFY_MIR": "1"}, xu_root=str(xu_root),
+    )
+    assert (
+        "_xu_runtime_core_index_panic" in mir_no_gvn or "_xu_runtime_core_rt_panic" in mir_no_gvn
+    ), f"expected panic trap in XU_NO_GVN MIR:\n{mir_no_gvn}"
+    assert (
+        "_xu_runtime_core_index_panic" not in mir_with_gvn
+        and "_xu_runtime_core_rt_panic" not in mir_with_gvn
+    ), f"expected GVN BCE to eliminate all panic traps in tv_gvn_bce_*:\n{mir_with_gvn}"
+
+    for fn_sub in ("tv_gvn_bce_guarded", "tv_gvn_bce_window2"):
+        f_off = msv.select_matching_func(msv.parse_mir_functions(mir_no_gvn), fn_sub)
+        f_on = msv.select_matching_func(msv.parse_mir_functions(mir_with_gvn), fn_sub)
+        st, model = msv.check_mem_equivalence(
+            f_off,
+            f_on,
+            unroll=4,
+            z3_bin=z3_bin,
+            slice_desc_params=[(0, 0)],
+            check_trap_parity=True,
+        )
+        assert st == "unsat", f"GVN BCE {fn_sub} failed Z3 QF_ABV trap-parity proof: {st}\n{model}"
+
+    # Seeded BCE Fault A: off-by-one `idx <= len` guard with elided bounds check -> SAT at idx == len
+    bce_obo_unopt = """
+fn _xu_bce_obo params=2 locals=2 temps=12
+  bb0:
+    t0 = load l0(s)+0
+    t1 = load l1(idx)+0
+    t2 = load8 [t0+8]
+    t3 = ge t1, 0
+    br t3, bb1, bb5
+  bb1:
+    t4 = le t1, t2
+    br t4, bb2, bb5
+  bb2:
+    t5 = lt t1, 0
+    t6 = ge t1, t2 ; bounds
+    t7 = or t5, t6 ; bounds
+    br t7, bb3, bb4
+  bb3:
+    t8 = call _xu_runtime_core_index_panic(t1)
+    ret 0
+  bb4:
+    t9 = load8 [t0+0]
+    t10 = shl t1, 3
+    t11 = add t9, t10
+    t8 = load8 [t11+0]
+    ret t8
+  bb5:
+    ret -1
+"""
+    bce_obo_bad_opt = bce_obo_unopt.replace("br t7, bb3, bb4", "jump bb4")
+    st_obo, _ = msv.check_mem_equivalence(
+        msv.parse_mir_functions(bce_obo_unopt)["_xu_bce_obo"],
+        msv.parse_mir_functions(bce_obo_bad_opt)["_xu_bce_obo"],
+        unroll=2,
+        z3_bin=z3_bin,
+        slice_desc_params=[(0, 0)],
+        check_trap_parity=True,
+    )
+    assert st_obo == "sat", f"expected Z3 SAT counterexample on off-by-one idx<=len BCE bug, got {st_obo}"
+
+    # Seeded BCE Fault B: missing `idx >= 0` lower check (`idx < len` only) -> SAT at idx < 0
+    bce_neg_unopt = bce_obo_unopt.replace("t4 = le t1, t2", "t4 = lt t1, t2").replace("br t3, bb1, bb5", "jump bb1")
+    bce_neg_bad_opt = bce_neg_unopt.replace("br t7, bb3, bb4", "jump bb4")
+    st_neg, _ = msv.check_mem_equivalence(
+        msv.parse_mir_functions(bce_neg_unopt)["_xu_bce_obo"],
+        msv.parse_mir_functions(bce_neg_bad_opt)["_xu_bce_obo"],
+        unroll=2,
+        z3_bin=z3_bin,
+        slice_desc_params=[(0, 0)],
+        check_trap_parity=True,
+    )
+    assert st_neg == "sat", f"expected Z3 SAT counterexample on negative-index BCE bug, got {st_neg}"
+    print("PASS [6/6] Z3 QF_ABV single-pass GVN+BCE trap-parity (XU_NO_GVN==default, unsat; off-by-one & neg-idx=sat)")
 
 
 def main() -> int:
@@ -664,6 +911,7 @@ def main() -> int:
         run_z3_slp_pass_proofs(xu_bin, xu_root, z3_bin, td)
         run_z3_licm_pass_proofs(xu_bin, xu_root, z3_bin, td)
         run_z3_narrow_and_sret_proofs(z3_bin)
+        run_z3_gvn_bce_pass_proofs(xu_bin, xu_root, z3_bin, td)
 
     print("ALL SINGLE-PASS TRANSLATION VALIDATION CHECKS PASSED")
     return 0

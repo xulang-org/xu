@@ -20,6 +20,19 @@ const TV_LAT_UNREACHED = 0
 const TV_LAT_TOP = 1
 const TV_LAT_CONST = 2
 
+const TV_VAL_UNK = 0
+const TV_VAL_INT = 1
+const TV_VAL_DESC = 2
+const TV_VAL_DATA = 3
+
+const TV_OUT_UNK = 0
+const TV_OUT_RET = 1
+const TV_OUT_PANIC = 2
+
+const TV_BCE_MAX_STEPS = 40
+const TV_BCE_NWIT = 5
+const TV_INT64_MAX = 9223372036854775807
+
 pub struct TvSretSnap {
     pub fi []int
     pub bi []int
@@ -48,6 +61,14 @@ pub struct TvLicmSnap {
     pub pre_ni int
     pub pre_blk []int
     pub pre_in_loop []bool
+}
+
+pub struct TvBceSnap {
+    pub pre_panic_brs int
+    pub p_slice int
+    pub len_off int
+    pub p_idx int
+    pub pre_panics_mask int
 }
 
 fn tv_fn_name(f &mir.MFn) string {
@@ -1066,6 +1087,443 @@ pub fn tv_verify_licm_fn(f &mir.MFn, snap &TvLicmSnap, errs $&[]string) bool {
             }
             if blk.tb != -1 {
                 if !tv_check_temp_use_dom(f, &dt, &ndef, &def_blk, &def_ord, bi, ord, blk.tb, errs) { << false }
+            }
+        }
+    }
+    << errs.len == 0
+}
+
+// ============================================================================
+// 5. GVN & VRP Bounds-Check Elimination (BCE) Translation Validator
+// ============================================================================
+
+fn tv_bce_witness_idx(k int) int {
+    if k == 0 { << -1 }
+    if k == 1 { << 0 }
+    if k == 2 { << 1 }
+    if k == 3 { << 4 }
+    << TV_INT64_MAX
+}
+
+fn tv_bce_witness_len(k int) int {
+    if k == 0 { << 1 }
+    if k == 1 { << 0 }
+    if k == 2 { << 1 }
+    if k == 3 { << 4 }
+    << 2
+}
+
+fn tv_is_panic_block(f &mir.MFn, bi int) bool {
+    if bi < 0 || bi >= f.blocks.len { << false }
+    $ii := f.blocks[bi].head
+    while ii >= 0 {
+        if is_panic_call(f, &f.instrs[ii]) { << true }
+        ii = f.instrs[ii].next
+    }
+    << false
+}
+
+fn tv_count_panic_branches(f &mir.MFn) int {
+    nb := f.blocks.len
+    if nb == 0 { << 0 }
+    reach := tv_bfs_reachable(f)
+    $is_p := []bool{}
+    is_p.resize_zero(nb)
+    for bi in 0:nb {
+        if reach[bi] && tv_is_panic_block(f, bi) {
+            is_p[bi] = true
+        }
+    }
+    $cnt := 0
+    for bi in 0:nb {
+        if !reach[bi] { -> }
+        if is_p[bi] {
+            cnt += 1
+        } else if f.blocks[bi].tkind == mir.TKIND_BRANCH {
+            tb := f.blocks[bi].tb
+            tc := f.blocks[bi].tc
+            tb_p := tb >= 0 && tb < nb && is_p[tb]
+            tc_p := tc >= 0 && tc < nb && is_p[tc]
+            if tb_p != tc_p { cnt += 1 }
+        }
+    }
+    << cnt
+}
+
+fn tv_trace_param_load(f &mir.MFn, ndef &[]int, def_ii &[]int, op0 int) int {
+    $v := op0
+    for _ in 0:8 {
+        v = tv_peel_copy(f, ndef, def_ii, v)
+        if v < 0 || v >= ndef.len || ndef[v] != 1 || def_ii[v] < 0 { << -1 }
+        dii := def_ii[v]
+        ins := &f.instrs[dii]
+        if ins.kind == mir.MI_LOAD_LOCAL && ins.c == 0 && ins.b >= 0 && ins.b < f.nparams {
+            << ins.b
+        }
+        if ins.kind == mir.MI_BIN && (ins.b == mir.BIN_ADD || ins.b == mir.BIN_SUB || ins.b == mir.BIN_SHL) {
+            if ins.c >= 0 && ins.d <= -2 {
+                v = ins.c
+                ->
+            }
+            if ins.b == mir.BIN_ADD && ins.d >= 0 && ins.c <= -2 {
+                v = ins.d
+                ->
+            }
+        }
+        << -1
+    }
+    << -1
+}
+
+fn tv_trace_slice_len_param(f &mir.MFn, ndef &[]int, def_ii &[]int, len_op int, out_off $&int) int {
+    v := tv_peel_copy(f, ndef, def_ii, len_op)
+    if v < 0 || v >= ndef.len || ndef[v] != 1 || def_ii[v] < 0 { << -1 }
+    dii := def_ii[v]
+    ins := &f.instrs[dii]
+    if ins.kind != mir.MI_LOAD_PTR || ins.c < 8 || (ins.c & 7) != 0 || tv_abs_width(ins.d) != 8 {
+        << -1
+    }
+    base := tv_peel_copy(f, ndef, def_ii, ins.b)
+    if base < 0 || base >= ndef.len || ndef[base] != 1 || def_ii[base] < 0 { << -1 }
+    bii := def_ii[base]
+    bins := &f.instrs[bii]
+    if (bins.kind == mir.MI_LOAD_LOCAL || bins.kind == mir.MI_ADDR) && bins.c == 0 && bins.b >= 0 && bins.b < f.nparams {
+        *out_off = ins.c
+        << bins.b
+    }
+    << -1
+}
+
+fn tv_discover_bce_roles(f &mir.MFn, out_slice $&int, out_len_off $&int, out_idx $&int) {
+    *out_slice = -1
+    *out_len_off = 8
+    *out_idx = -1
+    $ndef := []int{}
+    $def_ii := []int{}
+    tv_build_single_defs(f, $&ndef, $&def_ii)
+    nb := f.blocks.len
+    for bi in 0:nb {
+        blk := &f.blocks[bi]
+        if blk.tkind != mir.TKIND_BRANCH { -> }
+        tb_p := tv_is_panic_block(f, blk.tb)
+        tc_p := tv_is_panic_block(f, blk.tc)
+        if tb_p == tc_p { -> }
+        ct := tv_peel_copy(f, &ndef, &def_ii, blk.ta)
+        if ct < 0 || ct >= ndef.len || ndef[ct] != 1 || def_ii[ct] < 0 { -> }
+        cii := def_ii[ct]
+        cins := &f.instrs[cii]
+        if cins.kind != mir.MI_BIN { -> }
+        $ge_ii := -1
+        $lt_ii := -1
+        if cins.b == mir.BIN_GE {
+            ge_ii = cii
+        } else if cins.b == mir.BIN_LT {
+            lt_ii = cii
+        } else if cins.b == mir.BIN_OR {
+            c1 := tv_peel_copy(f, &ndef, &def_ii, cins.c)
+            c2 := tv_peel_copy(f, &ndef, &def_ii, cins.d)
+            if c1 >= 0 && c1 < ndef.len && ndef[c1] == 1 && def_ii[c1] >= 0 {
+                d1 := def_ii[c1]
+                if f.instrs[d1].kind == mir.MI_BIN && f.instrs[d1].b == mir.BIN_GE { ge_ii = d1 }
+                if f.instrs[d1].kind == mir.MI_BIN && f.instrs[d1].b == mir.BIN_LT { lt_ii = d1 }
+            }
+            if c2 >= 0 && c2 < ndef.len && ndef[c2] == 1 && def_ii[c2] >= 0 {
+                d2 := def_ii[c2]
+                if f.instrs[d2].kind == mir.MI_BIN && f.instrs[d2].b == mir.BIN_GE { ge_ii = d2 }
+                if f.instrs[d2].kind == mir.MI_BIN && f.instrs[d2].b == mir.BIN_LT { lt_ii = d2 }
+            }
+        }
+        if ge_ii >= 0 {
+            gins := &f.instrs[ge_ii]
+            if *out_idx < 0 {
+                *out_idx = tv_trace_param_load(f, &ndef, &def_ii, gins.c)
+            }
+            if *out_slice < 0 {
+                $loff := 8
+                ps := tv_trace_slice_len_param(f, &ndef, &def_ii, gins.d, $&loff)
+                if ps >= 0 && ps != *out_idx {
+                    *out_slice = ps
+                    *out_len_off = loff
+                }
+            }
+        }
+        if lt_ii >= 0 && *out_idx < 0 {
+            lins := &f.instrs[lt_ii]
+            *out_idx = tv_trace_param_load(f, &ndef, &def_ii, lins.c)
+        }
+        if *out_slice >= 0 && *out_idx >= 0 { <- }
+    }
+}
+
+fn tv_op_kv(f &mir.MFn, tmp_k &[]int, tmp_v &[]int, op int, out_v $&int) int {
+    if op <= -2 {
+        ci := 0 - op - 2
+        if ci >= 0 && ci < f.consts.len {
+            *out_v = f.consts[ci]
+            << TV_VAL_INT
+        }
+        *out_v = 0
+        << TV_VAL_UNK
+    }
+    if op >= 0 && op < tmp_k.len {
+        *out_v = tmp_v[op]
+        << tmp_k[op]
+    }
+    *out_v = 0
+    << TV_VAL_UNK
+}
+
+// Bounded sound concrete MIR evaluator on witness `(w_idx, w_len)`.
+// Returns TV_OUT_PANIC only when execution deterministically hits a panic/trap,
+// TV_OUT_RET only when execution deterministically hits TKIND_RETURN, and
+// TV_OUT_UNK whenever any branch/call/memory depends on unconstrained state.
+fn tv_eval_bce_witness(f &mir.MFn, p_slice int, len_off int, p_idx int, w_idx int, w_len int) int {
+    nb := f.blocks.len
+    if nb == 0 { << TV_OUT_UNK }
+    nl := f.locals.len
+    nt := f.temps.len
+    $loc_k := []int{}
+    $loc_v := []int{}
+    $loc_hlen := []int{}
+    loc_k.resize_zero(nl)
+    loc_v.resize_zero(nl)
+    if nl > 0 {
+        core.p28_sym_init_table_raw($&loc_hlen, nl)
+    }
+    if p_slice >= 0 && p_slice < nl {
+        loc_k[p_slice] = TV_VAL_DESC
+        loc_v[p_slice] = p_slice
+        loc_hlen[p_slice] = w_len
+    }
+    if p_idx >= 0 && p_idx < nl && p_idx != p_slice {
+        loc_k[p_idx] = TV_VAL_INT
+        loc_v[p_idx] = w_idx
+    }
+
+    $tmp_k := []int{}
+    $tmp_v := []int{}
+    tmp_k.resize_zero(nt)
+    tmp_v.resize_zero(nt)
+
+    $cur_b := 0
+    $steps := 0
+    while steps < TV_BCE_MAX_STEPS {
+        if cur_b < 0 || cur_b >= nb { << TV_OUT_UNK }
+        steps += 1
+        $ii := f.blocks[cur_b].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_NOP {
+                // no-op
+            } else if k == mir.MI_COPY {
+                $bv := 0
+                bk := tv_op_kv(f, &tmp_k, &tmp_v, ins.b, $&bv)
+                if ins.a >= 0 && ins.a < nt {
+                    tmp_k[ins.a] = bk
+                    tmp_v[ins.a] = bv
+                }
+            } else if k == mir.MI_ADDR {
+                if ins.a >= 0 && ins.a < nt {
+                    if ins.c == 0 && ins.b >= 0 && ins.b < nl {
+                        tmp_k[ins.a] = TV_VAL_DESC
+                        tmp_v[ins.a] = ins.b
+                    } else {
+                        tmp_k[ins.a] = TV_VAL_UNK
+                    }
+                }
+            } else if k == mir.MI_LOAD_LOCAL {
+                if ins.a >= 0 && ins.a < nt {
+                    if ins.c == 0 && ins.b >= 0 && ins.b < nl {
+                        tmp_k[ins.a] = loc_k[ins.b]
+                        tmp_v[ins.a] = loc_v[ins.b]
+                    } else if ins.c == 1 && ins.b >= 0 && ins.b < nl && loc_hlen[ins.b] >= 0 {
+                        tmp_k[ins.a] = TV_VAL_INT
+                        tmp_v[ins.a] = loc_hlen[ins.b]
+                    } else {
+                        tmp_k[ins.a] = TV_VAL_UNK
+                    }
+                }
+            } else if k == mir.MI_STORE_LOCAL {
+                if ins.a >= 0 && ins.a < nl {
+                    $bv := 0
+                    bk := tv_op_kv(f, &tmp_k, &tmp_v, ins.b, $&bv)
+                    if ins.c == 0 {
+                        loc_k[ins.a] = bk
+                        loc_v[ins.a] = bv
+                    } else if ins.c == 1 {
+                        if bk == TV_VAL_INT { loc_hlen[ins.a] = bv } else { loc_hlen[ins.a] = -1 }
+                    } else {
+                        loc_k[ins.a] = TV_VAL_UNK
+                    }
+                }
+            } else if k == mir.MI_LOAD_PTR {
+                $bv := 0
+                bk := tv_op_kv(f, &tmp_k, &tmp_v, ins.b, $&bv)
+                if ins.a >= 0 && ins.a < nt {
+                    if bk == TV_VAL_DESC && bv == p_slice && ins.c == len_off && tv_abs_width(ins.d) == 8 {
+                        tmp_k[ins.a] = TV_VAL_INT
+                        tmp_v[ins.a] = w_len
+                    } else if bk == TV_VAL_DESC && bv >= 0 && bv < nl && ins.c == 8 && tv_abs_width(ins.d) == 8 && loc_hlen[bv] >= 0 {
+                        tmp_k[ins.a] = TV_VAL_INT
+                        tmp_v[ins.a] = loc_hlen[bv]
+                    } else if bk == TV_VAL_DESC && ins.c == 0 && tv_abs_width(ins.d) == 8 {
+                        tmp_k[ins.a] = TV_VAL_DATA
+                        tmp_v[ins.a] = 0
+                    } else if bk == TV_VAL_DATA {
+                        // Element read yields symbolic value (never fabricated constant).
+                        tmp_k[ins.a] = TV_VAL_UNK
+                    } else {
+                        tmp_k[ins.a] = TV_VAL_UNK
+                    }
+                }
+            } else if k == mir.MI_STORE_PTR {
+                $av := 0
+                ak := tv_op_kv(f, &tmp_k, &tmp_v, ins.a, $&av)
+                if ak == TV_VAL_DESC && av >= 0 && av < nl && av != p_slice {
+                    if ins.c == 8 && tv_abs_width(ins.d) == 8 {
+                        $sv := 0
+                        sk := tv_op_kv(f, &tmp_k, &tmp_v, ins.b, $&sv)
+                        if sk == TV_VAL_INT { loc_hlen[av] = sv } else { loc_hlen[av] = -1 }
+                    }
+                } else if ak != TV_VAL_DATA {
+                    << TV_OUT_UNK
+                }
+            } else if k == mir.MI_BIN {
+                $cv := 0
+                $dv := 0
+                ck := tv_op_kv(f, &tmp_k, &tmp_v, ins.c, $&cv)
+                dk := tv_op_kv(f, &tmp_k, &tmp_v, ins.d, $&dv)
+                $rk := TV_VAL_UNK
+                $rv := 0
+                op := ins.b
+                if (op == mir.BIN_ADD && ((ck == TV_VAL_DATA && dk == TV_VAL_INT) || (ck == TV_VAL_INT && dk == TV_VAL_DATA))) ||
+                   (op == mir.BIN_SUB && ck == TV_VAL_DATA && dk == TV_VAL_INT) {
+                    rk = TV_VAL_DATA
+                } else if ck == TV_VAL_INT && dk == TV_VAL_INT {
+                    rk = TV_VAL_INT
+                    if op == mir.BIN_ADD { rv = cv + dv }
+                    else if op == mir.BIN_SUB { rv = cv - dv }
+                    else if op == mir.BIN_MUL { rv = cv * dv }
+                    else if op == mir.BIN_AND { rv = cv & dv }
+                    else if op == mir.BIN_OR { rv = cv | dv }
+                    else if op == mir.BIN_XOR { rv = cv ^ dv }
+                    else if op == mir.BIN_SHL { rv = cv << (dv & 63) }
+                    else if op == mir.BIN_SHR { rv = cv >> (dv & 63) }
+                    else if op == mir.BIN_EQ { if cv == dv { rv = 1 } }
+                    else if op == mir.BIN_NE { if cv != dv { rv = 1 } }
+                    else if op == mir.BIN_LT { if cv < dv { rv = 1 } }
+                    else if op == mir.BIN_LE { if cv <= dv { rv = 1 } }
+                    else if op == mir.BIN_GT { if cv > dv { rv = 1 } }
+                    else if op == mir.BIN_GE { if cv >= dv { rv = 1 } }
+                    else if op == mir.BIN_DIV || op == mir.BIN_MOD {
+                        int_min := -9223372036854775807 - 1
+                        if dv == 0 || (cv == int_min && dv == -1) { << TV_OUT_PANIC }
+                        if op == mir.BIN_DIV { rv = cv / dv } else { rv = cv % dv }
+                    } else {
+                        rk = TV_VAL_UNK
+                    }
+                }
+                if ins.a >= 0 && ins.a < nt {
+                    tmp_k[ins.a] = rk
+                    tmp_v[ins.a] = rv
+                }
+            } else if k == mir.MI_SELECT {
+                $cond_v := 0
+                cond_k := tv_op_kv(f, &tmp_k, &tmp_v, ins.b, $&cond_v)
+                if ins.a >= 0 && ins.a < nt {
+                    if cond_k == TV_VAL_INT {
+                        $chosen := ins.d
+                        if cond_v != 0 { chosen = ins.c }
+                        $sv := 0
+                        sk := tv_op_kv(f, &tmp_k, &tmp_v, chosen, $&sv)
+                        tmp_k[ins.a] = sk
+                        tmp_v[ins.a] = sv
+                    } else {
+                        tmp_k[ins.a] = TV_VAL_UNK
+                    }
+                }
+            } else if k == mir.MI_CALL {
+                if is_panic_call(f, ins) || mir.mfn_sval_eq(f, ins.sym, rtabi.RT_INTRIN_ASSERT_FAIL) {
+                    << TV_OUT_PANIC
+                }
+                << TV_OUT_UNK
+            } else if k == mir.MI_STR_CONST || k == mir.MI_LOAD_FN_ADDR {
+                if ins.a >= 0 && ins.a < nt { tmp_k[ins.a] = TV_VAL_UNK }
+            } else {
+                << TV_OUT_UNK
+            }
+            ii = ins.next
+        }
+
+        blk := &f.blocks[cur_b]
+        if blk.tkind == mir.TKIND_RETURN {
+            << TV_OUT_RET
+        }
+        if blk.tkind == mir.TKIND_JUMP {
+            cur_b = blk.ta
+        } else if blk.tkind == mir.TKIND_BRANCH {
+            $cv := 0
+            ck := tv_op_kv(f, &tmp_k, &tmp_v, blk.ta, $&cv)
+            if ck != TV_VAL_INT { << TV_OUT_UNK }
+            if cv != 0 { cur_b = blk.tb } else { cur_b = blk.tc }
+        } else {
+            << TV_OUT_UNK
+        }
+    }
+    << TV_OUT_UNK
+}
+
+pub fn tv_snap_gvn_bce_fn(f &mir.MFn) TvBceSnap {
+    if f.is_extern || f.is_naked || f.blocks.len < 2 {
+        << TvBceSnap{pre_panic_brs: 0, p_slice: -1, len_off: 8, p_idx: -1, pre_panics_mask: 0}
+    }
+    pbrs := tv_count_panic_branches(f)
+    if pbrs == 0 {
+        << TvBceSnap{pre_panic_brs: 0, p_slice: -1, len_off: 8, p_idx: -1, pre_panics_mask: 0}
+    }
+    $ps := -1
+    $loff := 8
+    $pi := -1
+    tv_discover_bce_roles(f, $&ps, $&loff, $&pi)
+    $pmask := 0
+    for k in 0:TV_BCE_NWIT {
+        out := tv_eval_bce_witness(f, ps, loff, pi, tv_bce_witness_idx(k), tv_bce_witness_len(k))
+        if out == TV_OUT_PANIC {
+            pmask = pmask | (1 << k)
+        }
+    }
+    << TvBceSnap{
+        pre_panic_brs: pbrs,
+        p_slice: ps,
+        len_off: loff,
+        p_idx: pi,
+        pre_panics_mask: pmask
+    }
+}
+
+pub fn tv_verify_gvn_bce_fn(f &mir.MFn, snap &TvBceSnap, errs $&[]string) bool {
+    if snap.pre_panic_brs <= 0 || snap.pre_panics_mask == 0 {
+        << true
+    }
+    post_brs := tv_count_panic_branches(f)
+    if post_brs >= snap.pre_panic_brs {
+        << true
+    }
+    for k in 0:TV_BCE_NWIT {
+        if (snap.pre_panics_mask & (1 << k)) != 0 {
+            wi := tv_bce_witness_idx(k)
+            wl := tv_bce_witness_len(k)
+            post_out := tv_eval_bce_witness(f, snap.p_slice, snap.len_off, snap.p_idx, wi, wl)
+            if post_out == TV_OUT_RET {
+                tv_push_err(
+                    errs,
+                    "bce",
+                    f,
+                    "unsound bounds-check elimination on witness (idx=" + str(wi) +
+                    ", len=" + str(wl) + "): pre-pass panicked but post-pass returned normally"
+                )
+                << false
             }
         }
     }

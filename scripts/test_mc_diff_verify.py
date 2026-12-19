@@ -2,9 +2,10 @@
 """Pillar 2 verification: Emitted Machine-Code Byte Differential Verification.
 
 Verifies actual emitted binary bytes (`.text` in Mach-O / ELF64 and `.wasm` Code
-sections) across Crypto, `v128` SIMD, and WebAssembly SIMD128 backends using
-lightweight instruction models + randomized differential testing + single-byte
-machine-code mutation detection.
+sections) across Crypto (AES, 4-way/8-way AES-CTR, 4-block Karatsuba GHASH,
+4-block NEON / 2-block SSE2 ChaCha20, CRC32/CRC32C), `v128` SIMD, and WebAssembly
+SIMD128 backends using lightweight instruction models + randomized differential
+testing + single-byte machine-code mutation detection.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ import mc_diff_verify as mcv  # noqa: E402
 CRYPTO_TARGET_XU = r"""@main
 #crypto/aes
 #crypto/cipher
+#crypto/chacha20poly1305
 #hash/crc32
 
 fn nib(c int) int {
@@ -46,7 +48,7 @@ fn from_hex(h string) string {
 }
 
 pub fn main() {
-    // NIST FIPS-197 Appendix B AES-128 vector + CRC32 / CRC32C check
+    // NIST FIPS-197 Appendix B AES-128 vector + AES-GCM + ChaCha20-Poly1305 + CRC32 / CRC32C check
     key := from_hex("2b7e151628aed2a6abf7158809cf4f3c")
     pt  := from_hex("3243f6a8885a308d313198a2e0370734")
     c := aes.new_cipher(&key) >>> (err) {
@@ -62,6 +64,13 @@ pub fn main() {
     sealed := gk.seal(&nonce, &pt, &aad) >>> (err) { << }
     opened := gk.open(&nonce, &sealed, &aad) >>> (err) { << }
     assert(opened == pt)
+
+    ckey := from_hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+    ccp := chacha20poly1305.new(&ckey) >>> (err) { << }
+    c_sealed := ccp.seal(&nonce, &pt, &aad) >>> (err) { << }
+    c_opened := ccp.open(&nonce, &c_sealed, &aad) >>> (err) { << }
+    assert(c_opened == pt)
+
     msg := "The quick brown fox jumps over the lazy dog 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
     ieee := crc32.checksum_ieee(&msg)
     cast := crc32.checksum_castagnoli(&msg)
@@ -143,16 +152,15 @@ def build_xu(xu_bin: str, xu_root: Path, args: list[str], extra_env: dict[str, s
 
 def _emulate_arm64_aes_block(code: bytes, block16: bytes, round_keys: list[bytes]) -> bytes:
     emu = mcv.Arm64CryptoEmulator()
-    # Descriptor addresses at 0x100, 0x120, 0x140 pointing to payload buffers at 0x1000, 0x2000, 0x3000
-    struct.pack_into("<Q", emu.mem, 0x100, 0x1000)  # dst.ptr
-    struct.pack_into("<Q", emu.mem, 0x120, 0x2000)  # src.ptr
-    struct.pack_into("<Q", emu.mem, 0x140, 0x3000)  # rk.ptr
+    struct.pack_into("<Q", emu.mem, 0x100, 0x1000)
+    struct.pack_into("<Q", emu.mem, 0x120, 0x2000)
+    struct.pack_into("<Q", emu.mem, 0x140, 0x3000)
     emu.write_bytes(0x2000, block16)
     emu.write_bytes(0x3000, b"".join(round_keys))
     emu.wx(0, 0x100)
     emu.wx(1, 0x120)
     emu.wx(2, 0x140)
-    emu.wx(3, len(round_keys) - 1)  # nr
+    emu.wx(3, len(round_keys) - 1)
     emu.run(code)
     return emu.read_bytes(0x1000, 16)
 
@@ -160,8 +168,8 @@ def _emulate_arm64_aes_block(code: bytes, block16: bytes, round_keys: list[bytes
 def _emulate_arm64_aes_drk(code: bytes, erk: list[bytes]) -> list[bytes]:
     emu = mcv.Arm64CryptoEmulator()
     nr = len(erk) - 1
-    struct.pack_into("<Q", emu.mem, 0x100, 0x1000)  # drk.ptr
-    struct.pack_into("<Q", emu.mem, 0x120, 0x2000)  # erk.ptr
+    struct.pack_into("<Q", emu.mem, 0x100, 0x1000)
+    struct.pack_into("<Q", emu.mem, 0x120, 0x2000)
     emu.write_bytes(0x2000, b"".join(erk))
     emu.wx(0, 0x100)
     emu.wx(1, 0x120)
@@ -174,17 +182,16 @@ def _emulate_arm64_aes_drk(code: bytes, erk: list[bytes]) -> list[bytes]:
 
 def _emulate_x64_aes_block(code: bytes, block16: bytes, round_keys: list[bytes]) -> bytes:
     emu = mcv.X64CryptoEmulator()
-    # SysV x86-64 ABI: rdi(7)=&dst, rsi(6)=&src, rdx(2)=&rk, rcx(1)=nr
     struct.pack_into("<Q", emu.mem, 0x100, 0x1000)
     struct.pack_into("<Q", emu.mem, 0x120, 0x2000)
     struct.pack_into("<Q", emu.mem, 0x140, 0x3000)
     emu.mem[0x2000 : 0x2010] = block16
     rk_blob = b"".join(round_keys)
     emu.mem[0x3000 : 0x3000 + len(rk_blob)] = rk_blob
-    emu.wr(7, 0x100)  # rdi
-    emu.wr(6, 0x120)  # rsi
-    emu.wr(2, 0x140)  # rdx
-    emu.wr(1, len(round_keys) - 1)  # rcx = nr
+    emu.wr(7, 0x100)
+    emu.wr(6, 0x120)
+    emu.wr(2, 0x140)
+    emu.wr(1, len(round_keys) - 1)
     emu.run(code)
     return bytes(emu.mem[0x1000 : 0x1010])
 
@@ -196,9 +203,9 @@ def _emulate_x64_aes_drk(code: bytes, erk: list[bytes]) -> list[bytes]:
     struct.pack_into("<Q", emu.mem, 0x120, 0x2000)
     rk_blob = b"".join(erk)
     emu.mem[0x2000 : 0x2000 + len(rk_blob)] = rk_blob
-    emu.wr(7, 0x100)  # rdi = &drk
-    emu.wr(6, 0x120)  # rsi = &erk
-    emu.wr(2, nr)     # rdx = nr
+    emu.wr(7, 0x100)
+    emu.wr(6, 0x120)
+    emu.wr(2, nr)
     ret = emu.run(code)
     assert ret == 1
     raw = bytes(emu.mem[0x1000 : 0x1000 + 16 * (nr + 1)])
@@ -218,8 +225,8 @@ def _emulate_x64_crc32c(code: bytes, init_crc: int, payload: bytes) -> int:
     emu = mcv.X64CryptoEmulator()
     struct.pack_into("<QQ", emu.mem, 0x100, 0x1000, len(payload))
     emu.mem[0x1000 : 0x1000 + len(payload)] = payload
-    emu.wr(7, init_crc)  # rdi
-    emu.wr(6, 0x100)     # rsi
+    emu.wr(7, init_crc)
+    emu.wr(6, 0x100)
     return emu.run(code) & 0xFFFFFFFF
 
 
@@ -235,17 +242,16 @@ def verify_crypto_machine_code(xu_bin: str, xu_root: Path, td: Path) -> None:
     build_xu(xu_bin, xu_root, ["-o", str(arm_bin), str(src)], {"XU_SYMMAP": str(arm_sym)})
     build_xu(xu_bin, xu_root, ["--target=linux-x64", "-o", str(x64_bin), str(src)], {"XU_SYMMAP": str(x64_sym)})
 
-    # 0. Native hardware sanity execution on Apple M4
     nat_out = subprocess.run([str(arm_bin)], capture_output=True, text=True, check=True).stdout.strip()
-    # FIPS-197 Appendix B: ciphertext[0]=0x39=57, ciphertext[15]=0x32=50
     assert nat_out.startswith("57,50,"), f"unexpected FIPS-197 native output: {nat_out}"
 
-    # 1. Extract actual emitted machine-code bytes from Mach-O & ELF64 `.text`
     a64_enc = mcv.extract_symbol_bytes(arm_bin, arm_sym, "_xu_crypto_aes_aes_hw_block_enc")
     a64_dec = mcv.extract_symbol_bytes(arm_bin, arm_sym, "_xu_crypto_aes_aes_hw_block_dec")
     a64_drk = mcv.extract_symbol_bytes(arm_bin, arm_sym, "_xu_crypto_aes_aes_hw_drk")
     a64_ctr = mcv.extract_symbol_bytes(arm_bin, arm_sym, "_xu_crypto_aes_aes_hw_ctr_xor")
     a64_ghash = mcv.extract_symbol_bytes(arm_bin, arm_sym, "_xu_crypto_aes_aes_hw_ghash")
+    a64_cc_bk = mcv.extract_symbol_bytes(arm_bin, arm_sym, "_xu_crypto_chacha20poly1305_chacha20_hw_block_key")
+    a64_cc_xor = mcv.extract_symbol_bytes(arm_bin, arm_sym, "_xu_crypto_chacha20poly1305_chacha20_hw_xor")
     a64_crc_i = mcv.extract_symbol_bytes(arm_bin, arm_sym, "_xu_hash_crc32_crc32_hw_ieee")
     a64_crc_c = mcv.extract_symbol_bytes(arm_bin, arm_sym, "_xu_hash_crc32_crc32_hw_castagnoli")
 
@@ -254,79 +260,91 @@ def verify_crypto_machine_code(xu_bin: str, xu_root: Path, td: Path) -> None:
     x64_drk = mcv.extract_symbol_bytes(x64_bin, x64_sym, "_xu_crypto_aes_aes_hw_drk")
     x64_ctr = mcv.extract_symbol_bytes(x64_bin, x64_sym, "_xu_crypto_aes_aes_hw_ctr_xor")
     x64_ghash = mcv.extract_symbol_bytes(x64_bin, x64_sym, "_xu_crypto_aes_aes_hw_ghash")
+    x64_cc_bk = mcv.extract_symbol_bytes(x64_bin, x64_sym, "_xu_crypto_chacha20poly1305_chacha20_hw_block_key")
+    x64_cc_xor = mcv.extract_symbol_bytes(x64_bin, x64_sym, "_xu_crypto_chacha20poly1305_chacha20_hw_xor")
     x64_crc_c = mcv.extract_symbol_bytes(x64_bin, x64_sym, "_xu_hash_crc32_crc32_hw_castagnoli")
 
     rng = random.Random(0x20261218)
-    # 2. 128 randomized AES-128 / AES-192 / AES-256 round-key + block + 4-way CTR + PMULL/PCLMULQDQ GHASH differential vectors
     for t in range(128):
         nr = (10, 12, 14)[t % 3]
         erk = [rng.randbytes(16) for _ in range(nr + 1)]
         pt = rng.randbytes(16)
 
         ref_ct = mcv.ref_aes_encrypt_block(pt, erk)
-        got_a64_ct = _emulate_arm64_aes_block(a64_enc, pt, erk)
-        got_x64_ct = _emulate_x64_aes_block(x64_enc, pt, erk)
-        assert got_a64_ct == ref_ct, f"ARM64 AES-enc byte mismatch at vec {t}"
-        assert got_x64_ct == ref_ct, f"x86-64 AES-enc byte mismatch at vec {t}"
+        assert _emulate_arm64_aes_block(a64_enc, pt, erk) == ref_ct
+        assert _emulate_x64_aes_block(x64_enc, pt, erk) == ref_ct
 
         ref_drk = mcv.ref_aes_derive_drk(erk)
         got_a64_drk = _emulate_arm64_aes_drk(a64_drk, erk)
         got_x64_drk = _emulate_x64_aes_drk(x64_drk, erk)
-        assert got_a64_drk == ref_drk, f"ARM64 AES-drk byte mismatch at vec {t}"
-        assert got_x64_drk == ref_drk, f"x86-64 AES-drk byte mismatch at vec {t}"
+        assert got_a64_drk == ref_drk
+        assert got_x64_drk == ref_drk
 
-        got_a64_pt = _emulate_arm64_aes_block(a64_dec, ref_ct, got_a64_drk)
-        got_x64_pt = _emulate_x64_aes_block(x64_dec, ref_ct, got_x64_drk)
-        assert got_a64_pt == pt, f"ARM64 AES-dec roundtrip mismatch at vec {t}"
-        assert got_x64_pt == pt, f"x86-64 AES-dec roundtrip mismatch at vec {t}"
+        assert _emulate_arm64_aes_block(a64_dec, ref_ct, got_a64_drk) == pt
+        assert _emulate_x64_aes_block(x64_dec, ref_ct, got_x64_drk) == pt
 
-        ctr_len = t if t <= 80 else rng.randint(0, 199)
+        # Sweep 0..320B to cover 8-block (128B) + 4-block (64B) + 1-block + byte tail!
+        ctr_len = t * 2 if t <= 80 else rng.randint(0, 320)
         ctr_init = 0xFFFFFFFE if (t % 17 == 0) else rng.getrandbits(32)
         iv16 = rng.randbytes(12) + struct.pack(">I", ctr_init)
         ctr_src = rng.randbytes(ctr_len)
         ref_ctr = mcv.ref_aes_ctr_xor(ctr_src, erk, iv16)
-        assert mcv.emulate_arm64_aes_ctr_xor(a64_ctr, ctr_src, erk, iv16) == ref_ctr, f"ARM64 AES-CTR mismatch at vec {t} len={ctr_len}"
-        assert mcv.emulate_x64_aes_ctr_xor(x64_ctr, ctr_src, erk, iv16) == ref_ctr, f"x86-64 AES-CTR mismatch at vec {t} len={ctr_len}"
+        assert mcv.emulate_arm64_aes_ctr_xor(a64_ctr, ctr_src, erk, iv16) == ref_ctr, f"ARM64 AES-CTR mismatch vec {t} len={ctr_len}"
+        assert mcv.emulate_x64_aes_ctr_xor(x64_ctr, ctr_src, erk, iv16) == ref_ctr, f"x86-64 AES-CTR mismatch vec {t} len={ctr_len}"
 
-        g_blks = (t % 8) + 1
+        # Sweep 1..17 blocks to cover 4-block aggregated Karatsuba GHASH + 0..3 tail blocks!
+        g_blks = (t % 17) + 1
         g_state = rng.randbytes(16)
         g_h = rng.randbytes(16)
         g_data = rng.randbytes(g_blks * 16)
         ref_gh = mcv.ref_ghash_blocks(g_state, g_h, g_data)
-        assert mcv.emulate_arm64_ghash(a64_ghash, g_state, g_h, g_data) == ref_gh, f"ARM64 PMULL GHASH mismatch at vec {t}"
-        assert mcv.emulate_x64_ghash(x64_ghash, g_state, g_h, g_data) == ref_gh, f"x86-64 PCLMULQDQ GHASH mismatch at vec {t}"
+        assert mcv.emulate_arm64_ghash(a64_ghash, g_state, g_h, g_data) == ref_gh, f"ARM64 4-way GHASH mismatch vec {t} blks={g_blks}"
+        assert mcv.emulate_x64_ghash(x64_ghash, g_state, g_h, g_data) == ref_gh, f"x86-64 4-way GHASH mismatch vec {t} blks={g_blks}"
 
-    # 3. 128 randomized variable-length (0..260B, exercising 64B/32B/8B/4B/2B/1B tails) CRC32 & CRC32C vectors
+        # ChaCha20 OTK & 4-block NEON / 2-block SSE2 stream XOR across 0..530B + 32-bit counter wrap
+        cc_key = rng.randbytes(32)
+        cc_nonce = rng.randbytes(12)
+        cc_ctr = 0xFFFFFFFE if (t % 13 == 0) else rng.getrandbits(32)
+        ref_otk = mcv.ref_chacha20_block(cc_key, 0, cc_nonce)[:32]
+        assert mcv.emulate_arm64_chacha20_block_key(a64_cc_bk, cc_key, 0, cc_nonce) == ref_otk
+        assert mcv.emulate_x64_chacha20_block_key(x64_cc_bk, cc_key, 0, cc_nonce) == ref_otk
+
+        cc_len = (t * 4 + (t % 5)) if t < 75 else rng.randint(0, 530)
+        cc_src = rng.randbytes(cc_len)
+        ref_cc = mcv.ref_chacha20_xor(cc_src, cc_key, cc_ctr, cc_nonce)
+        assert mcv.emulate_arm64_chacha20_xor(a64_cc_xor, cc_src, cc_key, cc_ctr, cc_nonce) == ref_cc, f"ARM64 ChaCha20 mismatch vec {t} len={cc_len}"
+        assert mcv.emulate_x64_chacha20_xor(x64_cc_xor, cc_src, cc_key, cc_ctr, cc_nonce) == ref_cc, f"x86-64 ChaCha20 mismatch vec {t} len={cc_len}"
+
     for t in range(128):
         ln = t if t <= 70 else rng.randint(0, 260)
         init_c = rng.getrandbits(32)
         payload = rng.randbytes(ln)
         ref_i = mcv.ref_crc32_update(init_c, payload, castagnoli=False)
         ref_c = mcv.ref_crc32_update(init_c, payload, castagnoli=True)
-        assert _emulate_arm64_crc32(a64_crc_i, init_c, payload) == ref_i, f"ARM64 CRC32-IEEE mismatch len={ln}"
-        assert _emulate_arm64_crc32(a64_crc_c, init_c, payload) == ref_c, f"ARM64 CRC32C mismatch len={ln}"
-        assert _emulate_x64_crc32c(x64_crc_c, init_c, payload) == ref_c, f"x86-64 CRC32C mismatch len={ln}"
+        assert _emulate_arm64_crc32(a64_crc_i, init_c, payload) == ref_i
+        assert _emulate_arm64_crc32(a64_crc_c, init_c, payload) == ref_c
+        assert _emulate_x64_crc32c(x64_crc_c, init_c, payload) == ref_c
 
-    # 4. Single-byte `.text` corruption detection (catches backend opcode typos MIR cannot see!)
     erk10 = [rng.randbytes(16) for _ in range(11)]
     pt16 = rng.randbytes(16)
     good_ct = mcv.ref_aes_encrypt_block(pt16, erk10)
 
-    # Flip ARM64 `aese` (0x4E2848xx -> byte[1]=0x48) into `aesd` (byte[1]=0x58)
     bad_a64 = bytearray(a64_enc)
     pos_aese = bad_a64.find(b"\x48\x28\x4e")
-    assert pos_aese >= 1, "expected ARMv8 AESE opcode bytes in Mach-O .text"
+    assert pos_aese >= 1
     bad_a64[pos_aese] = 0x58
     assert _emulate_arm64_aes_block(bytes(bad_a64), pt16, erk10) != good_ct
 
-    # Flip x86-64 `aesenc` (`66 0F 38 DC`) into `aesenclast` (`66 0F 38 DD`)
     bad_x64 = bytearray(x64_enc)
     pos_aesenc = bad_x64.find(b"\x66\x0f\x38\xdc")
-    assert pos_aesenc >= 0, "expected x86-64 AESENC opcode bytes in ELF64 .text"
+    assert pos_aesenc >= 0
     bad_x64[pos_aesenc + 3] = 0xDD
     assert _emulate_x64_aes_block(bytes(bad_x64), pt16, erk10) != good_ct
 
-    print("PASS [1/2] Emitted ARM64 Mach-O & x86-64 ELF64 Crypto/CRC32 `.text` bytes: 256 random vectors + 2 single-byte opcode mutations")
+    print(
+        "PASS [1/2] Emitted ARM64 Mach-O & x86-64 ELF64 AES/4-way GHASH/8-way CTR/ChaCha20/CRC32 `.text` bytes: "
+        "384 random vectors + single-byte opcode mutations"
+    )
 
 
 def verify_simd_and_wasm_machine_code(xu_bin: str, xu_root: Path, td: Path) -> None:
@@ -360,13 +378,11 @@ def verify_simd_and_wasm_machine_code(xu_bin: str, xu_root: Path, td: Path) -> N
     build_xu(xu_bin, xu_root, ["--target=linux-x64", "-o", str(x64_out), str(src)], {"XU_SYMMAP": str(x64_sym)})
     build_xu(xu_bin, xu_root, ["--target=linux-riscv64", "-o", str(rv64_out), str(src)])
 
-    # 1. Native release vs --no-opt agreement
     r_opt = subprocess.run([str(arm_out)], capture_output=True, text=True, check=True).stdout.strip()
     r_noopt = subprocess.run([str(arm_noopt)], capture_output=True, text=True, check=True).stdout.strip()
     exp_pair = f"{ref_simd_lane_kernel(11, -22, 33, -44)},{ref_slp_swizzle_export(10, -20, 30, -40)}"
-    assert r_opt == exp_pair and r_noopt == exp_pair, f"native mismatch: opt={r_opt} noopt={r_noopt} exp={exp_pair}"
+    assert r_opt == exp_pair and r_noopt == exp_pair
 
-    # 2. Emitted SIMD opcode byte verification across ARM64 Mach-O, x86-64 ELF64, and Wasm32 SIMD128
     x64_simd_bytes = mcv.extract_symbol_bytes(x64_out, x64_sym, "_xu_main_simd_lane_kernel")
     x64_slp_bytes = mcv.extract_symbol_bytes(x64_out, x64_sym, "_xu_main_slp_swizzle_core")
     import re
@@ -374,36 +390,27 @@ def verify_simd_and_wasm_machine_code(xu_bin: str, xu_root: Path, td: Path) -> N
         pat = rb"(\x66[\x40-\x4f]?\x0f|\xc5.|\xc4..)" + bytes([op])
         return re.search(pat, buf, flags=re.DOTALL) is not None
 
-    # x86-64 SSE2/AVX must contain pshufd/vpshufd (0x70) and paddd/vpaddd (0xFE)
     assert _has_x64_simd_op(x64_simd_bytes, 0x70) and _has_x64_simd_op(x64_simd_bytes, 0xFE)
     assert _has_x64_simd_op(x64_slp_bytes, 0x70) and _has_x64_simd_op(x64_slp_bytes, 0xFE)
 
     a64_slp_bytes = mcv.extract_symbol_bytes(arm_out, arm_sym, "_xu_main_slp_swizzle_core")
     a64_words = [struct.unpack_from("<I", a64_slp_bytes, i)[0] for i in range(0, len(a64_slp_bytes), 4)]
-    # ARM64 NEON `add vD.4s, vN.4s, vM.4s` mask: (w & 0xFFE0FC00) == 0x4EA08400
-    assert any((w & 0xFFE0FC00) == 0x4EA08400 for w in a64_words), "expected ARM64 NEON add v.4s in SLP .text"
+    assert any((w & 0xFFE0FC00) == 0x4EA08400 for w in a64_words)
 
     wasm_raw = wasm_out.read_bytes()
-    assert b"\xfd\x0d" in wasm_raw, "expected Wasm SIMD128 0xFD 0x0D (i8x16.shuffle) in .wasm bytes"
+    assert b"\xfd\x0d" in wasm_raw
 
-    # 3. Execute 256 randomized 4-lane input vectors on actual emitted `.wasm` bytes via WasmSimdVm
     vm = mcv.WasmSimdVm(wasm_raw)
     rng = random.Random(0x514D1280)
     for t in range(128):
         vals = [rng.randint(-50000, 50000) for _ in range(4)]
-        got_k = vm.call_export("simd_lane_kernel", vals)
-        exp_k = ref_simd_lane_kernel(*vals)
-        assert got_k == exp_k, f"Wasm SIMD128 simd_lane_kernel mismatch at {t}: got={got_k} exp={exp_k}"
+        assert vm.call_export("simd_lane_kernel", vals) == ref_simd_lane_kernel(*vals)
+        assert vm.call_export("slp_swizzle_export", vals) == ref_slp_swizzle_export(*vals)
 
-        got_s = vm.call_export("slp_swizzle_export", vals)
-        exp_s = ref_slp_swizzle_export(*vals)
-        assert got_s == exp_s, f"Wasm SIMD128 slp_swizzle_export mismatch at {t}: got={got_s} exp={exp_s}"
-
-    # 4. Seeded single-byte Wasm SIMD128 shuffle-mask corruption check
     bad_wasm = bytearray(wasm_raw)
     shuf_pos = bad_wasm.find(b"\xfd\x0d\x08\x09\x0a\x0b")
-    assert shuf_pos >= 0, "expected shuffle(2,0,3,1) byte immediate in emitted .wasm"
-    bad_wasm[shuf_pos + 2] = 0x00  # corrupt lane 0 byte 0 from 8 -> 0
+    assert shuf_pos >= 0
+    bad_wasm[shuf_pos + 2] = 0x00
     bad_vm = mcv.WasmSimdVm(bytes(bad_wasm))
     assert bad_vm.call_export("simd_lane_kernel", [11, -22, 33, -44]) != ref_simd_lane_kernel(11, -22, 33, -44)
 

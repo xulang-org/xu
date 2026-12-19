@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""R63 Pillar 3: Unified Three-Pillar Formal, Machine-Code Byte & `@pcc` Stdlib Verification Gate.
+"""R64 Pillar 3: Unified Three-Pillar Formal, Machine-Code Byte & `@pcc` Stdlib Verification Gate.
 
-Orchestrates all 5 high-assurance verification suites in deterministic order:
-  1. `scripts/test_pass_translation_verify.py` — In-compiler MIR pass translation validation + Z3 `QF_ABV`
-  2. `scripts/test_mc_diff_verify.py`          — Emitted ARM64/x64/Wasm32+SIMD128 `.text`/`.wasm` byte verifier
-  3. `scripts/test_verified_lz4.py`            — `@pcc` `XUPCC001` + supersonic `compress/lz4`
-  4. `scripts/test_verified_zlib.py`           — `@pcc` `XUPCC001` + supersonic `compress/zlib` & `compress/flate`
-  5. `scripts/test_verified_aes_gcm.py`        — `@pcc` `XUPCC001` + 4-way pipelined AES-GCM + PMULL/PCLMULQDQ GHASH
+Orchestrates all 6 high-assurance verification suites in deterministic order:
+  1. `scripts/test_pass_translation_verify.py`      — In-compiler MIR pass translation validation + Z3 `QF_ABV`
+  2. `scripts/test_mc_diff_verify.py`               — Emitted ARM64/x64/Wasm32+SIMD128 `.text`/`.wasm` byte verifier
+  3. `scripts/test_verified_lz4.py`                 — `@pcc` `XUPCC001` + supersonic `compress/lz4`
+  4. `scripts/test_verified_zlib.py`                — `@pcc` `XUPCC001` + supersonic `compress/zlib` & `compress/flate`
+  5. `scripts/test_verified_aes_gcm.py`             — `@pcc` `XUPCC001` + 4/8-way pipelined AES-GCM + 4-block Karatsuba GHASH
+  6. `scripts/test_verified_chacha20poly1305.py`    — `@pcc` `XUPCC001` + 4-way NEON / 2-way SSE2 ChaCha20-Poly1305 & XChaCha20
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ SUITES = (
     ("Verified + Supersonic compress/lz4 (@pcc XUPCC001 + CLI Interop)", "scripts/test_verified_lz4.py"),
     ("Verified + Supersonic compress/zlib & flate (@pcc XUPCC001 + libz Interop)", "scripts/test_verified_zlib.py"),
     ("Verified + Hardware-Pipelined AES-GCM (@pcc XUPCC001 + NIST SP 800-38D)", "scripts/test_verified_aes_gcm.py"),
+    ("Verified + Supersonic ChaCha20-Poly1305 & XChaCha20 (@pcc XUPCC001 + RFC 8439)", "scripts/test_verified_chacha20poly1305.py"),
 )
 
 
@@ -44,7 +46,7 @@ def build_suite_cmd(script_path: Path, xu_bin: str, xu_root: Path, quick: bool) 
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Run all 5 formal, machine-code & @pcc stdlib verification suites.")
+    ap = argparse.ArgumentParser(description="Run all 6 formal, machine-code & @pcc stdlib verification suites.")
     ap.add_argument("--compiler", default=str(ROOT / "bin" / "xu"), help="Path to xu compiler binary")
     ap.add_argument("--xu-root", default=str(ROOT), help="Path to xu repository root")
     ap.add_argument("--quick", action="store_true", help="Run bounded fast profile for pre-commit / hardening_gate")

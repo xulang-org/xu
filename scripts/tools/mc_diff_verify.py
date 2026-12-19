@@ -6,9 +6,9 @@ compiler backend targets:
   1. WebAssembly + SIMD128 (`0xFD` prefix) bytecode interpreter executing real `.wasm`
      binaries produced by `xu build --target=wasm32-wasi --wasm-export <fn>`.
   2. ARM64 (`macos-arm64` Mach-O / `linux-arm64` ELF64) crypto & CRC32 `.text` byte
-     extractor and ARMv8 AESE/AESMC/AESD/AESIMC + CRC32/CRC32C ISA micro-emulator.
-  3. x86-64 (`linux-x64` ELF64) crypto & CRC32C `.text` byte extractor and AES-NI
-     (`aesenc`/`aesenclast`/`aesdec`/`aesdeclast`/`aesimc`) + SSE4.2 `crc32b/q` micro-emulator.
+     extractor and ARMv8 AESE/AESMC/AESD/AESIMC + PMULL GHASH + NEON ChaCha20 + CRC32/CRC32C micro-emulator.
+  3. x86-64 (`linux-x64` ELF64) crypto & CRC32C `.text` byte extractor and AES-NI +
+     PCLMULQDQ GHASH + SSE2 ChaCha20 + SSE4.2 `crc32b/q` micro-emulator.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 
 # ============================================================================
-# 1. Reference FIPS-197 GF(2^8) AES & Reflected CRC32 / CRC32C Math
+# 1. Reference FIPS-197 AES, SP 800-38D GHASH, RFC 8439 ChaCha20 & CRC32 Math
 # ============================================================================
 
 def _build_aes_tables() -> Tuple[List[int], List[int]]:
@@ -66,7 +66,6 @@ def _gf_mul(a: int, b: int) -> int:
 
 
 def aes_shift_rows_sub(st: bytes) -> bytes:
-    # ShiftRows on 4x4 column-major 16-byte state, then SubBytes
     perm = (0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11)
     return bytes(AES_SBOX[st[p]] for p in perm)
 
@@ -212,6 +211,64 @@ def ref_aes_ctr_xor(src: bytes, round_keys: Sequence[bytes], iv_ctr16: bytes) ->
     return bytes(out)
 
 
+def _rotl32(v: int, r: int) -> int:
+    v &= 0xFFFFFFFF
+    return (((v << r) & 0xFFFFFFFF) | (v >> (32 - r))) & 0xFFFFFFFF
+
+
+def _chacha_qr(st: List[int], a: int, b: int, c: int, d: int) -> None:
+    st[a] = (st[a] + st[b]) & 0xFFFFFFFF
+    st[d] = _rotl32(st[d] ^ st[a], 16)
+    st[c] = (st[c] + st[d]) & 0xFFFFFFFF
+    st[b] = _rotl32(st[b] ^ st[c], 12)
+    st[a] = (st[a] + st[b]) & 0xFFFFFFFF
+    st[d] = _rotl32(st[d] ^ st[a], 8)
+    st[c] = (st[c] + st[d]) & 0xFFFFFFFF
+    st[b] = _rotl32(st[b] ^ st[c], 7)
+
+
+def ref_chacha20_block(key32: bytes, counter: int, nonce12: bytes) -> bytes:
+    """RFC 8439 §2.3 20-round ChaCha20 64-byte block function."""
+    if len(key32) != 32 or len(nonce12) != 12:
+        raise ValueError("ChaCha20 requires 32-byte key and 12-byte nonce")
+    init = [
+        0x61707865,
+        0x3320646E,
+        0x79622D32,
+        0x6B206574,
+        *struct.unpack("<8I", key32),
+        counter & 0xFFFFFFFF,
+        *struct.unpack("<3I", nonce12),
+    ]
+    ws = list(init)
+    for _ in range(10):
+        _chacha_qr(ws, 0, 4, 8, 12)
+        _chacha_qr(ws, 1, 5, 9, 13)
+        _chacha_qr(ws, 2, 6, 10, 14)
+        _chacha_qr(ws, 3, 7, 11, 15)
+        _chacha_qr(ws, 0, 5, 10, 15)
+        _chacha_qr(ws, 1, 6, 11, 12)
+        _chacha_qr(ws, 2, 7, 8, 13)
+        _chacha_qr(ws, 3, 4, 9, 14)
+    return struct.pack("<16I", *((ws[i] + init[i]) & 0xFFFFFFFF for i in range(16)))
+
+
+def ref_chacha20_xor(src: bytes, key32: bytes, counter: int, nonce12: bytes) -> bytes:
+    """RFC 8439 §2.4 ChaCha20 stream cipher XOR with 32-bit block counter wrap."""
+    out = bytearray(len(src))
+    off = 0
+    n = len(src)
+    blk_idx = 0
+    while off < n:
+        ks = ref_chacha20_block(key32, (counter + blk_idx) & 0xFFFFFFFF, nonce12)
+        blk_idx += 1
+        take = min(64, n - off)
+        for j in range(take):
+            out[off + j] = src[off + j] ^ ks[j]
+        off += take
+    return bytes(out)
+
+
 # ============================================================================
 # 2. Mach-O & ELF64 `.text` Symbol Byte Extractor
 # ============================================================================
@@ -258,8 +315,6 @@ def extract_elf64_exec_base(data: bytes) -> Tuple[int, int]:
             "<IIQQQQ", data, e_phoff + i * e_phentsize
         )
         if p_type == 1 and (p_flags & 1):  # PT_LOAD + PF_X
-            # If the executable PT_LOAD starts at file offset 0 (covering ELF headers),
-            # check `.text` section header if present, otherwise return p_offset.
             e_shoff = struct.unpack_from("<Q", data, 40)[0]
             e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
             if e_shoff and e_shnum and e_shstrndx < e_shnum:
@@ -294,7 +349,7 @@ def extract_symbol_bytes(binary_path: Path, symmap_path: Path, symbol: str) -> b
 
 
 # ============================================================================
-# 3. Lightweight ARM64 Crypto & CRC32 Machine-Code Byte Micro-Emulator
+# 3. Lightweight ARM64 Crypto, ChaCha20 & CRC32 Machine-Code Byte Micro-Emulator
 # ============================================================================
 
 def _sxt(val: int, bits: int) -> int:
@@ -303,20 +358,33 @@ def _sxt(val: int, bits: int) -> int:
 
 
 class Arm64CryptoEmulator:
-    """Executes raw ARM64 `.text` instruction words for AES and CRC32/CRC32C kernels."""
+    """Executes raw ARM64 `.text` instruction words for AES, GHASH, ChaCha20, and CRC32/CRC32C."""
+
+    CODE_BASE = 0xA000
+    INIT_SP = 0xF000
 
     def __init__(self) -> None:
         self.mem = bytearray(65536)
-        self.x = [0] * 32  # x31 reads as 0 (XZR) or SP when base
+        self.x = [0] * 32
+        self.sp = self.INIT_SP
         self.v = [b"\x00" * 16 for _ in range(32)]
         self.nzcv = (0, 0, 0, 0)  # N, Z, C, V
 
     def rx(self, reg: int) -> int:
         return 0 if reg == 31 else (self.x[reg] & 0xFFFFFFFFFFFFFFFF)
 
+    def rbase(self, reg: int) -> int:
+        return (self.sp & 0xFFFFFFFFFFFFFFFF) if reg == 31 else self.rx(reg)
+
     def wx(self, reg: int, val: int) -> None:
         if reg < 31:
             self.x[reg] = val & 0xFFFFFFFFFFFFFFFF
+
+    def wsp(self, reg: int, val: int) -> None:
+        if reg == 31:
+            self.sp = val & 0xFFFFFFFFFFFFFFFF
+        else:
+            self.wx(reg, val)
 
     def rw(self, reg: int) -> int:
         return 0 if reg == 31 else (self.x[reg] & 0xFFFFFFFF)
@@ -331,19 +399,24 @@ class Arm64CryptoEmulator:
     def read_bytes(self, addr: int, n: int) -> bytes:
         return bytes(self.mem[addr : addr + n])
 
-    def _set_flags_sub64(self, a: int, b: int) -> int:
-        a &= 0xFFFFFFFFFFFFFFFF
-        b &= 0xFFFFFFFFFFFFFFFF
-        res = (a - b) & 0xFFFFFFFFFFFFFFFF
-        n = (res >> 63) & 1
+    def _set_flags_sub(self, a: int, b: int, bits: int = 64) -> int:
+        mask = (1 << bits) - 1
+        sign_bit = bits - 1
+        a &= mask
+        b &= mask
+        res = (a - b) & mask
+        n = (res >> sign_bit) & 1
         z = 1 if res == 0 else 0
         c = 1 if a >= b else 0
-        sa = (a >> 63) & 1
-        sb = (b >> 63) & 1
-        sr = (res >> 63) & 1
+        sa = (a >> sign_bit) & 1
+        sb = (b >> sign_bit) & 1
+        sr = (res >> sign_bit) & 1
         v = 1 if (sa != sb and sa != sr) else 0
         self.nzcv = (n, z, c, v)
         return res
+
+    def _set_flags_sub64(self, a: int, b: int) -> int:
+        return self._set_flags_sub(a, b, 64)
 
     def _cond_holds(self, cond: int) -> bool:
         n, z, c, v = self.nzcv
@@ -368,9 +441,10 @@ class Arm64CryptoEmulator:
             ok = not ok
         return ok
 
-    def run(self, code: bytes, max_steps: int = 100000) -> int:
+    def run(self, code: bytes, max_steps: int = 250000) -> int:
         if len(code) % 4 != 0:
             raise ValueError(f"ARM64 code length {len(code)} is not 4-byte aligned")
+        self.mem[self.CODE_BASE : self.CODE_BASE + len(code)] = code
         pc = 0
         steps = 0
         while True:
@@ -385,6 +459,15 @@ class Arm64CryptoEmulator:
             if ins in (0xD503201F, 0xD503245F, 0xD50324DF):  # nop / bti
                 pc += 4
                 continue
+            # PC-relative `adr xD, rel21`
+            if (ins & 0x9F000000) == 0x10000000:
+                immlo = (ins >> 29) & 3
+                immhi = (ins >> 5) & 0x7FFFF
+                rel = _sxt((immhi << 2) | immlo, 21)
+                rd = ins & 0x1F
+                self.wx(rd, self.CODE_BASE + pc + rel)
+                pc += 4
+                continue
             # Unconditional branch `b imm26`
             if (ins & 0xFC000000) == 0x14000000:
                 off = _sxt(ins & 0x03FFFFFF, 26) * 4
@@ -396,12 +479,13 @@ class Arm64CryptoEmulator:
                 off = _sxt((ins >> 5) & 0x7FFFF, 19) * 4
                 pc = (pc + off) if self._cond_holds(cond) else (pc + 4)
                 continue
-            # cbz / cbnz 64-bit
-            if (ins & 0xFE000000) == 0xB4000000:
+            # cbz / cbnz 32-bit or 64-bit
+            if (ins & 0x7E000000) == 0x34000000:
+                sf = (ins >> 31) & 1
                 is_nz = (ins >> 24) & 1
                 rt = ins & 0x1F
                 off = _sxt((ins >> 5) & 0x7FFFF, 19) * 4
-                val = self.rx(rt)
+                val = self.rx(rt) if sf else self.rw(rt)
                 take = (val != 0) if is_nz else (val == 0)
                 pc = (pc + off) if take else (pc + 4)
                 continue
@@ -427,6 +511,29 @@ class Arm64CryptoEmulator:
                 self.ww(rd, (~self.rw(rm)) & 0xFFFFFFFF)
                 pc += 4
                 continue
+            # add / sub / subs 32-bit immediate
+            if (ins & 0xFF000000) in (0x11000000, 0x51000000, 0x71000000):
+                op_hi = (ins >> 24) & 0xFF
+                sh = 12 if ((ins >> 22) & 1) else 0
+                imm12 = ((ins >> 10) & 0xFFF) << sh
+                rn = (ins >> 5) & 0x1F
+                rd = ins & 0x1F
+                lhs = (self.sp & 0xFFFFFFFF) if (rn == 31 and op_hi != 0x71) else self.rw(rn)
+                if op_hi == 0x11:
+                    if rd == 31:
+                        self.sp = (lhs + imm12) & 0xFFFFFFFF
+                    else:
+                        self.ww(rd, lhs + imm12)
+                elif op_hi == 0x51:
+                    if rd == 31:
+                        self.sp = (lhs - imm12) & 0xFFFFFFFF
+                    else:
+                        self.ww(rd, lhs - imm12)
+                else:
+                    res = self._set_flags_sub(lhs, imm12, 32)
+                    self.ww(rd, res)
+                pc += 4
+                continue
             # add / sub / subs 64-bit immediate
             if (ins & 0xFF000000) in (0x91000000, 0xD1000000, 0xF1000000):
                 op_hi = (ins >> 24) & 0xFF
@@ -434,12 +541,12 @@ class Arm64CryptoEmulator:
                 imm12 = ((ins >> 10) & 0xFFF) << sh
                 rn = (ins >> 5) & 0x1F
                 rd = ins & 0x1F
-                lhs = self.rx(rn)
+                lhs = self.rbase(rn)
                 if op_hi == 0x91:
-                    self.wx(rd, lhs + imm12)
+                    self.wsp(rd, lhs + imm12)
                 elif op_hi == 0xD1:
-                    self.wx(rd, lhs - imm12)
-                else:  # subs / cmp
+                    self.wsp(rd, lhs - imm12)
+                else:  # subs / cmp (rd=31 is XZR)
                     res = self._set_flags_sub64(lhs, imm12)
                     self.wx(rd, res)
                 pc += 4
@@ -506,13 +613,26 @@ class Arm64CryptoEmulator:
                     self.ww(rd, self.rw(rn) ^ rhs)
                 pc += 4
                 continue
+            # ldr / str wT, [xN, #uimm12*4]
+            if (ins & 0xFFC00000) in (0xB9400000, 0xB9000000):
+                is_load = ((ins >> 22) & 1) == 1
+                imm12 = ((ins >> 10) & 0xFFF) * 4
+                rn = (ins >> 5) & 0x1F
+                rt = ins & 0x1F
+                addr = self.rbase(rn) + imm12
+                if is_load:
+                    self.ww(rt, struct.unpack_from("<I", self.mem, addr)[0])
+                else:
+                    struct.pack_into("<I", self.mem, addr, self.rw(rt))
+                pc += 4
+                continue
             # ldr / str xT, [xN, #uimm12*8]
             if (ins & 0xFFC00000) in (0xF9400000, 0xF9000000):
                 is_load = ((ins >> 22) & 1) == 1
                 imm12 = ((ins >> 10) & 0xFFF) * 8
                 rn = (ins >> 5) & 0x1F
                 rt = ins & 0x1F
-                addr = self.rx(rn) + imm12
+                addr = self.rbase(rn) + imm12
                 if is_load:
                     self.wx(rt, struct.unpack_from("<Q", self.mem, addr)[0])
                 else:
@@ -525,18 +645,18 @@ class Arm64CryptoEmulator:
                 rt2 = (ins >> 10) & 0x1F
                 rn = (ins >> 5) & 0x1F
                 rt1 = ins & 0x1F
-                addr = self.rx(rn) + imm7
+                addr = self.rbase(rn) + imm7
                 self.wx(rt1, struct.unpack_from("<Q", self.mem, addr)[0])
                 self.wx(rt2, struct.unpack_from("<Q", self.mem, addr + 8)[0])
                 pc += 4
                 continue
-            # Post-indexed scalar loads: ldr x, [xN], #s9 (0xF8400400), ldr w (0xB8400400), ldrh w (0x78400400)
+            # Post-indexed scalar loads
             if (ins & 0x3FE00C00) == 0x38400400:
                 size_log2 = (ins >> 30) & 3
                 imm9 = _sxt((ins >> 12) & 0x1FF, 9)
                 rn = (ins >> 5) & 0x1F
                 rt = ins & 0x1F
-                addr = self.rx(rn)
+                addr = self.rbase(rn)
                 if size_log2 == 3:
                     self.wx(rt, struct.unpack_from("<Q", self.mem, addr)[0])
                 elif size_log2 == 2:
@@ -545,16 +665,16 @@ class Arm64CryptoEmulator:
                     self.ww(rt, struct.unpack_from("<H", self.mem, addr)[0])
                 else:
                     self.ww(rt, self.mem[addr])
-                self.wx(rn, addr + imm9)
+                self.wsp(rn, addr + imm9)
                 pc += 4
                 continue
-            # Post-indexed scalar stores: strb/strh/str w/str x, [xN], #s9
+            # Post-indexed scalar stores
             if (ins & 0x3FE00C00) == 0x38000400:
                 size_log2 = (ins >> 30) & 3
                 imm9 = _sxt((ins >> 12) & 0x1FF, 9)
                 rn = (ins >> 5) & 0x1F
                 rt = ins & 0x1F
-                addr = self.rx(rn)
+                addr = self.rbase(rn)
                 if size_log2 == 3:
                     struct.pack_into("<Q", self.mem, addr, self.rx(rt))
                 elif size_log2 == 2:
@@ -563,7 +683,7 @@ class Arm64CryptoEmulator:
                     struct.pack_into("<H", self.mem, addr, self.rw(rt) & 0xFFFF)
                 else:
                     self.mem[addr] = self.rw(rt) & 0xFF
-                self.wx(rn, addr + imm9)
+                self.wsp(rn, addr + imm9)
                 pc += 4
                 continue
             # ldrb wT, [xN, #uimm12]
@@ -571,7 +691,7 @@ class Arm64CryptoEmulator:
                 imm12 = (ins >> 10) & 0xFFF
                 rn = (ins >> 5) & 0x1F
                 rt = ins & 0x1F
-                self.ww(rt, self.mem[self.rx(rn) + imm12])
+                self.ww(rt, self.mem[self.rbase(rn) + imm12])
                 pc += 4
                 continue
             # Post-indexed 128-bit Q-register ldr / str: [xN], #s9
@@ -580,12 +700,12 @@ class Arm64CryptoEmulator:
                 imm9 = _sxt((ins >> 12) & 0x1FF, 9)
                 rn = (ins >> 5) & 0x1F
                 vt = ins & 0x1F
-                addr = self.rx(rn)
+                addr = self.rbase(rn)
                 if is_load:
                     self.v[vt] = bytes(self.mem[addr : addr + 16])
                 else:
                     self.mem[addr : addr + 16] = self.v[vt]
-                self.wx(rn, addr + imm9)
+                self.wsp(rn, addr + imm9)
                 pc += 4
                 continue
             # 128-bit Q-register ldr / str: 0x3DC00000 / 0x3D800000
@@ -594,7 +714,7 @@ class Arm64CryptoEmulator:
                 imm12 = ((ins >> 10) & 0xFFF) * 16
                 rn = (ins >> 5) & 0x1F
                 vt = ins & 0x1F
-                addr = self.rx(rn) + imm12
+                addr = self.rbase(rn) + imm12
                 if is_load:
                     self.v[vt] = bytes(self.mem[addr : addr + 16])
                 else:
@@ -606,17 +726,17 @@ class Arm64CryptoEmulator:
                 subop = ins & 0xFFFFFC00
                 vn = (ins >> 5) & 0x1F
                 vd = ins & 0x1F
-                if subop == 0x4E284800:  # aese vD.16b, vN.16b (XOR first, then ShiftRows+SubBytes!)
+                if subop == 0x4E284800:
                     self.v[vd] = aes_shift_rows_sub(aes_xor16(self.v[vd], self.v[vn]))
-                elif subop == 0x4E285800:  # aesd vD.16b, vN.16b (XOR first, then InvShiftRows+InvSubBytes!)
+                elif subop == 0x4E285800:
                     self.v[vd] = aes_inv_shift_rows_sub(aes_xor16(self.v[vd], self.v[vn]))
-                elif subop == 0x4E286800:  # aesmc vD.16b, vN.16b
+                elif subop == 0x4E286800:
                     self.v[vd] = aes_mix_columns(self.v[vn])
-                else:  # aesimc vD.16b, vN.16b
+                else:
                     self.v[vd] = aes_inv_mix_columns(self.v[vn])
                 pc += 4
                 continue
-            # rbit vD.16b, vN.16b (0x6E605800) & rev32 vD.16b, vN.16b (0x6E200800)
+            # rbit vD.16b, vN.16b (0x6E605800), rev32 vD.16b (0x6E200800), rev32 vD.8h (0x6E600800)
             if (ins & 0xFFFFFC00) == 0x6E605800:
                 vn = (ins >> 5) & 0x1F
                 vd = ins & 0x1F
@@ -632,6 +752,34 @@ class Arm64CryptoEmulator:
                 )
                 pc += 4
                 continue
+            if (ins & 0xFFFFFC00) == 0x6E600800:  # rev32 vD.8h, vN.8h (rotl32 by 16)
+                vn = (ins >> 5) & 0x1F
+                vd = ins & 0x1F
+                lanes = struct.unpack("<4I", self.v[vn])
+                self.v[vd] = struct.pack("<4I", *((((w << 16) | (w >> 16)) & 0xFFFFFFFF) for w in lanes))
+                pc += 4
+                continue
+            # shl vD.4s, vN.4s, #sh (0x4F205400..0x4F3F5400) & ushr vD.4s, vN.4s, #rsh (0x6F200400..0x6F3F0400)
+            if (ins & 0xFF80FC00) == 0x4F005400:
+                immhb = (ins >> 16) & 0x7F
+                vn = (ins >> 5) & 0x1F
+                vd = ins & 0x1F
+                if 32 <= immhb < 64:
+                    sh = immhb - 32
+                    lanes = struct.unpack("<4I", self.v[vn])
+                    self.v[vd] = struct.pack("<4I", *(((w << sh) & 0xFFFFFFFF) for w in lanes))
+                    pc += 4
+                    continue
+            if (ins & 0xFF80FC00) == 0x6F000400:
+                immhb = (ins >> 16) & 0x7F
+                vn = (ins >> 5) & 0x1F
+                vd = ins & 0x1F
+                if 32 <= immhb < 64:
+                    rsh = 64 - immhb
+                    lanes = struct.unpack("<4I", self.v[vn])
+                    self.v[vd] = struct.pack("<4I", *((w >> rsh) for w in lanes))
+                    pc += 4
+                    continue
             # ext vD.16b, vN.16b, vM.16b, #imm4 (0x6E000000)
             if (ins & 0xFFE08400) == 0x6E000000:
                 vm = (ins >> 16) & 0x1F
@@ -681,6 +829,14 @@ class Arm64CryptoEmulator:
                 self.v[vd] = struct.pack("<4I", *((x + y) & 0xFFFFFFFF for x, y in zip(la, lb)))
                 pc += 4
                 continue
+            # orr vD.16b, vN.16b, vM.16b (0x4EA01C00, also mov vD.16b, vN.16b)
+            if (ins & 0xFFE0FC00) == 0x4EA01C00:
+                vm = (ins >> 16) & 0x1F
+                vn = (ins >> 5) & 0x1F
+                vd = ins & 0x1F
+                self.v[vd] = bytes(x | y for x, y in zip(self.v[vn], self.v[vm]))
+                pc += 4
+                continue
             # eor vD.16b, vN.16b, vM.16b (0x6E201C00)
             if (ins & 0xFFE0FC00) == 0x6E201C00:
                 vm = (ins >> 16) & 0x1F
@@ -707,16 +863,20 @@ class Arm64CryptoEmulator:
 
 
 # ============================================================================
-# 4. Lightweight x86-64 Crypto & CRC32C Machine-Code Byte Micro-Emulator
+# 4. Lightweight x86-64 Crypto, ChaCha20 & CRC32C Machine-Code Byte Micro-Emulator
 # ============================================================================
 
 class X64CryptoEmulator:
-    """Executes raw x86-64 `.text` machine-code bytes for AES-NI and SSE4.2 CRC32C."""
+    """Executes raw x86-64 `.text` machine-code bytes for AES-NI, PCLMULQDQ, SSE2 ChaCha20, and CRC32C."""
+
+    CODE_BASE = 0xA000
+    INIT_RSP = 0xF000
 
     def __init__(self) -> None:
         self.mem = bytearray(65536)
         # 0:rax, 1:rcx, 2:rdx, 3:rbx, 4:rsp, 5:rbp, 6:rsi, 7:rdi, 8..15:r8..r15
         self.r = [0] * 16
+        self.r[4] = self.INIT_RSP
         self.xmm = [b"\x00" * 16 for _ in range(16)]
         self.zf = 0
         self.sf = 0
@@ -766,6 +926,10 @@ class X64CryptoEmulator:
         rm = modrm & 7
         if mod == 3:
             return reg, rm | (rex_b << 3), pos, True
+        if mod == 0 and rm == 5:  # [rip + disp32] in 64-bit mode
+            disp = struct.unpack_from("<i", code, pos)[0]
+            pos += 4
+            return reg, (self.CODE_BASE + pos + disp) & 0xFFFFFFFFFFFFFFFF, pos, False
         if rm == 4:  # SIB
             sib = code[pos]
             pos += 1
@@ -785,7 +949,8 @@ class X64CryptoEmulator:
             ea = (ea + disp) & 0xFFFFFFFFFFFFFFFF
         return reg, ea, pos, False
 
-    def run(self, code: bytes, max_steps: int = 100000) -> int:
+    def run(self, code: bytes, max_steps: int = 250000) -> int:
+        self.mem[self.CODE_BASE : self.CODE_BASE + len(code)] = code
         pc = 0
         steps = 0
         while True:
@@ -824,6 +989,12 @@ class X64CryptoEmulator:
             if op == 0xC3:  # ret
                 return self.rr(0)
             if op == 0x90:  # nop
+                continue
+            # lea r, m (0x8D)
+            if op == 0x8D:
+                reg, target, pc, is_reg = self._decode_modrm_ea(code, pc, rex_b, rex_x)
+                assert not is_reg
+                self.wr(reg | (rex_r << 3), target, w64=bool(rex_w))
                 continue
             # mov r/m8, r8 (0x88)
             if op == 0x88:
@@ -1005,16 +1176,22 @@ class X64CryptoEmulator:
                     val = (self.rr(target) & 0xFF) if is_reg else self.mem[target]
                     self.wr(rfull, val, w64=bool(rex_w))
                     continue
-                if (pfx_f3 or pfx_66) and op2 in (0x6F, 0x7F):  # movdqu / movdqa
+                if (pfx_f3 or pfx_66) and op2 in (0x6F, 0x7F, 0x28, 0x29):  # movdqu / movdqa / movapd
                     reg, target, pc, is_reg = self._decode_modrm_ea(code, pc, rex_b, rex_x)
                     vreg = reg | (rex_r << 3)
-                    if op2 == 0x6F:
+                    if op2 in (0x6F, 0x28):
                         self.xmm[vreg] = self.xmm[target] if is_reg else bytes(self.mem[target : target + 16])
                     else:
                         if is_reg:
                             self.xmm[target] = self.xmm[vreg]
                         else:
                             self.mem[target : target + 16] = self.xmm[vreg]
+                    continue
+                if pfx_66 and op2 == 0x6C:  # punpcklqdq
+                    reg, target, pc, is_reg = self._decode_modrm_ea(code, pc, rex_b, rex_x)
+                    vdst = reg | (rex_r << 3)
+                    rhs = self.xmm[target] if is_reg else bytes(self.mem[target : target + 16])
+                    self.xmm[vdst] = self.xmm[vdst][:8] + rhs[:8]
                     continue
                 if pfx_66 and op2 == 0x6E:  # movd / movq xmm, r/m
                     reg, target, pc, is_reg = self._decode_modrm_ea(code, pc, rex_b, rex_x)
@@ -1025,6 +1202,34 @@ class X64CryptoEmulator:
                     else:
                         v = (self.rr(target) & 0xFFFFFFFF) if is_reg else struct.unpack_from("<I", self.mem, target)[0]
                         self.xmm[vdst] = struct.pack("<IIQ", v, 0, 0)
+                    continue
+                if pfx_66 and op2 == 0x70:  # pshufd
+                    reg, target, pc, is_reg = self._decode_modrm_ea(code, pc, rex_b, rex_x)
+                    imm = code[pc]
+                    pc += 1
+                    vdst = reg | (rex_r << 3)
+                    src_b = self.xmm[target] if is_reg else bytes(self.mem[target : target + 16])
+                    lanes = struct.unpack("<4I", src_b)
+                    self.xmm[vdst] = struct.pack("<4I", *(lanes[(imm >> (2 * k)) & 3] for k in range(4)))
+                    continue
+                if pfx_66 and op2 == 0x72:  # psrld /2, pslld /6
+                    sub, target, pc, is_reg = self._decode_modrm_ea(code, pc, rex_b, rex_x)
+                    imm = code[pc]
+                    pc += 1
+                    assert is_reg
+                    lanes = struct.unpack("<4I", self.xmm[target])
+                    if sub == 2:  # psrld
+                        self.xmm[target] = (
+                            b"\x00" * 16 if imm >= 32 else struct.pack("<4I", *((x >> imm) for x in lanes))
+                        )
+                    elif sub == 6:  # pslld
+                        self.xmm[target] = (
+                            b"\x00" * 16
+                            if imm >= 32
+                            else struct.pack("<4I", *(((x << imm) & 0xFFFFFFFF) for x in lanes))
+                        )
+                    else:
+                        raise RuntimeError(f"unhandled x64 66 0F 72 /{sub}")
                     continue
                 if pfx_66 and op2 == 0x73:  # psrlq /2, psrldq /3, psllq /6, pslldq /7
                     sub, target, pc, is_reg = self._decode_modrm_ea(code, pc, rex_b, rex_x)
@@ -1093,13 +1298,13 @@ class X64CryptoEmulator:
                         st = self.xmm[rfull]
                         if op3 == 0xDB:  # aesimc
                             self.xmm[rfull] = aes_inv_mix_columns(rhs)
-                        elif op3 == 0xDC:  # aesenc: ShiftRows+SubBytes+MixColumns, THEN XOR round key!
+                        elif op3 == 0xDC:  # aesenc
                             self.xmm[rfull] = aes_xor16(aes_mix_columns(aes_shift_rows_sub(st)), rhs)
-                        elif op3 == 0xDD:  # aesenclast: ShiftRows+SubBytes, THEN XOR round key!
+                        elif op3 == 0xDD:  # aesenclast
                             self.xmm[rfull] = aes_xor16(aes_shift_rows_sub(st), rhs)
-                        elif op3 == 0xDE:  # aesdec: InvShiftRows+InvSubBytes+InvMixColumns, THEN XOR round key!
+                        elif op3 == 0xDE:  # aesdec
                             self.xmm[rfull] = aes_xor16(aes_inv_mix_columns(aes_inv_shift_rows_sub(st)), rhs)
-                        else:  # 0xDF aesdeclast: InvShiftRows+InvSubBytes, THEN XOR round key!
+                        else:  # 0xDF aesdeclast
                             self.xmm[rfull] = aes_xor16(aes_inv_shift_rows_sub(st), rhs)
                         continue
                     if pfx_f2 and op3 in (0xF0, 0xF1):  # SSE4.2 crc32b / crc32q
@@ -1279,7 +1484,7 @@ class WasmSimdVm:
                 cnt, q = _read_uleb(sec, q)
                 for _ in range(cnt):
                     _vtype = sec[q]
-                    _mut = sec[q + 1]
+                    _flag = sec[q + 1]
                     q += 2
                     gval, q = self._eval_const_expr(sec, q)
                     self.globals.append(gval)
@@ -1346,7 +1551,6 @@ class WasmSimdVm:
         res = self._call_func(fidx, list(args))
         if not res:
             return 0
-        # Sign-extend 32-bit i32 export return for convenience
         t_idx = self.func_types[fidx - self.num_imports]
         _, rets = self.types[t_idx]
         v = res[0]
@@ -1366,7 +1570,6 @@ class WasmSimdVm:
         return (len(params), len(rets))
 
     def _preparse_blocks(self, code: bytes, start_pc: int) -> Tuple[Dict[int, int], Dict[int, int]]:
-        """Map each `block`/`loop`/`if` PC to its matching `end` PC (and `if` -> `else` PC)."""
         end_map: Dict[int, int] = {}
         else_map: Dict[int, int] = {}
         stk: List[int] = []
@@ -1389,11 +1592,11 @@ class WasmSimdVm:
                     break
             elif op in (0x0C, 0x0D, 0x10, 0x20, 0x21, 0x22, 0x23, 0x24):
                 _, pc = _read_uleb(code, pc)
-            elif op == 0x0E:  # br_table
+            elif op == 0x0E:
                 cnt, pc = _read_uleb(code, pc)
                 for _ in range(cnt + 1):
                     _, pc = _read_uleb(code, pc)
-            elif op == 0x11:  # call_indirect
+            elif op == 0x11:
                 _, pc = _read_uleb(code, pc)
                 _, pc = _read_uleb(code, pc)
             elif op in (0x3F, 0x40):
@@ -1424,17 +1627,16 @@ class WasmSimdVm:
                     _, pc = _read_uleb(code, pc)
                     _, pc = _read_uleb(code, pc)
                     pc += 1
-                elif sub == 12:  # v128.const
+                elif sub == 12:
                     pc += 16
-                elif sub == 13:  # i8x16.shuffle
+                elif sub == 13:
                     pc += 16
-                elif 21 <= sub <= 34:  # extract_lane / replace_lane
+                elif 21 <= sub <= 34:
                     pc += 1
         return end_map, else_map
 
     def _call_func(self, fidx: int, args: List[int]) -> List[int]:
         if fidx < self.num_imports:
-            # WASI stub returns 0 (success)
             t_idx = self.import_types[fidx]
             _, rets = self.types[t_idx]
             return [0] * len(rets)
@@ -1459,7 +1661,6 @@ class WasmSimdVm:
 
         end_map, else_map = self._preparse_blocks(body, q)
         stack: List[int] = []
-        # Control frames: (kind 'block'|'loop'|'if', start_pc, end_pc, stack_height, arity)
         frames: List[Tuple[str, int, int, int, int]] = []
         pc = q
         n = len(body)
@@ -1467,7 +1668,6 @@ class WasmSimdVm:
         def do_branch(depth: int) -> int:
             nonlocal frames, stack
             if depth == len(frames):
-                # Branch out of function body == return
                 return -1
             target_idx = len(frames) - 1 - depth
             kind, start_p, end_p, sh, ar = frames[target_idx]
@@ -1488,15 +1688,15 @@ class WasmSimdVm:
             op = body[pc]
             ins_pc = pc
             pc += 1
-            if op == 0x00:  # unreachable
+            if op == 0x00:
                 raise RuntimeError(f"Wasm unreachable executed in func {fidx} at pc={ins_pc}")
-            elif op == 0x01:  # nop
+            elif op == 0x01:
                 continue
-            elif op in (0x02, 0x03):  # block / loop
+            elif op in (0x02, 0x03):
                 bt, pc = _read_sleb(body, pc, 33)
                 _, ar = self._block_arity(bt)
                 frames.append(("loop" if op == 0x03 else "block", pc, end_map[ins_pc], len(stack), ar))
-            elif op == 0x04:  # if
+            elif op == 0x04:
                 bt, pc = _read_sleb(body, pc, 33)
                 _, ar = self._block_arity(bt)
                 cond = stack.pop() & 0xFFFFFFFF
@@ -1509,21 +1709,21 @@ class WasmSimdVm:
                         pc = else_map[ins_pc] + 1
                     else:
                         pc = end_p + 1
-            elif op == 0x05:  # else (reached at end of taken `then` branch)
+            elif op == 0x05:
                 _, _, end_p, _, _ = frames.pop()
                 pc = end_p + 1
-            elif op == 0x0B:  # end
+            elif op == 0x0B:
                 if frames:
                     frames.pop()
                 else:
                     break
-            elif op == 0x0C:  # br
+            elif op == 0x0C:
                 d, pc = _read_uleb(body, pc)
                 npc = do_branch(d)
                 if npc < 0:
                     break
                 pc = npc
-            elif op == 0x0D:  # br_if
+            elif op == 0x0D:
                 d, pc = _read_uleb(body, pc)
                 c = stack.pop() & 0xFFFFFFFF
                 if c != 0:
@@ -1531,7 +1731,7 @@ class WasmSimdVm:
                     if npc < 0:
                         break
                     pc = npc
-            elif op == 0x0E:  # br_table
+            elif op == 0x0E:
                 cnt, pc = _read_uleb(body, pc)
                 targets = []
                 for _ in range(cnt + 1):
@@ -1543,9 +1743,9 @@ class WasmSimdVm:
                 if npc < 0:
                     break
                 pc = npc
-            elif op == 0x0F:  # return
+            elif op == 0x0F:
                 break
-            elif op == 0x10:  # call
+            elif op == 0x10:
                 callee, pc = _read_uleb(body, pc)
                 if callee < self.num_imports:
                     ct_idx = self.import_types[callee]
@@ -1557,107 +1757,107 @@ class WasmSimdVm:
                 if np_c > 0:
                     del stack[-np_c:]
                 stack.extend(self._call_func(callee, c_args))
-            elif op == 0x1A:  # drop
+            elif op == 0x1A:
                 stack.pop()
-            elif op == 0x1B:  # select
+            elif op == 0x1B:
                 c = stack.pop() & 0xFFFFFFFF
                 v2 = stack.pop()
                 v1 = stack.pop()
                 stack.append(v1 if c != 0 else v2)
-            elif op == 0x20:  # local.get
+            elif op == 0x20:
                 idx, pc = _read_uleb(body, pc)
                 stack.append(locals_list[idx])
-            elif op == 0x21:  # local.set
+            elif op == 0x21:
                 idx, pc = _read_uleb(body, pc)
                 locals_list[idx] = stack.pop()
-            elif op == 0x22:  # local.tee
+            elif op == 0x22:
                 idx, pc = _read_uleb(body, pc)
                 locals_list[idx] = stack[-1]
-            elif op == 0x23:  # global.get
+            elif op == 0x23:
                 idx, pc = _read_uleb(body, pc)
                 stack.append(self.globals[idx])
-            elif op == 0x24:  # global.set
+            elif op == 0x24:
                 idx, pc = _read_uleb(body, pc)
                 self.globals[idx] = stack.pop()
-            elif 0x28 <= op <= 0x35:  # scalar loads
+            elif 0x28 <= op <= 0x35:
                 _align, pc = _read_uleb(body, pc)
                 off, pc = _read_uleb(body, pc)
                 addr = (stack.pop() & 0xFFFFFFFF) + off
-                if op in (0x28, 0x2A):  # i32.load / f32.load
+                if op in (0x28, 0x2A):
                     stack.append(struct.unpack_from("<I", self.mem, addr)[0])
-                elif op in (0x29, 0x2B):  # i64.load / f64.load
+                elif op in (0x29, 0x2B):
                     stack.append(struct.unpack_from("<Q", self.mem, addr)[0])
-                elif op == 0x2C:  # i32.load8_s
+                elif op == 0x2C:
                     stack.append(_sxt(self.mem[addr], 8) & 0xFFFFFFFF)
-                elif op == 0x2D:  # i32.load8_u
+                elif op == 0x2D:
                     stack.append(self.mem[addr])
-                elif op == 0x2E:  # i32.load16_s
+                elif op == 0x2E:
                     stack.append(_sxt(struct.unpack_from("<H", self.mem, addr)[0], 16) & 0xFFFFFFFF)
-                elif op == 0x2F:  # i32.load16_u
+                elif op == 0x2F:
                     stack.append(struct.unpack_from("<H", self.mem, addr)[0])
-                elif op == 0x30:  # i64.load8_s
+                elif op == 0x30:
                     stack.append(_sxt(self.mem[addr], 8) & 0xFFFFFFFFFFFFFFFF)
-                elif op == 0x31:  # i64.load8_u
+                elif op == 0x31:
                     stack.append(self.mem[addr])
-                elif op == 0x32:  # i64.load16_s
+                elif op == 0x32:
                     stack.append(_sxt(struct.unpack_from("<H", self.mem, addr)[0], 16) & 0xFFFFFFFFFFFFFFFF)
-                elif op == 0x33:  # i64.load16_u
+                elif op == 0x33:
                     stack.append(struct.unpack_from("<H", self.mem, addr)[0])
-                elif op == 0x34:  # i64.load32_s
+                elif op == 0x34:
                     stack.append(struct.unpack_from("<i", self.mem, addr)[0] & 0xFFFFFFFFFFFFFFFF)
-                elif op == 0x35:  # i64.load32_u
+                elif op == 0x35:
                     stack.append(struct.unpack_from("<I", self.mem, addr)[0])
-            elif 0x36 <= op <= 0x3E:  # scalar stores
+            elif 0x36 <= op <= 0x3E:
                 _align, pc = _read_uleb(body, pc)
                 off, pc = _read_uleb(body, pc)
                 val = stack.pop()
                 addr = (stack.pop() & 0xFFFFFFFF) + off
-                if op in (0x36, 0x38, 0x3E):  # i32.store / f32.store / i64.store32
+                if op in (0x36, 0x38, 0x3E):
                     struct.pack_into("<I", self.mem, addr, val & 0xFFFFFFFF)
-                elif op in (0x37, 0x39):  # i64.store / f64.store
+                elif op in (0x37, 0x39):
                     struct.pack_into("<Q", self.mem, addr, val & 0xFFFFFFFFFFFFFFFF)
-                elif op in (0x3A, 0x3C):  # store8
+                elif op in (0x3A, 0x3C):
                     self.mem[addr] = val & 0xFF
-                elif op in (0x3B, 0x3D):  # store16
+                elif op in (0x3B, 0x3D):
                     struct.pack_into("<H", self.mem, addr, val & 0xFFFF)
-            elif op == 0x3F:  # memory.size
+            elif op == 0x3F:
                 pc += 1
                 stack.append(len(self.mem) // 65536)
-            elif op == 0x40:  # memory.grow
+            elif op == 0x40:
                 pc += 1
                 delta = stack.pop() & 0xFFFFFFFF
                 old_pages = len(self.mem) // 65536
                 self.mem.extend(b"\x00" * (delta * 65536))
                 stack.append(old_pages)
-            elif op == 0x41:  # i32.const
+            elif op == 0x41:
                 v, pc = _read_sleb(body, pc, 32)
                 stack.append(v & 0xFFFFFFFF)
-            elif op == 0x42:  # i64.const
+            elif op == 0x42:
                 v, pc = _read_sleb(body, pc, 64)
                 stack.append(v & 0xFFFFFFFFFFFFFFFF)
-            elif op == 0x43:  # f32.const
+            elif op == 0x43:
                 stack.append(struct.unpack_from("<I", body, pc)[0])
                 pc += 4
-            elif op == 0x44:  # f64.const
+            elif op == 0x44:
                 stack.append(struct.unpack_from("<Q", body, pc)[0])
                 pc += 8
             elif 0x45 <= op <= 0xA6 or 0xA7 <= op <= 0xBF:
                 self._exec_core_alu(op, stack)
             elif op == 0xFC:
                 sub, pc = _read_uleb(body, pc)
-                if sub == 10:  # memory.copy
+                if sub == 10:
                     pc += 2
                     n_b = stack.pop() & 0xFFFFFFFF
                     src_a = stack.pop() & 0xFFFFFFFF
                     dst_a = stack.pop() & 0xFFFFFFFF
                     self.mem[dst_a : dst_a + n_b] = bytes(self.mem[src_a : src_a + n_b])
-                elif sub == 11:  # memory.fill
+                elif sub == 11:
                     pc += 1
                     n_b = stack.pop() & 0xFFFFFFFF
                     val_b = stack.pop() & 0xFF
                     dst_a = stack.pop() & 0xFFFFFFFF
                     self.mem[dst_a : dst_a + n_b] = bytes([val_b]) * n_b
-                elif sub == 2:  # i64.trunc_sat_f64_s
+                elif sub == 2:
                     dval = struct.unpack("<d", struct.pack("<Q", stack.pop() & 0xFFFFFFFFFFFFFFFF))[0]
                     if dval != dval:
                         stack.append(0)
@@ -1678,9 +1878,9 @@ class WasmSimdVm:
         return stack[-nret:] if nret > 0 else []
 
     def _exec_core_alu(self, op: int, stack: List[int]) -> None:
-        if op == 0x45:  # i32.eqz
+        if op == 0x45:
             stack.append(1 if (stack.pop() & 0xFFFFFFFF) == 0 else 0)
-        elif 0x46 <= op <= 0x4F:  # i32 cmp
+        elif 0x46 <= op <= 0x4F:
             b = stack.pop() & 0xFFFFFFFF
             a = stack.pop() & 0xFFFFFFFF
             sa, sb = _sxt(a, 32), _sxt(b, 32)
@@ -1690,9 +1890,9 @@ class WasmSimdVm:
                 0x4E: sa >= sb, 0x4F: a >= b,
             }[op]
             stack.append(1 if res else 0)
-        elif op == 0x50:  # i64.eqz
+        elif op == 0x50:
             stack.append(1 if (stack.pop() & 0xFFFFFFFFFFFFFFFF) == 0 else 0)
-        elif 0x51 <= op <= 0x5A:  # i64 cmp
+        elif 0x51 <= op <= 0x5A:
             b = stack.pop() & 0xFFFFFFFFFFFFFFFF
             a = stack.pop() & 0xFFFFFFFFFFFFFFFF
             sa, sb = _sxt(a, 64), _sxt(b, 64)
@@ -1702,7 +1902,7 @@ class WasmSimdVm:
                 0x59: sa >= sb, 0x5A: a >= b,
             }[op]
             stack.append(1 if res else 0)
-        elif 0x6A <= op <= 0x78:  # i32 binary
+        elif 0x6A <= op <= 0x78:
             b = stack.pop() & 0xFFFFFFFF
             a = stack.pop() & 0xFFFFFFFF
             if op == 0x6A:
@@ -1742,7 +1942,7 @@ class WasmSimdVm:
                 sh = b & 31
                 r = ((a >> sh) | (a << ((32 - sh) & 31)))
             stack.append(r & 0xFFFFFFFF)
-        elif 0x7C <= op <= 0x8A:  # i64 binary
+        elif 0x7C <= op <= 0x8A:
             b = stack.pop() & 0xFFFFFFFFFFFFFFFF
             a = stack.pop() & 0xFFFFFFFFFFFFFFFF
             if op == 0x7C:
@@ -1782,29 +1982,29 @@ class WasmSimdVm:
                 sh = b & 63
                 r = ((a >> sh) | (a << ((64 - sh) & 63)))
             stack.append(r & 0xFFFFFFFFFFFFFFFF)
-        elif op == 0xA7:  # i32.wrap_i64
+        elif op == 0xA7:
             stack.append(stack.pop() & 0xFFFFFFFF)
-        elif op == 0xAC:  # i64.extend_i32_s
+        elif op == 0xAC:
             stack.append(_sxt(stack.pop() & 0xFFFFFFFF, 32) & 0xFFFFFFFFFFFFFFFF)
-        elif op == 0xAD:  # i64.extend_i32_u
+        elif op == 0xAD:
             stack.append(stack.pop() & 0xFFFFFFFF)
-        elif op in (0xA0, 0xA1, 0xA2, 0xA3):  # f64 add/sub/mul/div
+        elif op in (0xA0, 0xA1, 0xA2, 0xA3):
             fb = struct.unpack("<d", struct.pack("<Q", stack.pop() & 0xFFFFFFFFFFFFFFFF))[0]
             fa = struct.unpack("<d", struct.pack("<Q", stack.pop() & 0xFFFFFFFFFFFFFFFF))[0]
             fr = {0xA0: fa + fb, 0xA1: fa - fb, 0xA2: fa * fb, 0xA3: fa / fb}[op]
             stack.append(struct.unpack("<Q", struct.pack("<d", fr))[0])
-        elif op in (0x92, 0x93, 0x94, 0x95):  # f32 add/sub/mul/div
+        elif op in (0x92, 0x93, 0x94, 0x95):
             fb = struct.unpack("<f", struct.pack("<I", stack.pop() & 0xFFFFFFFF))[0]
             fa = struct.unpack("<f", struct.pack("<I", stack.pop() & 0xFFFFFFFF))[0]
             fr = {0x92: fa + fb, 0x93: fa - fb, 0x94: fa * fb, 0x95: fa / fb}[op]
             stack.append(struct.unpack("<I", struct.pack("<f", fr))[0])
-        elif op == 0xBC:  # i32.reinterpret_f32
+        elif op == 0xBC:
             stack.append(stack.pop() & 0xFFFFFFFF)
-        elif op == 0xBD:  # i64.reinterpret_f64
+        elif op == 0xBD:
             stack.append(stack.pop() & 0xFFFFFFFFFFFFFFFF)
-        elif op == 0xBE:  # f32.reinterpret_i32
+        elif op == 0xBE:
             stack.append(stack.pop() & 0xFFFFFFFF)
-        elif op == 0xBF:  # f64.reinterpret_i64
+        elif op == 0xBF:
             stack.append(stack.pop() & 0xFFFFFFFFFFFFFFFF)
         else:
             raise RuntimeError(f"unhandled core ALU op 0x{op:02x}")
@@ -1812,40 +2012,40 @@ class WasmSimdVm:
     def _exec_simd128(self, body: bytes, pc: int, stack: List[int]) -> int:
         sub, pc = _read_uleb(body, pc)
         m128 = (1 << 128) - 1
-        if sub == 0x00:  # v128.load
+        if sub == 0x00:
             _, pc = _read_uleb(body, pc)
             off, pc = _read_uleb(body, pc)
             addr = (stack.pop() & 0xFFFFFFFF) + off
             stack.append(int.from_bytes(self.mem[addr : addr + 16], "little"))
-        elif sub == 0x03:  # v128.load32x2_s
+        elif sub == 0x03:
             _, pc = _read_uleb(body, pc)
             off, pc = _read_uleb(body, pc)
             addr = (stack.pop() & 0xFFFFFFFF) + off
             l0, l1 = struct.unpack_from("<ii", self.mem, addr)
             stack.append(_v128_pack([l0, l1], 64))
-        elif sub == 0x04:  # v128.load32x2_u
+        elif sub == 0x04:
             _, pc = _read_uleb(body, pc)
             off, pc = _read_uleb(body, pc)
             addr = (stack.pop() & 0xFFFFFFFF) + off
             l0, l1 = struct.unpack_from("<II", self.mem, addr)
             stack.append(_v128_pack([l0, l1], 64))
-        elif sub == 0x5C:  # v128.load32_zero
+        elif sub == 0x5C:
             _, pc = _read_uleb(body, pc)
             off, pc = _read_uleb(body, pc)
             addr = (stack.pop() & 0xFFFFFFFF) + off
             stack.append(struct.unpack_from("<I", self.mem, addr)[0])
-        elif sub == 0x5D:  # v128.load64_zero
+        elif sub == 0x5D:
             _, pc = _read_uleb(body, pc)
             off, pc = _read_uleb(body, pc)
             addr = (stack.pop() & 0xFFFFFFFF) + off
             stack.append(struct.unpack_from("<Q", self.mem, addr)[0])
-        elif sub == 0x0B:  # v128.store
+        elif sub == 0x0B:
             _, pc = _read_uleb(body, pc)
             off, pc = _read_uleb(body, pc)
             val = stack.pop() & m128
             addr = (stack.pop() & 0xFFFFFFFF) + off
             self.mem[addr : addr + 16] = val.to_bytes(16, "little")
-        elif sub in (0x5A, 0x5B):  # v128.store32_lane / store64_lane
+        elif sub in (0x5A, 0x5B):
             _, pc = _read_uleb(body, pc)
             off, pc = _read_uleb(body, pc)
             lane = body[pc]
@@ -1858,10 +2058,10 @@ class WasmSimdVm:
             else:
                 lv = _v128_lanes(val, 64)[lane]
                 struct.pack_into("<Q", self.mem, addr, lv)
-        elif sub == 0x0C:  # v128.const
+        elif sub == 0x0C:
             stack.append(int.from_bytes(body[pc : pc + 16], "little"))
             pc += 16
-        elif sub == 0x0D:  # i8x16.shuffle
+        elif sub == 0x0D:
             lanes_imm = body[pc : pc + 16]
             pc += 16
             vb = (stack.pop() & m128).to_bytes(16, "little")
@@ -1869,42 +2069,42 @@ class WasmSimdVm:
             ab = va + vb
             out = bytes(ab[idx & 31] for idx in lanes_imm)
             stack.append(int.from_bytes(out, "little"))
-        elif sub == 0x0F:  # i8x16.splat
+        elif sub == 0x0F:
             v = stack.pop() & 0xFF
             stack.append(_v128_pack([v] * 16, 8))
-        elif sub == 0x11:  # i32x4.splat
+        elif sub == 0x11:
             v = stack.pop() & 0xFFFFFFFF
             stack.append(_v128_pack([v] * 4, 32))
-        elif sub == 0x12:  # i64x2.splat
+        elif sub == 0x12:
             v = stack.pop() & 0xFFFFFFFFFFFFFFFF
             stack.append(_v128_pack([v] * 2, 64))
-        elif sub == 0x18:  # i8x16.extract_lane_u
+        elif sub == 0x18:
             ln = body[pc]; pc += 1
             stack.append(_v128_lanes(stack.pop(), 8)[ln])
-        elif sub == 0x1B:  # i32x4.extract_lane
+        elif sub == 0x1B:
             ln = body[pc]; pc += 1
             stack.append(_v128_lanes(stack.pop(), 32)[ln])
-        elif sub == 0x1C:  # i32x4.replace_lane
+        elif sub == 0x1C:
             ln = body[pc]; pc += 1
             val = stack.pop() & 0xFFFFFFFF
             lanes = _v128_lanes(stack.pop(), 32)
             lanes[ln] = val
             stack.append(_v128_pack(lanes, 32))
-        elif sub == 0x1D:  # i64x2.extract_lane
+        elif sub == 0x1D:
             ln = body[pc]; pc += 1
             stack.append(_v128_lanes(stack.pop(), 64)[ln])
-        elif sub == 0x1E:  # i64x2.replace_lane
+        elif sub == 0x1E:
             ln = body[pc]; pc += 1
             val = stack.pop() & 0xFFFFFFFFFFFFFFFF
             lanes = _v128_lanes(stack.pop(), 64)
             lanes[ln] = val
             stack.append(_v128_pack(lanes, 64))
-        elif sub in (0x4E, 0x4F, 0x50, 0x51):  # and / andnot / or / xor
+        elif sub in (0x4E, 0x4F, 0x50, 0x51):
             b = stack.pop() & m128
             a = stack.pop() & m128
             r = {0x4E: a & b, 0x4F: a & (~b & m128), 0x50: a | b, 0x51: a ^ b}[sub]
             stack.append(r)
-        elif sub in (0xAE, 0xB1, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9):  # i32x4 add/sub/mul/min/max
+        elif sub in (0xAE, 0xB1, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9):
             b = stack.pop()
             a = stack.pop()
             if sub in (0xB6, 0xB8):
@@ -1924,7 +2124,7 @@ class WasmSimdVm:
                 else:
                     out_l = [max(x, y) for x, y in zip(la, lb)]
                 stack.append(_v128_pack(out_l, 32))
-        elif sub in (0xAB, 0xAC, 0xAD):  # i32x4 shl / shr_s / shr_u
+        elif sub in (0xAB, 0xAC, 0xAD):
             sh = stack.pop() & 31
             v = stack.pop()
             if sub == 0xAB:
@@ -1933,7 +2133,7 @@ class WasmSimdVm:
                 stack.append(_v128_pack([x >> sh for x in _v128_lanes(v, 32, signed=True)], 32))
             else:
                 stack.append(_v128_pack([x >> sh for x in _v128_lanes(v, 32)], 32))
-        elif sub in (0xCE, 0xD1, 0xD5):  # i64x2 add/sub/mul
+        elif sub in (0xCE, 0xD1, 0xD5):
             lb = _v128_lanes(stack.pop(), 64)
             la = _v128_lanes(stack.pop(), 64)
             if sub == 0xCE:
@@ -1943,7 +2143,7 @@ class WasmSimdVm:
             else:
                 out_l = [x * y for x, y in zip(la, lb)]
             stack.append(_v128_pack(out_l, 64))
-        elif sub in (0xCB, 0xCC, 0xCD):  # i64x2 shl / shr_s / shr_u
+        elif sub in (0xCB, 0xCC, 0xCD):
             sh = stack.pop() & 63
             v = stack.pop()
             if sub == 0xCB:
@@ -1952,26 +2152,26 @@ class WasmSimdVm:
                 stack.append(_v128_pack([x >> sh for x in _v128_lanes(v, 64, signed=True)], 64))
             else:
                 stack.append(_v128_pack([x >> sh for x in _v128_lanes(v, 64)], 64))
-        elif sub in (0xDC, 0xDD, 0xDE, 0xDF):  # i64x2.extmul_{low,high}_i32x4_{s,u}
+        elif sub in (0xDC, 0xDD, 0xDE, 0xDF):
             signed = sub in (0xDC, 0xDD)
             base = 0 if sub in (0xDC, 0xDE) else 2
             lb = _v128_lanes(stack.pop(), 32, signed=signed)
             la = _v128_lanes(stack.pop(), 32, signed=signed)
             stack.append(_v128_pack([la[base] * lb[base], la[base + 1] * lb[base + 1]], 64))
-        elif sub in (0x6E, 0x71):  # i8x16 add / sub
+        elif sub in (0x6E, 0x71):
             lb = _v128_lanes(stack.pop(), 8)
             la = _v128_lanes(stack.pop(), 8)
             out_l = [(x + y) if sub == 0x6E else (x - y) for x, y in zip(la, lb)]
             stack.append(_v128_pack(out_l, 8))
-        elif sub in (0x87, 0x88, 0xA7, 0xA8):  # narrow->wide integer extends
+        elif sub in (0x87, 0x88, 0xA7, 0xA8):
             v = stack.pop()
-            if sub == 0x87:  # i16x8.extend_low_i8x16_s
+            if sub == 0x87:
                 stack.append(_v128_pack(_v128_lanes(v, 8, signed=True)[:8], 16))
-            elif sub == 0x88:  # i16x8.extend_low_i8x16_u
+            elif sub == 0x88:
                 stack.append(_v128_pack(_v128_lanes(v, 8)[:8], 16))
-            elif sub == 0xA7:  # i32x4.extend_low_i16x8_s
+            elif sub == 0xA7:
                 stack.append(_v128_pack(_v128_lanes(v, 16, signed=True)[:4], 32))
-            else:  # 0xA8 i32x4.extend_low_i16x8_u
+            else:
                 stack.append(_v128_pack(_v128_lanes(v, 16)[:4], 32))
         else:
             raise RuntimeError(f"unhandled Wasm SIMD128 0xFD subop 0x{sub:02x}")
@@ -1979,15 +2179,45 @@ class WasmSimdVm:
 
 
 # ============================================================================
-# 6. Emulation Harness Helpers for Pipelined AES-CTR & Carry-Less GHASH
+# 6. Emulation Harness Helpers for Pipelined AES-CTR, GHASH & ChaCha20
 # ============================================================================
+
+def _seed_arm64_callee_saved(emu: Arm64CryptoEmulator) -> List[bytes]:
+    saved = [bytes([(r * 17 + j) & 0xFF for j in range(16)]) for r in range(8, 16)]
+    for idx, val in enumerate(saved):
+        emu.v[8 + idx] = val
+    return saved
+
+
+def _check_arm64_callee_saved(emu: Arm64CryptoEmulator, saved: Sequence[bytes]) -> None:
+    if emu.sp != emu.INIT_SP:
+        raise AssertionError(f"ARM64 SP corrupted: got 0x{emu.sp:x}, expected 0x{emu.INIT_SP:x}")
+    for idx, want in enumerate(saved):
+        if emu.v[8 + idx][:8] != want[:8]:
+            raise AssertionError(f"ARM64 callee-saved d{8 + idx} clobbered")
+
+
+def _seed_x64_callee_saved(emu: X64CryptoEmulator) -> List[bytes]:
+    saved = [bytes([(r * 23 + j) & 0xFF for j in range(16)]) for r in range(8, 16)]
+    for idx, val in enumerate(saved):
+        emu.xmm[8 + idx] = val
+    return saved
+
+
+def _check_x64_callee_saved(emu: X64CryptoEmulator, saved: Sequence[bytes]) -> None:
+    if emu.rr(4) != emu.INIT_RSP:
+        raise AssertionError(f"x86-64 RSP corrupted: got 0x{emu.rr(4):x}, expected 0x{emu.INIT_RSP:x}")
+    for idx, want in enumerate(saved):
+        if emu.xmm[8 + idx] != want:
+            raise AssertionError(f"x86-64 callee-saved xmm{8 + idx} clobbered")
+
 
 def emulate_arm64_aes_ctr_xor(
     code: bytes, src: bytes, round_keys: Sequence[bytes], iv_ctr16: bytes
 ) -> bytes:
     emu = Arm64CryptoEmulator()
+    saved = _seed_arm64_callee_saved(emu)
     nr = len(round_keys) - 1
-    # ctx = [rk_ptr(0x1000), nr, iv_ctr16_ptr(0x1800)] at 0x200
     struct.pack_into("<QQQ", emu.mem, 0x200, 0x1000, nr, 0x1800)
     emu.write_bytes(0x1000, b"".join(round_keys))
     emu.write_bytes(0x1800, iv_ctr16)
@@ -1999,6 +2229,7 @@ def emulate_arm64_aes_ctr_xor(
     rc = emu.run(code)
     if rc != 0:
         raise AssertionError(f"ARM64 aes_hw_ctr_xor returned {rc}")
+    _check_arm64_callee_saved(emu, saved)
     return emu.read_bytes(0x4000, len(src))
 
 
@@ -2006,8 +2237,8 @@ def emulate_x64_aes_ctr_xor(
     code: bytes, src: bytes, round_keys: Sequence[bytes], iv_ctr16: bytes
 ) -> bytes:
     emu = X64CryptoEmulator()
+    saved = _seed_x64_callee_saved(emu)
     nr = len(round_keys) - 1
-    # SysV x86-64 ABI: rdi(7)=ctx_ptr, rsi(6)=dst_ptr, rdx(2)=src_ptr, rcx(1)=nbytes
     struct.pack_into("<QQQ", emu.mem, 0x200, 0x1000, nr, 0x1800)
     rk_blob = b"".join(round_keys)
     emu.mem[0x1000 : 0x1000 + len(rk_blob)] = rk_blob
@@ -2020,6 +2251,7 @@ def emulate_x64_aes_ctr_xor(
     rc = emu.run(code)
     if rc != 0:
         raise AssertionError(f"x86-64 aes_hw_ctr_xor returned {rc}")
+    _check_x64_callee_saved(emu, saved)
     return bytes(emu.mem[0x4000 : 0x4000 + len(src)])
 
 
@@ -2027,6 +2259,7 @@ def emulate_arm64_ghash(code: bytes, state16: bytes, h16: bytes, data: bytes) ->
     if len(data) % 16 != 0:
         raise ValueError("data length must be a multiple of 16")
     emu = Arm64CryptoEmulator()
+    saved = _seed_arm64_callee_saved(emu)
     emu.write_bytes(0x1000, state16)
     emu.write_bytes(0x1400, h16)
     emu.write_bytes(0x2000, data)
@@ -2037,6 +2270,7 @@ def emulate_arm64_ghash(code: bytes, state16: bytes, h16: bytes, data: bytes) ->
     rc = emu.run(code)
     if rc != 0:
         raise AssertionError(f"ARM64 aes_hw_ghash returned {rc}")
+    _check_arm64_callee_saved(emu, saved)
     return emu.read_bytes(0x1000, 16)
 
 
@@ -2044,6 +2278,7 @@ def emulate_x64_ghash(code: bytes, state16: bytes, h16: bytes, data: bytes) -> b
     if len(data) % 16 != 0:
         raise ValueError("data length must be a multiple of 16")
     emu = X64CryptoEmulator()
+    saved = _seed_x64_callee_saved(emu)
     emu.mem[0x1000 : 0x1010] = state16
     emu.mem[0x1400 : 0x1410] = h16
     emu.mem[0x2000 : 0x2000 + len(data)] = data
@@ -2054,4 +2289,97 @@ def emulate_x64_ghash(code: bytes, state16: bytes, h16: bytes, data: bytes) -> b
     rc = emu.run(code)
     if rc != 0:
         raise AssertionError(f"x86-64 aes_hw_ghash returned {rc}")
+    _check_x64_callee_saved(emu, saved)
     return bytes(emu.mem[0x1000 : 0x1010])
+
+
+def emulate_arm64_chacha20_block_key(
+    code: bytes, key32: bytes, counter: int, nonce12: bytes
+) -> bytes:
+    emu = Arm64CryptoEmulator()
+    saved = _seed_arm64_callee_saved(emu)
+    struct.pack_into("<QQ", emu.mem, 0x100, 0x1000, 32)
+    struct.pack_into("<QQ", emu.mem, 0x120, 0x1400, 32)
+    struct.pack_into("<QQ", emu.mem, 0x140, 0x1800, 12)
+    emu.write_bytes(0x1400, key32)
+    emu.write_bytes(0x1800, nonce12)
+    emu.wx(0, 0x100)
+    emu.wx(1, 0x120)
+    emu.wx(2, counter & 0xFFFFFFFF)
+    emu.wx(3, 0x140)
+    rc = emu.run(code)
+    if rc != 1:
+        raise AssertionError(f"ARM64 chacha20_hw_block_key returned {rc}")
+    _check_arm64_callee_saved(emu, saved)
+    return emu.read_bytes(0x1000, 32)
+
+
+def emulate_x64_chacha20_block_key(
+    code: bytes, key32: bytes, counter: int, nonce12: bytes
+) -> bytes:
+    emu = X64CryptoEmulator()
+    saved = _seed_x64_callee_saved(emu)
+    struct.pack_into("<QQ", emu.mem, 0x100, 0x1000, 32)
+    struct.pack_into("<QQ", emu.mem, 0x120, 0x1400, 32)
+    struct.pack_into("<QQ", emu.mem, 0x140, 0x1800, 12)
+    emu.mem[0x1400 : 0x1420] = key32
+    emu.mem[0x1800 : 0x180C] = nonce12
+    emu.wr(7, 0x100)  # rdi = &dst
+    emu.wr(6, 0x120)  # rsi = &key
+    emu.wr(2, counter & 0xFFFFFFFF)  # rdx = ctr
+    emu.wr(1, 0x140)  # rcx = &nonce
+    rc = emu.run(code)
+    if rc != 1:
+        raise AssertionError(f"x86-64 chacha20_hw_block_key returned {rc}")
+    _check_x64_callee_saved(emu, saved)
+    return bytes(emu.mem[0x1000 : 0x1020])
+
+
+def emulate_arm64_chacha20_xor(
+    code: bytes, src: bytes, key32: bytes, counter: int, nonce12: bytes
+) -> bytes:
+    emu = Arm64CryptoEmulator()
+    saved = _seed_arm64_callee_saved(emu)
+    struct.pack_into("<QQ", emu.mem, 0x100, 0x4000, len(src))
+    struct.pack_into("<QQ", emu.mem, 0x120, 0x2000, len(src))
+    struct.pack_into("<QQ", emu.mem, 0x140, 0x1400, 32)
+    struct.pack_into("<QQ", emu.mem, 0x160, 0x1800, 12)
+    emu.write_bytes(0x1400, key32)
+    emu.write_bytes(0x1800, nonce12)
+    emu.write_bytes(0x2000, src)
+    emu.wx(0, 0x100)
+    emu.wx(1, 0x120)
+    emu.wx(2, len(src))
+    emu.wx(3, 0x140)
+    emu.wx(4, counter & 0xFFFFFFFF)
+    emu.wx(5, 0x160)
+    rc = emu.run(code)
+    if rc != 1:
+        raise AssertionError(f"ARM64 chacha20_hw_xor returned {rc}")
+    _check_arm64_callee_saved(emu, saved)
+    return emu.read_bytes(0x4000, len(src))
+
+
+def emulate_x64_chacha20_xor(
+    code: bytes, src: bytes, key32: bytes, counter: int, nonce12: bytes
+) -> bytes:
+    emu = X64CryptoEmulator()
+    saved = _seed_x64_callee_saved(emu)
+    struct.pack_into("<QQ", emu.mem, 0x100, 0x4000, len(src))
+    struct.pack_into("<QQ", emu.mem, 0x120, 0x2000, len(src))
+    struct.pack_into("<QQ", emu.mem, 0x140, 0x1400, 32)
+    struct.pack_into("<QQ", emu.mem, 0x160, 0x1800, 12)
+    emu.mem[0x1400 : 0x1420] = key32
+    emu.mem[0x1800 : 0x180C] = nonce12
+    emu.mem[0x2000 : 0x2000 + len(src)] = src
+    emu.wr(7, 0x100)  # rdi = &dst
+    emu.wr(6, 0x120)  # rsi = &src
+    emu.wr(2, len(src))  # rdx = src_len
+    emu.wr(1, 0x140)  # rcx = &key
+    emu.wr(8, counter & 0xFFFFFFFF)  # r8 = ctr
+    emu.wr(9, 0x160)  # r9 = &nonce
+    rc = emu.run(code)
+    if rc != 1:
+        raise AssertionError(f"x86-64 chacha20_hw_xor returned {rc}")
+    _check_x64_callee_saved(emu, saved)
+    return bytes(emu.mem[0x4000 : 0x4000 + len(src)])

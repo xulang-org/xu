@@ -703,7 +703,7 @@ def verify_emitted_gcm_machine_code(xu_bin: str, xu_root: Path, harness_src: Pat
     # 4 Single-byte `.text` opcode corruption checks (ARM64 + x86-64 CTR & GHASH)
     erk10 = [rng.randbytes(16) for _ in range(11)]
     iv_test = rng.randbytes(12) + struct.pack(">I", 2)
-    pt_test = rng.randbytes(80)
+    pt_test = rng.randbytes(176)
     good_ctr = mcv.ref_aes_ctr_xor(pt_test, erk10, iv_test)
 
     bad_a64_ctr = bytearray(a64_ctr)
@@ -720,7 +720,7 @@ def verify_emitted_gcm_machine_code(xu_bin: str, xu_root: Path, harness_src: Pat
 
     st_t = rng.randbytes(16)
     h_t = rng.randbytes(16)
-    gb_t = rng.randbytes(32)
+    gb_t = rng.randbytes(96)
     good_gh = mcv.ref_ghash_blocks(st_t, h_t, gb_t)
 
     bad_a64_gh = bytearray(a64_gh)
