@@ -40,6 +40,7 @@ import mir_smt_verify as smt  # type: ignore
 XU_HARNESS = r"""@main
 
 #compress/zlib
+#bytes
 #hash/adler32
 #os
 
@@ -76,6 +77,20 @@ fn try_fuzz_ver(inp &string) int {
         << 1
     }
     << 0
+}
+
+fn check_copy_stream_buf(payload &string) int {
+    $r := bytes.buffer_from(*payload)
+    $w := bytes.buffer_from("")
+    n := zlib.copy_stream($&w, $&r) >>>
+    assert(n == payload.len)
+    zdata := w.bytes()
+    dec := zlib.decompress_verified(&zdata, payload.len + 1024) >>>
+    assert(dec == *payload)
+    $zr := zlib.new_reader(zdata)
+    got := zr.read_all() >>>
+    assert(got == *payload)
+    << n
 }
 
 fn run_self_tests() int {
@@ -127,6 +142,11 @@ fn run_self_tests() int {
     $zr := zlib.new_reader_dict(zbytes, &dict_s)
     zgot := zr.read_all() >>>
     assert(zgot == payload_d)
+
+    // Streaming copy_stream regression check (multi-block >240 KiB and empty stream)
+    _ := check_copy_stream_buf(&big) >>>
+    empty_stream := ""
+    _ := check_copy_stream_buf(&empty_stream) >>>
 
     // Direct 100% @pcc slice codec round-trip (`compress_zlib_verified_slice` -> `decompress_zlib_verified_slice`)
     $raw := []u8{}
@@ -240,6 +260,18 @@ fn run_cmd() int {
         data := read_file(args[2]) >>>
         comp := zlib.compress_verified(&data) >>>
         write_file(args[3], comp) >>>
+        << 0
+    }
+    if args.len >= 4 && args[1] == "copy_stream" {
+        $src := os.open(args[2]) >>>
+        $dst := os.create(args[3]) >>>
+        _ := zlib.copy_stream($&dst, $&src) >>> (err) {
+            _ := dst.close() >>>
+            _ := src.close() >>>
+            >> err
+        }
+        _ := dst.close() >>>
+        _ := src.close() >>>
         << 0
     }
     if args.len >= 4 && args[1] == "dec" {
@@ -426,6 +458,11 @@ def main() -> int:
         env["XU_VERIFY_MIR"] = "1"
         env["XU_DUMP_MIR"] = "contract"
 
+        env_check = dict(env)
+        env_check.pop("XU_DUMP_MIR", None)
+        cp_chk = subprocess.run([xu_bin, "check", str(harness_src)], env=env_check, capture_output=True, text=True)
+        assert cp_chk.returncode == 0, f"Verified Zlib check failed:\n{cp_chk.stdout}\n{cp_chk.stderr}"
+
         cp = subprocess.run(
             [
                 xu_bin,
@@ -516,6 +553,17 @@ def main() -> int:
         xu_vz = td / "xu_ver.zz"
         subprocess.run([str(harness_bin), "enc_ver", str(raw_path), str(xu_vz)], check=True)
         assert zlib.decompress(xu_vz.read_bytes()) == corpus, "Xu compress_verified -> Python zlib.decompress mismatch!"
+
+        xu_sz = td / "xu_stream.zz"
+        subprocess.run([str(harness_bin), "copy_stream", str(raw_path), str(xu_sz)], check=True)
+        assert zlib.decompress(xu_sz.read_bytes()) == corpus, "Xu copy_stream -> Python zlib.decompress mismatch!"
+
+        empty_path = td / "empty.bin"
+        empty_path.write_bytes(b"")
+        xu_sez = td / "xu_stream_empty.zz"
+        subprocess.run([str(harness_bin), "copy_stream", str(empty_path), str(xu_sez)], check=True)
+        assert zlib.decompress(xu_sez.read_bytes()) == b"", "Xu copy_stream (empty) -> Python zlib.decompress mismatch!"
+
         print(f"PASS [3/4] Bidirectional Python stdlib zlib interop across levels {list(levels)} (1.00 MiB corpus)")
 
         # 4. Throughput Benchmark (1 MiB corpus)
