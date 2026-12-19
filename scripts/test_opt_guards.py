@@ -562,6 +562,8 @@ fn main() int {{
 
     run([compiler, "build", "-o", str(opt_bin), str(xu_path)], env=clean_env)
     run([compiler, "build", "--fast", "-o", str(fast_bin), str(xu_path)], env=clean_env)
+    run([compiler, "build", "--target", "linux-loongarch64", "-o", str(td / "fast_pcc_loong64"), str(xu_path)], env=clean_env)
+    run([compiler, "build", "--target", "linux-riscv64", "-o", str(td / "fast_pcc_rv64"), str(xu_path)], env=clean_env)
 
     ro = run([str(opt_bin)], env=clean_env)
     rf = run([str(fast_bin)], env=clean_env)
