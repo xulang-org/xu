@@ -27,6 +27,7 @@ import mc_diff_verify as mcv  # noqa: E402
 
 CRYPTO_TARGET_XU = r"""@main
 #crypto/aes
+#crypto/cipher
 #hash/crc32
 
 fn nib(c int) int {
@@ -55,6 +56,12 @@ pub fn main() {
     ct := c.encrypt(&pt) >>> (err) { << }
     rt := c.decrypt(&ct) >>> (err) { << }
     assert(rt == pt)
+    gk := cipher.new_gcm(c)
+    nonce := "0123456789ab"
+    aad := "hdr"
+    sealed := gk.seal(&nonce, &pt, &aad) >>> (err) { << }
+    opened := gk.open(&nonce, &sealed, &aad) >>> (err) { << }
+    assert(opened == pt)
     msg := "The quick brown fox jumps over the lazy dog 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
     ieee := crc32.checksum_ieee(&msg)
     cast := crc32.checksum_castagnoli(&msg)
@@ -237,16 +244,20 @@ def verify_crypto_machine_code(xu_bin: str, xu_root: Path, td: Path) -> None:
     a64_enc = mcv.extract_symbol_bytes(arm_bin, arm_sym, "_xu_crypto_aes_aes_hw_block_enc")
     a64_dec = mcv.extract_symbol_bytes(arm_bin, arm_sym, "_xu_crypto_aes_aes_hw_block_dec")
     a64_drk = mcv.extract_symbol_bytes(arm_bin, arm_sym, "_xu_crypto_aes_aes_hw_drk")
+    a64_ctr = mcv.extract_symbol_bytes(arm_bin, arm_sym, "_xu_crypto_aes_aes_hw_ctr_xor")
+    a64_ghash = mcv.extract_symbol_bytes(arm_bin, arm_sym, "_xu_crypto_aes_aes_hw_ghash")
     a64_crc_i = mcv.extract_symbol_bytes(arm_bin, arm_sym, "_xu_hash_crc32_crc32_hw_ieee")
     a64_crc_c = mcv.extract_symbol_bytes(arm_bin, arm_sym, "_xu_hash_crc32_crc32_hw_castagnoli")
 
     x64_enc = mcv.extract_symbol_bytes(x64_bin, x64_sym, "_xu_crypto_aes_aes_hw_block_enc")
     x64_dec = mcv.extract_symbol_bytes(x64_bin, x64_sym, "_xu_crypto_aes_aes_hw_block_dec")
     x64_drk = mcv.extract_symbol_bytes(x64_bin, x64_sym, "_xu_crypto_aes_aes_hw_drk")
+    x64_ctr = mcv.extract_symbol_bytes(x64_bin, x64_sym, "_xu_crypto_aes_aes_hw_ctr_xor")
+    x64_ghash = mcv.extract_symbol_bytes(x64_bin, x64_sym, "_xu_crypto_aes_aes_hw_ghash")
     x64_crc_c = mcv.extract_symbol_bytes(x64_bin, x64_sym, "_xu_hash_crc32_crc32_hw_castagnoli")
 
     rng = random.Random(0x20261218)
-    # 2. 128 randomized AES-128 / AES-192 / AES-256 round-key + block differential vectors
+    # 2. 128 randomized AES-128 / AES-192 / AES-256 round-key + block + 4-way CTR + PMULL/PCLMULQDQ GHASH differential vectors
     for t in range(128):
         nr = (10, 12, 14)[t % 3]
         erk = [rng.randbytes(16) for _ in range(nr + 1)]
@@ -268,6 +279,22 @@ def verify_crypto_machine_code(xu_bin: str, xu_root: Path, td: Path) -> None:
         got_x64_pt = _emulate_x64_aes_block(x64_dec, ref_ct, got_x64_drk)
         assert got_a64_pt == pt, f"ARM64 AES-dec roundtrip mismatch at vec {t}"
         assert got_x64_pt == pt, f"x86-64 AES-dec roundtrip mismatch at vec {t}"
+
+        ctr_len = t if t <= 80 else rng.randint(0, 199)
+        ctr_init = 0xFFFFFFFE if (t % 17 == 0) else rng.getrandbits(32)
+        iv16 = rng.randbytes(12) + struct.pack(">I", ctr_init)
+        ctr_src = rng.randbytes(ctr_len)
+        ref_ctr = mcv.ref_aes_ctr_xor(ctr_src, erk, iv16)
+        assert mcv.emulate_arm64_aes_ctr_xor(a64_ctr, ctr_src, erk, iv16) == ref_ctr, f"ARM64 AES-CTR mismatch at vec {t} len={ctr_len}"
+        assert mcv.emulate_x64_aes_ctr_xor(x64_ctr, ctr_src, erk, iv16) == ref_ctr, f"x86-64 AES-CTR mismatch at vec {t} len={ctr_len}"
+
+        g_blks = (t % 8) + 1
+        g_state = rng.randbytes(16)
+        g_h = rng.randbytes(16)
+        g_data = rng.randbytes(g_blks * 16)
+        ref_gh = mcv.ref_ghash_blocks(g_state, g_h, g_data)
+        assert mcv.emulate_arm64_ghash(a64_ghash, g_state, g_h, g_data) == ref_gh, f"ARM64 PMULL GHASH mismatch at vec {t}"
+        assert mcv.emulate_x64_ghash(x64_ghash, g_state, g_h, g_data) == ref_gh, f"x86-64 PCLMULQDQ GHASH mismatch at vec {t}"
 
     # 3. 128 randomized variable-length (0..260B, exercising 64B/32B/8B/4B/2B/1B tails) CRC32 & CRC32C vectors
     for t in range(128):

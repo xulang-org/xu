@@ -147,6 +147,71 @@ def ref_crc32_update(init_crc: int, data: bytes, castagnoli: bool = False) -> in
     return (~c) & 0xFFFFFFFF
 
 
+def _clmul64(a: int, b: int) -> int:
+    """Carry-less 64x64 -> 128-bit polynomial multiply over GF(2)."""
+    a &= 0xFFFFFFFFFFFFFFFF
+    b &= 0xFFFFFFFFFFFFFFFF
+    p = 0
+    for i in range(64):
+        if (b >> i) & 1:
+            p ^= a << i
+    return p & ((1 << 128) - 1)
+
+
+def _rbit8(b: int) -> int:
+    b &= 0xFF
+    b = ((b & 0xF0) >> 4) | ((b & 0x0F) << 4)
+    b = ((b & 0xCC) >> 2) | ((b & 0x33) << 2)
+    b = ((b & 0xAA) >> 1) | ((b & 0x55) << 1)
+    return b
+
+
+def ref_ghash_mul(x16: bytes, h16: bytes) -> bytes:
+    """NIST SP 800-38D §6.3 GF(2^128) bit-reflected multiplication (R = 0xE1 << 120)."""
+    x = int.from_bytes(x16, "big")
+    v = int.from_bytes(h16, "big")
+    z = 0
+    r_poly = 0xE1 << 120
+    for i in range(128):
+        if (x >> (127 - i)) & 1:
+            z ^= v
+        lsb = v & 1
+        v >>= 1
+        if lsb:
+            v ^= r_poly
+    return z.to_bytes(16, "big")
+
+
+def ref_ghash_blocks(state16: bytes, h16: bytes, data: bytes) -> bytes:
+    """NIST SP 800-38D §6.4 multi-block GHASH update over 16-byte blocks."""
+    if len(data) % 16 != 0:
+        raise ValueError(f"GHASH block data length {len(data)} is not a multiple of 16")
+    y = bytes(state16)
+    for off in range(0, len(data), 16):
+        y = ref_ghash_mul(aes_xor16(y, data[off : off + 16]), h16)
+    return y
+
+
+def ref_aes_ctr_xor(src: bytes, round_keys: Sequence[bytes], iv_ctr16: bytes) -> bytes:
+    """NIST SP 800-38D §6.5 GCTR with inc_32 modulo 2^32 on rightmost 32-bit lane."""
+    if len(iv_ctr16) != 16:
+        raise ValueError("iv_ctr16 must be 16 bytes")
+    nonce12 = iv_ctr16[:12]
+    ctr32 = struct.unpack_from(">I", iv_ctr16, 12)[0]
+    out = bytearray(len(src))
+    off = 0
+    n = len(src)
+    while off < n:
+        cb = nonce12 + struct.pack(">I", ctr32 & 0xFFFFFFFF)
+        ks = ref_aes_encrypt_block(cb, round_keys)
+        ctr32 = (ctr32 + 1) & 0xFFFFFFFF
+        take = min(16, n - off)
+        for j in range(take):
+            out[off + j] = src[off + j] ^ ks[j]
+        off += take
+    return bytes(out)
+
+
 # ============================================================================
 # 2. Mach-O & ELF64 `.text` Symbol Byte Extractor
 # ============================================================================
@@ -417,6 +482,30 @@ class Arm64CryptoEmulator:
                 self.wx(rd, self.rx(rn) | rhs)
                 pc += 4
                 continue
+            # eor wD/xD, wN/xN, wM/xM
+            if (ins & 0x7F200000) == 0x4A000000:
+                sf = (ins >> 31) & 1
+                shift_t = (ins >> 22) & 3
+                rm = (ins >> 16) & 0x1F
+                imm6 = (ins >> 10) & 0x3F
+                rn = (ins >> 5) & 0x1F
+                rd = ins & 0x1F
+                if sf == 1:
+                    rhs = self.rx(rm)
+                    if shift_t == 0:
+                        rhs = (rhs << imm6) & 0xFFFFFFFFFFFFFFFF
+                    elif shift_t == 1:
+                        rhs = rhs >> imm6
+                    self.wx(rd, self.rx(rn) ^ rhs)
+                else:
+                    rhs = self.rw(rm)
+                    if shift_t == 0:
+                        rhs = (rhs << (imm6 & 31)) & 0xFFFFFFFF
+                    elif shift_t == 1:
+                        rhs = rhs >> (imm6 & 31)
+                    self.ww(rd, self.rw(rn) ^ rhs)
+                pc += 4
+                continue
             # ldr / str xT, [xN, #uimm12*8]
             if (ins & 0xFFC00000) in (0xF9400000, 0xF9000000):
                 is_load = ((ins >> 22) & 1) == 1
@@ -459,12 +548,44 @@ class Arm64CryptoEmulator:
                 self.wx(rn, addr + imm9)
                 pc += 4
                 continue
+            # Post-indexed scalar stores: strb/strh/str w/str x, [xN], #s9
+            if (ins & 0x3FE00C00) == 0x38000400:
+                size_log2 = (ins >> 30) & 3
+                imm9 = _sxt((ins >> 12) & 0x1FF, 9)
+                rn = (ins >> 5) & 0x1F
+                rt = ins & 0x1F
+                addr = self.rx(rn)
+                if size_log2 == 3:
+                    struct.pack_into("<Q", self.mem, addr, self.rx(rt))
+                elif size_log2 == 2:
+                    struct.pack_into("<I", self.mem, addr, self.rw(rt))
+                elif size_log2 == 1:
+                    struct.pack_into("<H", self.mem, addr, self.rw(rt) & 0xFFFF)
+                else:
+                    self.mem[addr] = self.rw(rt) & 0xFF
+                self.wx(rn, addr + imm9)
+                pc += 4
+                continue
             # ldrb wT, [xN, #uimm12]
             if (ins & 0xFFC00000) == 0x39400000:
                 imm12 = (ins >> 10) & 0xFFF
                 rn = (ins >> 5) & 0x1F
                 rt = ins & 0x1F
                 self.ww(rt, self.mem[self.rx(rn) + imm12])
+                pc += 4
+                continue
+            # Post-indexed 128-bit Q-register ldr / str: [xN], #s9
+            if (ins & 0xFFE00C00) in (0x3CC00400, 0x3C800400):
+                is_load = ((ins >> 22) & 1) == 1
+                imm9 = _sxt((ins >> 12) & 0x1FF, 9)
+                rn = (ins >> 5) & 0x1F
+                vt = ins & 0x1F
+                addr = self.rx(rn)
+                if is_load:
+                    self.v[vt] = bytes(self.mem[addr : addr + 16])
+                else:
+                    self.mem[addr : addr + 16] = self.v[vt]
+                self.wx(rn, addr + imm9)
                 pc += 4
                 continue
             # 128-bit Q-register ldr / str: 0x3DC00000 / 0x3D800000
@@ -493,6 +614,71 @@ class Arm64CryptoEmulator:
                     self.v[vd] = aes_mix_columns(self.v[vn])
                 else:  # aesimc vD.16b, vN.16b
                     self.v[vd] = aes_inv_mix_columns(self.v[vn])
+                pc += 4
+                continue
+            # rbit vD.16b, vN.16b (0x6E605800) & rev32 vD.16b, vN.16b (0x6E200800)
+            if (ins & 0xFFFFFC00) == 0x6E605800:
+                vn = (ins >> 5) & 0x1F
+                vd = ins & 0x1F
+                self.v[vd] = bytes(_rbit8(b) for b in self.v[vn])
+                pc += 4
+                continue
+            if (ins & 0xFFFFFC00) == 0x6E200800:
+                vn = (ins >> 5) & 0x1F
+                vd = ins & 0x1F
+                src_b = self.v[vn]
+                self.v[vd] = bytes(
+                    src_b[i * 4 + (3 - j)] for i in range(4) for j in range(4)
+                )
+                pc += 4
+                continue
+            # ext vD.16b, vN.16b, vM.16b, #imm4 (0x6E000000)
+            if (ins & 0xFFE08400) == 0x6E000000:
+                vm = (ins >> 16) & 0x1F
+                imm4 = (ins >> 11) & 0xF
+                vn = (ins >> 5) & 0x1F
+                vd = ins & 0x1F
+                concat = self.v[vn] + self.v[vm]
+                self.v[vd] = concat[imm4 : imm4 + 16]
+                pc += 4
+                continue
+            # pmull vD.1q, vN.1d, vM.1d (0x0EE0E000) & pmull2 vD.1q, vN.2d, vM.2d (0x4EE0E000)
+            if (ins & 0xBFE0FC00) == 0x0EE0E000:
+                is_hi = ((ins >> 30) & 1) == 1
+                vm = (ins >> 16) & 0x1F
+                vn = (ins >> 5) & 0x1F
+                vd = ins & 0x1F
+                off = 8 if is_hi else 0
+                a64 = struct.unpack_from("<Q", self.v[vn], off)[0]
+                b64 = struct.unpack_from("<Q", self.v[vm], off)[0]
+                self.v[vd] = _clmul64(a64, b64).to_bytes(16, "little")
+                pc += 4
+                continue
+            # ins vD.<T>[idx], xN/wN (0x4E001C00)
+            if (ins & 0xFFE0FC00) == 0x4E001C00:
+                imm5 = (ins >> 16) & 0x1F
+                rn = (ins >> 5) & 0x1F
+                vd = ins & 0x1F
+                buf = bytearray(self.v[vd])
+                if imm5 & 1:
+                    buf[imm5 >> 1] = self.rw(rn) & 0xFF
+                elif imm5 & 2:
+                    struct.pack_into("<H", buf, (imm5 >> 2) * 2, self.rw(rn) & 0xFFFF)
+                elif imm5 & 4:
+                    struct.pack_into("<I", buf, (imm5 >> 3) * 4, self.rw(rn) & 0xFFFFFFFF)
+                elif imm5 & 8:
+                    struct.pack_into("<Q", buf, (imm5 >> 4) * 8, self.rx(rn))
+                self.v[vd] = bytes(buf)
+                pc += 4
+                continue
+            # add vD.4s, vN.4s, vM.4s (0x4EA08400)
+            if (ins & 0xFFE0FC00) == 0x4EA08400:
+                vm = (ins >> 16) & 0x1F
+                vn = (ins >> 5) & 0x1F
+                vd = ins & 0x1F
+                la = struct.unpack("<4I", self.v[vn])
+                lb = struct.unpack("<4I", self.v[vm])
+                self.v[vd] = struct.pack("<4I", *((x + y) & 0xFFFFFFFF for x, y in zip(la, lb)))
                 pc += 4
                 continue
             # eor vD.16b, vN.16b, vM.16b (0x6E201C00)
@@ -639,6 +825,30 @@ class X64CryptoEmulator:
                 return self.rr(0)
             if op == 0x90:  # nop
                 continue
+            # mov r/m8, r8 (0x88)
+            if op == 0x88:
+                reg, target, pc, is_reg = self._decode_modrm_ea(code, pc, rex_b, rex_x)
+                rfull = reg | (rex_r << 3)
+                bval = self.rr(rfull) & 0xFF
+                if is_reg:
+                    self.wr(target, (self.rr(target) & ~0xFF) | bval, w64=True)
+                else:
+                    self.mem[target] = bval
+                continue
+            # test r/m, r (0x85)
+            if op == 0x85:
+                reg, target, pc, is_reg = self._decode_modrm_ea(code, pc, rex_b, rex_x)
+                rfull = reg | (rex_r << 3)
+                bits = 64 if rex_w else 32
+                mask = (1 << bits) - 1
+                lhs = self.rr(target) if is_reg else (
+                    struct.unpack_from("<Q" if rex_w else "<I", self.mem, target)[0]
+                )
+                res = (lhs & self.rr(rfull)) & mask
+                self.zf = 1 if res == 0 else 0
+                self.sf = (res >> (bits - 1)) & 1
+                self.of = 0
+                continue
             # mov r/m, r (0x89) or mov r, r/m (0x8B)
             if op in (0x89, 0x8B):
                 reg, target, pc, is_reg = self._decode_modrm_ea(code, pc, rex_b, rex_x)
@@ -677,6 +887,25 @@ class X64CryptoEmulator:
                 if is_reg:
                     self.wr(target, imm, w64=bool(rex_w))
                 continue
+            # inc / dec r/m (0xFF /0, /1)
+            if op == 0xFF:
+                sub, target, pc, is_reg = self._decode_modrm_ea(code, pc, rex_b, rex_x)
+                assert is_reg
+                bits = 64 if rex_w else 32
+                mask = (1 << bits) - 1
+                a = self.rr(target) & mask
+                if sub == 0:
+                    res = (a + 1) & mask
+                    self.zf = 1 if res == 0 else 0
+                    self.sf = (res >> (bits - 1)) & 1
+                    self.of = 1 if a == ((1 << (bits - 1)) - 1) else 0
+                    self.wr(target, res, w64=bool(rex_w))
+                    continue
+                if sub == 1:
+                    res = self._set_flags_sub(a, 1, bits)
+                    self.wr(target, res, w64=bool(rex_w))
+                    continue
+                raise RuntimeError(f"unhandled x64 0xFF /{sub}")
             # not r/m (0xF7 /2)
             if op == 0xF7:
                 sub, target, pc, is_reg = self._decode_modrm_ea(code, pc, rex_b, rex_x)
@@ -698,24 +927,25 @@ class X64CryptoEmulator:
                 else:
                     raise RuntimeError(f"unhandled x64 0xC1 /{sub}")
                 continue
-            # ALU reg-to-rm: 0x01 add, 0x29 sub, 0x31 xor, 0x39 cmp
-            if op in (0x01, 0x29, 0x31, 0x39):
+            # ALU reg-to-rm: 0x01 add, 0x09 or, 0x21 and, 0x29 sub, 0x31 xor, 0x39 cmp
+            if op in (0x01, 0x09, 0x21, 0x29, 0x31, 0x39):
                 reg, target, pc, is_reg = self._decode_modrm_ea(code, pc, rex_b, rex_x)
                 assert is_reg
                 rsrc = reg | (rex_r << 3)
                 bits = 64 if rex_w else 32
+                mask = (1 << bits) - 1
                 a = self.rr(target)
                 b = self.rr(rsrc)
                 if op == 0x01:
                     self.wr(target, a + b, w64=bool(rex_w))
-                elif op == 0x29:
-                    res = self._set_flags_sub(a, b, bits)
-                    self.wr(target, res, w64=bool(rex_w))
-                elif op == 0x31:
-                    res = (a ^ b) & ((1 << bits) - 1)
+                elif op in (0x09, 0x21, 0x31):
+                    res = ((a | b) if op == 0x09 else ((a & b) if op == 0x21 else (a ^ b))) & mask
                     self.zf = 1 if res == 0 else 0
                     self.sf = (res >> (bits - 1)) & 1
                     self.of = 0
+                    self.wr(target, res, w64=bool(rex_w))
+                elif op == 0x29:
+                    res = self._set_flags_sub(a, b, bits)
                     self.wr(target, res, w64=bool(rex_w))
                 else:  # 0x39 cmp r/m, reg -> target - rsrc
                     self._set_flags_sub(a, b, bits)
@@ -769,7 +999,13 @@ class X64CryptoEmulator:
                     if self._cc_holds(op2 & 0xF):
                         pc += rel
                     continue
-                if pfx_f3 and op2 in (0x6F, 0x7F):  # movdqu
+                if op2 == 0xB6:  # movzx r, r/m8
+                    reg, target, pc, is_reg = self._decode_modrm_ea(code, pc, rex_b, rex_x)
+                    rfull = reg | (rex_r << 3)
+                    val = (self.rr(target) & 0xFF) if is_reg else self.mem[target]
+                    self.wr(rfull, val, w64=bool(rex_w))
+                    continue
+                if (pfx_f3 or pfx_66) and op2 in (0x6F, 0x7F):  # movdqu / movdqa
                     reg, target, pc, is_reg = self._decode_modrm_ea(code, pc, rex_b, rex_x)
                     vreg = reg | (rex_r << 3)
                     if op2 == 0x6F:
@@ -780,17 +1016,78 @@ class X64CryptoEmulator:
                         else:
                             self.mem[target : target + 16] = self.xmm[vreg]
                     continue
+                if pfx_66 and op2 == 0x6E:  # movd / movq xmm, r/m
+                    reg, target, pc, is_reg = self._decode_modrm_ea(code, pc, rex_b, rex_x)
+                    vdst = reg | (rex_r << 3)
+                    if rex_w:
+                        v = self.rr(target) if is_reg else struct.unpack_from("<Q", self.mem, target)[0]
+                        self.xmm[vdst] = struct.pack("<QQ", v & 0xFFFFFFFFFFFFFFFF, 0)
+                    else:
+                        v = (self.rr(target) & 0xFFFFFFFF) if is_reg else struct.unpack_from("<I", self.mem, target)[0]
+                        self.xmm[vdst] = struct.pack("<IIQ", v, 0, 0)
+                    continue
+                if pfx_66 and op2 == 0x73:  # psrlq /2, psrldq /3, psllq /6, pslldq /7
+                    sub, target, pc, is_reg = self._decode_modrm_ea(code, pc, rex_b, rex_x)
+                    imm = code[pc]
+                    pc += 1
+                    assert is_reg
+                    cur = self.xmm[target]
+                    if sub == 2:  # psrlq
+                        l0, l1 = struct.unpack("<2Q", cur)
+                        sh = imm
+                        if sh >= 64:
+                            self.xmm[target] = b"\x00" * 16
+                        else:
+                            self.xmm[target] = struct.pack("<2Q", l0 >> sh, l1 >> sh)
+                    elif sub == 6:  # psllq
+                        l0, l1 = struct.unpack("<2Q", cur)
+                        sh = imm
+                        if sh >= 64:
+                            self.xmm[target] = b"\x00" * 16
+                        else:
+                            m64 = 0xFFFFFFFFFFFFFFFF
+                            self.xmm[target] = struct.pack("<2Q", (l0 << sh) & m64, (l1 << sh) & m64)
+                    elif sub == 3:  # psrldq (byte shift right)
+                        sh_b = min(imm, 16) * 8
+                        v128 = int.from_bytes(cur, "little") >> sh_b
+                        self.xmm[target] = v128.to_bytes(16, "little")
+                    elif sub == 7:  # pslldq (byte shift left)
+                        sh_b = min(imm, 16) * 8
+                        v128 = (int.from_bytes(cur, "little") << sh_b) & ((1 << 128) - 1)
+                        self.xmm[target] = v128.to_bytes(16, "little")
+                    else:
+                        raise RuntimeError(f"unhandled x64 66 0F 73 /{sub}")
+                    continue
+                if pfx_66 and op2 == 0xEB:  # por
+                    reg, target, pc, is_reg = self._decode_modrm_ea(code, pc, rex_b, rex_x)
+                    vdst = reg | (rex_r << 3)
+                    rhs = self.xmm[target] if is_reg else bytes(self.mem[target : target + 16])
+                    self.xmm[vdst] = bytes(x | y for x, y in zip(self.xmm[vdst], rhs))
+                    continue
                 if pfx_66 and op2 == 0xEF:  # pxor
                     reg, target, pc, is_reg = self._decode_modrm_ea(code, pc, rex_b, rex_x)
                     vdst = reg | (rex_r << 3)
                     rhs = self.xmm[target] if is_reg else bytes(self.mem[target : target + 16])
                     self.xmm[vdst] = aes_xor16(self.xmm[vdst], rhs)
                     continue
+                if pfx_66 and op2 == 0xFE:  # paddd
+                    reg, target, pc, is_reg = self._decode_modrm_ea(code, pc, rex_b, rex_x)
+                    vdst = reg | (rex_r << 3)
+                    rhs = self.xmm[target] if is_reg else bytes(self.mem[target : target + 16])
+                    la = struct.unpack("<4I", self.xmm[vdst])
+                    lb = struct.unpack("<4I", rhs)
+                    self.xmm[vdst] = struct.pack("<4I", *((x + y) & 0xFFFFFFFF for x, y in zip(la, lb)))
+                    continue
                 if op2 == 0x38:
                     op3 = code[pc]
                     pc += 1
                     reg, target, pc, is_reg = self._decode_modrm_ea(code, pc, rex_b, rex_x)
                     rfull = reg | (rex_r << 3)
+                    if pfx_66 and op3 == 0x00:  # pshufb
+                        rhs = self.xmm[target] if is_reg else bytes(self.mem[target : target + 16])
+                        st = self.xmm[rfull]
+                        self.xmm[rfull] = bytes(0 if (m & 0x80) else st[m & 0xF] for m in rhs)
+                        continue
                     if pfx_66 and op3 in (0xDB, 0xDC, 0xDD, 0xDE, 0xDF):
                         rhs = self.xmm[target] if is_reg else bytes(self.mem[target : target + 16])
                         st = self.xmm[rfull]
@@ -817,6 +1114,29 @@ class X64CryptoEmulator:
                                 val = struct.unpack_from("<Q" if rex_w else "<I", self.mem, target)[0]
                         crc = self.rr(rfull) & 0xFFFFFFFF
                         self.wr(rfull, _crc32_step_bits(crc, val, nbits, 0x82F63B78), w64=False)
+                        continue
+                if op2 == 0x3A:
+                    op3 = code[pc]
+                    pc += 1
+                    reg, target, pc, is_reg = self._decode_modrm_ea(code, pc, rex_b, rex_x)
+                    imm = code[pc]
+                    pc += 1
+                    rfull = reg | (rex_r << 3)
+                    if pfx_66 and op3 == 0x22:  # pinsrd / pinsrq
+                        buf = bytearray(self.xmm[rfull])
+                        if rex_w:
+                            val = self.rr(target) if is_reg else struct.unpack_from("<Q", self.mem, target)[0]
+                            struct.pack_into("<Q", buf, (imm & 1) * 8, val)
+                        else:
+                            val = (self.rr(target) & 0xFFFFFFFF) if is_reg else struct.unpack_from("<I", self.mem, target)[0]
+                            struct.pack_into("<I", buf, (imm & 3) * 4, val)
+                        self.xmm[rfull] = bytes(buf)
+                        continue
+                    if pfx_66 and op3 == 0x44:  # pclmulqdq
+                        rhs = self.xmm[target] if is_reg else bytes(self.mem[target : target + 16])
+                        a64 = struct.unpack_from("<Q", self.xmm[rfull], 8 if (imm & 1) else 0)[0]
+                        b64 = struct.unpack_from("<Q", rhs, 8 if (imm & 0x10) else 0)[0]
+                        self.xmm[rfull] = _clmul64(a64, b64).to_bytes(16, "little")
                         continue
             raise RuntimeError(f"unhandled x64 opcode 0x{op:02x} at pc={pc - 1}")
 
@@ -1656,3 +1976,82 @@ class WasmSimdVm:
         else:
             raise RuntimeError(f"unhandled Wasm SIMD128 0xFD subop 0x{sub:02x}")
         return pc
+
+
+# ============================================================================
+# 6. Emulation Harness Helpers for Pipelined AES-CTR & Carry-Less GHASH
+# ============================================================================
+
+def emulate_arm64_aes_ctr_xor(
+    code: bytes, src: bytes, round_keys: Sequence[bytes], iv_ctr16: bytes
+) -> bytes:
+    emu = Arm64CryptoEmulator()
+    nr = len(round_keys) - 1
+    # ctx = [rk_ptr(0x1000), nr, iv_ctr16_ptr(0x1800)] at 0x200
+    struct.pack_into("<QQQ", emu.mem, 0x200, 0x1000, nr, 0x1800)
+    emu.write_bytes(0x1000, b"".join(round_keys))
+    emu.write_bytes(0x1800, iv_ctr16)
+    emu.write_bytes(0x2000, src)
+    emu.wx(0, 0x200)
+    emu.wx(1, 0x4000)
+    emu.wx(2, 0x2000)
+    emu.wx(3, len(src))
+    rc = emu.run(code)
+    if rc != 0:
+        raise AssertionError(f"ARM64 aes_hw_ctr_xor returned {rc}")
+    return emu.read_bytes(0x4000, len(src))
+
+
+def emulate_x64_aes_ctr_xor(
+    code: bytes, src: bytes, round_keys: Sequence[bytes], iv_ctr16: bytes
+) -> bytes:
+    emu = X64CryptoEmulator()
+    nr = len(round_keys) - 1
+    # SysV x86-64 ABI: rdi(7)=ctx_ptr, rsi(6)=dst_ptr, rdx(2)=src_ptr, rcx(1)=nbytes
+    struct.pack_into("<QQQ", emu.mem, 0x200, 0x1000, nr, 0x1800)
+    rk_blob = b"".join(round_keys)
+    emu.mem[0x1000 : 0x1000 + len(rk_blob)] = rk_blob
+    emu.mem[0x1800 : 0x1810] = iv_ctr16
+    emu.mem[0x2000 : 0x2000 + len(src)] = src
+    emu.wr(7, 0x200)
+    emu.wr(6, 0x4000)
+    emu.wr(2, 0x2000)
+    emu.wr(1, len(src))
+    rc = emu.run(code)
+    if rc != 0:
+        raise AssertionError(f"x86-64 aes_hw_ctr_xor returned {rc}")
+    return bytes(emu.mem[0x4000 : 0x4000 + len(src)])
+
+
+def emulate_arm64_ghash(code: bytes, state16: bytes, h16: bytes, data: bytes) -> bytes:
+    if len(data) % 16 != 0:
+        raise ValueError("data length must be a multiple of 16")
+    emu = Arm64CryptoEmulator()
+    emu.write_bytes(0x1000, state16)
+    emu.write_bytes(0x1400, h16)
+    emu.write_bytes(0x2000, data)
+    emu.wx(0, 0x1000)
+    emu.wx(1, 0x1400)
+    emu.wx(2, 0x2000)
+    emu.wx(3, len(data) // 16)
+    rc = emu.run(code)
+    if rc != 0:
+        raise AssertionError(f"ARM64 aes_hw_ghash returned {rc}")
+    return emu.read_bytes(0x1000, 16)
+
+
+def emulate_x64_ghash(code: bytes, state16: bytes, h16: bytes, data: bytes) -> bytes:
+    if len(data) % 16 != 0:
+        raise ValueError("data length must be a multiple of 16")
+    emu = X64CryptoEmulator()
+    emu.mem[0x1000 : 0x1010] = state16
+    emu.mem[0x1400 : 0x1410] = h16
+    emu.mem[0x2000 : 0x2000 + len(data)] = data
+    emu.wr(7, 0x1000)
+    emu.wr(6, 0x1400)
+    emu.wr(2, 0x2000)
+    emu.wr(1, len(data) // 16)
+    rc = emu.run(code)
+    if rc != 0:
+        raise AssertionError(f"x86-64 aes_hw_ghash returned {rc}")
+    return bytes(emu.mem[0x1000 : 0x1010])
