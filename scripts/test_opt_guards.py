@@ -515,6 +515,63 @@ fn main() int {
     print("  PASS slim_stubs_stp_ldp")
 
 
+def test_fast_pcc_and_large_frame_spill_reuse(compiler: str, td: Path, is_arm64: bool) -> None:
+    """Verify `--fast` skips automatic @pcc traps and reuses spill slots on >4096-temp frames."""
+    branches = "\n".join(
+        f"    if (x ^ {i}) == {i + 7777} {{\n"
+        f"        $t{i} := ((x + {i * 3 + 1}) * 17) ^ ((x + {i * 5 + 3}) * 31) ^ ((x + {i * 7 + 5}) * 13)\n"
+        f"        acc = acc + (t{i} & 255)\n"
+        f"    }}"
+        for i in range(280)
+    )
+    src = f"""@main
+
+#compress/lz4
+
+fn big_rec(depth int, x int) int {{
+    $acc := x & 65535
+{branches}
+    if depth <= 0 {{
+        << acc
+    }}
+    << big_rec(depth - 1, acc + 1)
+}}
+
+fn main() int {{
+    msg := "xu fast pcc and large-frame spill reuse roundtrip " +
+        "xu fast pcc and large-frame spill reuse roundtrip " +
+        "xu fast pcc and large-frame spill reuse roundtrip"
+    comp := lz4.compress(&msg)
+    back := lz4.decompress(&comp) >>> (err) {{
+        println("decompress_err:" + err.msg())
+        << 1
+    }}
+    r := big_rec(200, 12345)
+    println(str(back == msg) + " " + str(r))
+    << 0
+}}
+"""
+    xu_path = td / "fast_pcc_large_frame.xu"
+    opt_bin = td / "fast_pcc_large_frame.opt"
+    fast_bin = td / "fast_pcc_large_frame.fast"
+    xu_path.write_text(src, encoding="utf-8")
+
+    clean_env = dict(os.environ)
+    clean_env.pop("XU_NO_PCC", None)
+    clean_env.pop("XU_FAST_DEV", None)
+
+    run([compiler, "build", "-o", str(opt_bin), str(xu_path)], env=clean_env)
+    run([compiler, "build", "--fast", "-o", str(fast_bin), str(xu_path)], env=clean_env)
+
+    ro = run([str(opt_bin)], env=clean_env)
+    rf = run([str(fast_bin)], env=clean_env)
+    assert ro.stdout == rf.stdout, (
+        f"[fast_pcc_large_frame] stdout mismatch: opt={ro.stdout!r} fast={rf.stdout!r}"
+    )
+    assert ro.stdout.startswith("true "), f"[fast_pcc_large_frame] lz4 roundtrip failed: {ro.stdout!r}"
+    print("  PASS fast_pcc_large_frame")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default="./bin/xu")
@@ -531,6 +588,7 @@ def main() -> int:
         test_r61b_peephole_redundant_cmp,
         test_slp_prov_alias_guard,
         test_slim_stubs_and_stp_ldp,
+        test_fast_pcc_and_large_frame_spill_reuse,
     ]
     print(f"test_opt_guards: compiler={compiler} arm64_asm={is_arm64}")
     with tempfile.TemporaryDirectory(prefix="xu_opt_guards_") as tmp:
