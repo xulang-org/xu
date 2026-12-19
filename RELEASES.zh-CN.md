@@ -6,6 +6,30 @@
 
 ---
 
+## Xu 0.19.1
+
+- **受 Nim 启发的编译器三阶段演进（Stages 1–3）**：
+  - **Stage 1（增量与并行前端）**：新增用户包二进制 AST 缓存（`.xuast`/`.xub`、XUPA v6、`XU_NO_USER_CACHE=1`，热路径保留 `@prototype` 约束校验）、多文件包确定性并行解析（`par_parse_pkg_files`、`XU_NO_PAR_PARSE=1`）、类型化公共接口摘要（`.xui`、XUIF v1）与早截止（`iface_cutoffs=N/M`），以及通用化 `--ic`/`--fast` 用户包函数级缓存（`XUFC v7`）；并在 CLI 帮助与 Shell 补全中同步补充 `--ic`、`--plugin`、`XU_IC`/`XU_PLUGIN` 与 `--size-aggressive`。
+  - **Stage 2（`strictNotNil` 路径事实与编译期反射补全）**：新增 4 态路径事实与别名追踪分析（`PF_UNREACHABLE`/`PF_EMPTY`/`PF_SAFE`/`PF_MAYBE`）及静态规则 `XL009`（未守卫可空裸指针解引用）与 `XL010`（可证明冗余空指针/空长度检查）；新增带字段路径前缀精准失效的多跳非零字段守卫；补全结构体字段 `@tag("...")`/`f.tag`/`field_tag(T, i)` 与枚举反射（`for const v in @variants(E)`、`variant_count`、`variant_name`、`variant_payload_count`、`variant_disc`）。
+  - **Stage 3（Typed IR 插件与 `=sink` 原地复用）**：新增确定性类型检查后 Typed IR JSON 导出（`xu introspect --typed-ir`、JSONL `{"cmd":"typed_ir"}`）、可重复 `--plugin <path>` / `XU_PLUGIN` 插件执行（含生成文件安全校验、完整第二遍类型/借用复检与缓存隔离），以及针对 owning `string` 和 POD 动态切片的显式 `=sink` 原地覆盖复用（`dst = ~src`、`dst = src[lo:hi]`，`XU_NO_SINK_REUSE=1`）。
+- **三支柱形式化验证与机器码字节审计**：
+  - 新增编译器内单遍 MIR Pass 翻译验证（`src/xu/opt/opt_pass_tv.xu`，覆盖 GVN 与 BCE）并结合 Z3 `QF_ABV` 语义验证（`scripts/test_pass_translation_verify.py`）。
+  - 新增发射机器码字节差分验证器（`scripts/tools/mc_diff_verify.py`、`scripts/test_mc_diff_verify.py`），覆盖 ARM64、x86-64 与 Wasm32+SIMD128 的 `.text`/`.wasm` 产物。
+  - 通过 `scripts/verify_formal_pillars.py` 统一收口 6 套高保证验证套件并接入 `scripts/hardening_gate.sh`。
+- **携带证明（`@pcc` `XUPCC001`）与极速标准库**：
+  - 新增经 `@pcc` 证明的极速 `compress/lz4`（`fast.xu`、`verified.xu`）与 `compress/zlib` / `compress/flate`（`verified.xu`、零分配 `deflate_framed_into` 与 `zlib_stamp_frame_inplace`）。
+  - 新增经 `@pcc` 证明的 4/8 路硬件流水线 AES-GCM 与 4 块 Karatsuba GHASH（`src/crypto/cipher/gcm_verified.xu`、`src/xu/codegen/aes.xu`），以及经验证的 4 路 NEON / 2 路 SSE2 `crypto/chacha20poly1305` 与 XChaCha20（`src/crypto/chacha20poly1305/verified.xu`、`src/crypto/poly1305/mod.xu`、`src/runtime/core/host_crypto_sw.xu`）。
+- **优化器、代码生成与三轴瘦身（R55–R64）**：
+  - 落地 R55–R62 优化专项：深度 > 4 的非递归计数归纳变量区间查询、ARM64 基本块内冗余溢出存储消除、结构体切片字段窄化顺序与常量偏移/2 的幂步长（`shl >= 3`）扩展、面向游标局部量/旋转归纳变量/复合无符号守卫的通用结构体切片 VRP BCE、无分支 `trip <= 4` 常量循环全展开、循环稀疏跳转表密度放宽与纯位掩码守卫剥离（`opt_jtab.xu`）、CRC32/AES 串行移位位代数优化（`opt_bit_algebra.xu`）、ARM64 同块冗余 `cmp`/`cmn`/`tst` 消除与 `dead_out` 修复，以及只读常量栈数组加载折叠（`opt_const_stack_arr.xu`）。
+  - 完成三轴瘦身：清理 4 个死优化文件与零调用遗留函数并抽提共享模块 `src/xu/opt/opt_mir_util.xu`（`src/xu/` 净减 `1,914` 行，`bin/xu` 缩减 `82 KB`）；按需门控 ARM64/x64 任务/硬件/内联原子桩与 `__xu_symtab` 并加入后置 DFE 与 `--size-aggressive`（`hello` `__text` `-54.1%`，`aes128`/`aes256` 体积 `-33.0%`）；新增 ARM64 函数序言/尾声/调用点与块级 `stp`/`ldp` 成对访存折叠及冗余 `mov` 窥孔消除。
+  - 新增成对优化守卫回归套件（`scripts/test_opt_guards.py`，9/9 通过）。
+- **健全性与正确性修复**：
+  - 将 SLP 未逃逸地址溯源升级为覆盖动态偏移的白名单不动点分析并补齐 `MI_STORE_LOCAL` 失效（`opt_slp.xu`、`opt_slp_la.xu`），修复叶子内联器 `scope_id` 重映射（`opt_inline.xu`）。
+  - 在 `src/xu/driver/driver.xu` 将自动 `@pcc` 校验门控为 `use_ra && !eff_fast`，修复 `--fast` 构建导入 `@pcc` 标准库包失败的问题（保留显式 `--emit-pcc` / `XU_VERIFY_PCC=1`），并在 `src/xu/codegen/frame_opt.xu` 新增超大函数 $O(N)$ 块内溢出槽线性扫描复用回退（`fo_color_fallback_local`）。
+  - 恢复 `src/compress/zlib/stream.xu` 包内私有大端写入函数 `push_u32_be`，并在 `scripts/test_verified_zlib.py` 补入全包 `xu check` 与多块/空流 `zlib.copy_stream` 往返及 Python 互操作回归测试。
+
+---
+
 ## Xu 0.19.0
 
 - **语言特性、编译器与元编程**：

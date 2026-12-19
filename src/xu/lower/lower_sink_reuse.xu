@@ -1,0 +1,251 @@
+@xu/lower
+// Explicit =sink overwrite reuse lowering (`dst = ~src`, `dst = src[lo:hi]`).
+
+#xu/ast
+#xu/mir
+#xu/types
+
+fn (w $&Lw) sink_ule(a int, b int) int {
+    sbit := w.bin(mir.BIN_SHL, w.konst(1), w.konst(63))
+    ua := w.bin(mir.BIN_XOR, a, sbit)
+    ub := w.bin(mir.BIN_XOR, b, sbit)
+    << w.bin(mir.BIN_LE, ua, ub)
+}
+
+fn (w $&Lw) sink_scale_bytes(nval int, esize int) int {
+    if esize == 1 {
+        << nval
+    }
+    << w.bin(mir.BIN_MUL, nval, w.konst(esize))
+}
+
+fn (w $&Lw) try_lower_sink_overwrite(p &ast.Program, tp &types.TypedProgram, id int, lty int, rhs int) bool {
+    if w.no_sink_reuse || w.no_slice_reuse || !w.owns(id) || rhs < 0 {
+        << false
+    }
+    mc_lbl := w.core("mem_copy")
+    if mc_lbl == "_runtime_core_missing_mem_copy" || w.f.label == mc_lbl {
+        << false
+    }
+    is_str := lty == 3
+    is_pod_slice := !is_str && types.is_array_type(lty) && fixed_len_of(tp, lty) == 0 && !w.needs_drop(tp, tp.elem_of(lty))
+    if !is_str && !is_pod_slice {
+        << false
+    }
+    slot := w.ensure_local(tp, id)
+    if w.byref(slot) {
+        << false
+    }
+    flag := w.flag_of(id)
+    if flag < 0 && w.lmoved[id] {
+        << false
+    }
+    rk := p.nodes[rhs].kind
+    if rk != ast.NK_CLONE && rk != ast.NK_SLICE {
+        << false
+    }
+    src_expr := p.nodes[rhs].a
+    if src_expr < 0 || w.fresh_temp(p, tp, src_expr) || w.wants_clone(p, tp, src_expr) {
+        << false
+    }
+    $src_ty := tp.deref(tp.type_of(src_expr))
+    if rk == ast.NK_SLICE {
+        src_ty = tp.deref(src_ty)
+    }
+    if src_ty != lty {
+        << false
+    }
+    $esize := 1
+    if !is_str {
+        esize = tp.size_of(tp.elem_of(lty))
+    }
+    if esize < 1 {
+        << false
+    }
+    $max_cap := SLICE_REUSE_MAX_BYTES / esize
+    if max_cap < 1 {
+        max_cap = 1
+    }
+
+    // Evaluate RHS base and bounds strictly ONCE before any reuse branch.
+    src_addr := w.base_addr(p, tp, src_expr)
+    src_loc := w.new_local(1, 1, "sk_src")
+    w.store_local(src_loc, 0, src_addr)
+    sptr_loc := w.new_local(1, 1, "sk_sp")
+    w.store_local(sptr_loc, 0, w.load_ptr(w.load_local(src_loc, 0), 0, 8))
+    slen_loc := w.new_local(1, 1, "sk_sl")
+    w.store_local(slen_loc, 0, w.load_ptr(w.load_local(src_loc, 0), 8, 8))
+
+    lo_loc := w.new_local(1, 1, "sk_lo")
+    hi_loc := w.new_local(1, 1, "sk_hi")
+    if rk == ast.NK_CLONE {
+        w.store_local(lo_loc, 0, w.konst(0))
+        w.store_local(hi_loc, 0, w.load_local(slen_loc, 0))
+    } else {
+        $lo_v := w.konst(0)
+        if p.nodes[rhs].b >= 0 {
+            lo_v = w.lower_expr(p, tp, p.nodes[rhs].b)
+        }
+        w.store_local(lo_loc, 0, lo_v)
+        $hi_v := -1
+        if p.nodes[rhs].c >= 0 {
+            hi_v = w.lower_expr(p, tp, p.nodes[rhs].c)
+        } else {
+            hi_v = w.load_local(slen_loc, 0)
+        }
+        w.store_local(hi_loc, 0, hi_v)
+    }
+
+    slow_b := w.new_block()
+    fast_b := w.new_block()
+    copy_b := w.new_block()
+    after_copy_b := w.new_block()
+    done_b := w.new_block()
+
+    // Guard 1: destination must hold a live value if drop-flagged.
+    if flag >= 0 {
+        f_ok := w.new_block()
+        w.branch(w.bin(mir.BIN_NE, w.load_local(flag, 0), w.konst(0)), f_ok, slow_b)
+        w.f.active_bb = f_ok
+    }
+
+    // Guard 2: bounds check for slice (`0 <= lo <= hi <= slen`); failure falls through to canonical panic on slow_b.
+    if rk == ast.NK_SLICE {
+        b1 := w.new_block()
+        b2 := w.new_block()
+        b3 := w.new_block()
+        w.branch(w.bin(mir.BIN_GE, w.load_local(lo_loc, 0), w.konst(0)), b1, slow_b)
+        w.f.active_bb = b1
+        w.branch(w.bin(mir.BIN_LE, w.load_local(lo_loc, 0), w.load_local(hi_loc, 0)), b2, slow_b)
+        w.f.active_bb = b2
+        w.branch(w.bin(mir.BIN_LE, w.load_local(hi_loc, 0), w.load_local(slen_loc, 0)), b3, slow_b)
+        w.f.active_bb = b3
+    } else {
+        b_sl := w.new_block()
+        w.branch(w.bin(mir.BIN_GE, w.load_local(slen_loc, 0), w.konst(0)), b_sl, slow_b)
+        w.f.active_bb = b_sl
+    }
+
+    need_loc := w.new_local(1, 1, "sk_nd")
+    w.store_local(need_loc, 0, w.bin(mir.BIN_SUB, w.load_local(hi_loc, 0), w.load_local(lo_loc, 0)))
+
+    // Guard 3: destination buffer non-null, within reuse cap ceiling, and sufficient capacity.
+    dst_addr := w.local_addr(slot)
+    dptr_loc := w.new_local(1, 1, "sk_dp")
+    w.store_local(dptr_loc, 0, w.load_ptr(dst_addr, 0, 8))
+    dcap_loc := w.new_local(1, 1, "sk_dc")
+    w.store_local(dcap_loc, 0, w.load_ptr(w.local_addr(slot), 16, 8))
+
+    g_ptr := w.new_block()
+    g_cmax := w.new_block()
+    g_cneed := w.new_block()
+    g_wrap1 := w.new_block()
+    w.branch(w.bin(mir.BIN_NE, w.load_local(dptr_loc, 0), w.konst(0)), g_ptr, slow_b)
+    w.f.active_bb = g_ptr
+    w.branch(w.bin(mir.BIN_GT, w.load_local(dcap_loc, 0), w.konst(0)), g_cmax, slow_b)
+    w.f.active_bb = g_cmax
+    w.branch(w.bin(mir.BIN_LE, w.load_local(dcap_loc, 0), w.konst(max_cap)), g_cneed, slow_b)
+    w.f.active_bb = g_cneed
+    if is_str {
+        w.branch(w.bin(mir.BIN_GT, w.load_local(dcap_loc, 0), w.load_local(need_loc, 0)), g_wrap1, slow_b)
+    } else {
+        w.branch(w.bin(mir.BIN_GE, w.load_local(dcap_loc, 0), w.load_local(need_loc, 0)), g_wrap1, slow_b)
+    }
+    w.f.active_bb = g_wrap1
+
+    // Guard 4: unsigned interval disjointness [dst_lo, dst_hi) vs [src_lo, src_hi).
+    lo_bytes := w.sink_scale_bytes(w.load_local(lo_loc, 0), esize)
+    slo_loc := w.new_local(1, 1, "sk_slo")
+    w.store_local(slo_loc, 0, w.bin(mir.BIN_ADD, w.load_local(sptr_loc, 0), lo_bytes))
+    cbytes_loc := w.new_local(1, 1, "sk_cb")
+    w.store_local(cbytes_loc, 0, w.sink_scale_bytes(w.load_local(need_loc, 0), esize))
+    shi_loc := w.new_local(1, 1, "sk_shi")
+    w.store_local(shi_loc, 0, w.bin(mir.BIN_ADD, w.load_local(slo_loc, 0), w.load_local(cbytes_loc, 0)))
+
+    cap_bytes := w.sink_scale_bytes(w.load_local(dcap_loc, 0), esize)
+    dhi_loc := w.new_local(1, 1, "sk_dhi")
+    w.store_local(dhi_loc, 0, w.bin(mir.BIN_ADD, w.load_local(dptr_loc, 0), cap_bytes))
+
+    g_wrap2 := w.new_block()
+    g_disj1 := w.new_block()
+    g_disj2 := w.new_block()
+    w.branch(w.sink_ule(w.load_local(dptr_loc, 0), w.load_local(dhi_loc, 0)), g_wrap2, slow_b)
+    w.f.active_bb = g_wrap2
+    w.branch(w.sink_ule(w.load_local(slo_loc, 0), w.load_local(shi_loc, 0)), g_disj1, slow_b)
+    w.f.active_bb = g_disj1
+    w.branch(w.sink_ule(w.load_local(dhi_loc, 0), w.load_local(slo_loc, 0)), fast_b, g_disj2)
+    w.f.active_bb = g_disj2
+    w.branch(w.sink_ule(w.load_local(shi_loc, 0), w.load_local(dptr_loc, 0)), fast_b, slow_b)
+
+    // Fast path: reuse destination heap buffer in place.
+    w.f.active_bb = fast_b
+    w.branch(w.bin(mir.BIN_GT, w.load_local(cbytes_loc, 0), w.konst(0)), copy_b, after_copy_b)
+    w.f.active_bb = copy_b
+    $margs := []int{}
+    margs.push(w.load_local(dptr_loc, 0))
+    margs.push(w.load_local(slo_loc, 0))
+    margs.push(w.load_local(cbytes_loc, 0))
+    w.call_core("mem_copy", &margs)
+    w.jump(after_copy_b)
+    w.f.active_bb = after_copy_b
+    if is_str {
+        nul_p := w.bin(mir.BIN_ADD, w.load_local(dptr_loc, 0), w.load_local(need_loc, 0))
+        w.store_ptr(nul_p, 0, w.konst(0), 1)
+    }
+    w.store_ptr(w.local_addr(slot), 8, w.load_local(need_loc, 0), 8)
+    if flag >= 0 {
+        w.store_local(flag, 0, w.konst(1))
+    }
+    w.jump(done_b)
+
+    // Slow path: fresh allocation from already-evaluated inputs, drop old dst, store new descriptor.
+    w.f.active_bb = slow_b
+    tmp := w.scratch_words(3)
+    $sargs := []int{}
+    if rk == ast.NK_CLONE && is_str {
+        sargs.push(tmp)
+        sargs.push(w.load_local(sptr_loc, 0))
+        sargs.push(w.load_local(slen_loc, 0))
+        w.call_core("bytes_new", &sargs)
+    } else if rk == ast.NK_CLONE {
+        sargs.push(tmp)
+        sargs.push(w.load_local(src_loc, 0))
+        sargs.push(w.konst(0))
+        sargs.push(w.load_local(slen_loc, 0))
+        sargs.push(w.konst(esize))
+        w.call_core("slice_slice", &sargs)
+    } else if is_str {
+        sargs.push(tmp)
+        sargs.push(w.load_local(src_loc, 0))
+        sargs.push(w.load_local(lo_loc, 0))
+        sargs.push(w.load_local(hi_loc, 0))
+        w.call_core("str_slice", &sargs)
+    } else {
+        sargs.push(tmp)
+        sargs.push(w.load_local(src_loc, 0))
+        sargs.push(w.load_local(lo_loc, 0))
+        sargs.push(w.load_local(hi_loc, 0))
+        sargs.push(w.konst(esize))
+        w.call_core("slice_slice", &sargs)
+    }
+    if flag >= 0 {
+        drp_b := w.new_block()
+        aft_drp_b := w.new_block()
+        w.branch(w.load_local(flag, 0), drp_b, aft_drp_b)
+        w.f.active_bb = drp_b
+        w.drop_value(tp, w.local_addr(slot), lty)
+        w.jump(aft_drp_b)
+        w.f.active_bb = aft_drp_b
+    } else {
+        w.drop_value(tp, w.local_addr(slot), lty)
+    }
+    w.store_to_local(tp, id, tmp)
+    if flag >= 0 {
+        w.store_local(flag, 0, w.konst(1))
+    }
+    w.jump(done_b)
+
+    w.f.active_bb = done_b
+    w.lmoved[id] = false
+    << true
+}

@@ -365,6 +365,13 @@ step "Static and dynamic memory-safety gates"
 run ./scripts/safety_test.sh --xu="$XU_COMPILER_PATH"
 run python3 "$ROOT/scripts/test_memory_safety.py" --xu "$XU_COMPILER_PATH"
 
+step "Three-pillar formal, machine-code & @pcc stdlib verification gate"
+if [ "$QUICK" = 1 ]; then
+    run python3 "$ROOT/scripts/verify_formal_pillars.py" --quick --compiler "$XU_COMPILER_PATH" --xu-root "$ROOT"
+else
+    run python3 "$ROOT/scripts/verify_formal_pillars.py" --compiler "$XU_COMPILER_PATH" --xu-root "$ROOT"
+fi
+
 step "Host UI/FFI boundary test"
 if command -v c++ >/dev/null 2>&1; then
     run c++ -std=c++17 -Wall -Wextra -I src/ui/host \

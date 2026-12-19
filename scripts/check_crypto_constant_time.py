@@ -66,6 +66,8 @@ HW_INLINE_PREFIXES = {
 HW_DISPATCH_LABELS = {
     "_xu_crypto_aes_aes_hw_supported", "_xu_crypto_aes_aes_hw_block_enc",
     "_xu_crypto_aes_aes_hw_block_dec", "_xu_crypto_aes_aes_hw_drk",
+    "_xu_crypto_aes_aes_hw_ctr_xor", "_xu_crypto_aes_aes_hw_ghash",
+    "_xu_crypto_aes_aes_hw_ghash_supported",
     "_xu_crypto_sha256_sha256_hw_supported",
     "_xu_crypto_sha256_sha256_hw_compress_block", "_xu_crypto_sha1_sha1_hw_supported",
     "_xu_crypto_sha1_sha1_hw_compress_block", "_xu_crypto_sm4_sm4_hw_supported",
@@ -78,6 +80,8 @@ HW_REFERENCE_FILES = {
     "src/xu/codegen/aes.xu": {
         "_xu_crypto_aes_aes_hw_supported", "_xu_crypto_aes_aes_hw_block_enc",
         "_xu_crypto_aes_aes_hw_block_dec", "_xu_crypto_aes_aes_hw_drk",
+        "_xu_crypto_aes_aes_hw_ctr_xor", "_xu_crypto_aes_aes_hw_ghash",
+        "_xu_crypto_aes_aes_hw_ghash_supported",
     },
     "src/xu/codegen/sha256.xu": ('_xu_crypto_argon2_argon2_hw_compress', '_xu_crypto_argon2_argon2_hw_supported', '_xu_crypto_blake3_blake3_hw_chunks4', '_xu_crypto_blake3_blake3_hw_supported', '_xu_crypto_md5_md5_hw_blocks', '_xu_crypto_md5_md5_hw_supported', '_xu_crypto_poly1305_poly1305_hw_blocks', '_xu_crypto_poly1305_poly1305_hw_supported', '_xu_crypto_sha1_sha1_hw_blocks', '_xu_crypto_sha1_sha1_hw_supported', '_xu_crypto_sha256_sha256_hw_compress_block', '_xu_crypto_sha256_sha256_hw_compress_many', '_xu_crypto_sha256_sha256_hw_pbkdf2_iter', '_xu_crypto_sha256_sha256_hw_supported', '_xu_crypto_sha512_sha512_hw_blocks', '_xu_crypto_sha512_sha512_hw_supported',),
     "src/xu/codegen/hex.xu": {
