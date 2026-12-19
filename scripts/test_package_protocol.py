@@ -283,7 +283,7 @@ class PackageProtocol(unittest.TestCase):
             return {
                 str(p.relative_to(self.cache)): p.read_bytes()
                 for p in self.cache.rglob("*")
-                if p.is_file() and p.relative_to(self.cache).parts[0] not in ("ast_cache", "fn_cache", "exe_hash_v1.txt")
+                if p.is_file() and p.relative_to(self.cache).parts[0] not in ("ast_cache", "fn_cache", "iface_cache", "exe_hash_v1.txt")
             }
         before = pkg_cache_snapshot()
         self.build_run(b"42\n", "--offline")
