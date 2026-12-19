@@ -6,6 +6,30 @@
 
 ---
 
+## Xu 0.19.1
+
+- **Nim-Inspired Compiler Evolution (Stages 1–3)**:
+  - **Stage 1 (Incremental & Parallel Frontend)**: Added binary user-package AST cache (`.xuast`/`.xub`, XUPA v6, `XU_NO_USER_CACHE=1`) preserving `@prototype` constraint checks, deterministic parallel multi-file package parsing (`par_parse_pkg_files`, `XU_NO_PAR_PARSE=1`), typed public interface summaries (`.xui`, XUIF v1) with early cutoff (`iface_cutoffs=N/M`), and generalized `--ic`/`--fast` user-package function-level caching (`XUFC v7`); documented `--ic`, `--plugin`, `XU_IC`/`XU_PLUGIN`, and `--size-aggressive` in CLI help and shell completions.
+  - **Stage 2 (`strictNotNil` Path Facts & Comptime Reflection)**: Added 4-state path-fact and alias tracking (`PF_UNREACHABLE`/`PF_EMPTY`/`PF_SAFE`/`PF_MAYBE`) with static lint rules `XL009` (unguarded nullable pointer dereference) and `XL010` (provably redundant null/empty check), multi-hop non-zero field guards with prefix-precise invalidation, struct field `@tag("...")` / `f.tag` / `field_tag(T, i)`, and `enum` reflection (`for const v in @variants(E)`, `variant_count`, `variant_name`, `variant_payload_count`, `variant_disc`).
+  - **Stage 3 (Typed IR Plugins & `=sink` Reuse)**: Added deterministic post-typecheck Typed IR JSON export (`xu introspect --typed-ir`, JSONL `{"cmd":"typed_ir"}`), repeatable `--plugin <path>` / `XU_PLUGIN` execution with full second-pass type/borrow re-verification and cache isolation, and explicit `=sink` in-place overwrite reuse (`dst = ~src`, `dst = src[lo:hi]`) for owning `string` and POD slices (`XU_NO_SINK_REUSE=1`).
+- **Three-Pillar Formal Verification & Machine-Code Byte Audit**:
+  - Added in-compiler single-pass MIR pass translation validation (`src/xu/opt/opt_pass_tv.xu`, covering GVN and BCE) paired with Z3 `QF_ABV` semantic verification (`scripts/test_pass_translation_verify.py`).
+  - Added emitted machine-code byte differential verification (`scripts/tools/mc_diff_verify.py`, `scripts/test_mc_diff_verify.py`) across ARM64, x86-64, and Wasm32+SIMD128 `.text`/`.wasm` output.
+  - Unified all 6 high-assurance suites under `scripts/verify_formal_pillars.py` and wired them into `scripts/hardening_gate.sh`.
+- **Verified (`@pcc` `XUPCC001`) & Supersonic Standard Library**:
+  - Shipped `@pcc`-certified supersonic `compress/lz4` (`fast.xu`, `verified.xu`) and `compress/zlib` / `compress/flate` (`verified.xu`, zero-allocation `deflate_framed_into` and `zlib_stamp_frame_inplace`).
+  - Shipped `@pcc`-certified 4/8-way hardware-pipelined AES-GCM with 4-block Karatsuba GHASH (`src/crypto/cipher/gcm_verified.xu`, `src/xu/codegen/aes.xu`) and verified 4-way NEON / 2-way SSE2 `crypto/chacha20poly1305` & XChaCha20 (`src/crypto/chacha20poly1305/verified.xu`, `src/crypto/poly1305/mod.xu`, `src/runtime/core/host_crypto_sw.xu`).
+- **Optimizer, Codegen & 3-Axis Slimming (R55–R64)**:
+  - Landed optimizer rounds R55–R62: non-recursive counted-IV interval lookup above depth 4, intra-block dead ARM64 spill-store elimination, struct-slice field narrowing ordering / constant byte offsets / power-of-2 shift strides (`shl >= 3`), generalized struct-slice VRP BCE for cursor locals / rotated IVs / compound unsigned guards, branchless `trip <= 4` constant-trip full unrolling, sparse loop jump-table density & bitmask-guard peeling (`opt_jtab.xu`), CRC32/AES serial-shift bit-algebra (`opt_bit_algebra.xu`), ARM64 redundant same-block `cmp`/`cmn`/`tst` elimination & `dead_out` fix, and constant stack-array load folding (`opt_const_stack_arr.xu`).
+  - Executed 3-axis slimming: removed 4 dead opt passes and 0-caller legacy functions while consolidating shared helpers into `src/xu/opt/opt_mir_util.xu` (`-1,914` net lines in `src/xu/`, `-82 KB` on `bin/xu`); gated ARM64/x64 task/HW/atomic stubs & `__xu_symtab` on demand with post-opt DFE and `--size-aggressive` (`hello` `__text` `-54.1%`, `aes128`/`aes256` file `-33.0%`); added ARM64 prologue/epilogue/call-site and block-level `stp`/`ldp` pairing plus redundant `mov` peepholes.
+  - Added the paired optimization-guard regression suite (`scripts/test_opt_guards.py`, 9/9 guards).
+- **Soundness & Correctness Fixes**:
+  - Hardened SLP non-escaping address provenance across dynamic offsets with `MI_STORE_LOCAL` invalidation (`opt_slp.xu`, `opt_slp_la.xu`) and fixed leaf-inliner `scope_id` remapping (`opt_inline.xu`).
+  - Gated automatic `@pcc` verification on `use_ra && !eff_fast` (`src/xu/driver/driver.xu`) so `--fast` builds importing `@pcc` stdlib packages succeed without `XU_NO_PCC` while preserving explicit `--emit-pcc` / `XU_VERIFY_PCC=1`, and added `fo_color_fallback_local` $O(N)$ block-local spill-slot reuse (`src/xu/codegen/frame_opt.xu`) for oversized functions.
+  - Restored package-local `push_u32_be` in `src/compress/zlib/stream.xu` and added whole-package `xu check` plus multi-block/empty `zlib.copy_stream` round-trip and Python interop regression checks.
+
+---
+
 ## Xu 0.19.0
 
 - **Language, Compiler & Metaprogramming**:
