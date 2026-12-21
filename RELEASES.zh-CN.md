@@ -6,6 +6,25 @@
 
 ---
 
+## Xu 0.20.4
+
+- **编译速度与函数缓存确定性**：
+  - 将标准库函数缓存阈值扩展至 32 条 MIR 指令（`FN_CACHE_MIN_INSTRS = 32`），同时通过 `FN_CACHE_INLINE_MIN_INSTRS = 160` 豁免用户代码直接调用（及 1 跳内部封装）的小型标准库函数并将可缓存状态混入传递哈希，兼顾跨程序缓存健全性与内联优化（`src/xu/driver/fn_cache.xu`）。
+  - 修复 codegen 内联函数 `bits_hw_entry_ex` 与预代码生成桩重定位扫描的冷/热 DFE 确定性问题（`src/xu/opt/opt_dce.xu`、`src/xu/driver/driver_cli.xu`、`src/xu/driver/driver.xu`）。
+  - 使用位掩码查表替换 MIR opcode 判定链（`src/xu/mir/helpers.xu`），将函数标签排序改为自底向上归并排序（`src/xu/opt/opt_inl_body.xu`、`src/xu/driver/fn_cache.xu`），并消除 4 个 IPA Pass（`opt_const_slice_ref_len_prop_ex`、`opt_elide_ro_wide_param_copies_unit`、`opt_elide_ro_str_arg_clones_unit`、`opt_struct_slice_reset_reuse_unit`）中的 `O(nf²)` 调用者扫描与热命中无效工作：热自举 `5.70s → 4.34s`（`-23.9%`）、`timings-pass-mid` `1,647 → 419 ms`（`3.93×`），冷自举 `55.25s → 53.56s`。
+- **文件体积**：
+  - 将 Unicode 分类与大小写表压缩为去重 16-rune 块表（`src/unicode/`，`regexp` 产物缩减 `99–115 KB`）。
+  - 压缩 `regexp` 静态 ASCII 频率表与 Unicode 属性查找/区间表（`src/regexp/parse.xu`、`src/regexp/unicode_props.xu`，`__text` `-10.8 KB`，`regexp_search_cap` / `regexp_log_ops` `248 KB → 231 KB`）。
+  - 从 DFE 根集合剔除不可达的标准库 `@pcc` 内核（`src/xu/driver/driver.xu`，`http_concurrent` `-33 KB`），并特化未使用的信号运行时钩子（`sig_live`，涉及 `src/xu/mir/helpers.xu`、`src/xu/lower/lower_expr.xu`、`src/xu/opt/opt_dce.xu`、`src/xu/opt/opt_pcc.xu`、`src/xu/driver/fn_cache.xu`，`thread_ring` 与 `onebrc_parallel` 从 `99.5 KB` 降至 `83.0 KB`）。
+- **运行效率**：
+  - 缓存 x86-64 SSSE3 CPUID 探测结果用于 Base64 硬件分发（`src/xu/codegen/hex.xu`）。
+  - 恢复隔离 `fn_cache` 下小型用户调用标准库函数的内联（`strings_io` `-40.9%`、`string_count` `-29.4%`、`string_repeat` `-18.4%`、`skynet` `-3.4%`–`-5.4%`）。
+- **内存占用**：
+  - 在无 `mremap` 的宿主（macOS）上释放扩容后废弃的大堆缓冲区（`src/runtime/core/core.xu`、`src/runtime/core/heap_release.xu`，`btree_index`、`plb2_bedcov`、`heap_priority`、`lsm_compaction` 等增长缓冲区工作负载 RSS `-23%` 至 `-42%`）。
+  - 将 Windows PE `SizeOfStackCommit` 从 `4 MiB`（`0x400000`）降至 `64 KiB`（`0x10000`），保留 `16 MiB` 预留栈与 `__xu_win_chkstk` 探测（`src/xu/obj/pe.xu`、`src/runtime/core/sched_os.xu`，每个 Windows x64/ARM64 进程减少 `3.94 MiB` 预提交栈内存）。
+
+---
+
 ## Xu 0.20.0
 
 - **破坏性变更**：

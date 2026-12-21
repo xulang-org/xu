@@ -6,6 +6,25 @@
 
 ---
 
+## Xu 0.20.4
+
+- **Compile Speed & Function-Cache Determinism**:
+  - Extended stdlib function caching down to 32 MIR instructions (`FN_CACHE_MIN_INSTRS = 32`) while exempting small user-called stdlib helpers (`< 160` MIR instructions, 1-hop) via `FN_CACHE_INLINE_MIN_INSTRS` and mixing eligibility into transitive cache hashes for cross-program soundness (`src/xu/driver/fn_cache.xu`).
+  - Fixed cold-vs-warm DFE determinism on codegen-inlined `bits_hw_entry_ex` and pre-codegen stub relocation scanning (`src/xu/opt/opt_dce.xu`, `src/xu/driver/driver_cli.xu`, `src/xu/driver/driver.xu`).
+  - Replaced opcode predicate chains with bitmask lookups (`src/xu/mir/helpers.xu`), switched function-label sorting to bottom-up merge sort (`src/xu/opt/opt_inl_body.xu`, `src/xu/driver/fn_cache.xu`), and eliminated quadratic `O(nf²)` caller scans and unnecessary warm-hit work across 4 IPA passes (`opt_const_slice_ref_len_prop_ex`, `opt_elide_ro_wide_param_copies_unit`, `opt_elide_ro_str_arg_clones_unit`, `opt_struct_slice_reset_reuse_unit`): warm self-build `5.70s → 4.34s` (`-23.9%`), `timings-pass-mid` `1,647 → 419 ms` (`3.93x`), cold self-build `55.25s → 53.56s`.
+- **Binary Size**:
+  - Compressed Unicode classification and case tables into deduplicated 16-rune block tables (`src/unicode/`, `-99–115 KB` on `regexp` binaries).
+  - Compacted `regexp` static ASCII frequency rank and Unicode property lookup/range tables (`src/regexp/parse.xu`, `src/regexp/unicode_props.xu`, `-10.8 KB` `__text`, `regexp_search_cap` / `regexp_log_ops` `248 KB → 231 KB`).
+  - Unrooted unreachable stdlib `@pcc` kernels from DFE (`src/xu/driver/driver.xu`, `-33 KB` on `http_concurrent`) and specialized unused signal runtime hooks (`sig_live` across `src/xu/mir/helpers.xu`, `src/xu/lower/lower_expr.xu`, `src/xu/opt/opt_dce.xu`, `src/xu/opt/opt_pcc.xu`, `src/xu/driver/fn_cache.xu`, dropping `thread_ring` and `onebrc_parallel` `99.5 KB → 83.0 KB`).
+- **Runtime Efficiency**:
+  - Cached the x86-64 SSSE3 CPUID probe for hardware Base64 dispatch (`src/xu/codegen/hex.xu`).
+  - Restored small user-called stdlib inlining under hermetic `fn_cache` (`strings_io` `-40.9%`, `string_count` `-29.4%`, `string_repeat` `-18.4%`, `skynet` `-3.4%`–`-5.4%`).
+- **Memory Footprint**:
+  - Unmapped grown-out large heap buffers on hosts without `mremap` (macOS, `src/runtime/core/core.xu`, `src/runtime/core/heap_release.xu`, `-23%` to `-42%` RSS on growing-buffer workloads including `btree_index`, `plb2_bedcov`, `heap_priority`, and `lsm_compaction`).
+  - Lowered Windows PE `SizeOfStackCommit` from `4 MiB` (`0x400000`) to `64 KiB` (`0x10000`) while keeping the `16 MiB` reserve and `__xu_win_chkstk` stack probing (`src/xu/obj/pe.xu`, `src/runtime/core/sched_os.xu`, saving `3.94 MiB` of eager committed stack RAM per Windows x64/ARM64 process).
+
+---
+
 ## Xu 0.20.0
 
 - **Breaking Changes**:
