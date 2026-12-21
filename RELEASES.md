@@ -6,6 +6,33 @@
 
 ---
 
+## Xu 0.20.5
+
+- **Compile Speed**:
+  - Replaced dense `opt_locals` exit matrix with sparse CSR representation and postorder store-gated DSE (`src/xu/opt/opt_local.xu`).
+  - Eliminated per-round allocations in `opt_fold_with`, added `bmay` early exit, and added linear block merging (`src/xu/opt/opt_fold.xu`, `src/xu/opt/opt_fold_sink.xu`).
+  - Accelerated `dc_compute_nn_ext` with an O(1) dominator-tree edge-dominance fast path and hoisted wrap-joins (`src/xu/opt/opt_divc_magic.xu`).
+  - Added O(N) early-exit pre-checks and hoisted wrap-joins across post-mid passes (`src/xu/opt/opt_divc_slice.xu`, `src/xu/opt/opt_loop_push_slice.xu`, `src/xu/opt/opt_local_const.xu`, `src/xu/opt/opt_fold_sink.xu`).
+  - Eliminated quadratic scans, dead-IR work, and redundant reallocations across loop unroll, LICM, if-conversion, jump threading, slice VRP, struct-slice narrowing, push coalescing, drop reuse, dominator forwarding, `divc`, and inliner passes.
+- **Binary Size**:
+  - Omitted the Mach-O `__DATA_CONST` segment when no libSystem imports are needed.
+  - Specialized unused `netpoll` runtime hooks (requiring scheduler or signals before activation).
+  - Dropped redundant ARM64 16-byte function/loop padding, allocated `MI_LOAD_FN_ADDR` directly, and enabled ARM64 block peephole compaction across call/string blocks and leaf functions (`bin/xu` reduced to `9,948,656` B).
+  - Outlined `StrErr` literal/owned and cold/large struct interface boxing, and compacted runtime backtrace, panic, errno/int formatting, scheduler, channel, and `mcache` slow paths.
+- **Runtime Efficiency**:
+  - Expanded the small allocator to 25 fine-grained size classes with an inlined small-class fast path and restored 1024-byte `M` stride.
+  - Promoted `str_push` loop descriptors to registers with deferred constant-length NUL writes.
+  - Extended affine rematerialization to constant shifts and live-covered bases, hoisted single-instruction ARM64 constants in small cold-call loops (keeping zero LHS inline for `BIN_SUB`), and tightened `BIN_AND` non-negative range tracking in the 4×32 SIMD loop vectorizer.
+- **Memory Footprint**:
+  - Unmapped grown-out big string and map buffers on hosts without `mremap` (macOS).
+  - Classified bounded runtime error helpers for tiny coroutine stack slabs.
+- **Correctness Fixes**:
+  - Hardened the `--fast` single-pass register allocator (`src/xu/codegen/regalloc_fast.xu`, `src/xu/codegen/arm64_base.xu`, `src/xu/codegen/x64_base_stubs.xu`): fixed single-block back-edge liveness (`def_pos`), initialized float temp masks from MIR types, excluded float locals and over-cap params using ABI parameter-register limits (ARM64 `8`, x64 SysV `6`, Win64 `4`), and guarded Pass 3 rematerialization and Pass 4 caller-saved allocation to single-slot non-float temps.
+  - Fixed speculative mutation of `loc_node` and `temp_node` in `analyze_fast_entry` (`src/xu/codegen/arm64_base_helpers.xu`) by snapshotting state and committing only when a block is skipped.
+  - Skipped dead outgoing edges of noreturn blocks in jump threading.
+
+---
+
 ## Xu 0.20.4
 
 - **Compile Speed & Function-Cache Determinism**:

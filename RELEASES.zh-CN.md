@@ -6,6 +6,33 @@
 
 ---
 
+## Xu 0.20.5
+
+- **编译速度**：
+  - 将 `opt_locals` 稠密出口矩阵替换为稀疏 CSR 结构，并引入后序 store 门控 DSE（`src/xu/opt/opt_local.xu`）。
+  - 消除 `opt_fold_with` 每轮重复分配，新增 `bmay` 早退与线性基本块合并（`src/xu/opt/opt_fold.xu`、`src/xu/opt/opt_fold_sink.xu`）。
+  - 使用 O(1) 支配树边支配快路径与提升 wrap-join 加速 `dc_compute_nn_ext`（`src/xu/opt/opt_divc_magic.xu`）。
+  - 在 post-mid 各 Pass 中新增 O(N) 早退预检查并提升 wrap-join（`src/xu/opt/opt_divc_slice.xu`、`src/xu/opt/opt_loop_push_slice.xu`、`src/xu/opt/opt_local_const.xu`、`src/xu/opt/opt_fold_sink.xu`）。
+  - 消除循环展开、LICM、if-conversion、跳转线程化、切片 VRP、结构体切片收窄、push 合并、drop 复用、支配前向传播、`divc` 与内联 Pass 中的二次方扫描、死 IR 与重复分配。
+- **文件体积**：
+  - 在无需 libSystem 导入时省略 Mach-O `__DATA_CONST` 段。
+  - 特化未使用的 `netpoll` 运行时钩子（仅在启用调度器或信号时激活）。
+  - 移除冗余 ARM64 16 字节函数/循环对齐填充、直接分配 `MI_LOAD_FN_ADDR`，并在调用/字符串基本块及叶子函数中启用 ARM64 块级窥孔压缩（`bin/xu` 降至 `9,948,656` B）。
+  - 外联 `StrErr` 字面量/自有变体及冷/大型结构体接口装箱，并压缩运行时回溯、panic、errno/整数格式化、调度器、channel 与 `mcache` 慢路径。
+- **运行效率**：
+  - 将小对象分配器扩展至 25 个细粒度尺寸分级，内联小尺寸快路径并恢复 1024 字节 `M` 步长。
+  - 将 `str_push` 循环描述符提升至寄存器并延迟定长 NUL 写入。
+  - 将仿射重物化扩展至常量移位与活跃覆盖基址，在小型冷调用循环中提升单指令 ARM64 常量（`BIN_SUB` 零左操作数保持内联），并收紧 4×32 SIMD 循环向量化中 `BIN_AND` 的非负范围判定。
+- **内存占用**：
+  - 在无 `mremap` 的宿主（macOS）上 `munmap` 释放扩容后废弃的大字符串与 map 缓冲区。
+  - 对有界运行时错误处理辅助函数进行分类，适配更小的协程栈块。
+- **正确性修复**：
+  - 加固 `--fast` 单遍寄存器分配器（`src/xu/codegen/regalloc_fast.xu`、`src/xu/codegen/arm64_base.xu`、`src/xu/codegen/x64_base_stubs.xu`）：修复单块回边活跃判定（`def_pos`）、从 MIR 类型初始化浮点临时变量掩码、排除浮点局部变量及超出 ABI 参数寄存器上限的参数（ARM64 `8`、x64 SysV `6`、Win64 `4`），并限制 Pass 3 重物化与 Pass 4 caller-saved 分配仅针对单槽非浮点临时变量。
+  - 修复 `analyze_fast_entry`（`src/xu/codegen/arm64_base_helpers.xu`）投机模拟时原地修改 `loc_node`/`temp_node` 的问题，改为快照后仅在确认跳过块时提交。
+  - 在跳转线程化中跳过 `noreturn` 基本块的无效出边。
+
+---
+
 ## Xu 0.20.4
 
 - **编译速度与函数缓存确定性**：
