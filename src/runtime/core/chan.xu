@@ -1016,6 +1016,24 @@ fn chan_lf_send_wake(s int, mt int, ch int) {
     if chan_need_epoch_mt(mt, had_sel) { chan_notify_epoch_mt(s, mt, wid) }
 }
 
+fn chan_spin_ring_wait(ch int, cap int, is_send bool) bool {
+    $sp := 0
+    while sp < CHAN_BUF_SPIN_ITERS {
+        cnt := atomic_load(c_ptr(ch + C_COUNT))
+        if (is_send && cnt < cap) || (!is_send && cnt > 0) || atomic_load(c_ptr(ch + C_CLOSED)) != 0 {
+            <-
+        }
+        if (sp & 3) == 0 {
+            rt_syscall(SYS_CPU_PAUSE, 0, 0, 0, 0, 0, 0)
+        }
+        sp += 1
+    }
+    cnt := atomic_load(c_ptr(ch + C_COUNT))
+    ready := (is_send && cnt < cap) || (!is_send && cnt > 0) || atomic_load(c_ptr(ch + C_CLOSED)) != 0
+    if ready { chan_reset_spin_miss(ch) }
+    << ready
+}
+
 fn chan_send_slow(ch int, src int, esize int) {
     mt := sched_m_state()
     if mt != 0 {
@@ -1109,36 +1127,29 @@ fn chan_send_slow(ch int, src int, esize int) {
                 need_epoch := chan_need_epoch_mt(mt, had_sel)
                 s := sched()
                 wid := current_m_strict(mt)
-                if w != 0 && wid >= 0 && (w != ld(mt + MT_MAIN_TASK) || wid == 0) {
-                    woke_peer := chan_wake_one_local(s, mt, wid, w, true)
-                    if need_epoch { chan_notify_epoch_mt(s, mt, wid) }
-                    $first := true
-                    while true {
-                        if !atomic_cas(c_ptr(ch + C_LOCK), 0, 1) { spin_lock_addr(ch + C_LOCK) }
-                        done := ld(ch + C_RECVD) >= mine || ld(ch + C_CLOSED) != 0
-                        atomic_store(c_ptr(ch + C_LOCK), 0)
-                        if done {
-                            if first && !woke_peer && w != ld(mt + MT_MAIN_TASK) && atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) > 0 {
-                                if atomic_load(c_ptr(mt + MT_SPINNING)) == 0 && (atomic_load(c_ptr(mt + MT_IDLE_MASK)) != 0 || netpoll_blocking_wid(s) >= 0) {
-                                    _ := atomic_add(c_ptr(mt + MT_WAKE_SEQ), 1)
-                                    mt_signal_one_if_sleeping(mt, wid)
-                                }
-                            }
-                            <<
-                        }
-                        first = false
-                        t := current_task_mt(s, mt)
-                        st(t + T_WAIT_MINE, mine)
-                        m_park_switch(mt, t, PARK_CHAN_UNBUF, ch)
-                    }
+                $woke_peer := false
+                $local_wake := w != 0 && wid >= 0 && (w != ld(mt + MT_MAIN_TASK) || wid == 0)
+                if local_wake {
+                    woke_peer = chan_wake_one_local(s, mt, wid, w, true)
+                } else if w != 0 {
+                    chan_wake_one(s, mt, wid, w, true)
                 }
-                if w != 0 { chan_wake_one(s, mt, wid, w, true) }
                 if need_epoch { chan_notify_epoch_mt(s, mt, wid) }
+                $first := true
                 while true {
                     if !atomic_cas(c_ptr(ch + C_LOCK), 0, 1) { spin_lock_addr(ch + C_LOCK) }
                     done := ld(ch + C_RECVD) >= mine || ld(ch + C_CLOSED) != 0
                     atomic_store(c_ptr(ch + C_LOCK), 0)
-                    if done { << }
+                    if done {
+                        if local_wake && first && !woke_peer && w != ld(mt + MT_MAIN_TASK) && atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) > 0 {
+                            if atomic_load(c_ptr(mt + MT_SPINNING)) == 0 && (atomic_load(c_ptr(mt + MT_IDLE_MASK)) != 0 || netpoll_blocking_wid(s) >= 0) {
+                                _ := atomic_add(c_ptr(mt + MT_WAKE_SEQ), 1)
+                                mt_signal_one_if_sleeping(mt, wid)
+                            }
+                        }
+                        <<
+                    }
+                    first = false
                     t := current_task_mt(s, mt)
                     st(t + T_WAIT_MINE, mine)
                     m_park_switch(mt, t, PARK_CHAN_UNBUF, ch)
@@ -1147,20 +1158,7 @@ fn chan_send_slow(ch int, src int, esize int) {
             atomic_store(c_ptr(ch + C_LOCK), 0)
             if !spun && cap > 0 && atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) == 0 && atomic_load(c_ptr(mt + MT_ACTIVE_M)) > 1 && chan_allow_spin(ch) {
                 spun = true
-                $sp := 0
-                while sp < CHAN_BUF_SPIN_ITERS {
-                    if atomic_load(c_ptr(ch + C_COUNT)) < cap || atomic_load(c_ptr(ch + C_CLOSED)) != 0 {
-                        <-
-                    }
-                    if (sp & 3) == 0 {
-                        rt_syscall(SYS_CPU_PAUSE, 0, 0, 0, 0, 0, 0)
-                    }
-                    sp += 1
-                }
-                if atomic_load(c_ptr(ch + C_COUNT)) < cap || atomic_load(c_ptr(ch + C_CLOSED)) != 0 {
-                    chan_reset_spin_miss(ch)
-                    ->
-                }
+                if chan_spin_ring_wait(ch, cap, true) { -> }
             }
             spun = false
             if cap > 0 { chan_record_spin_miss(ch) }
@@ -1467,19 +1465,7 @@ fn chan_recv_slow(ch int, dst int, esize int) bool {
                 if !spun && cap > 0 && atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) == 0 && atomic_load(c_ptr(mt + MT_ACTIVE_M)) > 1 && chan_allow_spin(ch) {
                     spun = true
                     atomic_store(c_ptr(ch + C_LOCK), 0)
-                    $sp := 0
-                    while sp < CHAN_BUF_SPIN_ITERS {
-                        if atomic_load(c_ptr(ch + C_COUNT)) > 0 || atomic_load(c_ptr(ch + C_CLOSED)) != 0 {
-                            <-
-                        }
-                        if (sp & 3) == 0 {
-                            rt_syscall(SYS_CPU_PAUSE, 0, 0, 0, 0, 0, 0)
-                        }
-                        sp += 1
-                    }
-                    if atomic_load(c_ptr(ch + C_COUNT)) > 0 || atomic_load(c_ptr(ch + C_CLOSED)) != 0 {
-                        chan_reset_spin_miss(ch)
-                    }
+                    _ := chan_spin_ring_wait(ch, cap, false)
                     ->
                 }
                 waiting = true
