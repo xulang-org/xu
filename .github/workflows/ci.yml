@@ -1,0 +1,185 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags-ignore:
+      - 'v*'
+  pull_request:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: core-${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  XU_CI_LANE: product
+  XU_BOUNDARY_CI: "1"
+  PYTHONUTF8: "1"
+
+jobs:
+  contracts:
+    name: fast (source & boundary contracts)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: module versions
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -z "$BASE_SHA" ] || [[ "$BASE_SHA" =~ ^0+$ ]] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            BASE=HEAD
+          else
+            BASE=$(git merge-base "$BASE_SHA" HEAD 2>/dev/null || echo HEAD)
+          fi
+          RECOVERY_ARGS=()
+          if [ "$(cat VERSION)" = "0.11.2" ]; then
+            RECOVERY_ARGS+=(--unpublished-release 0.11.2)
+          fi
+          python3 scripts/module_versions.py --check --base "$BASE" "${RECOVERY_ARGS[@]}"
+          if [ "$BASE" = "HEAD" ] || ! git diff --quiet "$BASE" -- VERSION; then
+            python3 scripts/module_versions.py --check-release
+          fi
+      - name: boundary contract (strict)
+        run: python3 scripts/check_bootstrap_xu_boundary.py --strict-freeze
+      - name: ncall registry
+        run: python3 scripts/check_ncall_registry.py
+      - name: standard-library source/API matrix
+        run: python3 scripts/generate_stdlib_matrix.py --output "$RUNNER_TEMP/stdlib-matrix.json"
+      - name: public source safety contracts
+        run: python3 scripts/check_crypto_constant_time.py
+      - name: compiler layer & size contracts
+        run: python3 scripts/check_compiler_layers.py
+      - name: repository upload scope
+        run: python3 scripts/check_git_hygiene.py --staged
+
+  product-gate:
+    name: product compiler (hosted build + tests)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      XU_CI_LANE: product
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Checkout companion examples
+        uses: actions/checkout@v4
+        with:
+          repository: xulang-org/examples
+          ref: a847b01f6e1103cbabfe0769fa7b6b14dfb7a35b
+          path: .ci/examples
+          persist-credentials: false
+      - name: companion source roots
+        run: echo "XU_EXAMPLES_ROOT=$GITHUB_WORKSPACE/.ci/examples" >> "$GITHUB_ENV"
+      - name: Install macOS packaging dependencies
+        run: python3 -m pip install Pillow || true
+      - name: restore configured hosted seed artifact
+        if: vars.XU_PRODUCT_SEED_RUN_ID != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: xu-product-seed
+          path: bin
+          github-token: ${{ github.token }}
+          run-id: ${{ vars.XU_PRODUCT_SEED_RUN_ID || github.run_id }}
+      - name: restore seed from a published product SDK
+        if: vars.XU_PRODUCT_SEED_RUN_ID == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          XU_SDK_SEED_VERSION: ${{ vars.XU_SDK_SEED_VERSION || '' }}
+        run: python3 scripts/restore_product_seed.py --target macos-arm64 --destination bin/xu --replace-existing
+      - name: compile new xu compiler using seed
+        run: |
+          if [ -f bin/xu ]; then
+            chmod +x bin/xu
+            echo "XU_CI_LANE=product seed present: $(./bin/xu --version | head -n 2 | tail -n 1)" | tee -a "$GITHUB_STEP_SUMMARY"
+            XU_SKIP_CROSS=1 ./scripts/build_hosted_chain.sh bin/xu bin/xu
+            python3 scripts/check_release_identity.py --require-cli
+          else
+            echo "product-pr: BLOCKED — hosted seed missing; cannot compile without seed" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+      - name: memory safety regression gate
+        run: python3 scripts/test_memory_safety.py --xu bin/xu
+      - name: checker multi-error and constant-time codegen gate
+        run: |
+          python3 scripts/test_checker_multi_error.py --compiler bin/xu
+          python3 scripts/check_crypto_constant_time_codegen.py --xu bin/xu
+      - name: v1.0 language conformance gate
+        run: python3 scripts/test_conformance_v1.py --compiler bin/xu
+      - name: v0.18 language feature gate
+        run: python3 scripts/test_v018_features.py --xu bin/xu
+      - name: compiler differential fuzz gate
+        run: python3 scripts/test_compiler_diff_fuzz.py --compiler bin/xu --count 40
+      - name: debug info and panic backtrace gate
+        run: python3 scripts/test_debug_and_backtrace.py --compiler bin/xu
+      - name: LSP server regression gate
+        run: python3 scripts/test_lsp.py --compiler bin/xu --lsp bin/xu-lsp
+      - name: binary format standardization and hardening gate
+        run: |
+          python3 scripts/test_macos_compact_executable.py bin/xu
+          XU="$PWD/bin/xu" python3 scripts/test_elf_hardening.py
+          python3 scripts/test_windows_pe_wx.py --compiler bin/xu --headers-only
+          XU="$PWD/bin/xu" python3 scripts/test_binary_formats.py
+      - name: XACP discovery and launcher smoke
+        run: make xacp-test
+      - name: product HTTP server local lifecycle smoke
+        run: XU_COMPILER="$PWD/bin/xu" ./scripts/deploy_xu_server.sh smoke-local
+      - name: product HTTP server Linux x64 artifact check
+        run: XU_COMPILER="$PWD/bin/xu" ./scripts/deploy_xu_server.sh check-linux --output /tmp/xu-server-linux-x64
+      - name: Compare default and unoptimized stdout with Clang
+        run: |
+          XU="$PWD/bin/xu"
+          printf '%s\n' '@main' 'fn main() int {' '    $s := 0' '    $i := 0' '    while i < 100 {' '        s = s + i' '        i = i + 1' '    }' '    println(s)' '    << 0' '}' > /tmp/late_loop.xu
+          printf '%s\n' '#include <stdio.h>' '#include <stdint.h>' 'int main(void) {' '    int64_t s = 0, i = 0;' '    while (i < 100) { s += i; i += 1; }' '    printf("%lld\n", (long long)s);' '    return 0;' '}' > /tmp/late_loop.c
+          XUPATH="$PWD/src"
+          export XUPATH
+          for mode in default no-opt; do
+            xu_flags=()
+            clang_opt=-O2
+            if [ "$mode" = no-opt ]; then
+              xu_flags=(--no-opt)
+              clang_opt=-O0
+            fi
+            "$XU" build /tmp/late_loop.xu -o "/tmp/late-xu-$mode" "${xu_flags[@]}"
+            clang "$clang_opt" -o "/tmp/late-clang-$mode" /tmp/late_loop.c
+            "/tmp/late-xu-$mode" > "/tmp/late-xu-$mode.out"
+            "/tmp/late-clang-$mode" > "/tmp/late-clang-$mode.out"
+            diff -u "/tmp/late-clang-$mode.out" "/tmp/late-xu-$mode.out"
+          done
+      - name: package and test installed SDK
+        run: |
+          python3 scripts/pack_release_bundle.py --target host --out-dir "$RUNNER_TEMP/product-sdk"
+          version=$(cat VERSION)
+          python3 scripts/test_installed_sdk.py --archive "$RUNNER_TEMP/product-sdk/xu-v$version-macos-arm64.tar.gz"
+          python3 scripts/check_sdk_reinstall.py --archive "$RUNNER_TEMP/product-sdk/xu-v$version-macos-arm64.tar.gz"
+      - name: upload refreshed seed artifact
+        if: success() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/upload-artifact@v4
+        with:
+          name: xu-product-seed
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            bin/xu
+            bin/xu.provenance
+      - name: upload product-gate diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: product-gate-ci
+          retention-days: 7
+          path: ${{ runner.temp }}/product-gate/
+          if-no-files-found: ignore

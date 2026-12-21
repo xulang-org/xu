@@ -1,0 +1,1221 @@
+@xu/opt
+
+#xu/mir
+
+#xu/rtabi
+
+// Fully unrolls small unit-step constant-trip loops (1..8 iterations) when start and
+// bound are statically known constants, including multi-block outer loops (e.g. 0:5).
+fn fu_has_panic(f &mir.MFn, lp &mir.LoopInfo) bool {
+    for bi in 0:lp.blocks.len {
+        $ii := f.blocks[lp.blocks[bi]].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind == mir.MI_CALL && is_panic_call(f, ins) {
+                << true
+            }
+            ii = ins.next
+        }
+    }
+    << false
+}
+
+fn fu_has_inner_loop(loops &[]mir.LoopInfo, li int) bool {
+    lp := &loops[li]
+    lh := lp.header
+    for lj in 0:loops.len {
+        if lj == li { -> }
+        oh := loops[lj].header
+        if oh != lh && in_loop(lp, oh) {
+            << true
+        }
+    }
+    << false
+}
+
+fn fu_has_div_mod(f &mir.MFn, lp &mir.LoopInfo) bool {
+    for bi in 0:lp.blocks.len {
+        $ii := f.blocks[lp.blocks[bi]].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind == mir.MI_BIN && (ins.b == mir.BIN_DIV || ins.b == mir.BIN_MOD) {
+                << true
+            }
+            ii = ins.next
+        }
+    }
+    << false
+}
+
+fn fu_traces_to_iv(f &mir.MFn, lp &mir.LoopInfo, iv int, t int, depth int) bool {
+    if depth > 3 || t < 0 {
+        << false
+    }
+    dii := loop_def(f, lp, t)
+    if dii < 0 {
+        << false
+    }
+    ins := &f.instrs[dii]
+    k := ins.kind
+    if k == mir.MI_LOAD_LOCAL && ins.b == iv && ins.c == 0 {
+        << true
+    }
+    if k == mir.MI_COPY {
+        << fu_traces_to_iv(f, lp, iv, ins.b, depth + 1)
+    }
+    if k == mir.MI_BIN && (ins.b == mir.BIN_ADD || ins.b == mir.BIN_SHL || ins.b == mir.BIN_MUL) {
+        << (ins.c >= 0 && fu_traces_to_iv(f, lp, iv, ins.c, depth + 1)) ||
+           (ins.d >= 0 && fu_traces_to_iv(f, lp, iv, ins.d, depth + 1))
+    }
+    << false
+}
+
+fn fu_count_iv_table_loads(f &mir.MFn, lp &mir.LoopInfo, iv int) int {
+    $cnt := 0
+    for bi in 0:lp.blocks.len {
+        $ii := f.blocks[lp.blocks[bi]].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind == mir.MI_LOAD_PTR && ins.b >= 0 && fu_traces_to_iv(f, lp, iv, ins.b, 0) {
+                cnt += 1
+            }
+            ii = ins.next
+        }
+    }
+    << cnt
+}
+
+fn fu_hdr_line(f &mir.MFn, lp &mir.LoopInfo) int {
+    $hl := f.blocks[lp.header].line
+    if hl > 0 { << hl }
+    for bi in 0:lp.blocks.len {
+        bl := f.blocks[lp.blocks[bi]].line
+        if bl > 0 { << bl }
+    }
+    << 0
+}
+
+fn fu_log(f &mir.MFn, h int, line int, trip int, msg string) {
+    eprintln("[full] fn=" + f.label + " hdr=" + str(h) + " line=" + str(line) + " trip=" + str(trip) + " " + msg)
+}
+
+pub fn opt_full_unroll_small_dbg(f $&mir.MFn, dbg bool) bool {
+    nb := f.blocks.len
+    nt0 := f.temps.len
+    if nb < 2 || nb > 1024 || f.instrs.len > 24000 || nt0 == 0 { << false }
+    loops := mir.find_loops(f, false)
+    if loops.len == 0 { << false }
+    addr_taken := lp_find_addr_taken(f)
+    ts := lp_count_temp_stats(f)
+    // Pre-build JUMP/BRANCH predecessor CSR once per function for O(1) lookup.
+    $fu_pred_head := []int{}
+    for _ in 0:nb { fu_pred_head.push(-1) }
+    $fu_pred_from := []int{}
+    $fu_pred_next := []int{}
+    for pb in 0:nb {
+        ptk := f.blocks[pb].tkind
+        if ptk == mir.TKIND_JUMP {
+            ps := f.blocks[pb].ta
+            if ps >= 0 && ps < nb {
+                fu_pred_next.push(fu_pred_head[ps])
+                fu_pred_from.push(pb)
+                fu_pred_head[ps] = fu_pred_from.len - 1
+            }
+        } else if ptk == mir.TKIND_BRANCH {
+            psb := f.blocks[pb].tb
+            if psb >= 0 && psb < nb {
+                fu_pred_next.push(fu_pred_head[psb])
+                fu_pred_from.push(pb)
+                fu_pred_head[psb] = fu_pred_from.len - 1
+            }
+            psc := f.blocks[pb].tc
+            if psc >= 0 && psc < nb && psc != psb {
+                fu_pred_next.push(fu_pred_head[psc])
+                fu_pred_from.push(pb)
+                fu_pred_head[psc] = fu_pred_from.len - 1
+            }
+        }
+    }
+    for li in 0:loops.len {
+        lp := &loops[li]
+        h := lp.header
+        $dline := 0
+        if dbg { dline = fu_hdr_line(f, lp) }
+        if h <= 0 || lp.blocks.len < 1 || lp.blocks.len > 14 {
+            if dbg { fu_log(f, h, dline, -1, "REJECT:shape_or_escape blks=" + str(lp.blocks.len)) }
+            ->
+        }
+        $max_lp_ins := 120
+        if lp.blocks.len <= 2 { max_lp_ins = 136 }
+        $lp_ins := 0
+        $ok_ins := true
+        $has_panic_in_lp := false
+        $has_push_in_lp := false
+        for bi in 0:lp.blocks.len {
+            b := lp.blocks[bi]
+            $ii := f.blocks[b].head
+            while ii >= 0 {
+                k := f.instrs[ii].kind
+                if k != mir.MI_NOP {
+                    is_push_c := k == mir.MI_CALL && mir.mfn_sval_eq(f, f.instrs[ii].sym, rtabi.RT_SLICE_PUSH)
+                    if !fold_known_kind(k) || (k == mir.MI_CALL && !is_panic_call(f, &f.instrs[ii]) && !is_push_c) || k == mir.MI_CALL_IND ||
+                       k == mir.MI_ADDR || k == mir.MI_VOLATILE_LOAD || k == mir.MI_VOLATILE_STORE || k == mir.MI_ASM {
+                        ok_ins = false
+                        <-
+                    }
+                    if is_push_c { has_push_in_lp = true }
+                    else if k == mir.MI_CALL { has_panic_in_lp = true }
+                    lp_ins += 1
+                }
+                ii = f.instrs[ii].next
+            }
+            if !ok_ins || lp_ins > max_lp_ins { <- }
+        }
+        if !ok_ins || lp_ins > max_lp_ins {
+            if dbg { fu_log(f, h, dline, -1, "REJECT:ins_kind_or_count ok=" + str(ok_ins) + " ins=" + str(lp_ins)) }
+            ->
+        }
+        has_esc := loop_has_escaping_temp(f, lp)
+        if has_esc && lp.blocks.len != 2 {
+            if dbg { fu_log(f, h, dline, -1, "REJECT:shape_or_escape blks=" + str(lp.blocks.len)) }
+            ->
+        }
+        // Single external entry at h.
+        $ext_preds := []int{}
+        $entry_ok := true
+        for bi_e in 0:lp.blocks.len {
+            s := lp.blocks[bi_e]
+            $pe := fu_pred_head[s]
+            while pe >= 0 {
+                p := fu_pred_from[pe]
+                if !in_loop(lp, p) {
+                    if s == h {
+                        ext_preds.push(p)
+                    } else if f.blocks[p].tkind == mir.TKIND_JUMP && fu_is_pure_panic_blk(f, p, s) {
+                        // Panic trap block from a branch inside the loop; never enters from outside.
+                    } else {
+                        entry_ok = false
+                        <-
+                    }
+                }
+                pe = fu_pred_next[pe]
+            }
+            if !entry_ok { <- }
+        }
+        if !entry_ok || ext_preds.len != 1 {
+            if dbg { fu_log(f, h, dline, -1, "REJECT:entry_preds=" + str(ext_preds.len) + " ok=" + str(entry_ok)) }
+            ->
+        }
+        // Never full-unroll the cold OOB/alias slow-fallback loop of a versioned guard branch.
+        ep0 := ext_preds[0]
+        $cold_guard_fb := false
+        if f.blocks[ep0].tkind == mir.TKIND_BRANCH && f.blocks[ep0].tb == h && f.blocks[ep0].tc != h {
+            $gii := f.blocks[ep0].head
+            while gii >= 0 {
+                gs := f.instrs[gii].sym
+                if gs > 0 && (mir.mfn_sval_eq(f, gs, "bce_guard") || mir.mfn_sval_eq(f, gs, "subrange_bce_guard") ||
+                              mir.mfn_sval_eq(f, gs, "ver_guard") || mir.mfn_sval_eq(f, gs, "sbcp_guard")) {
+                    cold_guard_fb = true
+                    <-
+                }
+                gii = f.instrs[gii].next
+            }
+        } else if f.blocks[ep0].tkind == mir.TKIND_JUMP && f.blocks[ep0].ta == h {
+            $gp_cnt := 0
+            $gp_b := -1
+            $qpe := fu_pred_head[ep0]
+            while qpe >= 0 {
+                gp_cnt += 1
+                gp_b = fu_pred_from[qpe]
+                qpe = fu_pred_next[qpe]
+            }
+            if gp_cnt == 1 && gp_b >= 0 && f.blocks[gp_b].tkind == mir.TKIND_BRANCH &&
+               f.blocks[gp_b].tb == ep0 && f.blocks[gp_b].tc != ep0 {
+                $gii := f.blocks[gp_b].head
+                while gii >= 0 {
+                    gs := f.instrs[gii].sym
+                    if gs > 0 && (mir.mfn_sval_eq(f, gs, "bce_guard") || mir.mfn_sval_eq(f, gs, "subrange_bce_guard") ||
+                                  mir.mfn_sval_eq(f, gs, "ver_guard") || mir.mfn_sval_eq(f, gs, "sbcp_guard")) {
+                        cold_guard_fb = true
+                        <-
+                    }
+                    gii = f.instrs[gii].next
+                }
+            }
+        }
+        if cold_guard_fb {
+            if dbg { fu_log(f, h, dline, -1, "REJECT:cold_guard_fallback") }
+            ->
+        }
+        $exit_blks := []int{}
+        $back_blks := []int{}
+        $has_panic_exit := has_panic_in_lp
+        for bi in 0:lp.blocks.len {
+            b := lp.blocks[bi]
+            tk := f.blocks[b].tkind
+            if tk == mir.TKIND_JUMP {
+                s := f.blocks[b].ta
+                if s == h { back_blks.push(b) }
+                if s < 0 || !in_loop(lp, s) { exit_blks.push(b) }
+            } else if tk == mir.TKIND_BRANCH {
+                sb := f.blocks[b].tb
+                sc := f.blocks[b].tc
+                if sb == h || sc == h { back_blks.push(b) }
+                sb_in := sb >= 0 && in_loop(lp, sb)
+                sc_in := sc >= 0 && in_loop(lp, sc)
+                if !sb_in || !sc_in {
+                    $is_trap_b := false
+                    if !sb_in && sc_in && fu_is_pure_panic_blk(f, sb, sc) {
+                        is_trap_b = true
+                    } else if !sc_in && sb_in && fu_is_pure_panic_blk(f, sc, sb) {
+                        is_trap_b = true
+                    }
+                    if is_trap_b {
+                        has_panic_exit = true
+                    } else {
+                        exit_blks.push(b)
+                    }
+                }
+            } else {
+                exit_blks.push(b)
+            }
+        }
+        if exit_blks.len < 1 || exit_blks.len > 3 || back_blks.len != 1 {
+            if dbg { fu_log(f, h, dline, -1, "REJECT:exits=" + str(exit_blks.len) + " back=" + str(back_blks.len)) }
+            ->
+        }
+        $has_h_exit := false
+        $early_exits_ok := true
+        for ebi in 0:exit_blks.len {
+            eb := exit_blks[ebi]
+            if eb == h {
+                has_h_exit = true
+            } else if eb == back_blks[0] {
+                early_exits_ok = false
+            } else {
+                etk := f.blocks[eb].tkind
+                if etk != mir.TKIND_BRANCH && etk != mir.TKIND_JUMP && etk != mir.TKIND_RETURN {
+                    early_exits_ok = false
+                }
+            }
+        }
+
+        if !has_esc && lp.blocks.len >= 2 && has_h_exit && early_exits_ok && back_blks[0] != h &&
+           f.blocks[h].tkind == mir.TKIND_BRANCH && f.blocks[back_blks[0]].tkind == mir.TKIND_JUMP &&
+           f.blocks[back_blks[0]].ta == h {
+            // Shape A: top-tested loop (h -> body_entry / exit_b), latch jumps to h.
+            latch := back_blks[0]
+            htb := f.blocks[h].tb
+            htc := f.blocks[h].tc
+            if htb == htc || htb == h || htc == h {
+                if dbg { fu_log(f, h, dline, -1, "REJECT:A_hdr_edges") }
+                ->
+            }
+            $body_entry := -1
+            $exit_b := -1
+            $cont_true := false
+            if in_loop(lp, htb) && !in_loop(lp, htc) {
+                body_entry = htb
+                exit_b = htc
+                cont_true = true
+            } else if in_loop(lp, htc) && !in_loop(lp, htb) {
+                body_entry = htc
+                exit_b = htb
+                cont_true = false
+            } else {
+                if dbg { fu_log(f, h, dline, -1, "REJECT:A_hdr_in_loop") }
+                ->
+            }
+            // Header must hold only 1 MI_LOAD_LOCAL(iv, c==0) + 1 MI_BIN cmp.
+            $h_ld_ii := -1
+            $h_cmp_ii := -1
+            $h_bad := false
+            $hii := f.blocks[h].head
+            while hii >= 0 {
+                hk := f.instrs[hii].kind
+                if hk != mir.MI_NOP {
+                    if h_ld_ii < 0 && hk == mir.MI_LOAD_LOCAL && f.instrs[hii].c == 0 {
+                        h_ld_ii = hii
+                    } else if h_ld_ii >= 0 && h_cmp_ii < 0 && hk == mir.MI_BIN {
+                        h_cmp_ii = hii
+                    } else {
+                        h_bad = true
+                        <-
+                    }
+                }
+                hii = f.instrs[hii].next
+            }
+            if h_bad || h_ld_ii < 0 || h_cmp_ii < 0 {
+                if dbg { fu_log(f, h, dline, -1, "REJECT:A_hdr_shape") }
+                ->
+            }
+            hta := f.blocks[h].ta
+            if f.instrs[h_cmp_ii].a != hta || hta < 0 || hta >= ts.use_cnt.len || ts.use_cnt[hta] != 1 {
+                if dbg { fu_log(f, h, dline, -1, "REJECT:A_hdr_cmp_use") }
+                ->
+            }
+            iv := f.instrs[h_ld_ii].b
+            if !lp_local_word_ok(f, &addr_taken, iv) || loop_stores_local(f, lp, iv) != 1 {
+                if dbg { fu_log(f, h, dline, -1, "REJECT:A_iv_stores") }
+                ->
+            }
+            $st_ii := -1
+            $lii := f.blocks[latch].head
+            while lii >= 0 {
+                if f.instrs[lii].kind == mir.MI_STORE_LOCAL && f.instrs[lii].a == iv {
+                    st_ii = lii
+                    <-
+                }
+                lii = f.instrs[lii].next
+            }
+            if st_ii < 0 {
+                if dbg { fu_log(f, h, dline, -1, "REJECT:A_no_latch_store") }
+                ->
+            }
+            $step_d := 0
+            $sv := -1
+            $old_ii := -1
+            if !fu_parse_unit_step(f, lp, &ts, latch, st_ii, iv, $&step_d, $&sv, $&old_ii) {
+                if dbg { fu_log(f, h, dline, -1, "REJECT:A_non_unit_step") }
+                ->
+            }
+            $cmp_iv_t := -1
+            $c_hi := 0
+            $inc := false
+            $is_ne := false
+            if !fu_parse_const_cmp(f, h_cmp_ii, cont_true, step_d, $&cmp_iv_t, $&c_hi, $&inc, $&is_ne) {
+                if dbg { fu_log(f, h, dline, -1, "REJECT:A_non_const_cmp") }
+                ->
+            }
+            if cmp_iv_t != f.instrs[h_ld_ii].a {
+                if dbg { fu_log(f, h, dline, -1, "REJECT:A_cmp_iv_mismatch") }
+                ->
+            }
+            $c_start := 0
+            if !fu_find_const_init(f, lp, ext_preds[0], iv, $&c_start) {
+                if dbg { fu_log(f, h, dline, -1, "REJECT:A_non_const_init") }
+                ->
+            }
+            $trip := 0
+            if step_d > 0 {
+                trip = c_hi - c_start
+                if inc { trip += 1 }
+            } else {
+                trip = c_start - c_hi
+                if inc { trip += 1 }
+            }
+            if is_ne && trip < 0 {
+                if dbg { fu_log(f, h, dline, trip, "REJECT:A_ne_neg_trip") }
+                ->
+            }
+            if trip <= 0 {
+                if dbg { fu_log(f, h, dline, trip, "ACCEPT:A_zero_trip") }
+                lp_redirect_exit(f, ext_preds[0], h, exit_b)
+                << true
+            }
+            $body_blks := []int{}
+            for bi in 0:lp.blocks.len {
+                if lp.blocks[bi] != h { body_blks.push(lp.blocks[bi]) }
+            }
+            $max_trip := 8
+            $max_blk_prod := 32
+            $max_ins_prod := 420
+            if has_panic_exit {
+                $trap_ok := true
+                for bi in 0:body_blks.len {
+                    ob := body_blks[bi]
+                    if f.blocks[ob].tkind == mir.TKIND_BRANCH {
+                        sb := f.blocks[ob].tb
+                        sc := f.blocks[ob].tc
+                        if (!in_loop(lp, sb) && sc == h) || (!in_loop(lp, sc) && sb == h) {
+                            trap_ok = false
+                            <-
+                        }
+                    }
+                }
+                if !trap_ok {
+                    if dbg { fu_log(f, h, dline, trip, "REJECT:A_trap_ok") }
+                    ->
+                }
+                max_ins_prod = 360
+                if (exit_blks.len > 1 && nb <= 512 && body_blks.len <= 4 && lp_ins <= 28) || (exit_blks.len == 1 && body_blks.len <= 4 && lp_ins <= 24) {
+                    max_trip = 16
+                    max_blk_prod = 64
+                }
+            } else if exit_blks.len > 1 {
+                if body_blks.len <= 4 && lp_ins <= 28 {
+                    max_trip = 16
+                    max_blk_prod = 64
+                    max_ins_prod = 384
+                }
+            } else if body_blks.len <= 2 && lp_ins <= 18 {
+                max_trip = 24
+            } else if body_blks.len <= 2 && lp_ins <= 30 {
+                if !fu_has_panic(f, lp) {
+                    max_trip = 16
+                    max_ins_prod = 480
+                } else {
+                    max_trip = 10
+                }
+            } else if body_blks.len <= 4 && lp_ins <= 34 && fu_has_iv_const_branch(f, lp, iv, h) {
+                max_trip = 16
+                max_blk_prod = 64
+                max_ins_prod = 560
+            } else if body_blks.len <= 4 && lp_ins <= 32 {
+                max_trip = 10
+            }
+            if has_push_in_lp {
+                if trip > 10 || lp.blocks.len > 8 || lp_ins > 50 || fu_has_inner_loop(&loops, li) || fu_has_div_mod(f, lp) || fu_count_iv_table_loads(f, lp, iv) < 1 {
+                    if dbg { fu_log(f, h, dline, trip, "REJECT:A_push_guard lp_ins=" + str(lp_ins) + " blks=" + str(lp.blocks.len)) }
+                    ->
+                }
+                max_trip = 10
+                max_blk_prod = 80
+                max_ins_prod = 480
+            } else if !fu_has_inner_loop(&loops, li) && !fu_has_div_mod(f, lp) {
+                if !has_panic_exit && exit_blks.len == 1 && body_blks.len == 1 && trip <= 4 {
+                    if max_ins_prod < 544 { max_ins_prod = 544 }
+                }
+                tbl_n := fu_count_iv_table_loads(f, lp, iv)
+                if tbl_n >= 2 && body_blks.len <= 8 && lp_ins <= 66 {
+                    if max_trip < 10 { max_trip = 10 }
+                    if max_blk_prod < 80 { max_blk_prod = 80 }
+                    if max_ins_prod < 660 { max_ins_prod = 660 }
+                }
+                if tbl_n >= 3 && body_blks.len <= 12 && lp_ins <= 96 {
+                    if max_trip < 10 { max_trip = 10 }
+                    if max_blk_prod < 110 { max_blk_prod = 110 }
+                    if max_ins_prod < 900 { max_ins_prod = 900 }
+                }
+            }
+            if c_start <= -4611686018427387000 || c_start >= 4611686018427387000 {
+                if dbg { fu_log(f, h, dline, trip, "REJECT:A_c_start_range") }
+                ->
+            }
+            if trip > max_trip || trip * lp_ins > max_ins_prod || trip * body_blks.len > max_blk_prod {
+                if dbg { fu_log(f, h, dline, trip, "REJECT:A_budget max_trip=" + str(max_trip) + " lp_ins=" + str(lp_ins) + " max_ins=" + str(max_ins_prod) + " bblks=" + str(body_blks.len) + " max_blks=" + str(max_blk_prod)) }
+                ->
+            }
+            $entry_targets := []int{}
+            $copy_bmaps := []int{}
+            for _ in 0:trip {
+                $bmap := []int{}
+                for _ in 0:nb { bmap.push(-1) }
+                for bi in 0:body_blks.len {
+                    ob := body_blks[bi]
+                    nb_id := f.blocks.len
+                    f.blocks.push(mir.mblock_new())
+                    bmap[ob] = nb_id
+                }
+                eb := bmap[body_entry]
+                entry_targets.push(eb)
+                for i in 0:nb { copy_bmaps.push(bmap[i]) }
+            }
+            for u in 0:trip {
+                cur_c := mir.alloc_const(f, c_start + u * step_d)
+                next_c := mir.alloc_const(f, c_start + (u + 1) * step_d)
+                base_m := u * nb
+                $tmap := []int{}
+                for _ in 0:nt0 { tmap.push(-1) }
+                for bi in 0:body_blks.len {
+                    ob := body_blks[bi]
+                    $ii := f.blocks[ob].head
+                    while ii >= 0 {
+                        ins_k := f.instrs[ii].kind
+                        ins_a := f.instrs[ii].a
+                        ins_nxt := f.instrs[ii].next
+                        if ins_k != mir.MI_NOP && mir.fold_defines(ins_k) && ins_a >= 0 && ins_a < nt0 && tmap[ins_a] < 0 {
+                            nt_id := mir.alloc_temp(f)
+                            f.temps[nt_id] = f.temps[ins_a]
+                            f.temps_nslots[nt_id] = f.temps_nslots[ins_a]
+                            tmap[ins_a] = nt_id
+                        }
+                        ii = ins_nxt
+                    }
+                }
+                for bi in 0:body_blks.len {
+                    ob := body_blks[bi]
+                    db := copy_bmaps[base_m + ob]
+                    fu_clone_block_subst_iv(f, ob, db, nt0, &tmap, iv, ob == latch, st_ii, cur_c, next_c)
+                    f.blocks[db].line = f.blocks[ob].line
+                    if ob == latch {
+                        f.blocks[db].tkind = mir.TKIND_JUMP
+                        if u + 1 < trip {
+                            f.blocks[db].ta = entry_targets[u + 1]
+                        } else {
+                            f.blocks[db].ta = exit_b
+                        }
+                        f.blocks[db].tb = -1
+                        f.blocks[db].tc = -1
+                    } else {
+                        src_tk := f.blocks[ob].tkind
+                        src_ta := f.blocks[ob].ta
+                        src_tb := f.blocks[ob].tb
+                        src_tc := f.blocks[ob].tc
+                        f.blocks[db].tkind = src_tk
+                        if src_tk == mir.TKIND_JUMP {
+                            if src_ta >= 0 && src_ta < nb && copy_bmaps[base_m + src_ta] >= 0 {
+                                f.blocks[db].ta = copy_bmaps[base_m + src_ta]
+                            } else {
+                                f.blocks[db].ta = src_ta
+                            }
+                        } else if src_tk == mir.TKIND_BRANCH {
+                            f.blocks[db].ta = map_temp(&tmap, src_ta)
+                            f.blocks[db].tb = fu_clone_branch_panic_edge(f, src_tb, src_tc, nb, &copy_bmaps, base_m)
+                            f.blocks[db].tc = fu_clone_branch_panic_edge(f, src_tc, src_tb, nb, &copy_bmaps, base_m)
+                        } else if src_tk == mir.TKIND_RETURN {
+                            f.blocks[db].ta = map_temp(&tmap, src_ta)
+                        }
+                    }
+                }
+            }
+            if dbg { fu_log(f, h, dline, trip, "ACCEPT:A lp_ins=" + str(lp_ins) + " bblks=" + str(body_blks.len)) }
+            lp_redirect_exit(f, ext_preds[0], h, entry_targets[0])
+            << true
+        }
+
+        $has_latch_exit := false
+        $b_early_ok := true
+        for ebi in 0:exit_blks.len {
+            eb := exit_blks[ebi]
+            if eb == back_blks[0] {
+                has_latch_exit = true
+            } else {
+                etk := f.blocks[eb].tkind
+                if etk != mir.TKIND_BRANCH && etk != mir.TKIND_JUMP && etk != mir.TKIND_RETURN {
+                    b_early_ok = false
+                }
+            }
+        }
+        if !has_esc && has_latch_exit && b_early_ok && f.blocks[back_blks[0]].tkind == mir.TKIND_BRANCH {
+            // Shape B: bottom-tested loop, single backedge at latch (plus optional early exits).
+            latch := back_blks[0]
+            ltb := f.blocks[latch].tb
+            ltc := f.blocks[latch].tc
+            if ltb == ltc {
+                if dbg { fu_log(f, h, dline, -1, "REJECT:B_latch_same_target") }
+                ->
+            }
+            $exit_b := -1
+            $cont_true := false
+            if ltb == h && !in_loop(lp, ltc) {
+                exit_b = ltc
+                cont_true = true
+            } else if ltc == h && !in_loop(lp, ltb) {
+                exit_b = ltb
+                cont_true = false
+            } else {
+                if dbg { fu_log(f, h, dline, -1, "REJECT:B_latch_edges") }
+                ->
+            }
+            $last_nz := -1
+            $si := f.blocks[latch].head
+            while si >= 0 {
+                if f.instrs[si].kind != mir.MI_NOP { last_nz = si }
+                si = f.instrs[si].next
+            }
+            lta := f.blocks[latch].ta
+            if last_nz < 0 || f.instrs[last_nz].kind != mir.MI_BIN || f.instrs[last_nz].a != lta {
+                if dbg { fu_log(f, h, dline, -1, "REJECT:B_latch_cmp_shape") }
+                ->
+            }
+            if lta < 0 || lta >= ts.use_cnt.len || ts.use_cnt[lta] != 1 {
+                if dbg { fu_log(f, h, dline, -1, "REJECT:B_latch_cmp_use") }
+                ->
+            }
+            $st_ii := -1
+            $iv := -1
+            $step_d := 0
+            $sv := -1
+            $old_ii := -1
+            $cmp_iv_t := -1
+            $c_hi := 0
+            $inc := false
+            $is_ne := false
+            $lii := f.blocks[latch].head
+            while lii >= 0 {
+                ins := &f.instrs[lii]
+                if ins.kind == mir.MI_STORE_LOCAL && ins.c == 0 && lp_local_word_ok(f, &addr_taken, ins.a) &&
+                   loop_stores_local(f, lp, ins.a) == 1 {
+                    $cand_d := 0
+                    $cand_sv := -1
+                    $cand_old := -1
+                    if fu_parse_unit_step(f, lp, &ts, latch, lii, ins.a, $&cand_d, $&cand_sv, $&cand_old) {
+                        $cand_cit := -1
+                        $cand_hi := 0
+                        $cand_inc := false
+                        $cand_ne := false
+                        if fu_parse_const_cmp(f, last_nz, cont_true, cand_d, $&cand_cit, $&cand_hi, $&cand_inc, $&cand_ne) {
+                            $cand_ok := push_unwrap_copy_in_blk(f, latch, cand_cit) == cand_sv
+                            if !cand_ok {
+                                $seen_st := false
+                                $scan := f.blocks[latch].head
+                                while scan >= 0 && scan != last_nz {
+                                    if scan == lii {
+                                        seen_st = true
+                                    } else if seen_st && f.instrs[scan].kind == mir.MI_LOAD_LOCAL && f.instrs[scan].b == ins.a && f.instrs[scan].c == 0 &&
+                                              f.instrs[scan].a == cand_cit {
+                                        cand_ok = true
+                                    }
+                                    scan = f.instrs[scan].next
+                                }
+                            }
+                            if cand_ok {
+                                st_ii = lii
+                                iv = ins.a
+                                step_d = cand_d
+                                sv = cand_sv
+                                old_ii = cand_old
+                                cmp_iv_t = cand_cit
+                                c_hi = cand_hi
+                                inc = cand_inc
+                                is_ne = cand_ne
+                                <-
+                            }
+                        }
+                    }
+                }
+                lii = ins.next
+            }
+            if st_ii < 0 {
+                if dbg { fu_log(f, h, dline, -1, "REJECT:B_no_matching_unit_iv") }
+                ->
+            }
+            $c_start := 0
+            if !fu_find_const_init(f, lp, ext_preds[0], iv, $&c_start) {
+                if dbg { fu_log(f, h, dline, -1, "REJECT:B_non_const_init") }
+                ->
+            }
+            $trip := 0
+            if step_d > 0 {
+                trip = c_hi - c_start
+                if inc { trip += 1 }
+            } else {
+                trip = c_start - c_hi
+                if inc { trip += 1 }
+            }
+            if is_ne && trip <= 0 {
+                if dbg { fu_log(f, h, dline, trip, "REJECT:B_ne_nonpos_trip") }
+                ->
+            }
+            if trip <= 0 { trip = 1 }
+            $max_trip := 8
+            $max_blk_prod := 32
+            $max_ins_prod := 420
+            if has_panic_exit {
+                max_ins_prod = 360
+                if (exit_blks.len > 1 && nb <= 512 && lp.blocks.len <= 4 && lp_ins <= 28) || (exit_blks.len == 1 && lp.blocks.len <= 5 && lp_ins <= 24) {
+                    max_trip = 16
+                    max_blk_prod = 64
+                }
+            } else if exit_blks.len > 1 {
+                if lp.blocks.len <= 4 && lp_ins <= 28 {
+                    max_trip = 16
+                    max_blk_prod = 64
+                    max_ins_prod = 384
+                }
+            } else if lp.blocks.len <= 2 && lp_ins <= 18 {
+                max_trip = 24
+            } else if lp.blocks.len <= 2 && lp_ins <= 30 {
+                if !fu_has_panic(f, lp) {
+                    max_trip = 16
+                    max_ins_prod = 480
+                } else {
+                    max_trip = 10
+                }
+            } else if lp.blocks.len <= 4 && lp_ins <= 34 && fu_has_iv_const_branch(f, lp, iv, latch) {
+                max_trip = 16
+                max_blk_prod = 64
+                max_ins_prod = 560
+            }
+            if has_push_in_lp {
+                if trip > 10 || lp.blocks.len > 8 || lp_ins > 50 || fu_has_inner_loop(&loops, li) || fu_has_div_mod(f, lp) || fu_count_iv_table_loads(f, lp, iv) < 1 {
+                    if dbg { fu_log(f, h, dline, trip, "REJECT:B_push_guard lp_ins=" + str(lp_ins) + " blks=" + str(lp.blocks.len)) }
+                    ->
+                }
+                max_trip = 10
+                max_blk_prod = 80
+                max_ins_prod = 480
+            } else if !fu_has_inner_loop(&loops, li) && !fu_has_div_mod(f, lp) {
+                if !has_panic_exit && exit_blks.len == 1 && lp.blocks.len == 1 && trip <= 4 {
+                    if max_ins_prod < 544 { max_ins_prod = 544 }
+                }
+                tbl_n := fu_count_iv_table_loads(f, lp, iv)
+                if tbl_n >= 2 && lp.blocks.len <= 8 && lp_ins <= 66 {
+                    if max_trip < 10 { max_trip = 10 }
+                    if max_blk_prod < 80 { max_blk_prod = 80 }
+                    if max_ins_prod < 660 { max_ins_prod = 660 }
+                }
+                if tbl_n >= 3 && lp.blocks.len <= 12 && lp_ins <= 96 {
+                    if max_trip < 10 { max_trip = 10 }
+                    if max_blk_prod < 110 { max_blk_prod = 110 }
+                    if max_ins_prod < 900 { max_ins_prod = 900 }
+                }
+            }
+            if c_start <= -4611686018427387000 || c_start >= 4611686018427387000 {
+                if dbg { fu_log(f, h, dline, trip, "REJECT:B_c_start_range") }
+                ->
+            }
+            if trip > max_trip || trip * lp_ins > max_ins_prod || trip * lp.blocks.len > max_blk_prod {
+                if dbg { fu_log(f, h, dline, trip, "REJECT:B_budget max_trip=" + str(max_trip) + " lp_ins=" + str(lp_ins) + " max_ins=" + str(max_ins_prod) + " blks=" + str(lp.blocks.len) + " max_blks=" + str(max_blk_prod)) }
+                ->
+            }
+            $hdr_targets := []int{}
+            $copy_bmaps := []int{}
+            for _ in 0:trip {
+                $bmap := []int{}
+                for _ in 0:nb { bmap.push(-1) }
+                for bi in 0:lp.blocks.len {
+                    ob := lp.blocks[bi]
+                    nb_id := f.blocks.len
+                    f.blocks.push(mir.mblock_new())
+                    bmap[ob] = nb_id
+                }
+                hb_id := bmap[h]
+                hdr_targets.push(hb_id)
+                for i in 0:nb { copy_bmaps.push(bmap[i]) }
+            }
+            for u in 0:trip {
+                cur_c := mir.alloc_const(f, c_start + u * step_d)
+                next_c := mir.alloc_const(f, c_start + (u + 1) * step_d)
+                base_m := u * nb
+                $tmap := []int{}
+                for _ in 0:nt0 { tmap.push(-1) }
+                for bi in 0:lp.blocks.len {
+                    ob := lp.blocks[bi]
+                    $ii := f.blocks[ob].head
+                    while ii >= 0 {
+                        ins_k := f.instrs[ii].kind
+                        ins_a := f.instrs[ii].a
+                        ins_nxt := f.instrs[ii].next
+                        if ins_k != mir.MI_NOP && mir.fold_defines(ins_k) && ins_a >= 0 && ins_a < nt0 && tmap[ins_a] < 0 {
+                            nt_id := mir.alloc_temp(f)
+                            f.temps[nt_id] = f.temps[ins_a]
+                            f.temps_nslots[nt_id] = f.temps_nslots[ins_a]
+                            tmap[ins_a] = nt_id
+                        }
+                        ii = ins_nxt
+                    }
+                }
+                for bi in 0:lp.blocks.len {
+                    ob := lp.blocks[bi]
+                    db := copy_bmaps[base_m + ob]
+                    fu_clone_block_subst_iv(f, ob, db, nt0, &tmap, iv, ob == latch, st_ii, cur_c, next_c)
+                    f.blocks[db].line = f.blocks[ob].line
+                    if ob == latch {
+                        f.blocks[db].tkind = mir.TKIND_JUMP
+                        if u + 1 < trip {
+                            f.blocks[db].ta = hdr_targets[u + 1]
+                        } else {
+                            f.blocks[db].ta = exit_b
+                        }
+                        f.blocks[db].tb = -1
+                        f.blocks[db].tc = -1
+                    } else {
+                        src_tk := f.blocks[ob].tkind
+                        src_ta := f.blocks[ob].ta
+                        src_tb := f.blocks[ob].tb
+                        src_tc := f.blocks[ob].tc
+                        f.blocks[db].tkind = src_tk
+                        if src_tk == mir.TKIND_JUMP {
+                            if src_ta >= 0 && src_ta < nb && copy_bmaps[base_m + src_ta] >= 0 {
+                                f.blocks[db].ta = copy_bmaps[base_m + src_ta]
+                            } else {
+                                f.blocks[db].ta = src_ta
+                            }
+                        } else if src_tk == mir.TKIND_BRANCH {
+                            f.blocks[db].ta = map_temp(&tmap, src_ta)
+                            f.blocks[db].tb = fu_clone_branch_panic_edge(f, src_tb, src_tc, nb, &copy_bmaps, base_m)
+                            f.blocks[db].tc = fu_clone_branch_panic_edge(f, src_tc, src_tb, nb, &copy_bmaps, base_m)
+                        } else if src_tk == mir.TKIND_RETURN {
+                            f.blocks[db].ta = map_temp(&tmap, src_ta)
+                        }
+                    }
+                }
+            }
+            if dbg { fu_log(f, h, dline, trip, "ACCEPT:B lp_ins=" + str(lp_ins) + " blks=" + str(lp.blocks.len)) }
+            lp_redirect_exit(f, ext_preds[0], h, hdr_targets[0])
+            << true
+        } else if lp.blocks.len == 2 && exit_blks.len == 1 && exit_blks[0] == h &&
+                  back_blks.len == 1 && back_blks[0] != h && !has_panic_exit && !has_push_in_lp {
+            if fu_try_shape_c_midexit(f, lp, &ts, &addr_taken, &ext_preds, has_esc, h, back_blks[0], dbg, dline) {
+                << true
+            }
+        } else {
+            if dbg { fu_log(f, h, dline, -1, "REJECT:not_shape_a_or_b blks=" + str(lp.blocks.len) + " has_h_exit=" + str(has_h_exit) + " early_ok=" + str(early_exits_ok) + " has_latch_exit=" + str(has_latch_exit) + " b_early_ok=" + str(b_early_ok)) }
+        }
+    }
+    << false
+}
+
+fn fu_try_shape_c_midexit(
+    f $&mir.MFn, lp &mir.LoopInfo, ts &TempStats, addr_taken &[]bool,
+    ext_preds &[]int, has_esc bool, h int, latch int, dbg bool, dline int
+) bool {
+    nb := f.blocks.len
+    nt0 := f.temps.len
+    if f.blocks[h].tkind != mir.TKIND_BRANCH || f.blocks[latch].tkind != mir.TKIND_JUMP || f.blocks[latch].ta != h {
+        if dbg { fu_log(f, h, dline, -1, "REJECT:C_cfg_shape") }
+        << false
+    }
+    htb := f.blocks[h].tb
+    htc := f.blocks[h].tc
+    $exit_b := -1
+    $cont_true := false
+    if htb == latch && htc >= 0 && !in_loop(lp, htc) {
+        exit_b = htc
+        cont_true = true
+    } else if htc == latch && htb >= 0 && !in_loop(lp, htb) {
+        exit_b = htb
+        cont_true = false
+    } else {
+        if dbg { fu_log(f, h, dline, -1, "REJECT:C_hdr_edges") }
+        << false
+    }
+
+    reach := unsw_bfs_reach(f, nb, -1)
+    if exit_b < 0 || exit_b >= nb || !reach[exit_b] {
+        if dbg { fu_log(f, h, dline, -1, "REJECT:C_exit_unreach") }
+        << false
+    }
+    if has_esc {
+        $exit_preds := 0
+        for p in 0:nb {
+            if !reach[p] { -> }
+            tk := f.blocks[p].tkind
+            if tk == mir.TKIND_JUMP {
+                if f.blocks[p].ta == exit_b { exit_preds += 1 }
+            } else if tk == mir.TKIND_BRANCH {
+                if f.blocks[p].tb == exit_b { exit_preds += 1 }
+                if f.blocks[p].tc == exit_b { exit_preds += 1 }
+            } else if tk == mir.TKIND_SWITCH {
+                sws := mir.switch_succs(f, p)
+                for si in 0:sws.len {
+                    if sws[si] == exit_b { exit_preds += 1 }
+                }
+            }
+            if exit_preds > 1 {
+                if dbg { fu_log(f, h, dline, -1, "REJECT:C_exit_multi_pred") }
+                << false
+            }
+        }
+        if exit_preds != 1 {
+            if dbg { fu_log(f, h, dline, -1, "REJECT:C_exit_preds=" + str(exit_preds)) }
+            << false
+        }
+    }
+
+    // If any loop-defined temp escapes, verify ONLY single-def h-defined temps escape
+    // and collect the exact escaping temps so post-unroll rewrite stays fast.
+    $h_esc_temps := []int{}
+    $h_esc_seen := []bool{}
+    if has_esc {
+        $h_def_single := []bool{}
+        $h_def_multi := []bool{}
+        $latch_def := []bool{}
+        for _ in 0:nt0 {
+            h_def_single.push(false)
+            h_def_multi.push(false)
+            latch_def.push(false)
+            h_esc_seen.push(false)
+        }
+        for pass in 0:2 {
+            $bi := h
+            if pass == 1 { bi = latch }
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                if ins.kind != mir.MI_NOP && mir.fold_defines(ins.kind) && ins.a >= 0 && ins.a < nt0 {
+                    if pass == 0 {
+                        if ts.def_cnt[ins.a] == 1 { h_def_single[ins.a] = true }
+                        else { h_def_multi[ins.a] = true }
+                    } else {
+                        latch_def[ins.a] = true
+                    }
+                }
+                ii = ins.next
+            }
+        }
+        for ob in 0:nb {
+            if in_loop(lp, ob) || !reach[ob] { -> }
+            $ob_uses_h := false
+            $oii := f.blocks[ob].head
+            while oii >= 0 {
+                oins := &f.instrs[oii]
+                if oins.kind != mir.MI_NOP {
+                    if unsw_instr_uses_marked(f, oins, &latch_def) {
+                        if dbg { fu_log(f, h, dline, -1, "REJECT:C_latch_escape") }
+                        << false
+                    }
+                    if unsw_instr_uses_marked(f, oins, &h_def_multi) {
+                        if dbg { fu_log(f, h, dline, -1, "REJECT:C_h_multi_escape") }
+                        << false
+                    }
+                    if unsw_instr_uses_marked(f, oins, &h_def_single) {
+                        ob_uses_h = true
+                    }
+                }
+                oii = oins.next
+            }
+            otk := f.blocks[ob].tkind
+            if (otk == mir.TKIND_BRANCH || otk == mir.TKIND_RETURN || otk == mir.TKIND_SWITCH) &&
+               f.blocks[ob].ta >= 0 && f.blocks[ob].ta < nt0 {
+                ota := f.blocks[ob].ta
+                if latch_def[ota] {
+                    if dbg { fu_log(f, h, dline, -1, "REJECT:C_latch_term_escape") }
+                    << false
+                }
+                if h_def_multi[ota] {
+                    if dbg { fu_log(f, h, dline, -1, "REJECT:C_h_multi_term_escape") }
+                    << false
+                }
+                if h_def_single[ota] {
+                    ob_uses_h = true
+                    if !h_esc_seen[ota] {
+                        h_esc_seen[ota] = true
+                        h_esc_temps.push(ota)
+                    }
+                }
+            }
+            if ob_uses_h && !block_dom(f, h, ob) {
+                if dbg { fu_log(f, h, dline, -1, "REJECT:C_h_escape_not_dom") }
+                << false
+            }
+        }
+        // Populate h_esc_temps for all h_def_single temps actually used outside lp.
+        $hii_s := f.blocks[h].head
+        while hii_s >= 0 {
+            ins_s := &f.instrs[hii_s]
+            if ins_s.kind != mir.MI_NOP && mir.fold_defines(ins_s.kind) && ins_s.a >= 0 && ins_s.a < nt0 &&
+               h_def_single[ins_s.a] && !h_esc_seen[ins_s.a] {
+                $used_out := false
+                for ob in 0:nb {
+                    if in_loop(lp, ob) || !reach[ob] { -> }
+                    $oii2 := f.blocks[ob].head
+                    while oii2 >= 0 {
+                        oins2 := &f.instrs[oii2]
+                        if oins2.kind != mir.MI_NOP {
+                            $k2 := oins2.kind
+                            if k2 == mir.MI_COPY || k2 == mir.MI_STORE_LOCAL || k2 == mir.MI_LOAD_PTR || k2 == mir.MI_VOLATILE_LOAD || k2 == mir.MI_CALL_IND {
+                                if oins2.b == ins_s.a { used_out = true  <- }
+                            } else if k2 == mir.MI_STORE_PTR || k2 == mir.MI_VOLATILE_STORE {
+                                if oins2.a == ins_s.a || oins2.b == ins_s.a { used_out = true  <- }
+                            } else if k2 == mir.MI_UN {
+                                if oins2.c == ins_s.a { used_out = true  <- }
+                            } else if k2 == mir.MI_BIN {
+                                if oins2.c == ins_s.a || oins2.d == ins_s.a { used_out = true  <- }
+                            } else if k2 == mir.MI_SELECT {
+                                if oins2.b == ins_s.a || oins2.c == ins_s.a || oins2.d == ins_s.a { used_out = true  <- }
+                            } else if k2 == mir.MI_CALL {
+                                $ap2 := oins2.c
+                                while ap2 >= 0 && ap2 < f.margs.len {
+                                    if f.margs[ap2].v == ins_s.a { used_out = true  <- }
+                                    ap2 = f.margs[ap2].next
+                                }
+                            } else if oins2.a == ins_s.a || oins2.b == ins_s.a || oins2.c == ins_s.a || oins2.d == ins_s.a {
+                                used_out = true
+                                <-
+                            }
+                        }
+                        oii2 = oins2.next
+                    }
+                    if used_out { <- }
+                }
+                if used_out {
+                    h_esc_seen[ins_s.a] = true
+                    h_esc_temps.push(ins_s.a)
+                }
+            }
+            hii_s = ins_s.next
+        }
+    }
+
+    // Last non-NOP instruction in h must be MI_BIN defining h's branch condition.
+    $h_cmp_ii := -1
+    $hii := f.blocks[h].head
+    while hii >= 0 {
+        if f.instrs[hii].kind != mir.MI_NOP { h_cmp_ii = hii }
+        hii = f.instrs[hii].next
+    }
+    hta := f.blocks[h].ta
+    if h_cmp_ii < 0 || f.instrs[h_cmp_ii].kind != mir.MI_BIN || f.instrs[h_cmp_ii].a != hta ||
+       hta < 0 || hta >= ts.use_cnt.len || ts.use_cnt[hta] != 1 {
+        if dbg { fu_log(f, h, dline, -1, "REJECT:C_hdr_cmp_shape") }
+        << false
+    }
+
+    $st_ii := -1
+    $iv := -1
+    $step_d := 0
+    $sv := -1
+    $old_ii := -1
+    $cmp_iv_t := -1
+    $c_hi := 0
+    $inc := false
+    $is_ne := false
+    $lii := f.blocks[latch].head
+    while lii >= 0 {
+        ins := &f.instrs[lii]
+        if ins.kind == mir.MI_STORE_LOCAL && ins.c == 0 && lp_local_word_ok(f, addr_taken, ins.a) &&
+           loop_stores_local(f, lp, ins.a) == 1 {
+            $cand_d := 0
+            $cand_sv := -1
+            $cand_old := -1
+            if fu_parse_unit_step(f, lp, ts, latch, lii, ins.a, $&cand_d, $&cand_sv, $&cand_old) {
+                $cand_cit := -1
+                $cand_hi := 0
+                $cand_inc := false
+                $cand_ne := false
+                if fu_parse_const_cmp(f, h_cmp_ii, cont_true, cand_d, $&cand_cit, $&cand_hi, $&cand_inc, $&cand_ne) {
+                    cit_u := push_unwrap_copy_in_blk(f, h, cand_cit)
+                    if cit_u >= 0 && cit_u < ts.def_cnt.len && ts.def_cnt[cit_u] == 1 && ts.def_blk[cit_u] == h &&
+                       f.instrs[ts.def_ii[cit_u]].kind == mir.MI_LOAD_LOCAL &&
+                       f.instrs[ts.def_ii[cit_u]].b == ins.a && f.instrs[ts.def_ii[cit_u]].c == 0 {
+                        st_ii = lii
+                        iv = ins.a
+                        step_d = cand_d
+                        sv = cand_sv
+                        old_ii = cand_old
+                        cmp_iv_t = cand_cit
+                        c_hi = cand_hi
+                        inc = cand_inc
+                        is_ne = cand_ne
+                        <-
+                    }
+                }
+            }
+        }
+        lii = ins.next
+    }
+    if st_ii < 0 {
+        if dbg { fu_log(f, h, dline, -1, "REJECT:C_no_matching_iv") }
+        << false
+    }
+    $c_start := 0
+    if !fu_find_const_init(f, lp, ext_preds[0], iv, $&c_start) {
+        if dbg { fu_log(f, h, dline, -1, "REJECT:C_non_const_init") }
+        << false
+    }
+    if c_start <= -4611686018427387000 || c_start >= 4611686018427387000 {
+        if dbg { fu_log(f, h, dline, -1, "REJECT:C_c_start_range") }
+        << false
+    }
+
+    $trip := 0
+    if step_d > 0 {
+        trip = c_hi - c_start
+        if inc { trip += 1 }
+    } else {
+        trip = c_start - c_hi
+        if inc { trip += 1 }
+    }
+    if is_ne && trip < 0 {
+        if dbg { fu_log(f, h, dline, trip, "REJECT:C_ne_neg_trip") }
+        << false
+    }
+    if trip < 0 { trip = 0 }
+
+    $h_ins := 0
+    $hi_c := f.blocks[h].head
+    while hi_c >= 0 {
+        if f.instrs[hi_c].kind != mir.MI_NOP && hi_c != h_cmp_ii { h_ins += 1 }
+        hi_c = f.instrs[hi_c].next
+    }
+    $l_ins := 0
+    $li_c := f.blocks[latch].head
+    while li_c >= 0 {
+        if f.instrs[li_c].kind != mir.MI_NOP { l_ins += 1 }
+        li_c = f.instrs[li_c].next
+    }
+    if trip > 16 || (trip + 1) * h_ins + trip * l_ins > 420 {
+        if dbg { fu_log(f, h, dline, trip, "REJECT:C_budget h_ins=" + str(h_ins) + " l_ins=" + str(l_ins)) }
+        << false
+    }
+
+    $hb_targets := []int{}
+    $lb_targets := []int{}
+    for u in 0:(trip + 1) {
+        hb_id := f.blocks.len
+        f.blocks.push(mir.mblock_new())
+        hb_targets.push(hb_id)
+        if u < trip {
+            lb_id := f.blocks.len
+            f.blocks.push(mir.mblock_new())
+            lb_targets.push(lb_id)
+        }
+    }
+    $tmap_last := []int{}
+    for u in 0:(trip + 1) {
+        cur_c := mir.alloc_const(f, c_start + u * step_d)
+        next_c := mir.alloc_const(f, c_start + (u + 1) * step_d)
+        $tmap := []int{}
+        for _ in 0:nt0 { tmap.push(-1) }
+        for pass in 0:2 {
+            if pass == 1 && u == trip { -> }
+            $ob := h
+            if pass == 1 { ob = latch }
+            $ii := f.blocks[ob].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                if ii != h_cmp_ii && ins.kind != mir.MI_NOP && mir.fold_defines(ins.kind) && ins.a >= 0 && ins.a < nt0 && tmap[ins.a] < 0 {
+                    nt_id := mir.alloc_temp(f)
+                    f.temps[nt_id] = f.temps[ins.a]
+                    f.temps_nslots[nt_id] = f.temps_nslots[ins.a]
+                    tmap[ins.a] = nt_id
+                }
+                ii = ins.next
+            }
+        }
+        hb_u := hb_targets[u]
+        fu_clone_block_subst_iv_ex(f, h, hb_u, nt0, &tmap, iv, false, -1, cur_c, next_c, h_cmp_ii)
+        f.blocks[hb_u].line = f.blocks[h].line
+        if u < trip {
+            lb_u := lb_targets[u]
+            f.blocks[hb_u].tkind = mir.TKIND_JUMP
+            f.blocks[hb_u].ta = lb_u
+            f.blocks[hb_u].tb = -1
+            f.blocks[hb_u].tc = -1
+
+            fu_clone_block_subst_iv_ex(f, latch, lb_u, nt0, &tmap, iv, true, st_ii, cur_c, next_c, -1)
+            f.blocks[lb_u].line = f.blocks[latch].line
+            f.blocks[lb_u].tkind = mir.TKIND_JUMP
+            f.blocks[lb_u].ta = hb_targets[u + 1]
+            f.blocks[lb_u].tb = -1
+            f.blocks[lb_u].tc = -1
+        } else {
+            f.blocks[hb_u].tkind = mir.TKIND_JUMP
+            f.blocks[hb_u].ta = exit_b
+            f.blocks[hb_u].tb = -1
+            f.blocks[hb_u].tc = -1
+            tmap_last = ~tmap
+        }
+    }
+    lp_redirect_exit(f, ext_preds[0], h, hb_targets[0])
+    if has_esc && h_esc_temps.len > 0 {
+        for ob in 0:nb {
+            if in_loop(lp, ob) || !reach[ob] { -> }
+            $oii := f.blocks[ob].head
+            while oii >= 0 {
+                if f.instrs[oii].kind != mir.MI_NOP {
+                    for ei in 0:h_esc_temps.len {
+                        ot := h_esc_temps[ei]
+                        if tmap_last[ot] >= 0 {
+                            lp_replace_temp_in_instr(f, oii, ot, tmap_last[ot])
+                        }
+                    }
+                }
+                oii = f.instrs[oii].next
+            }
+            otk := f.blocks[ob].tkind
+            if (otk == mir.TKIND_BRANCH || otk == mir.TKIND_RETURN || otk == mir.TKIND_SWITCH) &&
+               f.blocks[ob].ta >= 0 && f.blocks[ob].ta < nt0 {
+                ota := f.blocks[ob].ta
+                if h_esc_seen[ota] && tmap_last[ota] >= 0 {
+                    f.blocks[ob].ta = tmap_last[ota]
+                }
+            }
+        }
+    }
+    if dbg { fu_log(f, h, dline, trip, "ACCEPT:C h_ins=" + str(h_ins) + " l_ins=" + str(l_ins)) }
+    << true
+}

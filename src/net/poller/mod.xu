@@ -1,0 +1,320 @@
+@net/poller
+
+#errors
+#net
+#net/stream
+#os
+#time
+core #runtime/core
+
+// Connection registry for long-lived peers (gateway / 5k sessions).
+//
+// Linux and Darwin use a persistent EventSet. Windows batches the socket
+// probes. Event tokens identify registrations independently of reused
+// descriptors and slots.
+
+pub const EVENT_READ = 1
+pub const EVENT_WRITE = 2
+pub const EVENT_ERROR = 4
+pub const EVENT_HANGUP = 8
+
+pub struct Event {
+    pub id int
+    pub events int
+}
+
+struct PollSlot {
+    id int
+    interest int
+    conn stream.Stream
+    next_free int
+}
+
+fn vacant_slot(next_free int) PollSlot {
+    << PollSlot{id: 0, interest: 0, conn: stream.from_tcp(net.closed_conn()), next_free: next_free}
+}
+
+pub struct Poller {
+    slots []PollSlot
+    indices map[int]int
+    free_head int
+    active int
+    next_id int
+    es EventSet
+    last_err string
+}
+
+// new creates an empty registry.
+pub fn new() Poller {
+    $p := Poller{slots: []PollSlot{}, indices: map[int]int{}, free_head: -1, active: 0, next_id: 1, es: EventSet{handle: -1}, last_err: ""}
+    if event_set_supported() && xu_target_os() != 2 {
+        es := new_event_set() >>> (err) { << p }
+        p.es = es
+    }
+    << p
+}
+
+pub fn (p &Poller) err() string {
+    << p.last_err + ""
+}
+
+fn find(p $&Poller, id int) int {
+    << p.indices.get_or(id, -1)
+}
+
+// add registers a stream with default EVENT_READ interest. Returns a stable id (>0).
+pub fn (p $&Poller) add(s stream.Stream) int {
+    << p.add_interest(s, EVENT_READ)
+}
+
+// add_interest_checked registers a stream with the specified event interest mask,
+// rolling back slot allocation and throwing on EventSet watch failure.
+pub fn (p $&Poller) add_interest_checked(s stream.Stream, interest int) int {
+    id := p.next_id
+    p.next_id = p.next_id + 1
+    $idx := p.free_head
+    if idx < 0 {
+        idx = p.slots.len
+        p.slots.push(vacant_slot(-1))
+    } else {
+        p.free_head = p.slots[idx].next_free
+    }
+    p.slots[idx] = PollSlot{id: id, interest: interest, conn: s, next_free: -1}
+    indices := $&p.indices
+    indices[id] = idx
+    p.active += 1
+    if p.es.handle >= 0 {
+        fd := p.slots[idx].conn.fd() >>> (err) {
+            p.recycle(id, idx)
+            p.last_err = err.msg()
+            >> err
+        }
+        es := $&p.es
+        es.watch(fd, id, interest) >>> (err) {
+            p.recycle(id, idx)
+            p.last_err = err.msg()
+            >> err
+        }
+    }
+    p.last_err = ""
+    << id
+}
+
+// add_interest registers a stream with the specified event interest mask.
+// Returns -1 (after rolling back slot allocation) on EventSet watch error.
+pub fn (p $&Poller) add_interest(s stream.Stream, interest int) int {
+    << p.add_interest_checked(s, interest) >>> (err) {
+        _ := err
+        << -1
+    }
+}
+
+// set_interest modifies event interest for an already registered stream.
+pub fn (p $&Poller) set_interest(id int, interest int) bool {
+    idx := find(p, id)
+    if idx < 0 {
+        << false
+    }
+    prev := p.slots[idx].interest
+    p.slots[idx].interest = interest
+    if p.es.handle >= 0 {
+        fd := p.slots[idx].conn.fd() >>> (err) {
+            p.slots[idx].interest = prev
+            p.last_err = err.msg()
+            << false
+        }
+        es := $&p.es
+        es.modify(fd, id, interest) >>> (err) {
+            p.slots[idx].interest = prev
+            p.last_err = err.msg()
+            << false
+        }
+    }
+    p.last_err = ""
+    << true
+}
+
+fn (p $&Poller) unwatch(idx int) {
+    if p.es.handle < 0 { << }
+    fd := p.slots[idx].conn.fd() >>> (err) { << }
+    es := $&p.es
+    es.remove(fd) >>> (err) { << }
+}
+
+fn (p $&Poller) recycle(id int, idx int) {
+    indices := $&p.indices
+    indices.delete(id)
+    p.slots[idx] = vacant_slot(p.free_head)
+    p.free_head = idx
+    p.active -= 1
+}
+
+// remove drops the registration and its owned stream. Returns true if the
+// id existed. Use close_id to observe an OS close error.
+pub fn (p $&Poller) remove(id int) bool {
+    << p.close_id(id) >>> (err) { << true }
+}
+
+pub fn (p Poller) count() int {
+    << p.active
+}
+
+fn (p &Poller) wait_windows(timeout_ns int) []Event {
+    $watches := []core.WinSocketWatch{}
+    for i in 0:p.slots.len {
+        id := p.slots[i].id
+        if id == 0 { -> }
+        fd := p.slots[i].conn.fd() >>> (err) { -> }
+        watches.push(core.WinSocketWatch{fd: fd, interest: p.slots[i].interest, token: id, ready: 0})
+    }
+    if core.win_wait_sockets($&watches, timeout_ns) <= 0 {
+        << []Event{}
+    }
+    $out := []Event{}
+    for watch in watches {
+        if watch.ready != 0 {
+            out.push(Event{id: watch.token, events: watch.ready})
+        }
+    }
+    << out
+}
+
+// wait returns the descriptors that became ready. An empty registry returns
+// immediately. With registered streams, zero blocks and a positive timeout
+// is in nanoseconds.
+pub fn (p $&Poller) wait_checked(timeout_ns int) []Event {
+    p.last_err = ""
+    if p.count() == 0 {
+        << []Event{}
+    }
+    if xu_target_os() == 2 {
+        << p.wait_windows(timeout_ns)
+    }
+    if p.es.handle >= 0 {
+        es := $&p.es
+        events := es.wait(timeout_ns) >>> (err) {
+            p.last_err = err.msg()
+            >> err
+        }
+        $out := []Event{}
+        for i in 0:events.len {
+            ev := events[i]
+            if find(p, ev.id) >= 0 {
+                out.push(ev)
+            }
+        }
+        << out
+    }
+    $out := []Event{}
+    $deadline := 0
+    if timeout_ns > 0 {
+        deadline = time.now() + timeout_ns
+    }
+    while true {
+        $i := 0
+        while i < p.slots.len {
+            id := p.slots[i].id
+            if id != 0 {
+                fd := p.slots[i].conn.fd() >>> (err) {
+                    i = i + 1
+                    ->
+                }
+                interest := p.slots[i].interest
+                ready := os.socket_wait(fd, interest, -1) >>> (err) {
+                    p.last_err = err.msg()
+                    >> err
+                }
+                if ready != 0 {
+                    out.push(Event{id: id, events: ready})
+                }
+            }
+            i = i + 1
+        }
+        if out.len > 0 {
+            << out
+        }
+        if timeout_ns < 0 {
+            << out
+        }
+        if timeout_ns > 0 && time.now() >= deadline {
+            << out
+        }
+        time.sleep(1000000)
+    }
+    << out
+}
+
+pub fn (p $&Poller) wait(timeout_ns int) []Event {
+    << p.wait_checked(timeout_ns) >>> (err) {
+        _ := err
+        << []Event{}
+    }
+}
+
+// read_timeout reads up to max bytes, applying a deadline of timeout_ns
+// (0 = blocking). Empty string is EOF/timeout/error.
+//
+// The deadline is per operation.  Conn applies it to SO_RCVTIMEO, so leaving
+// it installed would make a later read inherit an already-expired timeout.
+// Always clear it after the operation (including the error path).
+pub fn (p $&Poller) read_timeout(id int, max int, timeout_ns int) string {
+    idx := find(p, id)
+    if idx < 0 {
+        << ""
+    }
+    if timeout_ns > 0 {
+        s := $&p.slots[idx].conn
+        s.set_read_deadline(time.now() + timeout_ns)
+    }
+    s2 := $&p.slots[idx].conn
+    out := s2.read(max) >>> (err) {
+        if timeout_ns > 0 {
+            s2.set_read_deadline(0)
+        }
+        >> err
+    }
+    if timeout_ns > 0 {
+        s2.set_read_deadline(0)
+    }
+    << out
+}
+
+// write_all writes the full buffer, looping across short writes.
+pub fn (p $&Poller) write_all(id int, data &string) int {
+    idx := find(p, id)
+    if idx < 0 {
+        << -1
+    }
+    s := $&p.slots[idx].conn
+    $sent := 0
+    while sent < data.len {
+        $n := 0
+        if sent == 0 {
+            n = s.write(data) >>>
+        } else {
+            chunk := data[sent:data.len]
+            n = s.write(&chunk) >>>
+        }
+        if n <= 0 {
+            >> errors.new("poller: short write")
+        }
+        sent += n
+    }
+    << sent
+}
+
+// close_id closes and removes.
+pub fn (p $&Poller) close_id(id int) bool {
+    idx := find(p, id)
+    if idx < 0 {
+        << false
+    }
+    p.unwatch(idx)
+    s := $&p.slots[idx].conn
+    s.close() >>> (err) {
+        p.recycle(id, idx)
+        >> err
+    }
+    p.recycle(id, idx)
+    << true
+}

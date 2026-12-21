@@ -1,0 +1,911 @@
+@xu/opt
+
+#xu/mir
+#xu/rtabi
+
+// Late interprocedural ABI optimization: 2-register 16-byte value-struct return
+// ((x0=word0, x1=word1) on ARM64; (rax=word0, rdx=word1) on x86-64) for direct
+// non-escaping `.sret` functions (including self-recursive and mutually
+// recursive functions) whose hidden `.sret` out-pointer exclusively writes two
+// 64-bit words at byte offsets 0 and 8.
+
+struct Sr2CalleeInfo {
+    ok bool
+    nop_iis []int
+    ret_bis []int
+    ret_st0_iis []int
+    ret_st8_iis []int
+    ret_val0s []int
+    ret_val8s []int
+    ret_target_bis []int
+    fwd_bis []int
+    fwd_call_iis []int
+    fwd_target_bis []int
+    panic_ret_bis []int
+}
+
+struct Sr2CallEdit {
+    fi int
+    gi int
+    call_ii int
+    is_forwarded bool
+    fwd_ret_bi int
+    fwd_target_bi int
+    addr_ii int
+    aux_nop_iis []int
+    copy0_iis []int
+    copy8_iis []int
+}
+
+fn sr2_empty_callee() Sr2CalleeInfo {
+    << Sr2CalleeInfo{
+        ok: false,
+        nop_iis: []int{},
+        ret_bis: []int{},
+        ret_st0_iis: []int{},
+        ret_st8_iis: []int{},
+        ret_val0s: []int{},
+        ret_val8s: []int{},
+        ret_target_bis: []int{},
+        fwd_bis: []int{},
+        fwd_call_iis: []int{},
+        fwd_target_bis: []int{},
+        panic_ret_bis: []int{}
+    }
+}
+
+fn sr2_is_ret_dummy(f &mir.MFn, v int) bool {
+    if v == -1 { << true }
+    $cv := -1
+    << opt_const_op(f, v, $&cv) && cv == 0
+}
+
+fn sr2_is_word_op(f &mir.MFn, v int) bool {
+    if v <= -2 {
+        ci := 0 - v - 2
+        << ci >= 0 && ci < f.consts.len
+    }
+    if v < 0 || v >= f.temps.len { << false }
+    if f.temps[v] != 1 { << false }
+    if v < f.temps_nslots.len && f.temps_nslots[v] != 1 { << false }
+    << true
+}
+
+fn sr2_nonpanic_reach(f &mir.MFn, reach &[]bool, is_panic &[]bool) []bool {
+    nb := f.blocks.len
+    $npr := []bool{}
+    for _ in 0:nb { npr.push(false) }
+    if nb == 0 || !reach[0] { << npr }
+    $q := []int{}
+    npr[0] = true
+    q.push(0)
+    $qi := 0
+    while qi < q.len {
+        bi := q[qi]
+        qi += 1
+        if is_panic[bi] { -> }
+        tk := f.blocks[bi].tkind
+        if tk == mir.TKIND_JUMP {
+            ta := f.blocks[bi].ta
+            if ta >= 0 && ta < nb && !npr[ta] {
+                npr[ta] = true
+                q.push(ta)
+            }
+        } else if tk == mir.TKIND_BRANCH {
+            tb := f.blocks[bi].tb
+            tc := f.blocks[bi].tc
+            if tb >= 0 && tb < nb && !npr[tb] {
+                npr[tb] = true
+                q.push(tb)
+            }
+            if tc >= 0 && tc < nb && !npr[tc] {
+                npr[tc] = true
+                q.push(tc)
+            }
+        } else if tk == mir.TKIND_SWITCH {
+            sw_s := mir.switch_succs(f, bi)
+            for si in 0:sw_s.len {
+                sv := sw_s[si]
+                if sv >= 0 && sv < nb && !npr[sv] {
+                    npr[sv] = true
+                    q.push(sv)
+                }
+            }
+        }
+    }
+    << npr
+}
+
+fn sr2_analyze_callee(g &mir.MFn, is_obj_build bool) Sr2CalleeInfo {
+    if g.err_ok_width != 0 { << sr2_empty_callee() }
+    if g.is_extern || g.is_exported || g.is_weak || g.is_naked || g.is_interrupt || g.is_interrupt_machine {
+        << sr2_empty_callee()
+    }
+    if g.is_pub {
+        << sr2_empty_callee()
+    }
+    if g.label == "_xu_main" || g.label == "main" || (g.label.len >= 5 && g.label[0:5] == "__xu_") {
+        << sr2_empty_callee()
+    }
+    if g.ret_nslots > 1 || g.blocks.len == 0 || g.nparams < 1 || g.locals.len < g.nparams ||
+       g.locals_nslots.len < g.nparams || g.locals_nslots[0] != 1 {
+        << sr2_empty_callee()
+    }
+    if g.local_names.len == 0 || (g.local_names[0] != ".sret" && g.local_names[0] != "sret") {
+        << sr2_empty_callee()
+    }
+    for pi in 0:g.param_locals.len {
+        if g.param_locals[pi] <= 0 {
+            << sr2_empty_callee()
+        }
+    }
+
+    nb := g.blocks.len
+    nt := g.temps.len
+    for ii in 0:g.instrs.len {
+        k := g.instrs[ii].kind
+        if k == mir.MI_STORE_LOCAL && g.instrs[ii].a == 0 { << sr2_empty_callee() }
+        if k == mir.MI_ADDR && g.instrs[ii].b == 0 { << sr2_empty_callee() }
+    }
+
+    reach := opt_reach_blocks(g)
+    $is_panic := []bool{}
+    $t_def_cnt := []int{}
+    for _ in 0:nb { is_panic.push(false) }
+    for _ in 0:nt { t_def_cnt.push(0) }
+
+    for bi in 0:nb {
+        if !reach[bi] { -> }
+        $ii := g.blocks[bi].head
+        while ii >= 0 {
+            ins := &g.instrs[ii]
+            k := ins.kind
+            if is_panic_call(g, ins) || (k == mir.MI_CALL && mir.mfn_sval_eq(g, ins.sym, rtabi.RT_FATAL_NO_MEMORY)) {
+                is_panic[bi] = true
+            }
+            if opt_defines_all(k) && ins.a >= 0 && ins.a < nt {
+                t_def_cnt[ins.a] = t_def_cnt[ins.a] + 1
+            }
+            if k == mir.MI_CALL && ins.b >= 0 && ins.b < nt {
+                t_def_cnt[ins.b] = t_def_cnt[ins.b] + 1
+            }
+            ii = ins.next
+        }
+    }
+
+    npr := sr2_nonpanic_reach(g, &reach, &is_panic)
+
+    $is_sret0 := []bool{}
+    $is_sret8 := []bool{}
+    $is_sret_any := []bool{}
+    for _ in 0:nt {
+        is_sret0.push(false)
+        is_sret8.push(false)
+        is_sret_any.push(false)
+    }
+    for bi in 0:nb {
+        if !reach[bi] { -> }
+        $ii := g.blocks[bi].head
+        while ii >= 0 {
+            ins := &g.instrs[ii]
+            if ins.kind == mir.MI_LOAD_LOCAL && ins.b == 0 {
+                if ins.c != 0 || ins.a < 0 || ins.a >= nt || t_def_cnt[ins.a] != 1 {
+                    << sr2_empty_callee()
+                }
+                is_sret0[ins.a] = true
+                is_sret_any[ins.a] = true
+            }
+            ii = ins.next
+        }
+    }
+
+    $changed := true
+    while changed {
+        changed = false
+        for bi in 0:nb {
+            if !reach[bi] { -> }
+            $ii := g.blocks[bi].head
+            while ii >= 0 {
+                ins := &g.instrs[ii]
+                if ins.kind == mir.MI_COPY && ins.b >= 0 && ins.b < nt && is_sret_any[ins.b] {
+                    if ins.a < 0 || ins.a >= nt || t_def_cnt[ins.a] != 1 {
+                        << sr2_empty_callee()
+                    }
+                    if is_sret0[ins.b] && !is_sret0[ins.a] {
+                        is_sret0[ins.a] = true
+                        is_sret_any[ins.a] = true
+                        changed = true
+                    }
+                    if is_sret8[ins.b] && !is_sret8[ins.a] {
+                        is_sret8[ins.a] = true
+                        is_sret_any[ins.a] = true
+                        changed = true
+                    }
+                } else if ins.kind == mir.MI_BIN && ins.b == mir.BIN_ADD {
+                    $k8 := -1
+                    $from0 := false
+                    if ins.c >= 0 && ins.c < nt && is_sret0[ins.c] && opt_const_op(g, ins.d, $&k8) && k8 == 8 {
+                        from0 = true
+                    } else if ins.d >= 0 && ins.d < nt && is_sret0[ins.d] && opt_const_op(g, ins.c, $&k8) && k8 == 8 {
+                        from0 = true
+                    }
+                    if from0 {
+                        if ins.a < 0 || ins.a >= nt || t_def_cnt[ins.a] != 1 || is_sret0[ins.a] {
+                            << sr2_empty_callee()
+                        }
+                        if !is_sret8[ins.a] {
+                            is_sret8[ins.a] = true
+                            is_sret_any[ins.a] = true
+                            changed = true
+                        }
+                    }
+                }
+                ii = ins.next
+            }
+        }
+    }
+
+    $info := sr2_empty_callee()
+    $blk_done := []bool{}
+    $blk_case2_target := []int{}
+    $pred_total := []int{}
+    $pred_case2 := []int{}
+    for _ in 0:nb {
+        blk_done.push(false)
+        blk_case2_target.push(-1)
+        pred_total.push(0)
+        pred_case2.push(0)
+    }
+
+    temp_uses := cfg_count_temp_uses(g)
+
+    for bi in 0:nb {
+        if !reach[bi] { -> }
+        blk := &g.blocks[bi]
+        tk := blk.tkind
+        if (tk == mir.TKIND_BRANCH || tk == mir.TKIND_RETURN || tk == mir.TKIND_SWITCH) &&
+           blk.ta >= 0 && blk.ta < nt && is_sret_any[blk.ta] {
+            << sr2_empty_callee()
+        }
+        if tk == mir.TKIND_RETURN && blk.tb >= 0 && blk.tb < nt && is_sret_any[blk.tb] {
+            << sr2_empty_callee()
+        }
+
+        if !npr[bi] || is_panic[bi] {
+            $pii := blk.head
+            while pii >= 0 {
+                pins := &g.instrs[pii]
+                pk := pins.kind
+                if pk == mir.MI_LOAD_LOCAL && pins.b == 0 {
+                    info.nop_iis.push(pii)
+                } else if (pk == mir.MI_COPY || (pk == mir.MI_BIN && pins.b == mir.BIN_ADD)) &&
+                          pins.a >= 0 && pins.a < nt && is_sret_any[pins.a] {
+                    info.nop_iis.push(pii)
+                } else if er2_instr_reads_temp(g, pins, &is_sret_any) {
+                    << sr2_empty_callee()
+                }
+                pii = pins.next
+            }
+            if tk == mir.TKIND_RETURN {
+                if blk.tb != -1 { << sr2_empty_callee() }
+                info.panic_ret_bis.push(bi)
+            }
+            ->
+        }
+
+        $st0_ii := -1
+        $st8_ii := -1
+        $val0 := -1
+        $val8 := -1
+        $fwd_ii := -1
+        $ii := blk.head
+        while ii >= 0 {
+            ins := &g.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_NOP {
+                ii = ins.next
+                ->
+            }
+            if fwd_ii >= 0 {
+                // Nothing executable may follow a tail-forwarded `.sret` call in the block.
+                << sr2_empty_callee()
+            }
+            if k == mir.MI_LOAD_LOCAL && ins.b == 0 {
+                info.nop_iis.push(ii)
+                ii = ins.next
+                ->
+            }
+            if (k == mir.MI_COPY || (k == mir.MI_BIN && ins.b == mir.BIN_ADD)) &&
+               ins.a >= 0 && ins.a < nt && is_sret_any[ins.a] {
+                info.nop_iis.push(ii)
+                ii = ins.next
+                ->
+            }
+            if k == mir.MI_STORE_PTR && ins.a >= 0 && ins.a < nt && is_sret_any[ins.a] {
+                if (ins.d != 8 && ins.d != 0) || !sr2_is_word_op(g, ins.b) ||
+                   (ins.b >= 0 && ins.b < nt && is_sret_any[ins.b]) {
+                    << sr2_empty_callee()
+                }
+                $boff := ins.c
+                if is_sret8[ins.a] { boff += 8 }
+                if boff == 0 {
+                    if st0_ii >= 0 { << sr2_empty_callee() }
+                    st0_ii = ii
+                    val0 = ins.b
+                } else if boff == 8 {
+                    if st8_ii >= 0 { << sr2_empty_callee() }
+                    st8_ii = ii
+                    val8 = ins.b
+                } else {
+                    << sr2_empty_callee()
+                }
+                ii = ins.next
+                ->
+            }
+            if k == mir.MI_CALL && ins.b == -1 && ins.c >= 0 && st0_ii < 0 && st8_ii < 0 {
+                a0 := g.margs[ins.c].v
+                if a0 >= 0 && a0 < nt && is_sret0[a0] {
+                    if ins.a >= 0 && (ins.a >= temp_uses.len || temp_uses[ins.a] != 0) {
+                        << sr2_empty_callee()
+                    }
+                    $ma := g.margs[ins.c].next
+                    while ma >= 0 {
+                        mv := g.margs[ma].v
+                        if mv >= 0 && mv < nt && is_sret_any[mv] {
+                            << sr2_empty_callee()
+                        }
+                        ma = g.margs[ma].next
+                    }
+                    fwd_ii = ii
+                    ii = ins.next
+                    ->
+                }
+            }
+            if er2_instr_reads_temp(g, ins, &is_sret_any) {
+                << sr2_empty_callee()
+            }
+            if st0_ii >= 0 || st8_ii >= 0 {
+                if k == mir.MI_CALL || k == mir.MI_CALL_IND || k == mir.MI_ASM {
+                    << sr2_empty_callee()
+                }
+                if opt_defines_all(k) && ((val0 >= 0 && ins.a == val0) || (val8 >= 0 && ins.a == val8)) {
+                    << sr2_empty_callee()
+                }
+            }
+            ii = ins.next
+        }
+
+        if (st0_ii >= 0) != (st8_ii >= 0) {
+            << sr2_empty_callee()
+        }
+        if st0_ii >= 0 && st8_ii >= 0 {
+            if tk == mir.TKIND_RETURN && sr2_is_ret_dummy(g, blk.ta) && blk.tb == -1 {
+                blk_done[bi] = true
+                info.ret_bis.push(bi)
+                info.ret_st0_iis.push(st0_ii)
+                info.ret_st8_iis.push(st8_ii)
+                info.ret_val0s.push(val0)
+                info.ret_val8s.push(val8)
+                info.ret_target_bis.push(-1)
+            } else if tk == mir.TKIND_JUMP && blk.ta >= 0 && blk.ta < nb {
+                tbi := blk.ta
+                if !er2_block_empty(g, tbi) || g.blocks[tbi].tkind != mir.TKIND_RETURN ||
+                   !sr2_is_ret_dummy(g, g.blocks[tbi].ta) || g.blocks[tbi].tb != -1 {
+                    << sr2_empty_callee()
+                }
+                blk_done[bi] = true
+                blk_case2_target[bi] = tbi
+                info.ret_bis.push(bi)
+                info.ret_st0_iis.push(st0_ii)
+                info.ret_st8_iis.push(st8_ii)
+                info.ret_val0s.push(val0)
+                info.ret_val8s.push(val8)
+                info.ret_target_bis.push(tbi)
+            } else {
+                << sr2_empty_callee()
+            }
+        } else if fwd_ii >= 0 {
+            if tk == mir.TKIND_RETURN && sr2_is_ret_dummy(g, blk.ta) && blk.tb == -1 {
+                blk_done[bi] = true
+                info.fwd_bis.push(bi)
+                info.fwd_call_iis.push(fwd_ii)
+                info.fwd_target_bis.push(-1)
+            } else if tk == mir.TKIND_JUMP && blk.ta >= 0 && blk.ta < nb {
+                tbi := blk.ta
+                if !er2_block_empty(g, tbi) || g.blocks[tbi].tkind != mir.TKIND_RETURN ||
+                   !sr2_is_ret_dummy(g, g.blocks[tbi].ta) || g.blocks[tbi].tb != -1 {
+                    << sr2_empty_callee()
+                }
+                blk_done[bi] = true
+                blk_case2_target[bi] = tbi
+                info.fwd_bis.push(bi)
+                info.fwd_call_iis.push(fwd_ii)
+                info.fwd_target_bis.push(tbi)
+            } else {
+                << sr2_empty_callee()
+            }
+        }
+
+        if tk == mir.TKIND_JUMP && blk.ta >= 0 && blk.ta < nb {
+            ta := blk.ta
+            pred_total[ta] = pred_total[ta] + 1
+            if blk_case2_target[bi] == ta {
+                pred_case2[ta] = pred_case2[ta] + 1
+            }
+        } else if tk == mir.TKIND_BRANCH {
+            tb := blk.tb
+            tc := blk.tc
+            if tb >= 0 && tb < nb { pred_total[tb] = pred_total[tb] + 1 }
+            if tc >= 0 && tc < nb { pred_total[tc] = pred_total[tc] + 1 }
+        } else if tk == mir.TKIND_SWITCH {
+            sw_s := mir.switch_succs(g, bi)
+            for si in 0:sw_s.len {
+                sv := sw_s[si]
+                if sv >= 0 && sv < nb { pred_total[sv] = pred_total[sv] + 1 }
+            }
+        }
+    }
+
+    if info.ret_bis.len == 0 && info.fwd_bis.len == 0 {
+        << sr2_empty_callee()
+    }
+    for bi in 0:nb {
+        if !npr[bi] || is_panic[bi] { -> }
+        if g.blocks[bi].tkind == mir.TKIND_RETURN {
+            if blk_done[bi] { -> }
+            if er2_block_empty(g, bi) && pred_total[bi] > 0 && pred_case2[bi] == pred_total[bi] { -> }
+            << sr2_empty_callee()
+        }
+    }
+    info.ok = true
+    << info
+}
+
+fn sr2_validate_call_site(
+    f &mir.MFn, fi int, gi int, call_bi int, call_ii int,
+    reach &[]bool, temp_uses &[]int, caller_info &Sr2CalleeInfo,
+    out_edit $&Sr2CallEdit
+) bool {
+    ins := &f.instrs[call_ii]
+    if ins.b != -1 || ins.c < 0 { << false }
+    if ins.a >= 0 && (ins.a >= temp_uses.len || temp_uses[ins.a] != 0) {
+        << false
+    }
+
+    // Check Form B first: caller `f` itself is an eligible `.sret` function forwarding its `.sret` at `call_ii`.
+    if caller_info.ok {
+        for k in 0:caller_info.fwd_call_iis.len {
+            if caller_info.fwd_call_iis[k] == call_ii {
+                out_edit.fi = fi
+                out_edit.gi = gi
+                out_edit.call_ii = call_ii
+                out_edit.is_forwarded = true
+                out_edit.fwd_ret_bi = caller_info.fwd_bis[k]
+                out_edit.fwd_target_bi = caller_info.fwd_target_bis[k]
+                out_edit.addr_ii = -1
+                out_edit.aux_nop_iis = []int{}
+                out_edit.copy0_iis = []int{}
+                out_edit.copy8_iis = []int{}
+                << true
+            }
+        }
+    }
+
+    arg0 := f.margs[ins.c].v
+    if arg0 < 0 || arg0 >= f.temps.len { << false }
+
+    // Form A: arg0 is the single MI_ADDR(a=arg0, b=scratch_loc, c<=0) of a 2-slot non-param non-owning local.
+    $addr_ii := -1
+    $addr_bi := -1
+    $scratch_loc := -1
+    $addr_cnt := 0
+    for bi in 0:f.blocks.len {
+        if !reach[bi] { -> }
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            cins := &f.instrs[ii]
+            if cins.kind == mir.MI_ADDR && cins.a == arg0 {
+                if cins.c > 0 || cins.b < 0 || cins.b >= f.locals.len { << false }
+                addr_ii = ii
+                addr_bi = bi
+                scratch_loc = cins.b
+                addr_cnt += 1
+            }
+            ii = cins.next
+        }
+    }
+    if addr_cnt != 1 || scratch_loc < f.nparams || scratch_loc >= f.locals_nslots.len || f.locals_nslots[scratch_loc] != 2 {
+        << false
+    }
+    if scratch_loc < f.locals_owning.len && f.locals_owning[scratch_loc] {
+        << false
+    }
+    for pi in 0:f.param_locals.len {
+        if f.param_locals[pi] == scratch_loc { << false }
+    }
+    for ii in 0:f.instrs.len {
+        k := f.instrs[ii].kind
+        if k == mir.MI_NOP { -> }
+        if ii != addr_ii && k == mir.MI_ADDR && f.instrs[ii].b == scratch_loc { << false }
+        if k == mir.MI_STORE_LOCAL && f.instrs[ii].a == scratch_loc { << false }
+    }
+
+    nt := f.temps.len
+    $t_def_cnt := []int{}
+    $ptr0_mask := []bool{}
+    $ptr8_mask := []bool{}
+    $ptr_any := []bool{}
+    for _ in 0:nt {
+        t_def_cnt.push(0)
+        ptr0_mask.push(false)
+        ptr8_mask.push(false)
+        ptr_any.push(false)
+    }
+    for bi in 0:f.blocks.len {
+        if !reach[bi] { -> }
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            cins := &f.instrs[ii]
+            ck := cins.kind
+            if opt_defines_all(ck) && cins.a >= 0 && cins.a < nt {
+                t_def_cnt[cins.a] = t_def_cnt[cins.a] + 1
+            }
+            if ck == mir.MI_CALL && cins.b >= 0 && cins.b < nt {
+                t_def_cnt[cins.b] = t_def_cnt[cins.b] + 1
+            }
+            ii = cins.next
+        }
+    }
+    if t_def_cnt[arg0] != 1 { << false }
+    ptr0_mask[arg0] = true
+    ptr_any[arg0] = true
+
+    $aux_nop_iis := []int{}
+    $p_changed := true
+    while p_changed {
+        p_changed = false
+        for bi in 0:f.blocks.len {
+            if !reach[bi] { -> }
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                cins := &f.instrs[ii]
+                if cins.kind == mir.MI_COPY && cins.b >= 0 && cins.b < nt && ptr_any[cins.b] {
+                    if cins.a < 0 || cins.a >= nt || t_def_cnt[cins.a] != 1 { << false }
+                    if ptr0_mask[cins.b] && !ptr0_mask[cins.a] {
+                        ptr0_mask[cins.a] = true
+                        ptr_any[cins.a] = true
+                        aux_nop_iis.push(ii)
+                        p_changed = true
+                    }
+                    if ptr8_mask[cins.b] && !ptr8_mask[cins.a] {
+                        ptr8_mask[cins.a] = true
+                        ptr_any[cins.a] = true
+                        aux_nop_iis.push(ii)
+                        p_changed = true
+                    }
+                } else if cins.kind == mir.MI_BIN && cins.b == mir.BIN_ADD {
+                    $k8 := -1
+                    $from0 := false
+                    if cins.c >= 0 && cins.c < nt && ptr0_mask[cins.c] && opt_const_op(f, cins.d, $&k8) && k8 == 8 {
+                        from0 = true
+                    } else if cins.d >= 0 && cins.d < nt && ptr0_mask[cins.d] && opt_const_op(f, cins.c, $&k8) && k8 == 8 {
+                        from0 = true
+                    }
+                    if from0 {
+                        if cins.a < 0 || cins.a >= nt || t_def_cnt[cins.a] != 1 || ptr0_mask[cins.a] { << false }
+                        if !ptr8_mask[cins.a] {
+                            ptr8_mask[cins.a] = true
+                            ptr_any[cins.a] = true
+                            aux_nop_iis.push(ii)
+                            p_changed = true
+                        }
+                    }
+                }
+                ii = cins.next
+            }
+        }
+    }
+
+    $copy0_iis := []int{}
+    $copy8_iis := []int{}
+    for bi in 0:f.blocks.len {
+        if !reach[bi] { -> }
+        $seen_call := false
+        $seen_addr := false
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            if ii == call_ii { seen_call = true }
+            if ii == addr_ii { seen_addr = true }
+            cins := &f.instrs[ii]
+            k := cins.kind
+            if k == mir.MI_NOP || ii == addr_ii {
+                ii = cins.next
+                ->
+            }
+            if (k == mir.MI_COPY || (k == mir.MI_BIN && cins.b == mir.BIN_ADD)) &&
+               cins.a >= 0 && cins.a < nt && ptr_any[cins.a] {
+                ii = cins.next
+                ->
+            }
+            if ii == call_ii {
+                if addr_bi == call_bi && !seen_addr { << false }
+                if f.margs[cins.c].v != arg0 { << false }
+                $a := f.margs[cins.c].next
+                while a >= 0 {
+                    mv := f.margs[a].v
+                    if mv >= 0 && mv < nt && ptr_any[mv] { << false }
+                    a = f.margs[a].next
+                }
+                ii = cins.next
+                ->
+            }
+            if k == mir.MI_LOAD_PTR && cins.b >= 0 && cins.b < nt && ptr_any[cins.b] {
+                if (cins.d != 8 && cins.d != 0) || !sr2_is_word_op(f, cins.a) || ptr_any[cins.a] {
+                    << false
+                }
+                if bi == call_bi {
+                    if !seen_call { << false }
+                } else if !blk_dominates_bfs(f, call_bi, bi) {
+                    << false
+                }
+                $boff := cins.c
+                if ptr8_mask[cins.b] { boff += 8 }
+                if boff == 0 {
+                    copy0_iis.push(ii)
+                } else if boff == 8 {
+                    copy8_iis.push(ii)
+                } else {
+                    << false
+                }
+                ii = cins.next
+                ->
+            }
+            if k == mir.MI_LOAD_LOCAL && cins.b == scratch_loc {
+                if !sr2_is_word_op(f, cins.a) || ptr_any[cins.a] { << false }
+                if bi == call_bi {
+                    if !seen_call { << false }
+                } else if !blk_dominates_bfs(f, call_bi, bi) {
+                    << false
+                }
+                if cins.c == 0 {
+                    copy0_iis.push(ii)
+                } else if cins.c == 1 {
+                    copy8_iis.push(ii)
+                } else {
+                    << false
+                }
+                ii = cins.next
+                ->
+            }
+            if er2_instr_reads_temp(f, cins, &ptr_any) {
+                << false
+            }
+            ii = cins.next
+        }
+        blk := &f.blocks[bi]
+        if (blk.tkind == mir.TKIND_BRANCH || blk.tkind == mir.TKIND_RETURN || blk.tkind == mir.TKIND_SWITCH) &&
+           blk.ta >= 0 && blk.ta < nt && ptr_any[blk.ta] {
+            << false
+        }
+        if blk.tkind == mir.TKIND_RETURN && blk.tb >= 0 && blk.tb < nt && ptr_any[blk.tb] {
+            << false
+        }
+    }
+    if addr_bi != call_bi && !blk_dominates_bfs(f, addr_bi, call_bi) {
+        << false
+    }
+
+    out_edit.fi = fi
+    out_edit.gi = gi
+    out_edit.call_ii = call_ii
+    out_edit.is_forwarded = false
+    out_edit.fwd_ret_bi = -1
+    out_edit.fwd_target_bi = -1
+    out_edit.addr_ii = addr_ii
+    out_edit.aux_nop_iis = aux_nop_iis
+    out_edit.copy0_iis = copy0_iis
+    out_edit.copy8_iis = copy8_iis
+    << true
+}
+
+fn sr2_rewrite_callee(g $&mir.MFn, info &Sr2CalleeInfo) {
+    for ni in 0:info.nop_iis.len {
+        reg2_make_nop(g, info.nop_iis[ni])
+    }
+    for ri in 0:info.ret_bis.len {
+        bi := info.ret_bis[ri]
+        reg2_make_nop(g, info.ret_st0_iis[ri])
+        reg2_make_nop(g, info.ret_st8_iis[ri])
+        g.blocks[bi].tkind = mir.TKIND_RETURN
+        g.blocks[bi].ta = info.ret_val0s[ri]
+        g.blocks[bi].tb = info.ret_val8s[ri]
+        g.blocks[bi].tc = -1
+    }
+    if info.panic_ret_bis.len > 0 {
+        c0 := mir.alloc_const(g, 0)
+        for pi in 0:info.panic_ret_bis.len {
+            pbi := info.panic_ret_bis[pi]
+            g.blocks[pbi].ta = c0
+            g.blocks[pbi].tb = c0
+        }
+    }
+    if g.ret == 0 { g.ret = 1 }
+    g.ret_nslots = 1
+
+    // Remove `.sret` (local 0) and shift all remaining local indices down by 1.
+    reg2_shift_dropped_param0(g)
+}
+
+fn sr2_rewrite_call_site(f $&mir.MFn, edit &Sr2CallEdit) {
+    ci := edit.call_ii
+    f.instrs[ci].c = f.margs[f.instrs[ci].c].next
+    if edit.is_forwarded {
+        w0 := mir.alloc_temp(f)
+        w8 := mir.alloc_temp(f)
+        f.instrs[ci].a = w0
+        f.instrs[ci].b = w8
+        rbi := edit.fwd_ret_bi
+        f.blocks[rbi].tkind = mir.TKIND_RETURN
+        f.blocks[rbi].ta = w0
+        f.blocks[rbi].tb = w8
+        f.blocks[rbi].tc = -1
+        <<
+    }
+    reg2_make_nop(f, edit.addr_ii)
+    for ni in 0:edit.aux_nop_iis.len {
+        reg2_make_nop(f, edit.aux_nop_iis[ni])
+    }
+    w0_tmp := mir.alloc_temp(f)
+    w8_tmp := mir.alloc_temp(f)
+    f.instrs[ci].a = w0_tmp
+    f.instrs[ci].b = w8_tmp
+    reg2_rewrite_copy_loads(f, &edit.copy0_iis, w0_tmp)
+    reg2_rewrite_copy_loads(f, &edit.copy8_iis, w8_tmp)
+}
+
+pub fn opt_sret_reg2_unit(
+    unit $&mir.Mir, fn_hit &[]bool, fn_cacheable &[]bool,
+    fn_in_cache_closure &[]bool, inl_skip_entries &[]bool, is_obj_build bool
+) int {
+    nf := unit.fns.len
+    if nf == 0 { << 0 }
+
+    $li := mir.label_index_new(nf)
+    $callees := []Sr2CalleeInfo{}
+    $eligible := []bool{}
+    $any_ok := false
+    for gi in 0:nf {
+        li.put(&unit.fns[gi].label, gi)
+        skip := (gi < fn_hit.len && fn_hit[gi]) ||
+                (gi < fn_cacheable.len && fn_cacheable[gi]) ||
+                (gi < fn_in_cache_closure.len && fn_in_cache_closure[gi]) ||
+                (gi < inl_skip_entries.len && inl_skip_entries[gi])
+        if skip {
+            callees.push(sr2_empty_callee())
+            eligible.push(false)
+        } else {
+            info := sr2_analyze_callee(&unit.fns[gi], is_obj_build)
+            ok := info.ok
+            callees.push(info)
+            eligible.push(ok)
+            if ok { any_ok = true }
+        }
+    }
+    if !any_ok { << 0 }
+
+    // Any function with a Form B forwarded `.sret` call requires that target to also be an eligible callee.
+    $fwd_deps := [][]int{}
+    for _ in 0:nf { fwd_deps.push([]int{}) }
+    for fi in 0:nf {
+        if !eligible[fi] { -> }
+        f := &unit.fns[fi]
+        for k in 0:callees[fi].fwd_call_iis.len {
+            fii := callees[fi].fwd_call_iis[k]
+            fgi := li.get(mir.mfn_sval_ref(f, f.instrs[fii].sym))
+            if fgi < 0 || !eligible[fgi] || er2_count_args(f, &f.instrs[fii]) != unit.fns[fgi].nparams {
+                eligible[fi] = false
+                <-
+            }
+            fwd_deps[fi].push(fgi)
+        }
+    }
+
+    $edits := []Sr2CallEdit{}
+    for fi in 0:nf {
+        caller_frozen := (fi < fn_hit.len && fn_hit[fi]) ||
+                         (fi < fn_cacheable.len && fn_cacheable[fi]) ||
+                         (fi < fn_in_cache_closure.len && fn_in_cache_closure[fi])
+        f := &unit.fns[fi]
+        reach := opt_reach_blocks(f)
+        temp_uses := cfg_count_temp_uses(f)
+        for bi in 0:f.blocks.len {
+            if !reach[bi] { -> }
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                k := ins.kind
+                if k == mir.MI_NOP || mir.mfn_sval_len(f, ins.sym) == 0 {
+                    ii = ins.next
+                    ->
+                }
+                gi := li.get(mir.mfn_sval_ref(f, ins.sym))
+                if gi < 0 || !eligible[gi] {
+                    ii = ins.next
+                    ->
+                }
+                if k != mir.MI_CALL || caller_frozen || er2_count_args(f, ins) != unit.fns[gi].nparams {
+                    eligible[gi] = false
+                    ii = ins.next
+                    ->
+                }
+                $ed := Sr2CallEdit{
+                    fi: -1, gi: -1, call_ii: -1, is_forwarded: false,
+                    fwd_ret_bi: -1, fwd_target_bi: -1, addr_ii: -1,
+                    aux_nop_iis: []int{}, copy0_iis: []int{}, copy8_iis: []int{}
+                }
+                if !sr2_validate_call_site(f, fi, gi, bi, ii, &reach, &temp_uses, &callees[fi], $&ed) {
+                    eligible[gi] = false
+                } else {
+                    edits.push(~ed)
+                }
+                ii = ins.next
+            }
+        }
+        for ii in 0:f.instrs.len {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if k != mir.MI_NOP && k != mir.MI_CALL && mir.mfn_sval_len(f, ins.sym) > 0 {
+                gi := li.get(mir.mfn_sval_ref(f, ins.sym))
+                if gi >= 0 {
+                    eligible[gi] = false
+                }
+            }
+        }
+    }
+
+    // Propagate ineligibility across Form B forwarded `.sret` dependencies AND
+    // self/mutual callers whose Form B edit was used to validate a callee!
+    $dep_ch := true
+    while dep_ch {
+        dep_ch = false
+        for fi in 0:nf {
+            if !eligible[fi] { -> }
+            for di in 0:fwd_deps[fi].len {
+                tgi := fwd_deps[fi][di]
+                if !eligible[tgi] {
+                    eligible[fi] = false
+                    dep_ch = true
+                    <-
+                }
+            }
+        }
+        for ei in 0:edits.len {
+            if edits[ei].is_forwarded {
+                fi := edits[ei].fi
+                gi := edits[ei].gi
+                if eligible[gi] && !eligible[fi] {
+                    eligible[gi] = false
+                    dep_ch = true
+                }
+            }
+        }
+    }
+
+    $promoted := 0
+    for gi in 0:nf {
+        if eligible[gi] {
+            sr2_rewrite_callee($&unit.fns[gi], &callees[gi])
+            promoted += 1
+        }
+    }
+    if promoted == 0 { << 0 }
+
+    for ei in 0:edits.len {
+        gi := edits[ei].gi
+        if eligible[gi] {
+            fi := edits[ei].fi
+            sr2_rewrite_call_site($&unit.fns[fi], &edits[ei])
+        }
+    }
+    << promoted
+}

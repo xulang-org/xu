@@ -1,0 +1,753 @@
+@main
+// xu-xacp — safe launcher/inspector for XACP-enabled Xu programs.
+//
+// Control forwards the caller's stdin/stdout to an explicit stdio session.
+
+#encoding/base64
+#encoding/xun
+#os
+#os/exec
+#strconv
+#errors
+#strings
+#time
+#internal/toolpath
+
+const MAX_RECORD_BYTES = 1048576
+const DEFAULT_CALL_TIMEOUT_MS = 15000
+const MAX_CALL_TIMEOUT_MS = 600000
+
+fn usage() {
+    println("usage: xu xacp <inspect|run|debug|record|control|attach|connect|call> ...")
+    println("")
+    println("Program commands (<subcommand> <program> [-- args...]):")
+    println("  inspect   read the program's --xacp-help discovery document")
+    println("  attach    run business main; application calls xacp.attach_stdio and polls its Screen")
+    println("  control   serve framed stdin/stdout exclusively (business main is skipped)")
+    println("  run       execute the program and forward args after --")
+    println("  debug     inspect first, then execute with the same safe boundary")
+    println("  record    stream bounded stdout; redirect it to a file yourself")
+    println("")
+    println("TCP commands:")
+    println("  connect PORT        relay framed stdin/stdout to 127.0.0.1:PORT")
+    println("  call [OPTS] PORT OP [ARGS]")
+    println("                      handshake and send one XACP request, printing its response")
+    println("                      OPTS: --token TOK  --raw  --timeout MS  --save-png FILE")
+    println("")
+    println("Environment:")
+    println("  XU_XACP_TOKEN            default auth token for connect/call/control")
+    println("  XU_XACP_CALL_TIMEOUT_MS  default request timeout in ms (default 15000, max 600000)")
+    println("  XU_XACP_ALLOW_RAW=1      allow raw frame output mode")
+    println("")
+    println("Target runtime flags (for binaries compiled with 'xu build --xacp'):")
+    println("  <app> --xacp-help        print embedded XACP discovery document")
+    println("  <app> --xacp-stdio       serve framed XACP over stdio exclusively")
+    println("  <app> --xacp-tcp         serve framed XACP over loopback TCP (--xacp-port)")
+    println("  <app> -- [args...]       bypass XACP flags and pass remaining args to main")
+    println("")
+    println("Options:")
+    println("  -V, --version            show version information")
+    println("  -h, --help               show this help message")
+    println("")
+    println("control/attach: pipe XACP frames; hello negotiates INFO or host-token permissions.")
+}
+
+fn subcommand_help(mode &string) {
+    if *mode == "connect" {
+        println("usage: xu xacp connect PORT")
+        println("Relay framed XACP/1 stdin/stdout to 127.0.0.1:PORT.")
+        <<
+    }
+    if *mode == "call" {
+        println("usage: xu xacp call [--token TOK] [--raw] [--timeout MS] [--save-png FILE] PORT OP [ARGS]")
+        println("Handshake and send one XACP request to 127.0.0.1:PORT, printing its response.")
+        <<
+    }
+    if *mode == "inspect" {
+        println("usage: xu xacp inspect <program>")
+        println("Read the program's --xacp-help discovery document.")
+        <<
+    }
+    if *mode == "control" {
+        println("usage: xu xacp control <program>")
+        println("Serve framed XACP/1 stdin/stdout exclusively (business main is skipped).")
+        <<
+    }
+    println("usage: xu xacp " + *mode + " <program> [-- args...]")
+    println("Run 'xu xacp --help' for all XACP subcommands.")
+}
+
+fn target_help(path string) int {
+    $child := exec.command(path)
+    child.args.push("--xacp-help")
+    text := child.output() >>> (err) {
+        eprintln("xu xacp: " + err.msg())
+        << 1
+    }
+    if strings.has_suffix(&text, "\n") {
+        println(text[0:text.len - 1])
+    } else {
+        println(text)
+    }
+    << 0
+}
+
+fn child_exit_code(msg string) int {
+    prefix := "exit status "
+    if msg.len <= prefix.len || msg[0:prefix.len] != prefix {
+        << -1
+    }
+    $tail := msg[prefix.len:msg.len]
+    code := strconv.parse(&tail, 10) >>> (err) {
+        << -1
+    }
+    << code
+}
+
+fn target_run(path string, argv &[]string) int {
+    $forwarded := []string{}
+    // Always add a delimiter so a user argument named --xacp-help cannot be
+    // interpreted as a startup command by the generated target.
+    forwarded.push("--")
+    for i in 0:argv.len {
+        forwarded.push(argv[i] + "")
+    }
+    $child := exec.command(path)
+    for i in 0:forwarded.len {
+        child.args.push(forwarded[i] + "")
+    }
+    child.run() >>> (err) {
+        eprintln("xu xacp: " + err.msg())
+        code := child_exit_code(err.msg())
+        if code >= 0 { << code }
+        << 1
+    }
+    << 0
+}
+
+fn close_pipe_quiet(pipe $&os.File) {
+    _ := pipe.close() >>> (err) { << }
+}
+
+fn target_record(path string, argv &[]string) int {
+    $child := exec.command(path)
+    child.args.push("--")
+    for i in 0:argv.len {
+        child.args.push(argv[i] + "")
+    }
+    if xu_target_os() == 2 {
+        out := child.output() >>> (err) {
+            eprintln("xu xacp: " + err.msg())
+            code := child_exit_code(err.msg())
+            if code >= 0 { << code }
+            << 1
+        }
+        if out.len > MAX_RECORD_BYTES {
+            eprintln("xu xacp: recording exceeded 1 MiB")
+            << 1
+        }
+        $written := 0
+        while written < out.len {
+            n := os_fd_write(1, out[written:out.len]) >>> (err) {
+                eprintln("xu xacp: recording output failed: " + err.msg())
+                << 1
+            }
+            if n <= 0 {
+                eprintln("xu xacp: recording output made no progress")
+                << 1
+            }
+            written += n
+        }
+        << 0
+    }
+    $pipe := child.stdout_pipe() >>> (err) {
+        eprintln("xu xacp: " + err.msg())
+        << 1
+    }
+    child.start() >>> (err) {
+        eprintln("xu xacp: " + err.msg())
+        pipe.close() >>> (close_err) { << 1 }
+        << 1
+    }
+    $total := 0
+    $overflow := false
+    $failed := false
+    while overflow == false {
+        chunk := pipe.read(65536) >>> (err) {
+            eprintln("xu xacp: recording read failed: " + err.msg())
+            failed = true
+            <-
+        }
+        if chunk.len == 0 { <- }
+        if chunk.len > MAX_RECORD_BYTES - total {
+            overflow = true
+        } else {
+            $written := 0
+            while written < chunk.len {
+                n := os_fd_write(1, chunk[written:chunk.len]) >>> (err) {
+                    eprintln("xu xacp: recording output failed: " + err.msg())
+                    failed = true
+                    <-
+                }
+                if n <= 0 {
+                    eprintln("xu xacp: recording output made no progress")
+                    failed = true
+                    <-
+                }
+                written += n
+            }
+            total = total + written
+            if failed { <- }
+        }
+    }
+    _ := pipe.close() >>> (err) { << 0 }
+    child.wait() >>> (err) {
+        code := child_exit_code(err.msg())
+        if overflow {
+            eprintln("xu xacp: recording exceeded 1 MiB")
+        } else {
+            eprintln("xu xacp: " + err.msg())
+        }
+        if code >= 0 { << code }
+        << 1
+    }
+    if overflow {
+        eprintln("xu xacp: recording exceeded 1 MiB")
+        << 1
+    }
+    if failed { << 1 }
+    << 0
+}
+
+fn xacp_has_help(argv &[]string, start int, val_flags &[]string) bool {
+    $i := start
+    while i < argv.len {
+        a := argv[i] + ""
+        if a == "--" { << false }
+        if a == "-h" || a == "--help" { << true }
+        $takes := false
+        for vi in 0:val_flags.len {
+            if a == val_flags[vi] {
+                takes = true
+                <-
+            }
+        }
+        if takes {
+            i += 2
+            ->
+        }
+        i += 1
+    }
+    << false
+}
+
+fn call_usage() {
+    println("usage: xu xacp call [--token TOK] [--raw] [--timeout MS] [--save-png FILE] PORT OP [ARGS]")
+}
+
+fn parse_call_timeout(ttext string) int {
+    tval := strconv.parse(&ttext, 10) >>> (err) {
+        eprintln("xu xacp: invalid --timeout value")
+        << -1
+    }
+    if tval < 1 || tval > MAX_CALL_TIMEOUT_MS {
+        eprintln("xu xacp: --timeout out of range (1..600000)")
+        << -1
+    }
+    << tval
+}
+
+fn main() int {
+    argv := os.args()
+    if argv.len < 2 || argv[1] == "-h" || argv[1] == "--help" {
+        usage()
+        << 0
+    }
+    if argv[1] == "-V" || argv[1] == "--version" {
+        println("xu-xacp (Xu Compiler Toolchain v" + toolpath.toolchain_version() + ")")
+        << 0
+    }
+    mode := argv[1]
+    if mode == "connect" {
+        empty := []string{}
+        if xacp_has_help(&argv, 2, &empty) {
+            subcommand_help(&mode)
+            << 0
+        }
+        if argv.len != 3 {
+            eprintln("xu xacp: connect requires a loopback port")
+            << 1
+        }
+        code := tcp_connect(argv[2]) >>> (err) {
+            eprintln("xu xacp: " + err.msg())
+            << 1
+        }
+        << code
+    }
+    if mode == "call" {
+        call_vals := ["--token", "--timeout", "--save-png"]
+        if xacp_has_help(&argv, 2, &call_vals) {
+            subcommand_help(&mode)
+            << 0
+        }
+        $token := os.getenv("XU_XACP_TOKEN")
+        $req_raw := false
+        $timeout_ms := call_timeout_from_env()
+        $save_png := ""
+        $pos := []string{}
+        $end_opts := false
+        $idx := 2
+        while idx < argv.len {
+            arg := argv[idx] + ""
+            if !end_opts && arg == "--" {
+                end_opts = true
+                idx += 1
+                ->
+            }
+            if !end_opts && arg == "--token" {
+                if idx + 1 >= argv.len {
+                    eprintln("xu xacp: --token requires a value")
+                    << 1
+                }
+                token = argv[idx + 1] + ""
+                idx += 2
+                ->
+            }
+            if !end_opts && strings.has_prefix(&arg, "--token=") {
+                token = arg[8:arg.len]
+                idx += 1
+                ->
+            }
+            if !end_opts && arg == "--raw" {
+                req_raw = true
+                idx += 1
+                ->
+            }
+            if !end_opts && arg == "--timeout" {
+                if idx + 1 >= argv.len {
+                    eprintln("xu xacp: --timeout requires milliseconds (1..600000)")
+                    << 1
+                }
+                tval := parse_call_timeout(argv[idx + 1] + "")
+                if tval < 0 { << 1 }
+                timeout_ms = tval
+                idx += 2
+                ->
+            }
+            if !end_opts && strings.has_prefix(&arg, "--timeout=") {
+                tval := parse_call_timeout(arg[10:arg.len])
+                if tval < 0 { << 1 }
+                timeout_ms = tval
+                idx += 1
+                ->
+            }
+            if !end_opts && arg == "--save-png" {
+                if idx + 1 >= argv.len {
+                    eprintln("xu xacp: --save-png requires an output file path")
+                    << 1
+                }
+                save_png = argv[idx + 1] + ""
+                idx += 2
+                ->
+            }
+            if !end_opts && strings.has_prefix(&arg, "--save-png=") {
+                save_png = arg[11:arg.len]
+                idx += 1
+                ->
+            }
+            if !end_opts && pos.len < 2 && strings.has_prefix(&arg, "-") {
+                eprintln("xu xacp call: unknown flag: " + arg)
+                << 1
+            }
+            pos.push(arg)
+            idx += 1
+        }
+        if pos.len != 2 && pos.len != 3 {
+            eprintln("xu xacp: usage: xu xacp call [--token TOK] [--raw] [--timeout MS] [--save-png FILE] PORT OP [ARGS]")
+            << 1
+        }
+        $raw_args := ""
+        if pos.len == 3 { raw_args = pos[2] + "" }
+        code := tcp_call(pos[0], pos[1], raw_args, token, req_raw, timeout_ms, save_png) >>> (err) {
+            eprintln("xu xacp: " + err.msg())
+            << 1
+        }
+        << code
+    }
+    if mode != "inspect" && mode != "run" && mode != "debug" && mode != "record" && mode != "control" && mode != "attach" {
+        empty := []string{}
+        if xacp_has_help(&argv, 1, &empty) {
+            usage()
+            << 0
+        }
+        eprintln("xu xacp: unknown command '" + mode + "'")
+        usage()
+        << 1
+    }
+    empty := []string{}
+    if xacp_has_help(&argv, 2, &empty) {
+        subcommand_help(&mode)
+        << 0
+    }
+    if argv.len < 3 {
+        eprintln("xu xacp: missing program path")
+        usage()
+        << 1
+    }
+    path := argv[2]
+    if mode == "control" {
+        if argv.len != 3 {
+            eprintln("xu xacp: control does not accept business arguments")
+            << 1
+        }
+        $child := exec.command(path + "")
+        child.args.push("--xacp-stdio")
+        child.run() >>> (err) {
+            eprintln("xu xacp: " + err.msg())
+            code := child_exit_code(err.msg())
+            if code >= 0 { << code }
+            << 1
+        }
+        << 0
+    }
+    if mode == "inspect" {
+        if argv.len != 3 {
+            eprintln("xu xacp: inspect does not accept program arguments")
+            << 1
+        }
+        << target_help(path)
+    }
+    $forwarded := []string{}
+    $after := 0
+    $i := 3
+    while i < argv.len {
+        if after == 1 {
+            forwarded.push(argv[i] + "")
+        } else if argv[i] == "--" {
+            after = 1
+        } else {
+            eprintln("xu xacp: arguments must follow --")
+            << 1
+        }
+        i += 1
+    }
+    if mode == "record" {
+        << target_record(path, &forwarded)
+    }
+    if mode == "debug" {
+        if target_help(path) != 0 { << 1 }
+    }
+    << target_run(path, &forwarded)
+}
+
+// One request/response at a time; bounded frames and short-write handling.
+// EOF at a frame boundary closes the connection without waiting for server EOF.
+fn tcp_connect(port_text string) int {
+    port := strconv.parse(&port_text, 10) >>>
+    if port < 1 || port > 65535 { >> errors.new("invalid TCP port") }
+    fd := os.socket(2, 1, 0) >>>
+    tcp_relay(fd, port) >>> (err) {
+        _ := os.socket_close(fd) >>> (close_err) { >> err }
+        >> err
+    }
+    _ := os.socket_close(fd) >>>
+    << 0
+}
+
+fn relay_write(fd int, tcp bool, text string) int {
+    $offset := 0
+    while offset < text.len {
+        $n := 0
+        if tcp {
+            n = os.socket_write(fd, text[offset:text.len]) >>>
+        } else {
+            n = os_fd_write(fd, text[offset:text.len]) >>>
+        }
+        if n <= 0 { >> errors.new("control output made no progress") }
+        offset += n
+    }
+    << 0
+}
+
+fn relay_byte(fd int, tcp bool) string {
+    if tcp { << os.socket_read(fd, 1) >>> }
+    << os_fd_read(fd, 1) >>>
+}
+
+fn relay_line(fd int, tcp bool, first bool) string {
+    $line := strings.builder()
+    while line.length() < 16 {
+        chunk := relay_byte(fd, tcp) >>>
+        if chunk.len == 0 {
+            if first && line.length() == 0 { << "" }
+            >> errors.new("truncated control frame")
+        }
+        if (chunk[0] & 255) == 10 { << line.text() }
+        line.write_byte(chunk[0] & 255)
+    }
+    >> errors.new("control frame header too long")
+}
+
+// Relays one XACP/1 length-prefixed frame verbatim; "" at clean EOF.
+fn relay_frame(fd int, tcp bool) string {
+    magic := relay_line(fd, tcp, true) >>>
+    if magic == "" { << "" }
+    if magic != "XACP/1" { >> errors.new("control frame missing XACP/1 magic") }
+    count := relay_line(fd, tcp, false) >>>
+    $n := 0
+    if count.len == 0 || count.len > 8 { >> errors.new("invalid control frame length") }
+    for k in 0:count.len {
+        d := count[k] & 255
+        if d < 48 || d > 57 { >> errors.new("invalid control frame length") }
+        n = n * 10 + (d - 48)
+    }
+    if n == 0 { >> errors.new("invalid control frame length") }
+    if n > MAX_RECORD_BYTES { >> errors.new("control frame exceeds 1 MiB") }
+    $frame := strings.builder()
+    frame.write_string(&magic)
+    frame.write_byte(10)
+    frame.write_string(&count)
+    frame.write_byte(10)
+    $got := 0
+    while got < n {
+        $want := n - got
+        if want > 4096 { want = 4096 }
+        $chunk := ""
+        if tcp { chunk = os.socket_read(fd, want) >>> } else { chunk = os_fd_read(fd, want) >>> }
+        if chunk.len == 0 { >> errors.new("truncated control frame") }
+        frame.write_string(&chunk)
+        got += chunk.len
+    }
+    << frame.text()
+}
+
+fn tcp_relay(fd int, port int) int {
+    os.connect4(fd, 127, 0, 0, 1, port) >>>
+    while true {
+        request := relay_frame(0, false) >>>
+        if request.len == 0 { << 0 }
+        relay_write(fd, true, request) >>>
+        response := relay_frame(fd, true) >>>
+        if response.len == 0 { >> errors.new("control peer closed before response") }
+        relay_write(1, false, response) >>>
+    }
+    << 0
+}
+
+fn call_timeout_from_env() int {
+    text := os.getenv("XU_XACP_CALL_TIMEOUT_MS")
+    if text.len == 0 { << DEFAULT_CALL_TIMEOUT_MS }
+    val := strconv.parse(&text, 10) >>> (err) { << DEFAULT_CALL_TIMEOUT_MS }
+    if val < 1 || val > MAX_CALL_TIMEOUT_MS { << DEFAULT_CALL_TIMEOUT_MS }
+    << val
+}
+
+fn quote_xun(value &string) string {
+    $out := strings.builder()
+    out.write_byte(34)
+    for i in 0:value.len {
+        c := value[i] & 255
+        if c == 34 || c == 92 {
+            out.write_byte(92)
+            out.write_byte(c)
+        } else if c < 32 || c == 127 {
+            out.write_byte(32)
+        } else {
+            out.write_byte(c)
+        }
+    }
+    out.write_byte(34)
+    << out.text()
+}
+
+fn trim_ws(s &string) string {
+    $a := 0
+    $b := s.len
+    while a < b && ((s[a] & 255) <= 32) { a += 1 }
+    while b > a && ((s[b - 1] & 255) <= 32) { b -= 1 }
+    << s[a:b]
+}
+
+fn rtrim_ws(s &string) string {
+    $b := s.len
+    while b > 0 && ((s[b - 1] & 255) <= 32) { b -= 1 }
+    << s[0:b]
+}
+
+fn leading_spaces(s &string) int {
+    $n := 0
+    while n < s.len && (s[n] & 255) == 32 { n += 1 }
+    << n
+}
+
+fn build_args_block(raw_args &string) string {
+    trimmed := trim_ws(raw_args)
+    if trimmed.len == 0 { << "args: {}\n" }
+    if trimmed[0] == 123 { << "args: " + trimmed + "\n" }
+    lines := strings.split(raw_args, "\n")
+    $min_indent := -1
+    for line in lines {
+        clean := rtrim_ws(&line)
+        if clean.len == 0 { -> }
+        sp := leading_spaces(&clean)
+        if min_indent < 0 || sp < min_indent { min_indent = sp }
+    }
+    if min_indent < 0 { << "args: {}\n" }
+    $out := strings.builder()
+    out.write_string(&"args:\n")
+    for line in lines {
+        clean := rtrim_ws(&line)
+        if clean.len == 0 { -> }
+        $cut := min_indent
+        if cut > clean.len { cut = clean.len }
+        part := clean[cut:clean.len]
+        out.write_string(&"  ")
+        out.write_string(&part)
+        out.write_byte(10)
+    }
+    << out.text()
+}
+
+fn wait_socket_deadline(fd int, deadline int) int {
+    rem := deadline - time.now()
+    if rem <= 0 { >> errors.new("call timed out waiting for response") }
+    ready := os.socket_wait_read(fd, rem) >>>
+    if ready == 0 { >> errors.new("call timed out waiting for response") }
+    << 0
+}
+
+fn relay_line_timed(fd int, first bool, deadline int) string {
+    $line := strings.builder()
+    while line.length() < 16 {
+        wait_socket_deadline(fd, deadline) >>>
+        chunk := os.socket_read(fd, 1) >>>
+        if chunk.len == 0 {
+            if first && line.length() == 0 { << "" }
+            >> errors.new("truncated control frame")
+        }
+        if (chunk[0] & 255) == 10 { << line.text() }
+        line.write_byte(chunk[0] & 255)
+    }
+    >> errors.new("control frame header too long")
+}
+
+fn read_frame_body_timed(fd int, deadline int) string {
+    magic := relay_line_timed(fd, true, deadline) >>>
+    if magic == "" { >> errors.new("control peer closed before response") }
+    if magic != "XACP/1" { >> errors.new("control frame missing XACP/1 magic") }
+    count := relay_line_timed(fd, false, deadline) >>>
+    $n := 0
+    if count.len == 0 || count.len > 8 { >> errors.new("invalid control frame length") }
+    for k in 0:count.len {
+        d := count[k] & 255
+        if d < 48 || d > 57 { >> errors.new("invalid control frame length") }
+        n = n * 10 + (d - 48)
+    }
+    if n == 0 || n > MAX_RECORD_BYTES { >> errors.new("invalid control frame length") }
+    $body := strings.builder()
+    $got := 0
+    while got < n {
+        wait_socket_deadline(fd, deadline) >>>
+        $want := n - got
+        if want > 4096 { want = 4096 }
+        chunk := os.socket_read(fd, want) >>>
+        if chunk.len == 0 { >> errors.new("truncated control frame") }
+        body.write_string(&chunk)
+        got += chunk.len
+    }
+    << body.text()
+}
+
+fn send_xacp_frame_timed(fd int, body string, deadline int) int {
+    rem := deadline - time.now()
+    if rem <= 0 { >> errors.new("call timed out before sending frame") }
+    os.set_sock_timeout(fd, rem) >>>
+    framed := "XACP/1\n" + str(body.len) + "\n" + body
+    rc := relay_write(fd, true, framed) >>> (err) {
+        _ := os.set_sock_timeout(fd, 0) >>> (ce) { >> err }
+        >> err
+    }
+    _ := os.set_sock_timeout(fd, 0) >>> (ce) { << rc }
+    << rc
+}
+
+fn response_is_ok(res_body &string) bool {
+    doc := xun.parse(res_body)
+    if doc.ok() {
+        ok_node := doc.get(doc.root(), "ok")
+        if ok_node >= 0 && doc.tag(ok_node) == "b" {
+            << doc.as_bool(ok_node)
+        }
+    }
+    << strings.contains(res_body, "\nok: !b true\n")
+}
+
+fn maybe_save_png(res_body &string, save_png &string) int {
+    if save_png.len == 0 { << 0 }
+    doc := xun.parse(res_body)
+    if !doc.ok() { >> errors.new("--save-png: response is not valid XUN") }
+    data_node := doc.get(doc.root(), "data")
+    if data_node < 0 { >> errors.new("--save-png: response missing data block") }
+    mode_node := doc.get(data_node, "mode")
+    if mode_node < 0 || doc.text(mode_node) != "inline_b64" {
+        >> errors.new("--save-png: requires inline_b64 screenshot response")
+    }
+    b64_node := doc.get(data_node, "data")
+    if b64_node < 0 { >> errors.new("--save-png: response missing data.data") }
+    raw := base64.decode_string(doc.text(b64_node)) >>> (err) {
+        >> errors.new("--save-png: base64 decode failed: " + err.msg())
+    }
+    _ := write_file(*save_png + "", raw) >>> (err) {
+        >> errors.new("--save-png: write failed: " + err.msg())
+    }
+    << 0
+}
+
+fn tcp_call_inner(fd int, port int, op string, raw_args string, token string, req_raw bool, timeout_ms int, save_png string) int {
+    deadline := time.now() + timeout_ms * time.millisecond()
+    os.set_sock_timeout(fd, timeout_ms * time.millisecond()) >>>
+    os.connect4(fd, 127, 0, 0, 1, port) >>>
+    _ := os.set_sock_timeout(fd, 0) >>> (ce) { << 1 }
+    nonce := "cli-" + str(os.getpid()) + "-" + str(time.now())
+    $hello_body := "id: !i 1\nop: xacp.hello\nargs:\n  ver: !ver 1.0.0\n  nonce: " + quote_xun(&nonce) + "\n"
+    if token.len > 0 {
+        hello_body = hello_body + "  token: " + quote_xun(&token) + "\n"
+    }
+    if req_raw {
+        hello_body = hello_body + "  permissions: !i 31\n"
+    }
+    send_xacp_frame_timed(fd, hello_body, deadline) >>>
+    hello_res := read_frame_body_timed(fd, deadline) >>>
+    if op == "xacp.hello" {
+        ok := response_is_ok(&hello_res)
+        _ := relay_write(1, false, hello_res) >>>
+        if ok { << 0 }
+        << 1
+    }
+    if !response_is_ok(&hello_res) {
+        eprintln(hello_res)
+        << 1
+    }
+    req_body := "id: !i 2\nop: " + op + "\n" + build_args_block(&raw_args)
+    send_xacp_frame_timed(fd, req_body, deadline) >>>
+    res_body := read_frame_body_timed(fd, deadline) >>>
+    ok := response_is_ok(&res_body)
+    if ok && save_png.len > 0 {
+        maybe_save_png(&res_body, &save_png) >>>
+    }
+    _ := relay_write(1, false, res_body) >>>
+    if ok { << 0 }
+    << 1
+}
+
+fn tcp_call(port_text string, op string, raw_args string, token string, req_raw bool, timeout_ms int, save_png string) int {
+    port := strconv.parse(&port_text, 10) >>>
+    if port < 1 || port > 65535 { >> errors.new("invalid TCP port") }
+    fd := os.socket(2, 1, 0) >>>
+    rc := tcp_call_inner(fd, port, op + "", raw_args + "", token + "", req_raw, timeout_ms, save_png + "") >>> (err) {
+        _ := os.socket_close(fd) >>> (ce) { >> err }
+        >> err
+    }
+    _ := os.socket_close(fd) >>>
+    << rc
+}

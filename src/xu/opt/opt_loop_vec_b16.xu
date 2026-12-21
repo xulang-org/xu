@@ -1,0 +1,295 @@
+@xu/opt
+
+#xu/mir
+
+// Fast native 16-byte/iter (VF = 16, 16xu8) SIMD path for counted unit-stride
+// byte-equality counting reductions: `while i < hi { if ptr[i] == ch { cnt += 1 }; i += 1 }`.
+// Uses BIN_V16B_EQ (cmeq.16b / pcmpeqb) + BIN_V16B_SUB (0 - (-1) = +1) + MI_VEXTRACT(d=4)
+// (uaddlv.16b / psadbw). Runs in outer batches of up to 255 vector iterations (4,080 bytes)
+// so 8-bit lane accumulators never overflow (max 255 per lane) for arbitrarily large trips;
+// any remaining (trips & 15) elements run through the scalar tail.
+fn lv32_try_emit_b16_eq_cnt(
+    f $&mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, def_cnt &[]int, def_ii &[]int,
+    fwds &[]UnrollFwd, plan &Lv32Plan, ext_preds &[]int, has_ctrips bool, ctrips int
+) bool {
+    if !plan.has_red || !plan.red_nonneg_fast || plan.red_swap_sel { << false }
+    if plan.al_fi1.len != 0 { << false }
+    if has_ctrips && ctrips < 16 { << false }
+    // Require red_term_t to be constant 1.
+    $term_v := 0
+    if !opt_peeled_const_val(f, def_cnt, def_ii, plan.red_term_t, $&term_v) || term_v != 1 {
+        << false
+    }
+    // Require exactly one forward pointer with byte stride 1 and no stores.
+    $ptr_fi := -1
+    $n_ptrs := 0
+    for fi in 0:fwds.len {
+        st := plan.ptr_stride[fi]
+        if st != 0 {
+            if st != 1 { << false }
+            ptr_fi = fi
+            n_ptrs += 1
+        }
+    }
+    if n_ptrs != 1 || ptr_fi < 0 { << false }
+
+    // Inspect seq_ii: must be exactly one u8 load (offset 0) + one BIN_EQ defining red_cond_t.
+    $ld_t := -1
+    $eq_ii := -1
+    $n_loads := 0
+    $n_ops := 0
+    for si in 0:plan.seq_ii.len {
+        ii := plan.seq_ii[si]
+        role := plan.seq_role[si]
+        if role == 1 || role == 2 || plan.fused_skip[si] { -> }
+        ins := &f.instrs[ii]
+        k := ins.kind
+        if k == mir.MI_NOP || k == mir.MI_LOAD_LOCAL || k == mir.MI_COPY { -> }
+        if k == mir.MI_STORE_PTR { << false }
+        if k == mir.MI_LOAD_PTR {
+            if ins.d != 1 || ins.c != 0 { << false }
+            ld_t = ins.a
+            n_loads += 1
+            ->
+        }
+        if k == mir.MI_BIN && ins.b == mir.BIN_EQ && ins.a == plan.red_cond_t {
+            eq_ii = ii
+            n_ops += 1
+            ->
+        }
+        << false
+    }
+    if n_loads != 1 || n_ops != 1 || ld_t < 0 || eq_ii < 0 { << false }
+
+    eq_ins := &f.instrs[eq_ii]
+    $ch_ref := -1
+    if eq_ins.c == ld_t && eq_ins.d != ld_t {
+        ch_ref = eq_ins.d
+    } else if eq_ins.d == ld_t && eq_ins.c != ld_t {
+        ch_ref = eq_ins.c
+    } else {
+        << false
+    }
+
+    // Resolve ch_ref into an invariant value kind (const / inv_local / inv_temp).
+    $ch_kind := 0 // 1=const, 2=local, 3=temp
+    $ch_val := 0
+    $ch_known_u8 := false
+    if opt_peeled_const_val(f, def_cnt, def_ii, ch_ref, $&ch_val) {
+        if ch_val < 0 || ch_val > 255 { << false }
+        ch_kind = 1
+        ch_known_u8 = true
+    } else if ch_ref >= 0 && ch_ref < def_cnt.len && def_cnt[ch_ref] == 1 && def_ii[ch_ref] >= 0 {
+        ch_dii := def_ii[ch_ref]
+        cins := &f.instrs[ch_dii]
+        if cins.kind == mir.MI_LOAD_LOCAL && lv_find_in(&plan.inv_locals, cins.b) >= 0 {
+            ch_kind = 2
+            ch_val = cins.b
+        } else if cins.kind == mir.MI_LOAD_PTR && cins.d == 1 && lv_find_in(&plan.inv_temps, ch_ref) >= 0 {
+            ch_kind = 3
+            ch_val = ch_ref
+            ch_known_u8 = true
+        } else if lv_find_in(&plan.inv_temps, ch_ref) >= 0 {
+            ch_kind = 3
+            ch_val = ch_ref
+        } else {
+            << false
+        }
+    } else {
+        << false
+    }
+
+    h := spec.h
+    line := f.blocks[h].line
+    static_hi := spec.hi.kind == 0 && lp_is_const(f, spec.hi.v1)
+    iv_starts_zero := mb_iv_const_zero(f, ext_preds, spec.iv)
+
+    g := f.blocks.len
+    vinit := g + 1
+    b_hdr := g + 2
+    ub := g + 3
+    b_flush := g + 4
+    u_exit := g + 5
+    for _ in 0:6 {
+        bi := f.blocks.len
+        f.blocks.push(mir.mblock_new())
+        f.blocks[bi].line = line
+    }
+
+    for ei in 0:ext_preds.len {
+        lp_redirect_exit(f, ext_preds[ei], h, g)
+    }
+
+    c_zero := mir.alloc_const(f, 0)
+    c_16 := mir.alloc_const(f, 16)
+    c_4 := mir.alloc_const(f, 4)
+    c_1 := mir.alloc_const(f, 1)
+
+    iv0 := mir.alloc_temp(f)
+    add_instr(f, g, new_instr(mir.MI_LOAD_LOCAL, iv0, spec.iv, 0, 0, line))
+    $h_val := -1
+    if static_hi {
+        h_val = spec.hi.v1
+    } else {
+        h_val = lp_emit_inv(f, g, &spec.hi, line)
+    }
+    $trips := -1
+    if has_ctrips {
+        trips = mir.alloc_const(f, ctrips)
+    } else {
+        $span := h_val
+        if !iv_starts_zero {
+            sp := mir.alloc_temp(f)
+            add_instr(f, g, new_instr(mir.MI_BIN, sp, mir.BIN_SUB, h_val, iv0, line))
+            span = sp
+        }
+        if spec.inclusive {
+            tp := mir.alloc_temp(f)
+            add_instr(f, g, new_instr(mir.MI_BIN, tp, mir.BIN_ADD, span, c_1, line))
+            trips = tp
+        } else {
+            trips = span
+        }
+    }
+
+    $bad := -1
+    if !has_ctrips {
+        // Only require trips >= 16; outer batching caps each u8 accumulator batch at 255 iters (4,080 bytes).
+        t_lt := mir.alloc_temp(f)
+        add_instr(f, g, new_instr(mir.MI_BIN, t_lt, mir.BIN_LT, trips, c_16, line))
+        bad = t_lt
+    }
+
+    $ch_scalar := -1
+    if ch_kind == 1 {
+        ch_scalar = mir.alloc_const(f, ch_val)
+    } else if ch_kind == 2 {
+        lv := mir.alloc_temp(f)
+        add_instr(f, g, new_instr(mir.MI_LOAD_LOCAL, lv, ch_val, 0, 0, line))
+        ch_scalar = lv
+    } else {
+        ch_scalar = ch_val
+    }
+    if !ch_known_u8 {
+        c_gt := mir.alloc_temp(f)
+        $uins_c := new_instr(mir.MI_BIN, c_gt, mir.BIN_GT, ch_scalar, mir.alloc_const(f, 255), line)
+        uins_c.sym = mir.mfn_intern_sval_str(f, "u")
+        add_instr(f, g, uins_c)
+        if bad < 0 {
+            bad = c_gt
+        } else {
+            nb := mir.alloc_temp(f)
+            add_instr(f, g, new_instr(mir.MI_BIN, nb, mir.BIN_OR, bad, c_gt, line))
+            bad = nb
+        }
+    }
+
+    if bad < 0 {
+        f.blocks[g].tkind = mir.TKIND_JUMP
+        f.blocks[g].ta = vinit
+    } else {
+        f.blocks[g].tkind = mir.TKIND_BRANCH
+        f.blocks[g].ta = bad
+        f.blocks[g].tb = h
+        f.blocks[g].tc = vinit
+    }
+
+    // Block vinit: compute total_iters = trips >> 4, v_elems = total_iters << 4, splat ch.
+    c_255 := mir.alloc_const(f, 255)
+    total_iters := mir.alloc_temp(f)
+    add_instr(f, vinit, new_instr(mir.MI_BIN, total_iters, mir.BIN_SHR, trips, c_4, line))
+    v_elems := mir.alloc_temp(f)
+    add_instr(f, vinit, new_instr(mir.MI_BIN, v_elems, mir.BIN_SHL, total_iters, c_4, line))
+    v_ch := slp_alloc_vtemp(f)
+    add_instr(f, vinit, new_instr(mir.MI_VPACK128, v_ch, ch_scalar, ch_scalar, 3, line))
+    f.blocks[vinit].tkind = mir.TKIND_JUMP
+    f.blocks[vinit].ta = b_hdr
+
+    // Block b_hdr: take chunk = min(total_iters, 255), subtract from total_iters, zero acc.
+    is_big := mir.alloc_temp(f)
+    add_instr(f, b_hdr, new_instr(mir.MI_BIN, is_big, mir.BIN_GT, total_iters, c_255, line))
+    chunk := mir.alloc_temp(f)
+    add_instr(f, b_hdr, new_instr(mir.MI_SELECT, chunk, is_big, c_255, total_iters, line))
+    tot_nx := mir.alloc_temp(f)
+    add_instr(f, b_hdr, new_instr(mir.MI_BIN, tot_nx, mir.BIN_SUB, total_iters, chunk, line))
+    add_instr(f, b_hdr, new_instr(mir.MI_COPY, total_iters, tot_nx, 0, 0, line))
+    red_vacc := slp_alloc_vtemp(f)
+    add_instr(f, b_hdr, new_instr(mir.MI_VPACK128, red_vacc, c_zero, c_zero, 2, line))
+    f.blocks[b_hdr].tkind = mir.TKIND_JUMP
+    f.blocks[b_hdr].ta = ub
+
+    // Block ub: 16 bytes per iteration using native cmeq.16b + sub.16b.
+    ptr_cur := mir.alloc_temp(f)
+    add_instr(f, ub, new_instr(mir.MI_LOAD_LOCAL, ptr_cur, fwds[ptr_fi].loc, 0, 0, line))
+    v_bytes := slp_alloc_vtemp(f)
+    add_instr(f, ub, new_instr(mir.MI_VLOAD128, v_bytes, ptr_cur, 0, 0, line))
+    v_eq := slp_alloc_vtemp(f)
+    add_instr(f, ub, new_instr(mir.MI_VBIN128, v_eq, mir.BIN_V16B_EQ, v_bytes, v_ch, line))
+    add_instr(f, ub, new_instr(mir.MI_VBIN128, red_vacc, mir.BIN_V16B_SUB, red_vacc, v_eq, line))
+    ptr_nx := mir.alloc_temp(f)
+    add_instr(f, ub, new_instr(mir.MI_BIN, ptr_nx, mir.BIN_ADD, ptr_cur, c_16, line))
+    add_instr(f, ub, new_instr(mir.MI_STORE_LOCAL, fwds[ptr_fi].loc, ptr_nx, 0, 0, line))
+    rem_nx := mir.alloc_temp(f)
+    add_instr(f, ub, new_instr(mir.MI_BIN, rem_nx, mir.BIN_SUB, chunk, c_1, line))
+    add_instr(f, ub, new_instr(mir.MI_COPY, chunk, rem_nx, 0, 0, line))
+    cont := mir.alloc_temp(f)
+    add_instr(f, ub, new_instr(mir.MI_BIN, cont, mir.BIN_NE, rem_nx, c_zero, line))
+    f.blocks[ub].tkind = mir.TKIND_BRANCH
+    f.blocks[ub].ta = cont
+    f.blocks[ub].tb = ub
+    f.blocks[ub].tc = b_flush
+
+    // Block b_flush: flush 16-byte horizontal sum into plan.red_loc and loop if more batches remain.
+    hsum := mir.alloc_temp(f)
+    add_instr(f, b_flush, new_instr(mir.MI_VEXTRACT, hsum, red_vacc, -1, 4, line))
+    acc0 := mir.alloc_temp(f)
+    add_instr(f, b_flush, new_instr(mir.MI_LOAD_LOCAL, acc0, plan.red_loc, 0, 0, line))
+    acc1 := mir.alloc_temp(f)
+    add_instr(f, b_flush, new_instr(mir.MI_BIN, acc1, mir.BIN_ADD, acc0, hsum, line))
+    add_instr(f, b_flush, new_instr(mir.MI_STORE_LOCAL, plan.red_loc, acc1, 0, 0, line))
+    more := mir.alloc_temp(f)
+    add_instr(f, b_flush, new_instr(mir.MI_BIN, more, mir.BIN_NE, total_iters, c_zero, line))
+    f.blocks[b_flush].tkind = mir.TKIND_BRANCH
+    f.blocks[b_flush].ta = more
+    f.blocks[b_flush].tb = b_hdr
+    f.blocks[b_flush].tc = u_exit
+
+    if has_ctrips && !spec.inclusive && (ctrips & 15) == 0 {
+        add_instr(f, u_exit, new_instr(mir.MI_STORE_LOCAL, spec.iv, h_val, 0, 0, line))
+        f.blocks[u_exit].tkind = mir.TKIND_JUMP
+        f.blocks[u_exit].ta = spec.exit_b
+        << true
+    }
+    iv_fin := mir.alloc_temp(f)
+    add_instr(f, u_exit, new_instr(mir.MI_BIN, iv_fin, mir.BIN_ADD, iv0, v_elems, line))
+    add_instr(f, u_exit, new_instr(mir.MI_STORE_LOCAL, spec.iv, iv_fin, 0, 0, line))
+
+    $tail_tgt := h
+    if spec.is_one_blk {
+        tail_hdr := f.blocks.len
+        f.blocks.push(mir.mblock_new())
+        f.blocks[tail_hdr].line = line
+        cop := f.instrs[spec.cdef].b
+        th_iv := mir.alloc_temp(f)
+        add_instr(f, tail_hdr, new_instr(mir.MI_LOAD_LOCAL, th_iv, spec.iv, 0, 0, line))
+        th_cmp := mir.alloc_temp(f)
+        if spec.hv_side_is_c {
+            add_instr(f, tail_hdr, new_instr(mir.MI_BIN, th_cmp, cop, h_val, th_iv, line))
+        } else {
+            add_instr(f, tail_hdr, new_instr(mir.MI_BIN, th_cmp, cop, th_iv, h_val, line))
+        }
+        f.blocks[tail_hdr].tkind = mir.TKIND_BRANCH
+        f.blocks[tail_hdr].ta = th_cmp
+        if !spec.flip_cond {
+            f.blocks[tail_hdr].tb = h
+            f.blocks[tail_hdr].tc = spec.exit_b
+        } else {
+            f.blocks[tail_hdr].tb = spec.exit_b
+            f.blocks[tail_hdr].tc = h
+        }
+        tail_tgt = tail_hdr
+    }
+    f.blocks[u_exit].tkind = mir.TKIND_JUMP
+    f.blocks[u_exit].ta = tail_tgt
+    << true
+}

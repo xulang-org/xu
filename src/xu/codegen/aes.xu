@@ -1,0 +1,971 @@
+@xu/codegen
+
+#xu/rtabi
+#xu/mc
+#xu/target
+
+const AES_SUPPORTED = "_xu_crypto_aes_aes_hw_supported"
+const AES_ENCRYPT = "_xu_crypto_aes_aes_hw_block_enc"
+const AES_DECRYPT = "_xu_crypto_aes_aes_hw_block_dec"
+const AES_DRK = "_xu_crypto_aes_aes_hw_drk"
+const AES_CTR_XOR = "_xu_crypto_aes_aes_hw_ctr_xor"
+const AES_GHASH_SUPPORTED = "_xu_crypto_aes_aes_hw_ghash_supported"
+const AES_GHASH = "_xu_crypto_aes_aes_hw_ghash"
+// Word 11 in rt_globals() caches CPU feature bits on hosted targets.
+const X64_CPU_FEAT_OFFSET = rtabi.CPU_FEAT_OFFSET
+
+// Code for the private stdlib entry points uses the same descriptor layout
+// and word arguments as a typed MIR call. Keep the software bodies on other
+// targets, and probe CPU support before constructing a hardware Cipher.
+pub fn aes_hw_entry(label &string) bool {
+    << *label == AES_SUPPORTED || *label == AES_ENCRYPT ||
+       *label == AES_DECRYPT || *label == AES_DRK ||
+       *label == AES_CTR_XOR || *label == AES_GHASH_SUPPORTED ||
+       *label == AES_GHASH
+}
+
+fn a64_aes_mem(cb $&mc.CodeBuffer, store bool, vec int, base int) {
+    $op := 0x3DC00000 // ldr q
+    if store { op = 0x3D800000 }
+    e32(cb, op | (base << 5) | vec)
+}
+
+fn emit_arm64_crypto_probe(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.Reloc, label &string, os int, object bool, bit int) {
+    if os == target.OS_MACOS {
+        a64_mov_imm(cb, 0, 1)
+    } else if os == target.OS_WINDOWS {
+        a64_ldr(cb, 0, R_STATE, A64_HWCAP_OFFSET)
+        cached := *label + ".cached"
+        a64_branch_reloc(cb, relocs, 0xB5000000, ~cached, mc.RELOC_ARM64_COND_BR19) // cbnz x0, cached
+        e32(cb, 0xA9BF7BFD) // stp x29, x30, [sp, #-16]!
+        a64_mov_imm(cb, 0, WIN_SLOT_BASE + WIN_SLOT_CPU_FEATURE)
+        a64_mov_imm(cb, 1, 30) // PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE
+        a64_branch_reloc(cb, relocs, 0x94000000, "__xu_syscall", mc.RELOC_ARM64_CALL26)
+        e32(cb, 0x7100001F) // cmp w0, #0 (Win32 BOOL)
+        a64_cset(cb, 0, 1)
+        a64_rrr(cb, 0x8B000000, 0, 0, 0) // add x0, x0, x0
+        a64_add_imm(cb, 0, 0, 1) // bit 0 = probed, bit 1 = supported
+        a64_str(cb, 0, R_STATE, A64_HWCAP_OFFSET)
+        e32(cb, 0xA8C17BFD) // ldp x29, x30, [sp], #16
+        syms.define_label(cached, cb.len())
+        e32(cb, 0xD341FC00) // lsr x0, x0, #1
+    } else if os == target.OS_LINUX && !object {
+        a64_ldr(cb, 0, R_STATE, A64_HWCAP_OFFSET)
+        e32(cb, 0xD3400000 | (bit << 16) | (bit << 10)) // ubfx x0, x0, #bit, #1
+    } else {
+        a64_mov_imm(cb, 0, 0)
+    }
+    e32(cb, 0xD65F03C0)
+}
+
+fn a64_clmul_fold(cb $&mc.CodeBuffer, dst int, src int) {
+    a64_rrr(cb, 0x6E004000, dst, src, src) // ext vDST.16b, vSRC.16b, vSRC.16b, #8
+    a64_rrr(cb, 0x6E201C00, dst, dst, src) // eor vDST.16b, vDST.16b, vSRC.16b
+}
+
+// Reduces accumulated Karatsuba components (v3 = L, v4 = H, v5 = T) modulo x^128 + x^7 + x^2 + x + 1
+// using v6 = zero, v7 = [0x87, 0x87], and caller-saved scratch v16..v20.
+fn a64_clmul_reduce(cb $&mc.CodeBuffer, dst int) {
+    a64_rrr(cb, 0x6E201C00, 5, 5, 3)   // v5 = T ^ L
+    a64_rrr(cb, 0x6E201C00, 5, 5, 4)   // v5 = M = T ^ L ^ H
+    a64_rrr(cb, 0x6E004000, 16, 6, 5)  // ext v16.16b, v6.16b, v5.16b, #8 ([0, M0])
+    a64_rrr(cb, 0x6E004000, 17, 5, 6)  // ext v17.16b, v5.16b, v6.16b, #8 ([M1, 0])
+    a64_rrr(cb, 0x6E201C00, 3, 3, 16)  // v3 = [c0, c1]
+    a64_rrr(cb, 0x6E201C00, 4, 4, 17)  // v4 = [c2, c3]
+    a64_rrr(cb, 0x4EE0E000, 18, 4, 7)  // pmull2 v18.1q, v4.2d, v7.2d (c3 * 0x87)
+    a64_rrr(cb, 0x6E004000, 19, 6, 18) // [0, T3_lo]
+    a64_rrr(cb, 0x6E004000, 20, 18, 6) // [T3_hi, 0]
+    a64_rrr(cb, 0x6E201C00, 3, 3, 19)
+    a64_rrr(cb, 0x6E201C00, 4, 4, 20)
+    a64_rrr(cb, 0x0EE0E000, 18, 4, 7)  // pmull v18.1q, v4.1d, v7.1d (c2 * 0x87)
+    a64_rrr(cb, 0x6E201C00, dst, 3, 18)
+}
+
+fn a64_clmul_mul1(cb $&mc.CodeBuffer, dst int, u int, p int, pk int) {
+    a64_rrr(cb, 0x0EE0E000, 3, u, p)  // pmull v3.1q, vU.1d, vP.1d
+    a64_rrr(cb, 0x4EE0E000, 4, u, p)  // pmull2 v4.1q, vU.2d, vP.2d
+    a64_clmul_fold(cb, 5, u)
+    a64_rrr(cb, 0x0EE0E000, 5, 5, pk) // pmull v5.1q, v5.1d, vPK.1d
+    a64_clmul_reduce(cb, dst)
+}
+
+fn a64_clmul_acc(cb $&mc.CodeBuffer, u int, p int, pk int) {
+    a64_rrr(cb, 0x0EE0E000, 17, u, p)
+    a64_rrr(cb, 0x6E201C00, 3, 3, 17)
+    a64_rrr(cb, 0x4EE0E000, 17, u, p)
+    a64_rrr(cb, 0x6E201C00, 4, 4, 17)
+    a64_clmul_fold(cb, 16, u)
+    a64_rrr(cb, 0x0EE0E000, 17, 16, pk)
+    a64_rrr(cb, 0x6E201C00, 5, 5, 17)
+}
+
+// Frameless leaf ARMv8 4-block aggregated Karatsuba PMULL/PMULL2 + RBIT GF(2^128) kernel:
+// x0 = state16_ptr, x1 = h16_ptr, x2 = data_ptr, x3 = blocks16 -> x0 = 0.
+// Uses only caller-saved vector registers (v0..v7, v16..v30) with single modular reduction per 64 bytes.
+fn emit_arm64_clmul_blocks(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.Reloc, label &string) {
+    done_lbl := *label + ".done"
+    blk4_lbl := *label + ".blk4"
+    blk1_lbl := *label + ".blk1"
+    tail_lbl := *label + ".tail1"
+    store_lbl := *label + ".store"
+
+    e32(cb, 0xF100007F) // cmp x3, #0
+    a64_branch_reloc(cb, relocs, 0x5400000D, ~done_lbl, mc.RELOC_ARM64_COND_BR19) // b.le done
+
+    a64_qmem(cb, false, 0, 0, 0) // ldr q0, [x0]
+    e32(cb, 0x6E605800 | (0 << 5) | 0) // rbit v0.16b, v0.16b
+    a64_qmem(cb, false, 1, 1, 0) // ldr q1, [x1]
+    e32(cb, 0x6E605800 | (1 << 5) | 1) // rbit v1.16b, v1.16b (H^1)
+    a64_clmul_fold(cb, 21, 1) // v21 = fold(H^1)
+    a64_rrr(cb, 0x6E201C00, 6, 6, 6) // v6 = zero
+    a64_mov_imm(cb, 4, 0x87)
+    e32(cb, 0x4E081C00 | (4 << 5) | 7) // ins v7.d[0], x4
+    e32(cb, 0x4E181C00 | (4 << 5) | 7) // ins v7.d[1], x4
+
+    e32(cb, 0xF100107F) // cmp x3, #4
+    a64_branch_reloc(cb, relocs, 0x5400000B, ~blk1_lbl, mc.RELOC_ARM64_COND_BR19) // b.lt blk1
+
+    // Precompute H^2 (v22, fold v23), H^3 (v24, fold v25), H^4 (v26, fold v27) once per call.
+    a64_clmul_mul1(cb, 22, 1, 1, 21)
+    a64_clmul_fold(cb, 23, 22)
+    a64_clmul_mul1(cb, 24, 22, 1, 21)
+    a64_clmul_fold(cb, 25, 24)
+    a64_clmul_mul1(cb, 26, 22, 22, 23)
+    a64_clmul_fold(cb, 27, 26)
+
+    syms.define_label(~blk4_lbl, cb.len())
+    e32(cb, 0xF100107F) // cmp x3, #4
+    a64_branch_reloc(cb, relocs, 0x5400000B, ~blk1_lbl, mc.RELOC_ARM64_COND_BR19) // b.lt blk1
+
+    a64_qmem(cb, false, 2, 2, 0)
+    a64_qmem(cb, false, 28, 2, 16)
+    a64_qmem(cb, false, 29, 2, 32)
+    a64_qmem(cb, false, 30, 2, 48)
+    a64_add_imm(cb, 2, 2, 64)
+    e32(cb, 0xD1001063) // sub x3, x3, #4
+
+    e32(cb, 0x6E605800 | (2 << 5) | 2)
+    e32(cb, 0x6E605800 | (28 << 5) | 28)
+    e32(cb, 0x6E605800 | (29 << 5) | 29)
+    e32(cb, 0x6E605800 | (30 << 5) | 30)
+
+    a64_rrr(cb, 0x6E201C00, 0, 0, 2) // U0 = Y ^ X0
+    a64_rrr(cb, 0x0EE0E000, 3, 0, 26)
+    a64_rrr(cb, 0x4EE0E000, 4, 0, 26)
+    a64_clmul_fold(cb, 16, 0)
+    a64_rrr(cb, 0x0EE0E000, 5, 16, 27)
+
+    a64_clmul_acc(cb, 28, 24, 25) // + X1 * H^3
+    a64_clmul_acc(cb, 29, 22, 23) // + X2 * H^2
+    a64_clmul_acc(cb, 30, 1, 21)  // + X3 * H^1
+    a64_clmul_reduce(cb, 0)
+    a64_branch_reloc(cb, relocs, 0x14000000, blk4_lbl, mc.RELOC_ARM64_CALL26)
+
+    syms.define_label(~blk1_lbl, cb.len())
+    a64_branch_reloc(cb, relocs, 0xB4000003, ~store_lbl, mc.RELOC_ARM64_COND_BR19) // cbz x3, store
+
+    syms.define_label(~tail_lbl, cb.len())
+    e32(cb, 0x3CC10442) // ldr q2, [x2], #16
+    e32(cb, 0x6E605800 | (2 << 5) | 2) // rbit v2.16b, v2.16b
+    a64_rrr(cb, 0x6E201C00, 0, 0, 2) // eor v0.16b, v0.16b, v2.16b
+    a64_clmul_mul1(cb, 0, 0, 1, 21)
+    e32(cb, 0xF1000463) // subs x3, x3, #1
+    a64_branch_reloc(cb, relocs, 0x5400000C, tail_lbl, mc.RELOC_ARM64_COND_BR19) // b.gt tail1
+
+    syms.define_label(store_lbl, cb.len())
+    e32(cb, 0x6E605800 | (0 << 5) | 0) // rbit v0.16b, v0.16b
+    a64_qmem(cb, true, 0, 0, 0) // str q0, [x0]
+    syms.define_label(done_lbl, cb.len())
+    a64_mov_imm(cb, 0, 0)
+    e32(cb, 0xD65F03C0)
+}
+
+// Frameless leaf ARMv8 4-block pipelined AES-CTR XOR kernel:
+// x0 = ctx_ptr (&[3]int = [rk_ptr, nr, iv_ctr16_ptr]), x1 = dst_ptr, x2 = src_ptr, x3 = nbytes.
+// Increments rightmost 32-bit big-endian counter lane modulo 2^32 (SP 800-38D inc_32).
+fn emit_arm64_ctr_xor(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.Reloc, label &string) {
+    done_lbl := *label + ".done"
+    l64_lbl := *label + ".l64"
+    rnd4_lbl := *label + ".rnd4"
+    blk1_lbl := *label + ".blk1"
+    rnd1_lbl := *label + ".rnd1"
+    tail_lbl := *label + ".tail"
+    tbyte_lbl := *label + ".tb"
+
+    e32(cb, 0xF100007F) // cmp x3, #0
+    a64_branch_reloc(cb, relocs, 0x5400000D, ~done_lbl, mc.RELOC_ARM64_COND_BR19) // b.le done
+
+    a64_ldr(cb, 4, 0, 0)  // x4 = rk_ptr
+    a64_ldr(cb, 5, 0, 8)  // x5 = nr
+    a64_ldr(cb, 6, 0, 16) // x6 = iv_ctr16_ptr
+    a64_qmem(cb, false, 16, 6, 0) // ldr q16, [x6]
+    e32(cb, 0x6E200800 | (16 << 5) | 16) // rev32 v16.16b, v16.16b
+    for k in 1:5 {
+        vr := 16 + k
+        a64_rrr(cb, 0x6E201C00, vr, vr, vr)
+        a64_mov_imm(cb, 7, k)
+        e32(cb, 0x4E1C1C00 | (7 << 5) | vr) // ins v(16+k).s[3], w7
+    }
+
+    syms.define_label(~l64_lbl, cb.len())
+    e32(cb, 0xF101007F) // cmp x3, #64
+    a64_branch_reloc(cb, relocs, 0x5400000B, ~blk1_lbl, mc.RELOC_ARM64_COND_BR19) // b.lt blk1
+
+    e32(cb, 0x6E200800 | (16 << 5) | 0) // rev32 v0.16b, v16.16b
+    a64_rrr(cb, 0x4EA08400, 1, 16, 17)
+    e32(cb, 0x6E200800 | (1 << 5) | 1)
+    a64_rrr(cb, 0x4EA08400, 2, 16, 18)
+    e32(cb, 0x6E200800 | (2 << 5) | 2)
+    a64_rrr(cb, 0x4EA08400, 3, 16, 19)
+    e32(cb, 0x6E200800 | (3 << 5) | 3)
+    a64_rrr(cb, 0x4EA08400, 16, 16, 20)
+
+    a64_mov(cb, 6, 4)
+    a64_qmem(cb, false, 4, 6, 0)
+    a64_mov_imm(cb, 7, 1)
+    syms.define_label(~rnd4_lbl, cb.len())
+    emit_aese(cb, 0, 4)
+    emit_aesmc(cb, 0, 0)
+    emit_aese(cb, 1, 4)
+    emit_aesmc(cb, 1, 1)
+    emit_aese(cb, 2, 4)
+    emit_aesmc(cb, 2, 2)
+    emit_aese(cb, 3, 4)
+    emit_aesmc(cb, 3, 3)
+    a64_add_imm(cb, 6, 6, 16)
+    a64_qmem(cb, false, 4, 6, 0)
+    a64_add_imm(cb, 7, 7, 1)
+    a64_cmp(cb, 7, 5)
+    a64_branch_reloc(cb, relocs, 0x5400000B, rnd4_lbl, mc.RELOC_ARM64_COND_BR19) // b.lt rnd4
+
+    emit_aese(cb, 0, 4)
+    emit_aese(cb, 1, 4)
+    emit_aese(cb, 2, 4)
+    emit_aese(cb, 3, 4)
+    a64_qmem(cb, false, 4, 6, 16)
+    a64_qmem(cb, false, 5, 2, 0)
+    a64_qmem(cb, false, 6, 2, 16)
+    a64_qmem(cb, false, 7, 2, 32)
+    a64_qmem(cb, false, 21, 2, 48)
+    a64_rrr(cb, 0x6E201C00, 0, 0, 4)
+    a64_rrr(cb, 0x6E201C00, 0, 0, 5)
+    a64_rrr(cb, 0x6E201C00, 1, 1, 4)
+    a64_rrr(cb, 0x6E201C00, 1, 1, 6)
+    a64_rrr(cb, 0x6E201C00, 2, 2, 4)
+    a64_rrr(cb, 0x6E201C00, 2, 2, 7)
+    a64_rrr(cb, 0x6E201C00, 3, 3, 4)
+    a64_rrr(cb, 0x6E201C00, 3, 3, 21)
+    a64_qmem(cb, true, 0, 1, 0)
+    a64_qmem(cb, true, 1, 1, 16)
+    a64_qmem(cb, true, 2, 1, 32)
+    a64_qmem(cb, true, 3, 1, 48)
+    a64_add_imm(cb, 2, 2, 64)
+    a64_add_imm(cb, 1, 1, 64)
+    e32(cb, 0xD1010063) // sub x3, x3, #64
+    a64_branch_reloc(cb, relocs, 0x14000000, l64_lbl, mc.RELOC_ARM64_CALL26)
+
+    syms.define_label(~blk1_lbl, cb.len())
+    e32(cb, 0xF100007F) // cmp x3, #0
+    a64_branch_reloc(cb, relocs, 0x5400000D, ~done_lbl, mc.RELOC_ARM64_COND_BR19) // b.le done
+
+    e32(cb, 0x6E200800 | (16 << 5) | 0)
+    a64_rrr(cb, 0x4EA08400, 16, 16, 17)
+    a64_mov(cb, 6, 4)
+    a64_qmem(cb, false, 4, 6, 0)
+    a64_mov_imm(cb, 7, 1)
+    syms.define_label(~rnd1_lbl, cb.len())
+    emit_aese(cb, 0, 4)
+    emit_aesmc(cb, 0, 0)
+    a64_add_imm(cb, 6, 6, 16)
+    a64_qmem(cb, false, 4, 6, 0)
+    a64_add_imm(cb, 7, 7, 1)
+    a64_cmp(cb, 7, 5)
+    a64_branch_reloc(cb, relocs, 0x5400000B, rnd1_lbl, mc.RELOC_ARM64_COND_BR19) // b.lt rnd1
+
+    emit_aese(cb, 0, 4)
+    a64_qmem(cb, false, 4, 6, 16)
+    a64_rrr(cb, 0x6E201C00, 0, 0, 4)
+
+    e32(cb, 0xF100407F) // cmp x3, #16
+    a64_branch_reloc(cb, relocs, 0x5400000B, ~tail_lbl, mc.RELOC_ARM64_COND_BR19) // b.lt tail
+    a64_qmem(cb, false, 5, 2, 0)
+    a64_rrr(cb, 0x6E201C00, 0, 0, 5)
+    a64_qmem(cb, true, 0, 1, 0)
+    a64_add_imm(cb, 2, 2, 16)
+    a64_add_imm(cb, 1, 1, 16)
+    e32(cb, 0xD1004063) // sub x3, x3, #16
+    a64_branch_reloc(cb, relocs, 0x14000000, blk1_lbl, mc.RELOC_ARM64_CALL26)
+
+    syms.define_label(tail_lbl, cb.len())
+    a64_ldr(cb, 6, 0, 16)
+    a64_qmem(cb, true, 0, 6, 0) // spill final 16B keystream block into caller scratch [iv_ctr16_ptr]
+    syms.define_label(~tbyte_lbl, cb.len())
+    e32(cb, 0x38401447) // ldrb w7, [x2], #1
+    e32(cb, 0x384014C4) // ldrb w4, [x6], #1
+    e32(cb, 0x4A0400E7) // eor w7, w7, w4
+    e32(cb, 0x38001427) // strb w7, [x1], #1
+    e32(cb, 0xF1000463) // subs x3, x3, #1
+    a64_branch_reloc(cb, relocs, 0x5400000C, tbyte_lbl, mc.RELOC_ARM64_COND_BR19) // b.gt tb
+
+    syms.define_label(done_lbl, cb.len())
+    a64_mov_imm(cb, 0, 0)
+    e32(cb, 0xD65F03C0)
+}
+
+pub fn emit_arm64_aes(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.Reloc, label &string, os int, object bool) {
+    syms.define_label(*label, cb.len())
+    if os == target.OS_LINUX && !object { a64_bti_jc(cb) }
+    if *label == AES_SUPPORTED {
+        emit_arm64_crypto_probe(cb, syms, relocs, label, os, object, 3)
+        <<
+    }
+    if *label == AES_GHASH_SUPPORTED {
+        emit_arm64_crypto_probe(cb, syms, relocs, label, os, object, 4)
+        <<
+    }
+    if *label == AES_GHASH {
+        emit_arm64_clmul_blocks(cb, syms, relocs, label)
+        <<
+    }
+    if *label == AES_CTR_XOR {
+        emit_arm64_ctr_xor(cb, syms, relocs, label)
+        <<
+    }
+    a64_ldr(cb, 0, 0, 0)
+    a64_ldr(cb, 1, 1, 0)
+    if *label == AES_DRK {
+        e32(cb, 0x8B021023) // add x3, x1, x2, lsl #4
+        a64_aes_mem(cb, false, 0, 3)
+        a64_aes_mem(cb, true, 0, 0)
+        a64_add_imm(cb, 0, 0, 16)
+        loop := AES_DRK + ".loop"
+        syms.define_label(~loop, cb.len())
+        e32(cb, 0xD1004063) // sub x3, x3, #16
+        a64_aes_mem(cb, false, 0, 3)
+        a64_cmp(cb, 3, 1)
+        done := AES_DRK + ".done"
+        a64_branch_reloc(cb, relocs, 0x54000000, ~done, mc.RELOC_ARM64_COND_BR19)
+        emit_aesimc(cb, 0, 0)
+        a64_aes_mem(cb, true, 0, 0)
+        a64_add_imm(cb, 0, 0, 16)
+        a64_branch_reloc(cb, relocs, 0x14000000, loop, mc.RELOC_ARM64_CALL26)
+        syms.define_label(done, cb.len())
+        a64_aes_mem(cb, true, 0, 0)
+        a64_mov_imm(cb, 0, 1)
+    } else {
+        a64_ldr(cb, 2, 2, 0)
+        a64_aes_mem(cb, false, 0, 1)
+        a64_aes_mem(cb, false, 1, 2)
+        a64_mov_imm(cb, 4, 1)
+        loop := *label + ".loop"
+        syms.define_label(~loop, cb.len())
+        if *label == AES_ENCRYPT {
+            emit_aese(cb, 0, 1)
+            emit_aesmc(cb, 0, 0)
+        } else {
+            emit_aesd(cb, 0, 1)
+            emit_aesimc(cb, 0, 0)
+        }
+        a64_add_imm(cb, 2, 2, 16)
+        a64_aes_mem(cb, false, 1, 2)
+        a64_add_imm(cb, 4, 4, 1)
+        a64_cmp(cb, 4, 3)
+        a64_branch_reloc(cb, relocs, 0x5400000B, loop, mc.RELOC_ARM64_COND_BR19)
+        if *label == AES_ENCRYPT {
+            emit_aese(cb, 0, 1)
+        } else {
+            emit_aesd(cb, 0, 1)
+        }
+        a64_add_imm(cb, 2, 2, 16)
+        a64_aes_mem(cb, false, 1, 2)
+        e32(cb, 0x6E211C00) // eor v0.16b, v0.16b, v1.16b
+        a64_aes_mem(cb, true, 0, 0)
+    }
+    e32(cb, 0xD65F03C0)
+}
+
+fn x64_aes_mem_disp(cb $&mc.CodeBuffer, store bool, vec int, base int, disp int) {
+    xb(cb, 0xF3)
+    x64_rex(cb, false, vec, base, false)
+    xb(cb, 0x0F)
+    if store { xb(cb, 0x7F) } else { xb(cb, 0x6F) }
+    x64_modrm_mem(cb, vec, base, disp)
+}
+
+fn x64_aes_mem(cb $&mc.CodeBuffer, store bool, vec int, base int) {
+    x64_aes_mem_disp(cb, store, vec, base, 0)
+}
+
+fn x64_aes_op(cb $&mc.CodeBuffer, op int, dst int, src int) {
+    xb(cb, 0x66)
+    x64_rex(cb, false, dst, src, false)
+    xb(cb, 0x0F)
+    xb(cb, 0x38)
+    xb(cb, op)
+    x64_modrm_rr(cb, dst, src)
+}
+
+fn x64_pclmulqdq(cb $&mc.CodeBuffer, dst int, src int, imm int) {
+    xb(cb, 0x66)
+    x64_rex(cb, false, dst, src, false)
+    xb(cb, 0x0F)
+    xb(cb, 0x3A)
+    xb(cb, 0x44)
+    x64_modrm_rr(cb, dst, src)
+    xb(cb, imm & 0xFF)
+}
+
+fn x64_psdq_imm(cb $&mc.CodeBuffer, digit int, r int, imm int) {
+    xb(cb, 0x66)
+    x64_rex(cb, false, 0, r, false)
+    xb(cb, 0x0F)
+    xb(cb, 0x73)
+    x64_modrm_rr(cb, digit, r)
+    xb(cb, imm & 0xFF)
+}
+
+fn x64_clmul_fold(cb $&mc.CodeBuffer, dst int, src int) {
+    x64_pshufd(cb, dst, src, 0x4E, false)
+    x64_vec_rr(cb, 0xEF, dst, src)
+}
+
+// Reduces accumulated Karatsuba components (xmm3 = L, xmm6 = H, xmm4 = T) in the pshufb-reversed
+// domain via <<1 + 2-PCLMULQDQ Gueron-Kounavis reduction with xmm9 = [0xC2<<56, 0xC2<<56].
+fn x64_clmul_reduce(cb $&mc.CodeBuffer, dst int) {
+    x64_vec_rr(cb, 0xEF, 4, 3) // xmm4 = T ^ L
+    x64_vec_rr(cb, 0xEF, 4, 6) // xmm4 = M = T ^ L ^ H
+    x64_movapd(cb, 5, 4)
+    x64_psdq_imm(cb, 7, 5, 8)  // pslldq xmm5, 8
+    x64_psdq_imm(cb, 3, 4, 8)  // psrldq xmm4, 8
+    x64_vec_rr(cb, 0xEF, 3, 5) // xmm3 = lo
+    x64_vec_rr(cb, 0xEF, 6, 4) // xmm6 = hi
+
+    // 256-bit left shift << 1 on [xmm3, xmm6]
+    x64_movapd(cb, 4, 3)
+    x64_psrlq_imm(cb, 4, 63, false)
+    x64_movapd(cb, 5, 4)
+    x64_psdq_imm(cb, 3, 5, 8)
+    x64_psdq_imm(cb, 7, 4, 8)
+    x64_psllq_imm(cb, 3, 1, false)
+    x64_vec_rr(cb, 0xEB, 3, 4)
+    x64_movapd(cb, 4, 6)
+    x64_psrlq_imm(cb, 4, 63, false)
+    x64_psdq_imm(cb, 7, 4, 8)
+    x64_psllq_imm(cb, 6, 1, false)
+    x64_vec_rr(cb, 0xEB, 6, 4)
+    x64_vec_rr(cb, 0xEB, 6, 5)
+
+    // 2-PCLMULQDQ fast modular reduction modulo x^128 + x^127 + x^126 + x^121 + 1
+    x64_movapd(cb, 4, 3)
+    x64_pclmulqdq(cb, 4, 9, 0x00)
+    x64_pshufd(cb, 5, 3, 0x4E, false)
+    x64_vec_rr(cb, 0xEF, 4, 5)
+    x64_pshufd(cb, 5, 4, 0x4E, false)
+    x64_pclmulqdq(cb, 4, 9, 0x00)
+    x64_vec_rr(cb, 0xEF, 6, 5)
+    x64_vec_rr(cb, 0xEF, 6, 4)
+    if dst != 6 {
+        x64_movapd(cb, dst, 6)
+    }
+}
+
+fn x64_clmul_mul1(cb $&mc.CodeBuffer, dst int, u int, p int, pk int) {
+    x64_movapd(cb, 3, u)
+    x64_pclmulqdq(cb, 3, p, 0x00)
+    x64_movapd(cb, 6, u)
+    x64_pclmulqdq(cb, 6, p, 0x11)
+    x64_clmul_fold(cb, 4, u)
+    x64_pclmulqdq(cb, 4, pk, 0x00)
+    x64_clmul_reduce(cb, dst)
+}
+
+fn x64_clmul_acc(cb $&mc.CodeBuffer, u int, p int, pk int) {
+    x64_movapd(cb, 5, u)
+    x64_pclmulqdq(cb, 5, p, 0x00)
+    x64_vec_rr(cb, 0xEF, 3, 5)
+    x64_movapd(cb, 5, u)
+    x64_pclmulqdq(cb, 5, p, 0x11)
+    x64_vec_rr(cb, 0xEF, 6, 5)
+    x64_clmul_fold(cb, 5, u)
+    x64_pclmulqdq(cb, 5, pk, 0x00)
+    x64_vec_rr(cb, 0xEF, 4, 5)
+}
+
+fn x64_set_clmul_feat_bit(cb $&mc.CodeBuffer) {
+    // AES-NI + SSSE3 + PCLMULQDQ: CPUID.1:ECX[25] & ECX[9] & ECX[1] -> bit 5 (0x20) in r9.
+    x64_mov(cb, X_RAX, X_R10)
+    xb(cb, 0x48)
+    xb(cb, 0xC1)
+    xb(cb, 0xE8)
+    xb(cb, 24) // shr rax, 24 (bit 1 = ECX[25])
+    x64_mov(cb, X_RCX, X_R10)
+    xb(cb, 0x48)
+    xb(cb, 0xC1)
+    xb(cb, 0xE9)
+    xb(cb, 8) // shr rcx, 8 (bit 1 = ECX[9])
+    x64_op_rr(cb, 0x21, X_RCX, X_RAX)
+    x64_op_rr(cb, 0x21, X_R10, X_RAX)
+    x64_alu_imm(cb, 4, X_RAX, 2)
+    xb(cb, 0x48)
+    xb(cb, 0xC1)
+    xb(cb, 0xE0)
+    xb(cb, 4) // shl rax, 4 -> bit 5 (0x20)
+    x64_op_rr(cb, 0x09, X_RAX, X_R9)
+}
+
+// Probes x86-64 CPUID features (bit 1: AES-NI, bit 2: SHA-NI + SSSE3, bit 5: AES-NI + PCLMULQDQ + SSSE3)
+// and caches the bitmask in [r15 + X64_CPU_FEAT_OFFSET] on hosted and XuOS targets.
+fn emit_x64_cpu_probe(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.Reloc, label &string, os int, bit int) {
+    can_cache := os == target.OS_MACOS || os == target.OS_LINUX || os == target.OS_WINDOWS || os == target.OS_XUOS
+    cached_lbl := *label + ".cached"
+    done_lbl := *label + ".done"
+    if can_cache {
+        x64_ldr(cb, X_RAX, X_R15, X64_CPU_FEAT_OFFSET)
+        x64_test(cb, X_RAX)
+        x64_jcc(cb, relocs, CC_NE, ~cached_lbl)
+    }
+    xb(cb, 0x53) // push rbx, preserved by the internal ABI
+    x64_mov_imm(cb, X_RAX, 0)
+    xb(cb, 0x0F)
+    xb(cb, 0xA2) // cpuid leaf 0 -> eax = max leaf
+    x64_mov(cb, X_R8, X_RAX)
+    x64_mov_imm(cb, X_R9, 1) // bit 0 = probed
+    x64_cmp_imm8(cb, X_R8, 1)
+    x64_jcc(cb, relocs, CC_L, ~done_lbl)
+    x64_mov_imm(cb, X_RAX, 1)
+    xb(cb, 0x0F)
+    xb(cb, 0xA2) // cpuid leaf 1 -> ecx
+    x64_mov(cb, X_R10, X_RCX)
+    // AES-NI: CPUID.1:ECX[25] -> bit 1 (0x02)
+    x64_mov(cb, X_RAX, X_R10)
+    xb(cb, 0x48)
+    xb(cb, 0xC1)
+    xb(cb, 0xE8)
+    xb(cb, 24) // shr rax, 24
+    x64_alu_imm(cb, 4, X_RAX, 2)
+    x64_op_rr(cb, 0x09, X_RAX, X_R9)
+    x64_set_clmul_feat_bit(cb)
+    // SHA-NI + SSSE3: max_leaf >= 7, CPUID.1:ECX[9], CPUID.7.0:EBX[29] -> bit 2 (0x04)
+    x64_cmp_imm8(cb, X_R8, 7)
+    x64_jcc(cb, relocs, CC_L, ~done_lbl)
+    x64_mov(cb, X_RAX, X_R10)
+    x64_alu_imm(cb, 4, X_RAX, 0x200)
+    x64_test(cb, X_RAX)
+    x64_jcc(cb, relocs, CC_E, ~done_lbl)
+    x64_mov_imm(cb, X_RAX, 7)
+    x64_mov_imm(cb, X_RCX, 0)
+    xb(cb, 0x0F)
+    xb(cb, 0xA2) // cpuid leaf 7 subleaf 0 -> ebx
+    x64_mov(cb, X_RAX, X_RBX)
+    xb(cb, 0x48)
+    xb(cb, 0xC1)
+    xb(cb, 0xE8)
+    xb(cb, 27) // shr rax, 27
+    x64_alu_imm(cb, 4, X_RAX, 4)
+    x64_op_rr(cb, 0x09, X_RAX, X_R9)
+    syms.define_label(done_lbl, cb.len())
+    x64_mov(cb, X_RAX, X_R9)
+    if can_cache {
+        x64_str(cb, X_RAX, X_R15, X64_CPU_FEAT_OFFSET)
+    }
+    xb(cb, 0x5B) // pop rbx
+    syms.define_label(cached_lbl, cb.len())
+    xb(cb, 0x48)
+    xb(cb, 0xC1)
+    xb(cb, 0xE8)
+    xb(cb, bit) // shr rax, bit
+    x64_alu_imm(cb, 4, X_RAX, 1)
+    x64_ret(cb)
+}
+
+// Hardware 4-block aggregated Karatsuba PCLMULQDQ + SSSE3 PSHUFB NIST SP 800-38D GF(2^128) kernel:
+// rdi = state16_ptr, rsi = h16_ptr, rdx = data_ptr, rcx = blocks16 -> rax = 0.
+fn emit_x64_clmul_blocks(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.Reloc, label &string) {
+    done_lbl := *label + ".x64_gh_done"
+    blk4_lbl := *label + ".x64_gh_blk4"
+    blk1_lbl := *label + ".x64_gh_blk1"
+    tail_lbl := *label + ".x64_gh_tail1"
+    store_lbl := *label + ".x64_gh_store"
+
+    x64_test(cb, X_RCX)
+    x64_jcc(cb, relocs, CC_LE, ~done_lbl)
+
+    x64_add_rsp(cb, -128)
+    for i in 0:8 {
+        x64_aes_mem_disp(cb, true, 8 + i, X_RSP, i * 16)
+    }
+
+    x64_mov_imm(cb, X_RAX, 0x08090A0B0C0D0E0F)
+    x64_movq_to_xmm(cb, 7, X_RAX)
+    x64_mov_imm(cb, X_RAX, 0x0001020304050607)
+    xb(cb, 0x66)
+    xb(cb, 0x48)
+    xb(cb, 0x0F)
+    xb(cb, 0x3A)
+    xb(cb, 0x22)
+    xb(cb, 0xF8)
+    xb(cb, 0x01) // pinsrq xmm7, rax, 1 ([15..0] byte-reverse mask)
+
+    x64_mov_imm(cb, X_RAX, -4467570830351532032) // 0xC200000000000000
+    x64_movq_to_xmm(cb, 9, X_RAX)
+    x64_pshufd(cb, 9, 9, 0x44, false)
+
+    x64_aes_mem(cb, false, 0, X_RDI)
+    x64_aes_op(cb, 0x00, 0, 7) // pshufb xmm0, xmm7 (Y)
+    x64_aes_mem(cb, false, 1, X_RSI)
+    x64_aes_op(cb, 0x00, 1, 7) // pshufb xmm1, xmm7 (H^1)
+    x64_clmul_fold(cb, 8, 1)   // xmm8 = fold(H^1)
+
+    x64_cmp_imm8(cb, X_RCX, 4)
+    x64_jcc(cb, relocs, CC_L, ~blk1_lbl)
+
+    // Precompute H^2 (xmm10, fold xmm11), H^3 (xmm12, fold xmm13), H^4 (xmm14, fold xmm15).
+    x64_clmul_mul1(cb, 10, 1, 1, 8)
+    x64_clmul_fold(cb, 11, 10)
+    x64_clmul_mul1(cb, 12, 10, 1, 8)
+    x64_clmul_fold(cb, 13, 12)
+    x64_clmul_mul1(cb, 14, 10, 10, 11)
+    x64_clmul_fold(cb, 15, 14)
+
+    syms.define_label(~blk4_lbl, cb.len())
+    x64_cmp_imm8(cb, X_RCX, 4)
+    x64_jcc(cb, relocs, CC_L, ~blk1_lbl)
+
+    x64_aes_mem_disp(cb, false, 2, X_RDX, 0)
+    x64_aes_op(cb, 0x00, 2, 7)
+    x64_vec_rr(cb, 0xEF, 0, 2) // U0 = Y ^ X0
+    x64_movapd(cb, 3, 0)
+    x64_pclmulqdq(cb, 3, 14, 0x00)
+    x64_movapd(cb, 6, 0)
+    x64_pclmulqdq(cb, 6, 14, 0x11)
+    x64_clmul_fold(cb, 4, 0)
+    x64_pclmulqdq(cb, 4, 15, 0x00)
+
+    x64_aes_mem_disp(cb, false, 2, X_RDX, 16)
+    x64_aes_op(cb, 0x00, 2, 7)
+    x64_clmul_acc(cb, 2, 12, 13) // + X1 * H^3
+
+    x64_aes_mem_disp(cb, false, 2, X_RDX, 32)
+    x64_aes_op(cb, 0x00, 2, 7)
+    x64_clmul_acc(cb, 2, 10, 11) // + X2 * H^2
+
+    x64_aes_mem_disp(cb, false, 2, X_RDX, 48)
+    x64_aes_op(cb, 0x00, 2, 7)
+    x64_clmul_acc(cb, 2, 1, 8)   // + X3 * H^1
+
+    x64_clmul_reduce(cb, 0)
+    x64_alu_imm(cb, 0, X_RDX, 64)
+    x64_alu_imm(cb, 5, X_RCX, 4)
+    x64_jmp(cb, relocs, blk4_lbl)
+
+    syms.define_label(~blk1_lbl, cb.len())
+    x64_test(cb, X_RCX)
+    x64_jcc(cb, relocs, CC_LE, ~store_lbl)
+
+    syms.define_label(~tail_lbl, cb.len())
+    x64_aes_mem(cb, false, 2, X_RDX)
+    x64_aes_op(cb, 0x00, 2, 7)
+    x64_vec_rr(cb, 0xEF, 0, 2)
+    x64_clmul_mul1(cb, 0, 0, 1, 8)
+    x64_alu_imm(cb, 0, X_RDX, 16)
+    x64_alu_imm(cb, 5, X_RCX, 1)
+    x64_jcc(cb, relocs, CC_G, tail_lbl)
+
+    syms.define_label(store_lbl, cb.len())
+    x64_aes_op(cb, 0x00, 0, 7)
+    x64_aes_mem(cb, true, 0, X_RDI)
+    for i in 0:8 {
+        x64_aes_mem_disp(cb, false, 8 + i, X_RSP, i * 16)
+    }
+    x64_add_rsp(cb, 128)
+    syms.define_label(done_lbl, cb.len())
+    x64_mov_imm(cb, X_RAX, 0)
+    x64_ret(cb)
+}
+
+// Wide x86-64 8-block (128B) + 4-block (64B) pipelined AES-NI CTR XOR kernel:
+// rdi = ctx_ptr (&[3]int = [rk_ptr, nr, iv_ctr16_ptr]), rsi = dst_ptr, rdx = src_ptr, rcx = nbytes.
+fn emit_x64_ctr_xor(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.Reloc, label &string) {
+    done_lbl := *label + ".done"
+    l128_lbl := *label + ".l128"
+    rnd8_lbl := *label + ".rnd8"
+    l128_out := *label + ".l128_out"
+    l64_lbl := *label + ".l64"
+    rnd4_lbl := *label + ".rnd4"
+    blk1_lbl := *label + ".blk1"
+    rnd1_lbl := *label + ".rnd1"
+    tail_lbl := *label + ".tail"
+    tbyte_lbl := *label + ".tb"
+
+    x64_test(cb, X_RCX)
+    x64_jcc(cb, relocs, CC_LE, ~done_lbl)
+
+    x64_ldr(cb, X_R8, X_RDI, 0)   // r8 = rk_ptr
+    x64_ldr(cb, X_R9, X_RDI, 8)   // r9 = nr
+    x64_ldr(cb, X_R10, X_RDI, 16) // r10 = iv_ctr16_ptr
+
+    x64_aes_mem(cb, false, 6, X_R10) // movdqu xmm6, [r10]
+    x64_mov_imm(cb, X_RAX, 0x0706050403020100)
+    x64_movq_to_xmm(cb, 7, X_RAX)
+    x64_mov_imm(cb, X_RAX, 0x0C0D0E0F0B0A0908)
+    xb(cb, 0x66)
+    xb(cb, 0x48)
+    xb(cb, 0x0F)
+    xb(cb, 0x3A)
+    xb(cb, 0x22)
+    xb(cb, 0xF8)
+    xb(cb, 0x01) // pinsrq xmm7, rax, 1
+    x64_aes_op(cb, 0x00, 6, 7) // pshufb xmm6, xmm7 (lane 3 -> host u32 counter)
+
+    x64_vec_rr(cb, 0xEF, 5, 5) // pxor xmm5, xmm5
+    x64_mov_imm(cb, X_RAX, 0x0000000100000000)
+    xb(cb, 0x66)
+    xb(cb, 0x48)
+    xb(cb, 0x0F)
+    xb(cb, 0x3A)
+    xb(cb, 0x22)
+    xb(cb, 0xE8)
+    xb(cb, 0x01) // pinsrq xmm5, rax, 1 ([0, 0, 0, 1])
+
+    x64_alu_imm(cb, 7, X_RCX, 128)
+    x64_jcc(cb, relocs, CC_L, ~l64_lbl)
+
+    x64_add_rsp(cb, -64)
+    for s in 0:4 {
+        x64_aes_mem_disp(cb, true, 8 + s, X_RSP, s * 16)
+    }
+
+    syms.define_label(~l128_lbl, cb.len())
+    x64_alu_imm(cb, 7, X_RCX, 128)
+    x64_jcc(cb, relocs, CC_L, ~l128_out)
+
+    for k in 0:4 {
+        x64_movapd(cb, k, 6)
+        x64_vec_rr(cb, 0xFE, 6, 5)
+        x64_aes_op(cb, 0x00, k, 7)
+    }
+    for k in 0:4 {
+        vr := 8 + k
+        x64_movapd(cb, vr, 6)
+        x64_vec_rr(cb, 0xFE, 6, 5)
+        x64_aes_op(cb, 0x00, vr, 7)
+    }
+
+    x64_mov(cb, X_RAX, X_R8)
+    x64_aes_mem(cb, false, 4, X_RAX)
+    for k in 0:4 {
+        x64_vec_rr(cb, 0xEF, k, 4)
+    }
+    for k in 0:4 {
+        x64_vec_rr(cb, 0xEF, 8 + k, 4)
+    }
+    x64_mov(cb, X_R11, X_R9)
+    x64_alu_imm(cb, 5, X_R11, 1)
+
+    syms.define_label(~rnd8_lbl, cb.len())
+    x64_alu_imm(cb, 0, X_RAX, 16)
+    x64_aes_mem(cb, false, 4, X_RAX)
+    for k in 0:4 {
+        x64_aes_op(cb, 0xDC, k, 4)
+    }
+    for k in 0:4 {
+        x64_aes_op(cb, 0xDC, 8 + k, 4)
+    }
+    x64_alu_imm(cb, 5, X_R11, 1)
+    x64_jcc(cb, relocs, CC_NE, rnd8_lbl)
+
+    x64_alu_imm(cb, 0, X_RAX, 16)
+    x64_aes_mem(cb, false, 4, X_RAX)
+    for k in 0:4 {
+        x64_aes_op(cb, 0xDD, k, 4)
+    }
+    for k in 0:4 {
+        x64_aes_op(cb, 0xDD, 8 + k, 4)
+    }
+    for k in 0:4 {
+        x64_aes_mem_disp(cb, false, 4, X_RDX, k * 16)
+        x64_vec_rr(cb, 0xEF, k, 4)
+        x64_aes_mem_disp(cb, true, k, X_RSI, k * 16)
+    }
+    for k in 0:4 {
+        vr := 8 + k
+        off := 64 + k * 16
+        x64_aes_mem_disp(cb, false, 4, X_RDX, off)
+        x64_vec_rr(cb, 0xEF, vr, 4)
+        x64_aes_mem_disp(cb, true, vr, X_RSI, off)
+    }
+    x64_alu_imm(cb, 0, X_RDX, 128)
+    x64_alu_imm(cb, 0, X_RSI, 128)
+    x64_alu_imm(cb, 5, X_RCX, 128)
+    x64_jmp(cb, relocs, l128_lbl)
+
+    syms.define_label(~l128_out, cb.len())
+    for s in 0:4 {
+        x64_aes_mem_disp(cb, false, 8 + s, X_RSP, s * 16)
+    }
+    x64_add_rsp(cb, 64)
+
+    syms.define_label(~l64_lbl, cb.len())
+    x64_cmp_imm8(cb, X_RCX, 64)
+    x64_jcc(cb, relocs, CC_L, ~blk1_lbl)
+
+    for k in 0:4 {
+        x64_vec_rr(cb, 0x6F, k, 6) // movdqa xmmK, xmm6
+        x64_vec_rr(cb, 0xFE, 6, 5) // paddd xmm6, xmm5
+        x64_aes_op(cb, 0x00, k, 7) // pshufb xmmK, xmm7
+    }
+
+    x64_mov(cb, X_RAX, X_R8)
+    x64_aes_mem(cb, false, 4, X_RAX)
+    for k in 0:4 {
+        x64_vec_rr(cb, 0xEF, k, 4) // pxor xmmK, xmm4
+    }
+    x64_mov(cb, X_R11, X_R9)
+    x64_alu_imm(cb, 5, X_R11, 1)
+
+    syms.define_label(~rnd4_lbl, cb.len())
+    x64_alu_imm(cb, 0, X_RAX, 16)
+    x64_aes_mem(cb, false, 4, X_RAX)
+    for k in 0:4 {
+        x64_aes_op(cb, 0xDC, k, 4) // aesenc xmmK, xmm4
+    }
+    x64_alu_imm(cb, 5, X_R11, 1)
+    x64_jcc(cb, relocs, CC_NE, rnd4_lbl)
+
+    x64_alu_imm(cb, 0, X_RAX, 16)
+    x64_aes_mem(cb, false, 4, X_RAX)
+    for k in 0:4 {
+        x64_aes_op(cb, 0xDD, k, 4) // aesenclast xmmK, xmm4
+    }
+    for k in 0:4 {
+        x64_aes_mem_disp(cb, false, 4, X_RDX, k * 16)
+        x64_vec_rr(cb, 0xEF, k, 4)
+        x64_aes_mem_disp(cb, true, k, X_RSI, k * 16)
+    }
+    x64_alu_imm(cb, 0, X_RDX, 64)
+    x64_alu_imm(cb, 0, X_RSI, 64)
+    x64_alu_imm(cb, 5, X_RCX, 64)
+    x64_jmp(cb, relocs, l64_lbl)
+
+    syms.define_label(~blk1_lbl, cb.len())
+    x64_test(cb, X_RCX)
+    x64_jcc(cb, relocs, CC_LE, ~done_lbl)
+
+    x64_vec_rr(cb, 0x6F, 0, 6)
+    x64_vec_rr(cb, 0xFE, 6, 5)
+    x64_aes_op(cb, 0x00, 0, 7)
+
+    x64_mov(cb, X_RAX, X_R8)
+    x64_aes_mem(cb, false, 4, X_RAX)
+    x64_vec_rr(cb, 0xEF, 0, 4)
+    x64_mov(cb, X_R11, X_R9)
+    x64_alu_imm(cb, 5, X_R11, 1)
+
+    syms.define_label(~rnd1_lbl, cb.len())
+    x64_alu_imm(cb, 0, X_RAX, 16)
+    x64_aes_mem(cb, false, 4, X_RAX)
+    x64_aes_op(cb, 0xDC, 0, 4)
+    x64_alu_imm(cb, 5, X_R11, 1)
+    x64_jcc(cb, relocs, CC_NE, rnd1_lbl)
+
+    x64_alu_imm(cb, 0, X_RAX, 16)
+    x64_aes_mem(cb, false, 4, X_RAX)
+    x64_aes_op(cb, 0xDD, 0, 4)
+
+    x64_cmp_imm8(cb, X_RCX, 16)
+    x64_jcc(cb, relocs, CC_L, ~tail_lbl)
+    x64_aes_mem(cb, false, 4, X_RDX)
+    x64_vec_rr(cb, 0xEF, 0, 4)
+    x64_aes_mem(cb, true, 0, X_RSI)
+    x64_alu_imm(cb, 0, X_RDX, 16)
+    x64_alu_imm(cb, 0, X_RSI, 16)
+    x64_alu_imm(cb, 5, X_RCX, 16)
+    x64_jmp(cb, relocs, blk1_lbl)
+
+    syms.define_label(tail_lbl, cb.len())
+    x64_aes_mem(cb, true, 0, X_R10)
+    syms.define_label(~tbyte_lbl, cb.len())
+    x64_load(cb, 1, X_RAX, X_RDX, 0)
+    x64_load(cb, 1, X_R11, X_R10, 0)
+    x64_op_rr(cb, 0x31, X_R11, X_RAX)
+    x64_store(cb, 1, X_RAX, X_RSI, 0)
+    x64_alu_imm(cb, 0, X_RDX, 1)
+    x64_alu_imm(cb, 0, X_R10, 1)
+    x64_alu_imm(cb, 0, X_RSI, 1)
+    x64_alu_imm(cb, 5, X_RCX, 1)
+    x64_jcc(cb, relocs, CC_G, tbyte_lbl)
+
+    syms.define_label(done_lbl, cb.len())
+    x64_mov_imm(cb, X_RAX, 0)
+    x64_ret(cb)
+}
+
+pub fn emit_x64_aes(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.Reloc, label &string, os int, emit_cfi bool) {
+    syms.define_label(*label, cb.len())
+    if emit_cfi { x64_endbr64(cb) }
+    if *label == AES_SUPPORTED {
+        emit_x64_cpu_probe(cb, syms, relocs, label, os, 1)
+        <<
+    }
+    if *label == AES_GHASH_SUPPORTED {
+        emit_x64_cpu_probe(cb, syms, relocs, label, os, 5)
+        <<
+    }
+    if *label == AES_GHASH {
+        emit_x64_clmul_blocks(cb, syms, relocs, label)
+        <<
+    }
+    if *label == AES_CTR_XOR {
+        emit_x64_ctr_xor(cb, syms, relocs, label)
+        <<
+    }
+    x64_ldr(cb, X_RDI, X_RDI, 0)
+    x64_ldr(cb, X_RSI, X_RSI, 0)
+    if *label == AES_DRK {
+        x64_mov(cb, X_RAX, X_RDX)
+        xb(cb, 0x48)
+        xb(cb, 0xC1)
+        xb(cb, 0xE0)
+        xb(cb, 4) // shl rax, 4
+        x64_op_rr(cb, 0x01, X_RSI, X_RAX)
+        x64_aes_mem(cb, false, 0, X_RAX)
+        x64_aes_mem(cb, true, 0, X_RDI)
+        x64_alu_imm(cb, 0, X_RDI, 16)
+        loop := AES_DRK + ".loop"
+        syms.define_label(~loop, cb.len())
+        x64_alu_imm(cb, 5, X_RAX, 16)
+        x64_aes_mem(cb, false, 0, X_RAX)
+        x64_op_rr(cb, 0x39, X_RSI, X_RAX)
+        done := x64_jshort(cb, CC_E)
+        x64_aes_op(cb, 0xDB, 0, 0) // aesimc
+        x64_aes_mem(cb, true, 0, X_RDI)
+        x64_alu_imm(cb, 0, X_RDI, 16)
+        x64_jmp(cb, relocs, loop)
+        x64_land(cb, done)
+        x64_aes_mem(cb, true, 0, X_RDI)
+        x64_mov_imm(cb, X_RAX, 1)
+    } else {
+        x64_ldr(cb, X_RDX, X_RDX, 0)
+        x64_aes_mem(cb, false, 0, X_RSI)
+        x64_aes_mem(cb, false, 1, X_RDX)
+        xb(cb, 0x66)
+        xb(cb, 0x0F)
+        xb(cb, 0xEF)
+        xb(cb, 0xC1) // pxor xmm0, xmm1
+        x64_alu_imm(cb, 5, X_RCX, 1)
+        loop := *label + ".loop"
+        syms.define_label(~loop, cb.len())
+        x64_alu_imm(cb, 0, X_RDX, 16)
+        x64_aes_mem(cb, false, 1, X_RDX)
+        $op := 0xDC
+        if *label == AES_DECRYPT { op = 0xDE }
+        x64_aes_op(cb, op, 0, 1)
+        x64_alu_imm(cb, 5, X_RCX, 1)
+        x64_jcc(cb, relocs, CC_NE, loop)
+        x64_alu_imm(cb, 0, X_RDX, 16)
+        x64_aes_mem(cb, false, 1, X_RDX)
+        x64_aes_op(cb, op + 1, 0, 1)
+        x64_aes_mem(cb, true, 0, X_RDI)
+    }
+    x64_ret(cb)
+}

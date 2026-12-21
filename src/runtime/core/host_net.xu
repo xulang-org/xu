@@ -1,0 +1,1993 @@
+@runtime/core
+// Hosted socket builtins (see host.xu). Socket domains, types, levels and
+// option names are host numbers chosen by the caller.
+
+// poll and WSAPoll take a signed 32-bit millisecond timeout.
+const POLL_TIMEOUT_MAX_MS = 2147483647
+
+fn host_sock_ok(okp int, op string, r int) int {
+    if r < 0 {
+        << host_err(op, 0, 0 - r)
+    }
+    << host_ok(okp, r)
+}
+
+// Socket address header: macOS {len u8, family u8}, Linux {family u16}.
+fn host_sa_head(sa int, len int, family int) {
+    if host_linux() || host_win() {
+        rt_store(sa, 1, family)
+        rt_store(sa + 1, 1, 0)
+    } else {
+        rt_store(sa, 1, len)
+        rt_store(sa + 1, 1, family)
+    }
+}
+
+fn host_sa_family(sa int) int {
+    if host_linux() || host_win() {
+        << rt_load(sa, 1) | (rt_load(sa + 1, 1) << 8)
+    }
+    << rt_load(sa + 1, 1)
+}
+
+struct HostSockIn4 {
+    w0 int
+    w1 int
+}
+
+fn host_fill_sa_in4(sa int, a int, b int, c int, d int, port int) {
+    rt_store(sa, 8, 0)
+    rt_store(sa + 8, 8, 0)
+    host_sa_head(sa, 16, 2)
+    rt_store(sa + 2, 1, (port >> 8) & 255)
+    rt_store(sa + 3, 1, port & 255)
+    rt_store(sa + 4, 1, a & 255)
+    rt_store(sa + 5, 1, b & 255)
+    rt_store(sa + 6, 1, c & 255)
+    rt_store(sa + 7, 1, d & 255)
+}
+
+fn host_sa_in6(ip int, port int) int {
+    sa := alloc(32)
+    $af6 := host_nr(30, 10)
+    if host_win() {
+        af6 = 23
+    }
+    host_sa_head(sa, 28, af6)
+    rt_store(sa + 2, 1, (port >> 8) & 255)
+    rt_store(sa + 3, 1, port & 255)
+    mem_copy(sa + 8, desc_ptr(ip), 16)
+    << sa
+}
+
+fn host_sa_unix(path int) int {
+    sa := alloc(112)
+    host_sa_head(sa, 106, 1)
+    mem_copy(sa + 2, desc_ptr(path), desc_len(path))
+    << sa
+}
+
+fn host_sock_bind(fd int, sa int, len int) int {
+    if host_xuos() && xuos_is_tcp_vfd(fd) {
+        << xuos_tcp_bind4(fd, sa, len)
+    }
+    if host_xuos() && xuos_is_unix_vfd(fd) {
+        << xuos_unix_bind(fd, sa, len)
+    }
+    if host_win() {
+        << win_sock_bind(fd, sa, len)
+    }
+    << rt_syscall(host_nr(104, 200), fd, sa, len, 0, 0, 0)
+}
+
+fn host_sock_connect(fd int, sa int, len int) int {
+    if host_xuos() && xuos_is_unix_vfd(fd) {
+        << xuos_unix_connect(fd, sa, len)
+    }
+    if host_win() {
+        << win_sock_connect(fd, sa, len)
+    }
+    while true {
+        r := rt_syscall(host_nr(98, 203), fd, sa, len, 0, 0, 0)
+        if r != 0 - EINTR {
+            << r
+        }
+    }
+    << 0
+}
+
+fn host_sock_setopt(fd int, level int, opt int, val int, len int) int {
+    if host_xuos() && (xuos_is_tcp_vfd(fd) || xuos_is_unix_vfd(fd)) {
+        << 0
+    }
+    if host_win() {
+        << win_sock_setopt(fd, level, opt, val, len)
+    }
+    << rt_syscall(host_nr(105, 208), fd, level, opt, val, len, 0)
+}
+
+fn host_sock_timeout_option(events int) int {
+    if (events & 1) != 0 {
+        << host_nr(4102, 20) // SO_RCVTIMEO
+    }
+    << host_nr(4101, 21) // SO_SNDTIMEO
+}
+
+// Per-fd socket timeout cache (16 bytes per fd: rcv word at +0, snd word at +8).
+// Value encoding: 0 = uncached, 1 = blocking (-1 ms), ms + 1 = timeout ms.
+fn host_fd_slot(fd int) int {
+    if host_win() {
+        if !win_is_sock(fd) {
+            << -1
+        }
+        raw := fd - WIN_SOCK_TAG
+        if raw < 0 {
+            << -1
+        }
+        << raw >> 2
+    }
+    if fd < 0 {
+        << -1
+    }
+    << fd
+}
+
+fn host_fd_timeo_ptr(fd int, create bool) int {
+    slot := host_fd_slot(fd)
+    if slot < 0 || slot >= 65536 {
+        << 0
+    }
+    cap := atomic_load(c_ptr(rt_globals() + G_FD_TIMEO_CAP * 8))
+    if slot < cap {
+        base := atomic_load(c_ptr(rt_globals() + G_FD_TIMEO * 8))
+        if base != 0 {
+            << base + slot * 16
+        }
+    }
+    if !create {
+        << 0
+    }
+    mt := rt_mt_active()
+    if mt { spin_lock(G_IO_LOCK) }
+    c := atomic_load(c_ptr(rt_globals() + G_FD_TIMEO_CAP * 8))
+    if slot >= c {
+        $ncap := c
+        if ncap < 4096 {
+            ncap = 4096
+        }
+        while ncap <= slot {
+            ncap = ncap * 2
+        }
+        if ncap > 65536 {
+            ncap = 65536
+        }
+        buf := alloc(ncap * 16)
+        old := atomic_load(c_ptr(rt_globals() + G_FD_TIMEO * 8))
+        if c > 0 && old != 0 {
+            mem_copy(buf, old, c * 16)
+        }
+        // Publish table pointer before capacity so lock-free readers never observe
+        // a raised cap with a stale/null base, and retain old table to avoid UAF.
+        atomic_store(c_ptr(rt_globals() + G_FD_TIMEO * 8), buf)
+        atomic_store(c_ptr(rt_globals() + G_FD_TIMEO_CAP * 8), ncap)
+    }
+    base := atomic_load(c_ptr(rt_globals() + G_FD_TIMEO * 8))
+    if mt { spin_unlock(G_IO_LOCK) }
+    << base + slot * 16
+}
+
+fn host_fd_timeo_clear(fd int) {
+    p := host_fd_timeo_ptr(fd, false)
+    if p != 0 {
+        atomic_store(c_ptr(p), 0)
+        atomic_store(c_ptr(p + 8), 0)
+    }
+}
+
+fn host_ns_to_ms_ceil(ns int) int {
+    if ns <= 0 {
+        << 0
+    }
+    max_ns := POLL_TIMEOUT_MAX_MS * 1000000
+    if ns >= max_ns {
+        << POLL_TIMEOUT_MAX_MS
+    }
+    << (ns + 999999) / 1000000
+}
+
+fn host_fd_timeo_enc(ms int) int {
+    if ms <= 0 {
+        << 1
+    }
+    << min_int(ms, POLL_TIMEOUT_MAX_MS) + 1
+}
+
+fn host_fd_timeo_set_both(fd int, ms int) {
+    p := host_fd_timeo_ptr(fd, true)
+    if p != 0 {
+        enc := host_fd_timeo_enc(ms)
+        atomic_store(c_ptr(p), enc)
+        atomic_store(c_ptr(p + 8), enc)
+    }
+}
+
+fn host_fd_timeo_get(fd int, events int) int {
+    slot := host_fd_slot(fd)
+    if slot < 0 || slot >= 65536 {
+        << 0
+    }
+    cap := atomic_load(c_ptr(rt_globals() + G_FD_TIMEO_CAP * 8))
+    if slot >= cap {
+        << 0
+    }
+    base := atomic_load(c_ptr(rt_globals() + G_FD_TIMEO * 8))
+    if base == 0 {
+        << 0
+    }
+    $off := 8
+    if (events & 1) != 0 {
+        off = 0
+    }
+    << atomic_load(c_ptr(base + slot * 16 + off))
+}
+
+fn host_fd_timeo_store(fd int, events int, ms int) {
+    p := host_fd_timeo_ptr(fd, true)
+    if p != 0 {
+        $off := 8
+        if (events & 1) != 0 {
+            off = 0
+        }
+        atomic_store(c_ptr(p + off), host_fd_timeo_enc(ms))
+    }
+}
+
+// Return the socket timeout in milliseconds, or -1 for a blocking wait.
+// Files and pipes have no socket timeout.
+fn host_sock_timeout_ms(fd int, events int) int {
+    if host_xuos() && (xuos_is_vfs_vfd(fd) || xuos_is_pipe_vfd(fd)) {
+        << -1
+    }
+    if host_win() && !win_is_sock(fd) {
+        << -1
+    }
+    cached := host_fd_timeo_get(fd, events)
+    if cached != 0 {
+        if cached == 1 {
+            << -1
+        }
+        << cached - 1
+    }
+    if host_xuos() && (xuos_is_tcp_vfd(fd) || xuos_is_unix_vfd(fd)) {
+        host_fd_timeo_set_both(fd, -1)
+        << -1
+    }
+    opt := host_sock_timeout_option(events)
+    $tsv := HostTimespec{sec: 0, nsec: 0}
+    value := rt_addr($&tsv)
+    $length := 16
+    $r := 0
+    if host_win() {
+        length = 4
+        r = win_sock_getopt(fd, 65535, opt, value, rt_addr($&length))
+    } else {
+        r = rt_syscall(host_nr(118, 209), fd, host_nr(65535, 1), opt, value, rt_addr($&length), 0)
+    }
+    $ms := 0
+    if r == 0 {
+        if host_win() {
+            ms = rt_load(value, 4)
+        } else {
+            $sec := rt_load(value, 8)
+            $usec := rt_load(value + 8, 4)
+            if sec < 0 { sec = 0 }
+            if usec < 0 { usec = 0 }
+            ms = min_int(sec, POLL_TIMEOUT_MAX_MS / 1000 + 1) * 1000 + (usec + 999) / 1000
+        }
+        host_fd_timeo_store(fd, events, ms)
+    } else if (!host_win() && r == 0 - host_nr(38, 88)) || (host_win() && r < 0) {
+        host_fd_timeo_set_both(fd, -1)
+    }
+    if ms <= 0 {
+        << -1
+    }
+    << min_int(ms, POLL_TIMEOUT_MAX_MS)
+}
+
+fn host_timed_out_err() int {
+    if host_win() {
+        << 110
+    }
+    << host_nr(35, 11)
+}
+
+fn host_sock_timeout_deadline(fd int, events int) int {
+    ms := host_sock_timeout_ms(fd, events)
+    if ms > 0 {
+        << host_now_ns() + ms * 1000000
+    }
+    << 0
+}
+
+fn host_wait_io_direct(fd int, events int, deadline_ns int) int {
+    if !host_fd_in_range(fd) {
+        << 0 - EBADF
+    }
+    if host_xuos() && xuos_is_vfs_vfd(fd) {
+        << 0
+    }
+    if !task_others() {
+        << 0
+    }
+    $ms := -1
+    if deadline_ns > 0 {
+        rem := deadline_ns - host_now_ns()
+        if rem <= 0 {
+            << 0 - host_timed_out_err()
+        }
+        ms = (rem + 999999) / 1000000
+        if ms > POLL_TIMEOUT_MAX_MS {
+            ms = POLL_TIMEOUT_MAX_MS
+        }
+    }
+    ready := task_poll_wait_direct(fd, events, ms)
+    if ready == 0 && ms > 0 {
+        << 0 - host_timed_out_err()
+    }
+    if ready == 0 - EINTR {
+        // The I/O syscall still handles interrupted reads and writes.
+        << 0
+    }
+    << min_int(0, ready)
+}
+
+// A lone task can let the OS apply the timeout in the I/O syscall. With
+// runnable peers, wait for readiness cooperatively using the same timeout.
+fn host_wait_io(fd int, events int) int {
+    if !host_fd_in_range(fd) {
+        << 0 - EBADF
+    }
+    if host_xuos() && xuos_is_vfs_vfd(fd) {
+        << 0
+    }
+    if !task_others() {
+        << 0
+    }
+    ms := host_sock_timeout_ms(fd, events)
+    ready := host_poll_task(fd, events, ms)
+    if ready == 0 && ms > 0 {
+        << 0 - host_timed_out_err()
+    }
+    if ready == 0 - EINTR {
+        // The I/O syscall still handles interrupted reads and writes.
+        << 0
+    }
+    << min_int(0, ready)
+}
+
+pub fn host_socket(okp int, domain int, typ int, proto int) int {
+    if host_xuos() {
+        r := xuos_tcp_socket(domain, typ, proto)
+        if r >= 0 {
+            host_fd_timeo_set_both(r, -1)
+        }
+        << host_sock_ok(okp, "socket", r)
+    }
+    if host_win() {
+        << host_sock_ok(okp, "socket", win_socket(domain, typ, proto))
+    }
+    $r := 0
+    if host_linux() && !host_wasi() && xu_target_os() != OS_NONE {
+        r = rt_syscall(198, domain, typ | 0x80000, proto, 0, 0, 0)
+        if r == -22 {
+            r = rt_syscall(198, domain, typ, proto, 0, 0, 0)
+            if r >= 0 {
+                _ := rt_syscall(25, r, 2, 1, 0, 0, 0)
+            }
+        }
+    } else {
+        r = rt_syscall(host_nr(97, 198), domain, typ, proto, 0, 0, 0)
+        if r >= 0 && !host_wasi() && xu_target_os() != OS_NONE {
+            _ := rt_syscall(host_nr(92, 25), r, 2, 1, 0, 0, 0)
+        }
+    }
+    if r >= 0 {
+        host_fd_timeo_set_both(r, -1)
+    }
+    << host_sock_ok(okp, "socket", r)
+}
+
+pub fn host_socketpair(domain int, typ int, proto int, out_fd0 $&int, out_fd1 $&int) int {
+    *out_fd0 = -1
+    *out_fd1 = -1
+    if host_xuos() {
+        << xuos_unix_socketpair(domain, typ, proto, out_fd0, out_fd1)
+    }
+    if host_win() {
+        << -38
+    }
+    $sv := 0
+    svp := rt_addr($&sv)
+    $r := 0
+    if host_linux() && !host_wasi() && xu_target_os() != OS_NONE {
+        r = rt_syscall(199, domain, typ | 0x80000, proto, svp, 0, 0)
+        if r == -22 {
+            r = rt_syscall(199, domain, typ, proto, svp, 0, 0)
+            if r == 0 {
+                _ := rt_syscall(25, rt_load(svp, 4), 2, 1, 0, 0, 0)
+                _ := rt_syscall(25, rt_load(svp + 4, 4), 2, 1, 0, 0, 0)
+            }
+        }
+    } else {
+        r = rt_syscall(host_nr(135, 199), domain, typ, proto, svp, 0, 0)
+        if r == 0 && !host_wasi() && xu_target_os() != OS_NONE {
+            _ := rt_syscall(host_nr(92, 25), rt_load(svp, 4), 2, 1, 0, 0, 0)
+            _ := rt_syscall(host_nr(92, 25), rt_load(svp + 4, 4), 2, 1, 0, 0, 0)
+        }
+    }
+    if r < 0 {
+        << r
+    }
+    f0 := rt_load(svp, 4)
+    f1 := rt_load(svp + 4, 4)
+    host_fd_timeo_set_both(f0, -1)
+    host_fd_timeo_set_both(f1, -1)
+    *out_fd0 = f0
+    *out_fd1 = f1
+    << 0
+}
+
+fn host_sock_reuseaddr(fd int) {
+    // Winsock's SO_REUSEADDR lets a second socket take a bound port.
+    if !host_win() {
+        $one := 1
+        host_sock_setopt(fd, host_nr(65535, 1), host_nr(4, 2), rt_addr($&one), 4)
+    }
+}
+
+// SO_REUSEADDR, then bind.
+pub fn host_bind4(okp int, fd int, a int, b int, c int, d int, port int) int {
+    host_sock_reuseaddr(fd)
+    $sa_buf := HostSockIn4{w0: 0, w1: 0}
+    sa := rt_addr($&sa_buf)
+    host_fill_sa_in4(sa, a, b, c, d, port)
+    r := host_sock_bind(fd, sa, 16)
+    << host_sock_ok(okp, "bind", r)
+}
+
+pub fn host_connect4(okp int, fd int, a int, b int, c int, d int, port int) int {
+    if host_xuos() && xuos_is_tcp_vfd(fd) {
+        r := xuos_tcp_connect4(fd, a, b, c, d, port)
+        if r == 0 { task_io_progress() }
+        << host_sock_ok(okp, "connect", r)
+    }
+    $sa_buf := HostSockIn4{w0: 0, w1: 0}
+    sa := rt_addr($&sa_buf)
+    host_fill_sa_in4(sa, a, b, c, d, port)
+    r := host_sock_connect(fd, sa, 16)
+    if r == 0 { task_io_progress() }
+    << host_sock_ok(okp, "connect", r)
+}
+
+pub fn host_bind6(okp int, fd int, ip int, port int) int {
+    if desc_len(ip) != 16 {
+        << host_err_msg("bind: invalid IPv6 address")
+    }
+    host_sock_reuseaddr(fd)
+    sa := host_sa_in6(ip, port)
+    r := host_sock_bind(fd, sa, 28)
+    free(sa)
+    << host_sock_ok(okp, "bind", r)
+}
+
+pub fn host_connect6(okp int, fd int, ip int, port int) int {
+    if desc_len(ip) != 16 {
+        << host_err_msg("connect: invalid IPv6 address")
+    }
+    sa := host_sa_in6(ip, port)
+    r := host_sock_connect(fd, sa, 28)
+    free(sa)
+    if r == 0 { task_io_progress() }
+    << host_sock_ok(okp, "connect", r)
+}
+
+fn host_unix_path_ok(path int) bool {
+    n := desc_len(path)
+    if n == 0 || n > 103 {
+        << false
+    }
+    for i in 0:n {
+        if rt_load(desc_ptr(path) + i, 1) == 0 {
+            << false
+        }
+    }
+    << true
+}
+
+pub fn host_bind_unix(okp int, fd int, path int) int {
+    if !host_unix_path_ok(path) {
+        << host_err_msg("net: invalid unix socket path")
+    }
+    sa := host_sa_unix(path)
+    r := host_sock_bind(fd, sa, 3 + desc_len(path))
+    free(sa)
+    << host_sock_ok(okp, "bind", r)
+}
+
+pub fn host_connect_unix(okp int, fd int, path int) int {
+    if !host_unix_path_ok(path) {
+        << host_err_msg("net: invalid unix socket path")
+    }
+    sa := host_sa_unix(path)
+    r := host_sock_connect(fd, sa, 3 + desc_len(path))
+    free(sa)
+    if r == 0 { task_io_progress() }
+    << host_sock_ok(okp, "connect", r)
+}
+
+pub fn host_listen(okp int, fd int, backlog int) int {
+    if host_xuos() && xuos_is_tcp_vfd(fd) {
+        << host_sock_ok(okp, "listen", xuos_tcp_listen(fd, backlog))
+    }
+    if host_xuos() && xuos_is_unix_vfd(fd) {
+        << host_sock_ok(okp, "listen", xuos_unix_listen(fd, backlog))
+    }
+    if host_win() {
+        << host_sock_ok(okp, "listen", win_listen(fd, backlog))
+    }
+    << host_sock_ok(okp, "listen", rt_syscall(host_nr(106, 201), fd, backlog, 0, 0, 0, 0))
+}
+
+pub fn host_accept(okp int, fd int) int {
+    if host_xuos() && xuos_is_tcp_vfd(fd) {
+        r := xuos_tcp_accept(fd)
+        if r >= 0 {
+            host_fd_timeo_set_both(r, -1)
+            task_io_progress()
+        }
+        << host_sock_ok(okp, "accept", r)
+    }
+    if host_xuos() && xuos_is_unix_vfd(fd) {
+        r := xuos_unix_accept(fd)
+        if r >= 0 {
+            host_fd_timeo_set_both(r, -1)
+            task_io_progress()
+        }
+        << host_sock_ok(okp, "accept", r)
+    }
+    ready := host_wait_io(fd, 1)
+    if ready < 0 {
+        << host_sock_ok(okp, "accept", ready)
+    }
+    if host_win() {
+        r := win_accept(fd)
+        if r >= 0 { task_io_progress() }
+        << host_sock_ok(okp, "accept", r)
+    }
+    while true {
+        $r := 0
+        if host_linux() && !host_wasi() && xu_target_os() != OS_NONE {
+            r = rt_syscall(242, fd, 0, 0, 0x80000, 0, 0) // accept4(..., SOCK_CLOEXEC)
+            if r == -38 {
+                r = rt_syscall(202, fd, 0, 0, 0, 0, 0)
+                if r >= 0 {
+                    _ := rt_syscall(25, r, 2, 1, 0, 0, 0)
+                }
+            }
+        } else {
+            r = rt_syscall(host_nr(30, 202), fd, 0, 0, 0, 0, 0)
+            if r >= 0 && !host_wasi() && xu_target_os() != OS_NONE {
+                _ := rt_syscall(host_nr(92, 25), r, 2, 1, 0, 0, 0)
+            }
+        }
+        if r != 0 - EINTR {
+            if r >= 0 {
+                if !host_linux() {
+                    host_fd_timeo_set_both(r, -1)
+                } else {
+                    sp := host_fd_timeo_ptr(fd, false)
+                    dp := host_fd_timeo_ptr(r, true)
+                    if sp != 0 && dp != 0 {
+                        atomic_store(c_ptr(dp), atomic_load(c_ptr(sp)))
+                        atomic_store(c_ptr(dp + 8), atomic_load(c_ptr(sp + 8)))
+                    } else {
+                        host_fd_timeo_clear(r)
+                    }
+                }
+                task_io_progress()
+            }
+            << host_sock_ok(okp, "accept", r)
+        }
+    }
+    << 0
+}
+
+// addr = 4 IPv4 bytes + BE port (6), tagged IPv4 (7), 16 IPv6 bytes + BE port (18), or tagged IPv6 (19).
+pub fn host_sendto(okp int, fd int, addr int, data int) int {
+    if host_xuos() && xuos_is_tcp_vfd(fd) {
+        << xuos_udp_sendto(okp, fd, addr, data)
+    }
+    if host_xuos() && xuos_is_unix_vfd(fd) {
+        << xuos_unix_sendto(okp, fd, addr, data)
+    }
+    n := desc_len(addr)
+    ap := desc_ptr(addr)
+    $sa_buf := HostSockIn4{w0: 0, w1: 0}
+    $sa := 0
+    $salen := 0
+    $sa_heap := false
+    if n == 6 {
+        port := (rt_load(ap + 4, 1) << 8) | rt_load(ap + 5, 1)
+        sa = rt_addr($&sa_buf)
+        host_fill_sa_in4(sa, rt_load(ap, 1), rt_load(ap + 1, 1), rt_load(ap + 2, 1), rt_load(ap + 3, 1), port)
+        salen = 16
+    } else if n == 7 && rt_load(ap, 1) == 4 {
+        port := (rt_load(ap + 1, 1) << 8) | rt_load(ap + 2, 1)
+        sa = rt_addr($&sa_buf)
+        host_fill_sa_in4(sa, rt_load(ap + 3, 1), rt_load(ap + 4, 1), rt_load(ap + 5, 1), rt_load(ap + 6, 1), port)
+        salen = 16
+    } else if n == 18 {
+        port := (rt_load(ap + 16, 1) << 8) | rt_load(ap + 17, 1)
+        sa = alloc(32)
+        sa_heap = true
+        $af6 := host_nr(30, 10)
+        if host_win() { af6 = 23 }
+        host_sa_head(sa, 28, af6)
+        rt_store(sa + 2, 1, (port >> 8) & 255)
+        rt_store(sa + 3, 1, port & 255)
+        mem_copy(sa + 8, ap, 16)
+        salen = 28
+    } else if n == 19 && rt_load(ap, 1) == 6 {
+        port := (rt_load(ap + 1, 1) << 8) | rt_load(ap + 2, 1)
+        sa = alloc(32)
+        sa_heap = true
+        $af6 := host_nr(30, 10)
+        if host_win() { af6 = 23 }
+        host_sa_head(sa, 28, af6)
+        rt_store(sa + 2, 1, (port >> 8) & 255)
+        rt_store(sa + 3, 1, port & 255)
+        mem_copy(sa + 8, ap + 3, 16)
+        salen = 28
+    } else {
+        << host_err_msg("sendto: invalid address")
+    }
+    $r := 0
+    if host_win() {
+        r = win_sendto(fd, desc_ptr(data), desc_len(data), sa, salen)
+    } else {
+        while true {
+            r = rt_syscall(host_nr(133, 206), fd, desc_ptr(data), desc_len(data), 0, sa, salen)
+            if r != 0 - EINTR {
+                <-
+            }
+        }
+    }
+    if sa_heap {
+        free(sa)
+    }
+    << host_sock_ok(okp, "sendto", r)
+}
+
+// Result = tagged datagram packet:
+// Tag 4: 1-byte tag (4), 2-byte BE port, 4-byte IPv4, payload. Total header = 7.
+// Tag 6: 1-byte tag (6), 2-byte BE port, 16-byte IPv6, payload. Total header = 19.
+pub fn host_recvfrom(out int, fd int, max int) int {
+    if host_xuos() && xuos_is_tcp_vfd(fd) {
+        << xuos_udp_recvfrom(out, fd, max)
+    }
+    if host_xuos() && xuos_is_unix_vfd(fd) {
+        << xuos_unix_recvfrom(out, fd, max)
+    }
+    set_desc(out, 0, 0, 0)
+    if max <= 0 || max > 9223372036854775807 - 16420 {
+        << host_err_msg("recvfrom: invalid size")
+    }
+    ready := host_wait_io(fd, 1)
+    if ready < 0 {
+        << host_err("recvfrom", 0, 0 - ready)
+    }
+    buf_cap := 19 + max
+    buf := alloc(buf_cap + 1)
+    $sa_arr := [16]int{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+    sa := rt_addr($&sa_arr)
+    $len_val := 128
+    lenp := rt_addr($&len_val)
+    $r := 0
+    if host_win() {
+        r = win_recvfrom(fd, buf + 19, max, sa, lenp)
+    } else {
+        while true {
+            rt_store(lenp, 4, 128)
+            r = rt_syscall(host_nr(29, 207), fd, buf + 19, max, 0, sa, lenp)
+            if r != 0 - EINTR {
+                <-
+            }
+        }
+    }
+    if r < 0 {
+        free(buf)
+        << host_err("recvfrom", 0, 0 - r)
+    }
+    fam := host_sa_family(sa)
+    $af6 := host_nr(30, 10)
+    if host_win() {
+        af6 = 23
+    }
+    if fam == af6 {
+        hdr_len := 19
+        rt_store(buf, 1, 6)
+        rt_store(buf + 1, 1, rt_load(sa + 2, 1))
+        rt_store(buf + 2, 1, rt_load(sa + 3, 1))
+        mem_copy(buf + 3, sa + 8, 16)
+        rt_store(buf + hdr_len + r, 1, 0)
+        set_desc(out, buf, hdr_len + r, block_cap_for_need(buf, buf_cap))
+        << 0
+    }
+    hdr_len := 7
+    if xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64 {
+        rt_store(buf, 1, 4)
+        rt_store(buf + 1, 1, rt_load(sa + 2, 1))
+        rt_store(buf + 2, 1, rt_load(sa + 3, 1))
+        for k in 0:4 {
+            rt_store(buf + 3 + k, 1, rt_load(sa + 4 + k, 1))
+        }
+        $dstp := buf + 7
+        $srcp := buf + 19
+        $rem := r
+        while rem >= 8 {
+            val := rt_load(srcp, 8)
+            rt_store(dstp, 8, val)
+            dstp += 8
+            srcp += 8
+            rem -= 8
+        }
+        while rem > 0 {
+            vb := rt_load(srcp, 1)
+            rt_store(dstp, 1, vb)
+            dstp += 1
+            srcp += 1
+            rem -= 1
+        }
+        rt_store(buf + hdr_len + r, 1, 0)
+        set_desc(out, buf, hdr_len + r, block_cap_for_need(buf, buf_cap))
+        << 0
+    }
+    out_buf := alloc(hdr_len + r + 1)
+    rt_store(out_buf, 1, 4)
+    rt_store(out_buf + 1, 1, rt_load(sa + 2, 1))
+    rt_store(out_buf + 2, 1, rt_load(sa + 3, 1))
+    for i in 0:4 {
+        rt_store(out_buf + 3 + i, 1, rt_load(sa + 4 + i, 1))
+    }
+    if r > 0 {
+        mem_copy(out_buf + hdr_len, buf + 19, r)
+    }
+    free(buf)
+    rt_store(out_buf + hdr_len + r, 1, 0)
+    set_desc(out, out_buf, hdr_len + r, block_cap_for_need(out_buf, hdr_len + r))
+    << 0
+}
+
+fn host_setsockopt_timeo_one(fd int, events int, ns int) int {
+    opt := host_sock_timeout_option(events)
+    if host_win() {
+        $ms_val := 0
+        $timeout_ms := -1
+        if ns > 0 {
+            timeout_ms = host_ns_to_ms_ceil(ns)
+            rt_store(rt_addr($&ms_val), 4, timeout_ms)
+        }
+        w := win_sock_setopt(fd, 65535, opt, rt_addr($&ms_val), 4)
+        if w < 0 {
+            host_fd_timeo_clear(fd)
+        } else {
+            host_fd_timeo_store(fd, events, timeout_ms)
+        }
+        << w
+    }
+    $tsv := HostTimespec{sec: 0, nsec: 0}
+    tv := rt_addr($&tsv)
+    $ms := -1
+    if ns > 0 {
+        $us := ns / 1000
+        if us < 1 {
+            us = 1
+        }
+        sec := us / 1000000
+        usec := us % 1000000
+        rt_store(tv, 8, sec)
+        rt_store(tv + 8, 8, usec)
+        ms = min_int(sec, POLL_TIMEOUT_MAX_MS / 1000 + 1) * 1000 + (usec + 999) / 1000
+    }
+    level := host_nr(65535, 1)
+    r := host_sock_setopt(fd, level, opt, tv, 16)
+    if r < 0 {
+        host_fd_timeo_clear(fd)
+    } else {
+        host_fd_timeo_store(fd, events, ms)
+    }
+    << r
+}
+
+pub fn host_set_sock_read_timeout(fd int, ns int) int {
+    << host_setsockopt_timeo_one(fd, 1, ns)
+}
+
+pub fn host_set_sock_write_timeout(fd int, ns int) int {
+    << host_setsockopt_timeo_one(fd, 4, ns)
+}
+
+pub fn host_sock_errno_msg(op string, e int) string {
+    << op + ": " + host_errno_text(e)
+}
+
+// SO_SNDTIMEO and SO_RCVTIMEO from a relative ns; ns <= 0 clears.
+pub fn host_setsockopt_timeo(okp int, fd int, ns int) int {
+    r1 := host_setsockopt_timeo_one(fd, 4, ns)
+    if r1 < 0 {
+        << host_err("setsockopt", 0, 0 - r1)
+    }
+    r2 := host_setsockopt_timeo_one(fd, 1, ns)
+    << host_sock_ok(okp, "setsockopt", r2)
+}
+
+pub fn host_setsockopt(okp int, fd int, level int, opt int, value int) int {
+    if level == host_nr(65535, 1) && (opt == host_sock_timeout_option(1) || opt == host_sock_timeout_option(4)) {
+        host_fd_timeo_clear(fd)
+    }
+    r := host_sock_setopt(fd, level, opt, desc_ptr(value), desc_len(value))
+    << host_sock_ok(okp, "setsockopt", r)
+}
+
+pub fn host_socket_close(okp int, fd int) int {
+    << host_fd_close(okp, fd)
+}
+
+// events: 1 read, 4 write. ok = 1 when ready (EOF and errors included).
+pub fn host_socket_poll(okp int, fd int, events int) int {
+    if host_win() && !win_is_sock(fd) {
+        << host_err("poll", 0, EBADF)
+    }
+    r := host_poll_ms(fd, events, 0)
+    if r < 0 {
+        << host_err("poll", 0, 0 - r)
+    }
+    $ready := 0
+    if r != 0 {
+        ready = 1
+    }
+    << host_ok(okp, ready)
+}
+
+fn socket_wait_ready_bits(r int) int {
+    $mask := 0
+    if (r & 1) != 0 {
+        mask = mask | 1
+    }
+    if (r & 4) != 0 {
+        mask = mask | 2
+    }
+    if (r & 8) != 0 {
+        mask = mask | 4
+    }
+    if (r & 16) != 0 {
+        mask = mask | 8
+    }
+    << mask
+}
+
+// events: read 1, write 2. ok = mask of read 1, write 2, error 4, hangup 8.
+// timeout_ns: 0 waits forever, negative polls once.
+pub fn host_socket_wait(okp int, fd int, events int, timeout_ns int) int {
+    if host_win() && !win_is_sock(fd) {
+        << host_err("poll", 0, EBADF)
+    }
+    pev := (events & 1) | ((events & 2) << 1)
+    $ms := -1
+    if timeout_ns < 0 {
+        ms = 0
+    } else if timeout_ns > 0 {
+        ms = host_ns_to_ms_ceil(timeout_ns)
+    }
+    r := host_poll_task(fd, pev, ms)
+    if r < 0 {
+        << host_err("poll", 0, 0 - r)
+    }
+    << host_ok(okp, socket_wait_ready_bits(r))
+}
+
+fn host_sock_addr(out int, op string, fd int, is_peer bool) int {
+    if host_xuos() && xuos_is_tcp_vfd(fd) {
+        << xuos_tcp_sock_addr(out, op, fd, is_peer)
+    }
+    if host_xuos() && xuos_is_unix_vfd(fd) {
+        << xuos_unix_sock_addr(out, op, fd, is_peer)
+    }
+    set_desc(out, 0, 0, 0)
+    sa := alloc(128)
+    lenp := alloc(16)
+    rt_store(lenp, 4, 128)
+    $r := 0
+    if host_win() {
+        if is_peer {
+            r = win_getpeername(fd, sa, lenp)
+        } else {
+            r = win_getsockname(fd, sa, lenp)
+        }
+    } else {
+        if is_peer {
+            r = rt_syscall(host_nr(31, 205), fd, sa, lenp, 0, 0, 0)
+        } else {
+            r = rt_syscall(host_nr(32, 204), fd, sa, lenp, 0, 0, 0)
+        }
+    }
+    if r < 0 {
+        free(sa)
+        free(lenp)
+        << host_err(op, 0, 0 - r)
+    }
+    free(lenp)
+    fam := host_sa_family(sa)
+    $af6 := host_nr(30, 10)
+    if host_win() {
+        af6 = 23
+    }
+    if fam == 2 {
+        buf := alloc(7)
+        rt_store(buf, 1, 4)
+        rt_store(buf + 1, 1, rt_load(sa + 2, 1))
+        rt_store(buf + 2, 1, rt_load(sa + 3, 1))
+        mem_copy(buf + 3, sa + 4, 4)
+        free(sa)
+        set_desc(out, buf, 7, 7)
+        << 0
+    }
+    if fam == af6 {
+        buf := alloc(19)
+        rt_store(buf, 1, 6)
+        rt_store(buf + 1, 1, rt_load(sa + 2, 1))
+        rt_store(buf + 2, 1, rt_load(sa + 3, 1))
+        mem_copy(buf + 3, sa + 8, 16)
+        free(sa)
+        set_desc(out, buf, 19, 19)
+        << 0
+    }
+    if fam == 1 {
+        $path_len := 0
+        while path_len < 104 && rt_load(sa + 2 + path_len, 1) != 0 {
+            path_len += 1
+        }
+        buf := alloc(1 + path_len)
+        rt_store(buf, 1, 1)
+        if path_len > 0 {
+            mem_copy(buf + 1, sa + 2, path_len)
+        }
+        free(sa)
+        set_desc(out, buf, 1 + path_len, 1 + path_len)
+        << 0
+    }
+    free(sa)
+    << host_err_msg("net: unknown address family")
+}
+
+pub fn host_getsockname(out int, fd int) int {
+    << host_sock_addr(out, "getsockname", fd, false)
+}
+
+pub fn host_getpeername(out int, fd int) int {
+    << host_sock_addr(out, "getpeername", fd, true)
+}
+
+pub fn host_shutdown(okp int, fd int, how int) int {
+    if host_xuos() && xuos_is_tcp_vfd(fd) {
+        << host_ok(okp, 0)
+    }
+    if host_xuos() && xuos_is_unix_vfd(fd) {
+        << host_sock_ok(okp, "shutdown", xuos_unix_shutdown(fd, how))
+    }
+    if host_win() {
+        << host_sock_ok(okp, "shutdown", win_shutdown(fd, how))
+    }
+    r := rt_syscall(host_nr(134, 210), fd, how, 0, 0, 0, 0)
+    << host_sock_ok(okp, "shutdown", r)
+}
+
+// ===== Phase 26 general runtime helpers =====
+
+pub fn p26_make_empty_strings(c int) []string {
+    $out := []string{}
+    if c <= 0 {
+        << out
+    }
+    buf := alloc(c * 24)
+    set_desc(rt_addr($&out), buf, c, c)
+    << out
+}
+
+pub fn p26_make_bytes_unzeroed(n int) []u8 {
+    $out := []u8{}
+    if n <= 0 {
+        << out
+    }
+    buf := alloc_unzeroed(n)
+    set_desc(rt_addr($&out), buf, n, n)
+    << out
+}
+
+fn p26_desc_copy24(dst int, src int) {
+    rt_store(dst, 8, rt_load(src, 8))
+    rt_store(dst + 8, 8, rt_load(src + 8, 8))
+    rt_store(dst + 16, 8, rt_load(src + 16, 8))
+}
+
+fn p26_sift_down_ints_ptr(base int, root0 int, n int, x int) {
+    $root := root0
+    while true {
+        $child := root * 2 + 1
+        if child >= n { <- }
+        $val := rt_load(base + child * 8, 8)
+        if child + 1 < n {
+            rv := rt_load(base + (child + 1) * 8, 8)
+            if rv < val {
+                child += 1
+                val = rv
+            }
+        }
+        if x <= val { <- }
+        rt_store(base + root * 8, 8, val)
+        root = child
+    }
+    rt_store(base + root * 8, 8, x)
+}
+
+pub fn p26_heap_init_ints_raw(a $&[]int, n int) {
+    if n < 2 { << }
+    ad := rt_addr(a)
+    if n > desc_len(ad) { << }
+    base := desc_ptr(ad)
+    $start := (n >> 1) - 1
+    while true {
+        x := rt_load(base + start * 8, 8)
+        p26_sift_down_ints_ptr(base, start, n, x)
+        if start == 0 { <- }
+        start -= 1
+    }
+}
+
+pub fn p26_heap_push_int_raw(a $&[]int, n_ptr $&int, x int) {
+    $j := *n_ptr
+    if j < 0 { j = 0 }
+    ad := rt_addr(a)
+    alen := desc_len(ad)
+    if j >= alen {
+        need := j + 1
+        if need > rt_load(ad + 16, 8) {
+            desc_reserve(ad, need, 8)
+        }
+        base0 := desc_ptr(ad)
+        if j > alen {
+            mem_zero(base0 + alen * 8, (j - alen) * 8)
+        }
+        rt_store(ad + 8, 8, need)
+    }
+    base := desc_ptr(ad)
+    *n_ptr = j + 1
+    while j > 0 {
+        i := (j - 1) >> 1
+        parent := rt_load(base + i * 8, 8)
+        if x >= parent { <- }
+        rt_store(base + j * 8, 8, parent)
+        j = i
+    }
+    rt_store(base + j * 8, 8, x)
+}
+
+pub fn p26_heap_pop_int_raw(a $&[]int, n_ptr $&int) int {
+    ad := rt_addr(a)
+    base := desc_ptr(ad)
+    out := rt_load(base, 8)
+    n := *n_ptr - 1
+    *n_ptr = n
+    if n > 0 {
+        x := rt_load(base + n * 8, 8)
+        p26_sift_down_ints_ptr(base, 0, n, x)
+    }
+    << out
+}
+
+fn p26_sift_down_strs_ptr(base int, root0 int, n int, x_desc int) {
+    $root := root0
+    while true {
+        $child := root * 2 + 1
+        if child >= n { <- }
+        $c_off := base + child * 24
+        if child + 1 < n {
+            r_off := c_off + 24
+            if str_less(r_off, c_off) {
+                child += 1
+                c_off = r_off
+            }
+        }
+        if !str_less(c_off, x_desc) { <- }
+        p26_desc_copy24(base + root * 24, c_off)
+        root = child
+    }
+    p26_desc_copy24(base + root * 24, x_desc)
+}
+
+pub fn p26_heap_init_strs_raw(a $&[]string, n int) {
+    if n < 2 { << }
+    ad := rt_addr(a)
+    if n > desc_len(ad) { << }
+    base := desc_ptr(ad)
+    $tmp := [3]int{0, 0, 0}
+    td := rt_addr($&tmp)
+    $start := (n >> 1) - 1
+    while true {
+        p26_desc_copy24(td, base + start * 24)
+        p26_sift_down_strs_ptr(base, start, n, td)
+        if start == 0 { <- }
+        start -= 1
+    }
+}
+
+pub fn p26_heap_push_str_raw(a $&[]string, n_ptr $&int, x $&string) {
+    $j := *n_ptr
+    if j < 0 { j = 0 }
+    ad := rt_addr(a)
+    alen := desc_len(ad)
+    if j >= alen {
+        need := j + 1
+        if need > rt_load(ad + 16, 8) {
+            desc_reserve(ad, need, 24)
+        }
+        base0 := desc_ptr(ad)
+        mem_zero(base0 + alen * 24, (need - alen) * 24)
+        rt_store(ad + 8, 8, need)
+    } else {
+        str_free(desc_ptr(ad) + j * 24)
+    }
+    xd := rt_addr(x)
+    $tmp := [3]int{rt_load(xd, 8), rt_load(xd + 8, 8), rt_load(xd + 16, 8)}
+    set_desc(xd, 0, 0, 0)
+    td := rt_addr($&tmp)
+    base := desc_ptr(ad)
+    *n_ptr = j + 1
+    while j > 0 {
+        i := (j - 1) >> 1
+        p_off := base + i * 24
+        if !str_less(td, p_off) { <- }
+        p26_desc_copy24(base + j * 24, p_off)
+        j = i
+    }
+    p26_desc_copy24(base + j * 24, td)
+}
+
+pub fn p26_heap_pop_str_raw(a $&[]string, n_ptr $&int) string {
+    ad := rt_addr(a)
+    base := desc_ptr(ad)
+    $out := ""
+    od := rt_addr($&out)
+    p26_desc_copy24(od, base)
+    n := *n_ptr - 1
+    *n_ptr = n
+    if n > 0 {
+        last_off := base + n * 24
+        $tmp := [3]int{rt_load(last_off, 8), rt_load(last_off + 8, 8), rt_load(last_off + 16, 8)}
+        set_desc(last_off, 0, 0, 0)
+        p26_sift_down_strs_ptr(base, 0, n, rt_addr($&tmp))
+    } else {
+        set_desc(base, 0, 0, 0)
+    }
+    << out
+}
+
+pub fn p26_arena_write_u64_raw(chunks $&[][]u8, chunk int, off int, slen int, byte_off int, v u64) bool {
+    if slen < 8 || byte_off < 0 || byte_off > slen - 8 || chunk < 0 || off < 0 { << false }
+    cd := rt_addr(chunks)
+    if chunk >= desc_len(cd) { << false }
+    c_desc := desc_ptr(cd) + chunk * 24
+    clen := desc_len(c_desc)
+    if off > clen || slen > clen - off { << false }
+    p := desc_ptr(c_desc) + off + byte_off
+    if xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64 {
+        rt_store(p, 8, int(v))
+    } else {
+        for k in 0:8 {
+            rt_store(p + k, 1, int((v >> u64(k * 8)) & u64(255)))
+        }
+    }
+    << true
+}
+
+pub fn p26_arena_read_u64_raw(chunks &[][]u8, chunk int, off int, slen int, byte_off int, ok_out $&bool) u64 {
+    if slen < 8 || byte_off < 0 || byte_off > slen - 8 || chunk < 0 || off < 0 {
+        *ok_out = false
+        << u64(0)
+    }
+    cd := rt_addr(chunks)
+    if chunk >= desc_len(cd) {
+        *ok_out = false
+        << u64(0)
+    }
+    c_desc := desc_ptr(cd) + chunk * 24
+    clen := desc_len(c_desc)
+    if off > clen || slen > clen - off {
+        *ok_out = false
+        << u64(0)
+    }
+    *ok_out = true
+    p := desc_ptr(c_desc) + off + byte_off
+    if xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64 {
+        << u64(rt_load(p, 8))
+    }
+    $acc := u64(0)
+    for k in 0:8 {
+        acc = acc | (u64(rt_load(p + k, 1)) << u64(k * 8))
+    }
+    << acc
+}
+
+pub fn p26_arena_cur_put_raw(chunks $&[][]u8, cur_chunk int, cur_pos $&int, tot_allocs $&int, tot_bytes $&int, src_ptr int, n int) int {
+    cd := rt_addr(chunks)
+    if cur_chunk < 0 || cur_chunk >= desc_len(cd) { << -1 }
+    c_desc := desc_ptr(cd) + cur_chunk * 24
+    clen := desc_len(c_desc)
+    pos := *cur_pos
+    if pos < 0 || pos > clen || n > clen - pos { << -1 }
+    mem_copy(desc_ptr(c_desc) + pos, src_ptr, n)
+    *cur_pos = pos + n
+    *tot_allocs = *tot_allocs + 1
+    *tot_bytes = *tot_bytes + n
+    << pos
+}
+
+pub fn p26_arena_cur_put_str(chunks $&[][]u8, cur_chunk int, cur_pos $&int, tot_allocs $&int, tot_bytes $&int, src &string, start int, n int) int {
+    << p26_arena_cur_put_raw(chunks, cur_chunk, cur_pos, tot_allocs, tot_bytes, str_ptr(src) + start, n)
+}
+
+pub fn p26_arena_cur_put_bytes(chunks $&[][]u8, cur_chunk int, cur_pos $&int, tot_allocs $&int, tot_bytes $&int, src &[]u8, start int, n int) int {
+    << p26_arena_cur_put_raw(chunks, cur_chunk, cur_pos, tot_allocs, tot_bytes, desc_ptr(rt_addr(src)) + start, n)
+}
+
+fn p26_maps_hash_ptr(seed int, p int, n int) int {
+    $s0 := seed
+    if s0 == 0 {
+        s0 = -7046029254386353131
+    }
+    $h := -3750763034362895579 ^ s0
+    $i := 0
+    while i + 4 <= n {
+        h = (h ^ (rt_load(p + i, 1) & 255)) * 1099511628211
+        h = (h ^ (rt_load(p + i + 1, 1) & 255)) * 1099511628211
+        h = (h ^ (rt_load(p + i + 2, 1) & 255)) * 1099511628211
+        h = (h ^ (rt_load(p + i + 3, 1) & 255)) * 1099511628211
+        i += 4
+    }
+    while i < n {
+        h = (h ^ (rt_load(p + i, 1) & 255)) * 1099511628211
+        i += 1
+    }
+    h = (h ^ ((h >> 33) & 8589934591)) * (-4658895280553007687)
+    << (h ^ ((h >> 27) & 137438953471)) & 9223372036854775807
+}
+
+pub fn p26_maps_find_live_raw(keys &[]string, used &[]int, cap int, seed int, k &string) int {
+    if cap <= 0 { << -1 }
+    kd := rt_addr(k)
+    kp := desc_ptr(kd)
+    kn := desc_len(kd)
+    h := p26_maps_hash_ptr(seed, kp, kn)
+    mask := cap - 1
+    $i := h & mask
+    start := i
+    up := desc_ptr(rt_addr(used))
+    kb := desc_ptr(rt_addr(keys))
+    while true {
+        u := rt_load(up + i * 8, 8)
+        if u == 0 { << -1 }
+        if u == 1 {
+            slot := kb + i * 24
+            if rt_load(slot + 8, 8) == kn && mem_eq(rt_load(slot, 8), kp, kn) {
+                << i
+            }
+        }
+        i = (i + 1) & mask
+        if i == start { << -1 }
+    }
+    << -1
+}
+
+pub fn p26_maps_find_insert_raw(keys &[]string, used &[]int, cap int, seed int, k &string) int {
+    if cap <= 0 { << -1 }
+    kd := rt_addr(k)
+    kp := desc_ptr(kd)
+    kn := desc_len(kd)
+    h := p26_maps_hash_ptr(seed, kp, kn)
+    mask := cap - 1
+    $i := h & mask
+    start := i
+    $tomb := -1
+    up := desc_ptr(rt_addr(used))
+    kb := desc_ptr(rt_addr(keys))
+    while true {
+        u := rt_load(up + i * 8, 8)
+        if u == 0 {
+            if tomb >= 0 { << tomb }
+            << i
+        }
+        if u == 1 {
+            slot := kb + i * 24
+            if rt_load(slot + 8, 8) == kn && mem_eq(rt_load(slot, 8), kp, kn) {
+                << i
+            }
+        } else if u == 2 && tomb < 0 {
+            tomb = i
+        }
+        i = (i + 1) & mask
+        if i == start { << tomb }
+    }
+    << -1
+}
+
+pub fn p26_maps_set_key_move(keys $&[]string, slot int, k $&string) {
+    kb := desc_ptr(rt_addr(keys)) + slot * 24
+    str_free(kb)
+    kd := rt_addr(k)
+    p26_desc_copy24(kb, kd)
+    set_desc(kd, 0, 0, 0)
+}
+
+pub fn p26_maps_rehash_int_raw(keys $&[]string, vals $&[]int, used $&[]int, cap_p $&int, n_p $&int, tombs_p $&int, seed int, target_cap int) {
+    old_cap := *cap_p
+    $ncap := target_cap
+    if ncap < 16 { ncap = 16 }
+    new_kb := alloc(ncap * 24)
+    new_vb := alloc(ncap * 8)
+    new_ub := alloc(ncap * 8)
+    kd := rt_addr(keys)
+    vd := rt_addr(vals)
+    ud := rt_addr(used)
+    old_kb := desc_ptr(kd)
+    old_vb := desc_ptr(vd)
+    old_ub := desc_ptr(ud)
+    mask := ncap - 1
+    $new_n := 0
+    for i in 0:old_cap {
+        if rt_load(old_ub + i * 8, 8) == 1 {
+            ks := old_kb + i * 24
+            h := p26_maps_hash_ptr(seed, rt_load(ks, 8), rt_load(ks + 8, 8))
+            $j := h & mask
+            start := j
+            while true {
+                if rt_load(new_ub + j * 8, 8) == 0 {
+                    p26_desc_copy24(new_kb + j * 24, ks)
+                    set_desc(ks, 0, 0, 0)
+                    rt_store(new_vb + j * 8, 8, rt_load(old_vb + i * 8, 8))
+                    rt_store(new_ub + j * 8, 8, 1)
+                    new_n += 1
+                    <-
+                }
+                j = (j + 1) & mask
+                if j == start { <- }
+            }
+        } else {
+            str_free(old_kb + i * 24)
+        }
+    }
+    if rt_load(kd + 16, 8) > 0 { free_owned(old_kb) }
+    if rt_load(vd + 16, 8) > 0 { free_owned(old_vb) }
+    if rt_load(ud + 16, 8) > 0 { free_owned(old_ub) }
+    set_desc(kd, new_kb, ncap, ncap)
+    set_desc(vd, new_vb, ncap, ncap)
+    set_desc(ud, new_ub, ncap, ncap)
+    *cap_p = ncap
+    *n_p = new_n
+    *tombs_p = 0
+}
+
+pub fn p26_maps_rehash_str_raw(keys $&[]string, vals $&[]string, used $&[]int, cap_p $&int, n_p $&int, tombs_p $&int, seed int, target_cap int) {
+    old_cap := *cap_p
+    $ncap := target_cap
+    if ncap < 16 { ncap = 16 }
+    new_kb := alloc(ncap * 24)
+    new_vb := alloc(ncap * 24)
+    new_ub := alloc(ncap * 8)
+    kd := rt_addr(keys)
+    vd := rt_addr(vals)
+    ud := rt_addr(used)
+    old_kb := desc_ptr(kd)
+    old_vb := desc_ptr(vd)
+    old_ub := desc_ptr(ud)
+    mask := ncap - 1
+    $new_n := 0
+    for i in 0:old_cap {
+        if rt_load(old_ub + i * 8, 8) == 1 {
+            ks := old_kb + i * 24
+            vs := old_vb + i * 24
+            h := p26_maps_hash_ptr(seed, rt_load(ks, 8), rt_load(ks + 8, 8))
+            $j := h & mask
+            start := j
+            while true {
+                if rt_load(new_ub + j * 8, 8) == 0 {
+                    p26_desc_copy24(new_kb + j * 24, ks)
+                    set_desc(ks, 0, 0, 0)
+                    p26_desc_copy24(new_vb + j * 24, vs)
+                    set_desc(vs, 0, 0, 0)
+                    rt_store(new_ub + j * 8, 8, 1)
+                    new_n += 1
+                    <-
+                }
+                j = (j + 1) & mask
+                if j == start { <- }
+            }
+        } else {
+            str_free(old_kb + i * 24)
+            str_free(old_vb + i * 24)
+        }
+    }
+    if rt_load(kd + 16, 8) > 0 { free_owned(old_kb) }
+    if rt_load(vd + 16, 8) > 0 { free_owned(old_vb) }
+    if rt_load(ud + 16, 8) > 0 { free_owned(old_ub) }
+    set_desc(kd, new_kb, ncap, ncap)
+    set_desc(vd, new_vb, ncap, ncap)
+    set_desc(ud, new_ub, ncap, ncap)
+    *cap_p = ncap
+    *n_p = new_n
+    *tombs_p = 0
+}
+
+pub fn p26_maps_clear_int_raw(keys $&[]string, vals $&[]int, used $&[]int, cap int) {
+    if cap <= 0 { << }
+    kb := desc_ptr(rt_addr(keys))
+    free_owned_descs(kb, cap)
+    mem_zero(kb, cap * 24)
+    mem_zero(desc_ptr(rt_addr(vals)), cap * 8)
+    mem_zero(desc_ptr(rt_addr(used)), cap * 8)
+}
+
+pub fn p26_maps_clear_str_raw(keys $&[]string, vals $&[]string, used $&[]int, cap int) {
+    if cap <= 0 { << }
+    kb := desc_ptr(rt_addr(keys))
+    vb := desc_ptr(rt_addr(vals))
+    free_owned_descs(kb, cap)
+    free_owned_descs(vb, cap)
+    mem_zero(kb, cap * 24)
+    mem_zero(vb, cap * 24)
+    mem_zero(desc_ptr(rt_addr(used)), cap * 8)
+}
+
+pub fn p26_filepath_join_posix(parts &[]string) string {
+    pd := rt_addr(parts)
+    n := desc_len(pd)
+    if n <= 0 { << "." }
+    base := desc_ptr(pd)
+    $non_empty := 0
+    $only_idx := -1
+    $tot := 0
+    for i in 0:n {
+        plen := rt_load(base + i * 24 + 8, 8)
+        if plen > 0 {
+            if non_empty > 0 { tot += 1 }
+            tot += plen
+            only_idx = i
+            non_empty += 1
+        }
+    }
+    if non_empty == 0 { << "." }
+    if non_empty == 1 {
+        $one := ""
+        set_desc(rt_addr($&one), rt_load(base + only_idx * 24, 8), rt_load(base + only_idx * 24 + 8, 8), 0)
+        << posix_clean_path(&one)
+    }
+    $joined := make_string_unzeroed(tot)
+    jp := str_ptr(&joined)
+    $op := 0
+    for i in 0:n {
+        slot := base + i * 24
+        plen := rt_load(slot + 8, 8)
+        if plen > 0 {
+            if op > 0 {
+                rt_store(jp + op, 1, 47)
+                op += 1
+            }
+            mem_copy(jp + op, rt_load(slot, 8), plen)
+            op += plen
+        }
+    }
+    << posix_clean_path(&joined)
+}
+
+pub fn p26_posix_rel_fast(b &string, t &string, ok_out $&bool) string {
+    bd := rt_addr(b)
+    td := rt_addr(t)
+    blen := desc_len(bd)
+    tlen := desc_len(td)
+    bp := desc_ptr(bd)
+    tp := desc_ptr(td)
+    b_abs := blen > 0 && rt_load(bp, 1) == 47
+    t_abs := tlen > 0 && rt_load(tp, 1) == 47
+    if b_abs != t_abs {
+        *ok_out = false
+        << ""
+    }
+    if blen == tlen && mem_eq(bp, tp, blen) {
+        *ok_out = true
+        << "."
+    }
+    $b_dot := blen == 1 && rt_load(bp, 1) == 46
+    $t_dot := tlen == 1 && rt_load(tp, 1) == 46
+    $bi := 0
+    $ti := 0
+    if b_abs { bi = 1 }
+    if t_abs { ti = 1 }
+    if b_dot { bi = blen }
+    if t_dot { ti = tlen }
+    while bi < blen && ti < tlen {
+        $b_end := bi
+        while b_end < blen && rt_load(bp + b_end, 1) != 47 { b_end += 1 }
+        $t_end := ti
+        while t_end < tlen && rt_load(tp + t_end, 1) != 47 { t_end += 1 }
+        slen := b_end - bi
+        if slen != t_end - ti || !mem_eq(bp + bi, tp + ti, slen) {
+            <-
+        }
+        bi = b_end
+        if bi < blen { bi += 1 }
+        ti = t_end
+        if ti < tlen { ti += 1 }
+    }
+    $up_cnt := 0
+    $scan_b := bi
+    while scan_b < blen {
+        $b_end := scan_b
+        while b_end < blen && rt_load(bp + b_end, 1) != 47 { b_end += 1 }
+        if b_end - scan_b == 2 && rt_load(bp + scan_b, 1) == 46 && rt_load(bp + scan_b + 1, 1) == 46 {
+            *ok_out = false
+            << ""
+        }
+        up_cnt += 1
+        scan_b = b_end
+        if scan_b < blen { scan_b += 1 }
+    }
+    t_rem := tlen - ti
+    if up_cnt == 0 {
+        *ok_out = true
+        if t_rem <= 0 { << "." }
+        << str_slice_ref(t, ti, tlen)
+    }
+    $out_len := up_cnt * 2 + (up_cnt - 1)
+    if t_rem > 0 {
+        out_len += 1 + t_rem
+    }
+    $out := make_string_unzeroed(out_len)
+    op := str_ptr(&out)
+    $pos := 0
+    for u in 0:up_cnt {
+        if u > 0 {
+            rt_store(op + pos, 1, 47)
+            pos += 1
+        }
+        rt_store(op + pos, 1, 46)
+        rt_store(op + pos + 1, 1, 46)
+        pos += 2
+    }
+    if t_rem > 0 {
+        rt_store(op + pos, 1, 47)
+        pos += 1
+        mem_copy(op + pos, tp + ti, t_rem)
+    }
+    *ok_out = true
+    << out
+}
+
+// ===== Phase 27 general runtime helpers =====
+
+fn p27_ip_v4_off_ptr(p int, n int) int {
+    if n == 4 { << 0 }
+    if n == 16 {
+        for i in 0:10 {
+            if rt_load(p + i, 1) != 0 { << -1 }
+        }
+        if rt_load(p + 10, 1) == 255 && rt_load(p + 11, 1) == 255 { << 12 }
+    }
+    << -1
+}
+
+fn p27_all_ff12_ptr(p int) bool {
+    for i in 0:12 {
+        if rt_load(p + i, 1) != 255 { << false }
+    }
+    << true
+}
+
+pub fn p27_ip_to4_raw(ip &string) string {
+    id := rt_addr(ip)
+    off := p27_ip_v4_off_ptr(desc_ptr(id), desc_len(id))
+    if off < 0 { << "" }
+    $out := make_string_unzeroed(4)
+    mem_copy(str_ptr(&out), desc_ptr(id) + off, 4)
+    << out
+}
+
+pub fn p27_ip_equal_raw(a &string, b &string) bool {
+    ad := rt_addr(a)
+    bd := rt_addr(b)
+    an := desc_len(ad)
+    bn := desc_len(bd)
+    ap := desc_ptr(ad)
+    bp := desc_ptr(bd)
+    if an == bn { << mem_eq(ap, bp, an) }
+    ao := p27_ip_v4_off_ptr(ap, an)
+    bo := p27_ip_v4_off_ptr(bp, bn)
+    if ao >= 0 && bo >= 0 { << mem_eq(ap + ao, bp + bo, 4) }
+    << false
+}
+
+pub fn p27_cidr_mask_raw(ones int, bits int) string {
+    if (bits != 32 && bits != 128) || ones < 0 || ones > bits { << "" }
+    l := bits >> 3
+    $out := make_string_unzeroed(l)
+    op := str_ptr(&out)
+    $n := ones
+    for i in 0:l {
+        if n >= 8 {
+            rt_store(op + i, 1, 255)
+            n -= 8
+        } else if n <= 0 {
+            rt_store(op + i, 1, 0)
+        } else {
+            rt_store(op + i, 1, (255 << (8 - n)) & 255)
+            n = 0
+        }
+    }
+    << out
+}
+
+pub fn p27_ip_mask_raw(ip &string, mask &string) string {
+    id := rt_addr(ip)
+    md := rt_addr(mask)
+    $in_len := desc_len(id)
+    $ip_p := desc_ptr(id)
+    $m_len := desc_len(md)
+    $m_p := desc_ptr(md)
+    if m_len == 16 && in_len == 4 && p27_all_ff12_ptr(m_p) {
+        m_p += 12
+        m_len = 4
+    }
+    if m_len == 4 && in_len == 16 {
+        off := p27_ip_v4_off_ptr(ip_p, 16)
+        if off >= 0 {
+            ip_p += off
+            in_len = 4
+        }
+    }
+    if in_len != m_len || in_len <= 0 { << "" }
+    $out := make_string_unzeroed(in_len)
+    op := str_ptr(&out)
+    for i in 0:in_len { rt_store(op + i, 1, rt_load(ip_p + i, 1) & rt_load(m_p + i, 1)) }
+    << out
+}
+
+pub fn p27_ipnet_contains_raw(nip &string, nmask &string, xip &string) bool {
+    nd := rt_addr(nip)
+    md := rt_addr(nmask)
+    xd := rt_addr(xip)
+    $nn_len := desc_len(nd)
+    $nn_p := desc_ptr(nd)
+    $m_len := desc_len(md)
+    $m_p := desc_ptr(md)
+    no := p27_ip_v4_off_ptr(nn_p, nn_len)
+    if no >= 0 {
+        nn_p += no
+        nn_len = 4
+    }
+    if m_len == 16 && nn_len == 4 {
+        if !p27_all_ff12_ptr(m_p) { << false }
+        m_p += 12
+        m_len = 4
+    }
+    $x_len := desc_len(xd)
+    $x_p := desc_ptr(xd)
+    xo := p27_ip_v4_off_ptr(x_p, x_len)
+    if xo >= 0 {
+        x_p += xo
+        x_len = 4
+    }
+    if x_len != nn_len || x_len != m_len { << false }
+    for i in 0:x_len {
+        mv := rt_load(m_p + i, 1)
+        if (rt_load(nn_p + i, 1) & mv) != (rt_load(x_p + i, 1) & mv) { << false }
+    }
+    << true
+}
+
+pub fn p27_ip_mask_hex_raw(mask &string) string {
+    md := rt_addr(mask)
+    n := desc_len(md)
+    if n <= 0 { << "<nil>" }
+    mp := desc_ptr(md)
+    hex := "0123456789abcdef"
+    hp := str_ptr(&hex)
+    $out := make_string_unzeroed(n * 2)
+    op := str_ptr(&out)
+    for i in 0:n {
+        b := rt_load(mp + i, 1)
+        rt_store(op + i * 2, 1, rt_load(hp + ((b >> 4) & 15), 1))
+        rt_store(op + i * 2 + 1, 1, rt_load(hp + (b & 15), 1))
+    }
+    << out
+}
+
+pub fn p27_ip_is_global_unicast_raw(ip &string) bool {
+    id := rt_addr(ip)
+    n := desc_len(id)
+    if n != 4 && n != 16 { << false }
+    p := desc_ptr(id)
+    vo := p27_ip_v4_off_ptr(p, n)
+    if vo >= 0 {
+        b0 := rt_load(p + vo, 1)
+        b1 := rt_load(p + vo + 1, 1)
+        b2 := rt_load(p + vo + 2, 1)
+        b3 := rt_load(p + vo + 3, 1)
+        if b0 == 255 && b1 == 255 && b2 == 255 && b3 == 255 { << false }
+        if b0 == 0 && b1 == 0 && b2 == 0 && b3 == 0 { << false }
+        if b0 == 127 || (b0 & 240) == 224 || (b0 == 169 && b1 == 254) { << false }
+        << true
+    }
+    $all_zero := true
+    for i in 0:15 {
+        if rt_load(p + i, 1) != 0 {
+            all_zero = false
+            <-
+        }
+    }
+    b15 := rt_load(p + 15, 1)
+    if all_zero && (b15 == 0 || b15 == 1) { << false }
+    b0 := rt_load(p, 1)
+    if b0 == 255 || (b0 == 254 && (rt_load(p + 1, 1) & 192) == 128) { << false }
+    << true
+}
+
+pub fn p27_get_fields_raw(s &string) []string {
+    sd := rt_addr(s)
+    n := desc_len(sd)
+    sp := desc_ptr(sd)
+    $out := []string{}
+    if n <= 0 { << out }
+    $cnt := 0
+    $i := 0
+    while i < n {
+        c := rt_load(sp + i, 1)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            i += 1
+        } else {
+            cnt += 1
+            i += 1
+            while i < n {
+                c2 := rt_load(sp + i, 1)
+                if c2 == 32 || c2 == 9 || c2 == 10 || c2 == 13 { <- }
+                i += 1
+            }
+        }
+    }
+    if cnt == 0 { << out }
+    reserve_strings($&out, cnt)
+    i = 0
+    while i < n {
+        c := rt_load(sp + i, 1)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            i += 1
+        } else {
+            start := i
+            i += 1
+            while i < n {
+                c2 := rt_load(sp + i, 1)
+                if c2 == 32 || c2 == 9 || c2 == 10 || c2 == 13 { <- }
+                i += 1
+            }
+            push_str_slice($&out, s, start, i)
+        }
+    }
+    << out
+}
+
+fn p27_dns_pack_name_into(op int, off0 int, name &string, err_out $&int) int {
+    nd := rt_addr(name)
+    $slen := desc_len(nd)
+    sp := desc_ptr(nd)
+    if slen > 0 && rt_load(sp + slen - 1, 1) == 46 { slen -= 1 }
+    if slen == 0 {
+        rt_store(op + off0, 1, 0)
+        *err_out = 0
+        << off0 + 1
+    }
+    $pos := off0
+    $start := 0
+    $i := 0
+    while i <= slen {
+        if i == slen || rt_load(sp + i, 1) == 46 {
+            ln := i - start
+            if ln <= 0 || ln > 63 {
+                *err_out = 1
+                << off0
+            }
+            if (pos - off0) + 1 + ln + 1 > 255 {
+                *err_out = 2
+                << off0
+            }
+            rt_store(op + pos, 1, ln)
+            mem_copy(op + pos + 1, sp + start, ln)
+            pos += 1 + ln
+            if i == slen { <- }
+            i += 1
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    rt_store(op + pos, 1, 0)
+    *err_out = 0
+    << pos + 1
+}
+
+pub fn p27_dns_pack_name_raw(name &string, err_out $&int) string {
+    $out := make_string_unzeroed(name.len + 2)
+    end := p27_dns_pack_name_into(str_ptr(&out), 0, name, err_out)
+    if *err_out != 0 { << "" }
+    string_truncate($&out, end)
+    << out
+}
+
+pub fn p27_dns_pack_query_raw(id int, name &string, qtype int, err_out $&int) string {
+    $out := make_string_unzeroed(18 + name.len)
+    op := str_ptr(&out)
+    rt_store(op, 1, (id >> 8) & 255)
+    rt_store(op + 1, 1, id & 255)
+    rt_store(op + 2, 1, 1)
+    rt_store(op + 3, 1, 0)
+    rt_store(op + 4, 1, 0)
+    rt_store(op + 5, 1, 1)
+    mem_zero(op + 6, 6)
+    pos := p27_dns_pack_name_into(op, 12, name, err_out)
+    if *err_out != 0 { << "" }
+    rt_store(op + pos, 1, (qtype >> 8) & 255)
+    rt_store(op + pos + 1, 1, qtype & 255)
+    rt_store(op + pos + 2, 1, 0)
+    rt_store(op + pos + 3, 1, 1)
+    string_truncate($&out, pos + 4)
+    << out
+}
+
+pub fn p27_dns_unpack_name_raw(msg &string, start int, end_off_out $&int, err_out $&int) string {
+    md := rt_addr(msg)
+    mlen := desc_len(md)
+    mp := desc_ptr(md)
+    $buf := make_string_unzeroed(260)
+    bp := str_ptr(&buf)
+    $blen := 0
+    $off := start
+    $wire_len := 0
+    $hops := 0
+    $jumped := false
+    $end_off := start
+    $last_ptr := mlen
+    *err_out = 0
+    while hops < 128 {
+        hops += 1
+        if off >= mlen {
+            *err_out = 1
+            << ""
+        }
+        n := rt_load(mp + off, 1)
+        if n == 0 {
+            wire_len += 1
+            if wire_len > 255 {
+                *err_out = 2
+                << ""
+            }
+            off += 1
+            if !jumped { end_off = off }
+            *end_off_out = end_off
+            if blen == 0 { << "." }
+            string_truncate($&buf, blen)
+            << buf
+        }
+        if (n & 192) == 192 {
+            if off + 1 >= mlen {
+                *err_out = 3
+                << ""
+            }
+            ptr := ((n & 63) << 8) | rt_load(mp + off + 1, 1)
+            if ptr < 12 || ptr >= off || ptr >= last_ptr {
+                *err_out = 4
+                << ""
+            }
+            if !jumped {
+                end_off = off + 2
+                jumped = true
+            }
+            last_ptr = ptr
+            off = ptr
+            ->
+        }
+        if (n & 192) != 0 {
+            *err_out = 5
+            << ""
+        }
+        wire_len += 1 + n
+        if wire_len >= 255 {
+            *err_out = 2
+            << ""
+        }
+        off += 1
+        if off + n > mlen {
+            *err_out = 6
+            << ""
+        }
+        if blen > 0 {
+            rt_store(bp + blen, 1, 46)
+            blen += 1
+        }
+        mem_copy(bp + blen, mp + off, n)
+        blen += n
+        off += n
+    }
+    *err_out = 7
+    << ""
+}
+
+pub fn p27_format_host_zone_port_raw(ip_txt &string, zone &string, port int, has_port bool) string {
+    id := rt_addr(ip_txt)
+    zd := rt_addr(zone)
+    ilen := desc_len(id)
+    zlen := desc_len(zd)
+    ip_p := desc_ptr(id)
+    zp := desc_ptr(zd)
+    if !has_port {
+        if zlen == 0 { << str_clone_ref(ip_txt) }
+        $out := make_string_unzeroed(ilen + 1 + zlen)
+        op := str_ptr(&out)
+        if ilen > 0 { mem_copy(op, ip_p, ilen) }
+        rt_store(op + ilen, 1, 37)
+        mem_copy(op + ilen + 1, zp, zlen)
+        << out
+    }
+    $need_brk := find_byte_simd(ip_p, ilen, 58) >= 0
+    if !need_brk && zlen > 0 { need_brk = find_byte_simd(zp, zlen, 58) >= 0 }
+    $out := ""
+    str_reserve($&out, ilen + zlen + 26)
+    if need_brk { out.push_byte(91) }
+    if ilen > 0 { str_push_slice($&out, ip_txt, 0, ilen) }
+    if zlen > 0 {
+        out.push_byte(37)
+        str_push_slice($&out, zone, 0, zlen)
+    }
+    if need_brk { out.push_byte(93) }
+    out.push_byte(58)
+    str_push_i64_dec_fast($&out, port)
+    << out
+}
+// Phase 28 runtime helpers
+pub fn p28_list_move_raw(next $&[]int, prev $&[]int, lim int, e int, mark int, mode int) {
+    np := desc_ptr(rt_addr(next))
+    pp := desc_ptr(rt_addr(prev))
+    if e <= 0 || e >= lim || rt_load(pp + e * 8, 8) < 0 { << }
+    $after := 0
+    if mode == 1 {
+        after = rt_load(pp, 8)
+    } else if mode >= 2 {
+        if mark <= 0 || mark >= lim || rt_load(pp + mark * 8, 8) < 0 || e == mark { << }
+        if mode == 2 { after = mark } else { after = rt_load(pp + mark * 8, 8) }
+    }
+    if after == e { << }
+    a := rt_load(pp + e * 8, 8)
+    b := rt_load(np + e * 8, 8)
+    rt_store(np + a * 8, 8, b)
+    rt_store(pp + b * 8, 8, a)
+    nb := rt_load(np + after * 8, 8)
+    rt_store(np + after * 8, 8, e)
+    rt_store(pp + e * 8, 8, after)
+    rt_store(np + e * 8, 8, nb)
+    rt_store(pp + nb * 8, 8, e)
+}

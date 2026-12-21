@@ -1,0 +1,441 @@
+@xu/opt
+
+// [R48-C] Global SIMD Packing for Straight-Line Unrolled Narrow L2-Squared
+// and Dot-Product Reduction Trees (`arXiv:2612.21880v1`, VeGen ASPLOS 2021).
+//
+// Packs unrolled `4 * G` (`1 <= G <= 8`, i.e., 4..32 lanes) contiguous narrow
+// `u8`/`i8`/`u16`/`i16` squared-difference `sum((a[i] - b[i])^2)` and dot-product
+// `sum(a[i] * b[i])` scalar trees (including `MI_MADD`-fused chains) into
+// widening 4x32 `MI_VLOAD128` + `BIN_V32_*` + horizontal `MI_VEXTRACT` sum.
+
+#xu/mir
+
+fn srp_vload_mode(w int) int {
+    if w == 1 { << 1 }
+    if w == 2 { << 2 }
+    if w == -1 { << 3 }
+    if w == -2 { << 4 }
+    << -1
+}
+
+fn srp_elem_bytes(w int) int {
+    if w == 1 || w == -1 { << 1 }
+    if w == 2 || w == -2 { << 2 }
+    << 0
+}
+
+fn srp_extract_narrow_load(
+    f &mir.MFn,
+    bi int,
+    ndef &[]int,
+    def_blk &[]int,
+    def_ii &[]int,
+    v_raw int,
+    out_base $&int,
+    out_off $&int,
+    out_w $&int,
+    out_ii $&int
+) bool {
+    v := opt_peel_copy(f, ndef, def_ii, v_raw)
+    if v < 0 || v >= ndef.len || ndef[v] != 1 || def_blk[v] != bi || def_ii[v] < 0 {
+        << false
+    }
+    lii := def_ii[v]
+    ins := &f.instrs[lii]
+    if ins.kind != mir.MI_LOAD_PTR { << false }
+    w := ins.d
+    if srp_vload_mode(w) < 0 { << false }
+    $base := opt_peel_copy(f, ndef, def_ii, ins.b)
+    $off := ins.c
+    if base >= 0 && base < ndef.len && ndef[base] == 1 && def_ii[base] >= 0 {
+        _r48_idx_2 := def_ii[base]
+        bins := &f.instrs[_r48_idx_2]
+        if bins.kind == mir.MI_BIN && bins.b == mir.BIN_ADD && mir.mfn_sval_len(f, bins.sym) == 0 {
+            $k := 0
+            if opt_peeled_const_val(f, ndef, def_ii, bins.d, $&k) {
+                base = opt_peel_copy(f, ndef, def_ii, bins.c)
+                off += k
+            } else if opt_peeled_const_val(f, ndef, def_ii, bins.c, $&k) {
+                base = opt_peel_copy(f, ndef, def_ii, bins.d)
+                off += k
+            }
+        }
+    }
+    if base < 0 { << false }
+    *out_base = base
+    *out_off = off
+    *out_w = w
+    *out_ii = lii
+    << true
+}
+
+fn srp_push_unique(arr $&[]int, x int) {
+    for i in 0:arr.len {
+        if arr[i] == x { << }
+    }
+    arr.push(x)
+}
+
+pub fn opt_simd_red_pack(f $&mir.MFn) bool {
+    if f.blocks.len == 0 || f.instrs.len < 12 { << false }
+    $changed := false
+    for _pass in 0:4 {
+        nt := f.temps.len
+        $ndef := []int{}
+        $def_blk := []int{}
+        $def_ii := []int{}
+        $use_cnt := []int{}
+        opt_collect_def_use(f, $&ndef, $&def_blk, $&def_ii, $&use_cnt)
+
+        $did_one := false
+        for bi in 0:f.blocks.len {
+            // Collect block instruction order and identify sum-tree internal temps.
+            $blk_iis := []int{}
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                blk_iis.push(ii)
+                ii = f.instrs[ii].next
+            }
+            if blk_iis.len < 12 { -> }
+
+            $is_sum_child := []bool{}
+            for _ in 0:nt { is_sum_child.push(false) }
+            for idx in 0:blk_iis.len {
+                _r48_idx_3 := blk_iis[idx]
+                ins := &f.instrs[_r48_idx_3]
+                if ins.kind == mir.MI_BIN && ins.b == mir.BIN_ADD && mir.mfn_sval_len(f, ins.sym) == 0 {
+                    if ins.c >= 0 && ins.c < nt && use_cnt[ins.c] == 1 { is_sum_child[ins.c] = true }
+                    if ins.d >= 0 && ins.d < nt && use_cnt[ins.d] == 1 { is_sum_child[ins.d] = true }
+                } else if ins.kind == mir.MI_MADD {
+                    if ins.d >= 0 && ins.d < nt && use_cnt[ins.d] == 1 { is_sum_child[ins.d] = true }
+                }
+            }
+
+            // Scan reverse block order for maximal sum-tree roots.
+            $ri := blk_iis.len - 1
+            while ri >= 0 && !did_one {
+                root_ii := blk_iis[ri]
+                ri -= 1
+                rins := &f.instrs[root_ii]
+                is_add_root := (rins.kind == mir.MI_BIN && rins.b == mir.BIN_ADD && mir.mfn_sval_len(f, rins.sym) == 0) || rins.kind == mir.MI_MADD
+                root_t := rins.a
+                if !is_add_root || root_t < 0 || root_t >= nt || ndef[root_t] != 1 || use_cnt[root_t] == 0 || is_sum_child[root_t] {
+                    ->
+                }
+
+                // Flatten sum tree rooted at `root_t`.
+                $work := []int{}
+                work.push(root_t)
+                $tree_iis := []int{}
+                $prod_fa := []int{}
+                $prod_fb := []int{}
+                $seeds := []int{}
+                $tree_ok := true
+                $wh := 0
+                while wh < work.len {
+                    cur_v := work[wh]
+                    wh += 1
+                    $zc := -1
+                    if opt_peeled_const_val(f, &ndef, &def_ii, cur_v, $&zc) {
+                        if zc != 0 { seeds.push(cur_v) }
+                        ->
+                    }
+                    if cur_v < 0 || cur_v >= nt || ndef[cur_v] != 1 || def_blk[cur_v] != bi || def_ii[cur_v] < 0 {
+                        seeds.push(cur_v)
+                        ->
+                    }
+                    if cur_v != root_t && use_cnt[cur_v] != 1 {
+                        seeds.push(cur_v)
+                        ->
+                    }
+                    cii := def_ii[cur_v]
+                    cins := &f.instrs[cii]
+                    if cins.kind == mir.MI_COPY {
+                        srp_push_unique($&tree_iis, cii)
+                        work.push(cins.b)
+                    } else if cins.kind == mir.MI_BIN && cins.b == mir.BIN_ADD && mir.mfn_sval_len(f, cins.sym) == 0 {
+                        srp_push_unique($&tree_iis, cii)
+                        work.push(cins.c)
+                        work.push(cins.d)
+                    } else if cins.kind == mir.MI_MADD {
+                        srp_push_unique($&tree_iis, cii)
+                        prod_fa.push(cins.b)
+                        prod_fb.push(cins.c)
+                        work.push(cins.d)
+                    } else if cins.kind == mir.MI_BIN && cins.b == mir.BIN_MUL && mir.mfn_sval_len(f, cins.sym) == 0 {
+                        srp_push_unique($&tree_iis, cii)
+                        prod_fa.push(cins.c)
+                        prod_fb.push(cins.d)
+                    } else {
+                        seeds.push(cur_v)
+                    }
+                    if work.len > 96 || seeds.len > 1 {
+                        tree_ok = false
+                        <-
+                    }
+                }
+                nlanes := prod_fa.len
+                if !tree_ok || nlanes < 4 || nlanes > 32 || (nlanes & 3) != 0 || seeds.len > 1 {
+                    ->
+                }
+
+                // Classify all `nlanes` products uniformly as either squared-diff (`mode_kind = 1`) or dot-product (`mode_kind = 2`).
+                $mode_kind := 0
+                $ref_ba := -1
+                $ref_bb := -1
+                $ref_wa := 0
+                $ref_wb := 0
+                $off_as := []int{}
+                $off_bs := []int{}
+                $diff_iis := []int{}
+                $load_iis := []int{}
+                for pi in 0:nlanes {
+                    fa := opt_peel_copy(f, &ndef, &def_ii, prod_fa[pi])
+                    fb := opt_peel_copy(f, &ndef, &def_ii, prod_fb[pi])
+                    $b1 := -1
+                    $o1 := 0
+                    $w1 := 0
+                    $l1 := -1
+                    $b2 := -1
+                    $o2 := 0
+                    $w2 := 0
+                    $l2 := -1
+                    if fa == fb && fa >= 0 && fa < nt && ndef[fa] == 1 && def_blk[fa] == bi && def_ii[fa] >= 0 && use_cnt[fa] == 2 {
+                        dii := def_ii[fa]
+                        dins := &f.instrs[dii]
+                        if dins.kind != mir.MI_BIN || dins.b != mir.BIN_SUB || mir.mfn_sval_len(f, dins.sym) != 0 {
+                            tree_ok = false
+                            <-
+                        }
+                        if mode_kind == 2 { tree_ok = false  <- }
+                        mode_kind = 1
+                        if !srp_extract_narrow_load(f, bi, &ndef, &def_blk, &def_ii, dins.c, $&b1, $&o1, $&w1, $&l1) ||
+                           !srp_extract_narrow_load(f, bi, &ndef, &def_blk, &def_ii, dins.d, $&b2, $&o2, $&w2, $&l2) {
+                            tree_ok = false
+                            <-
+                        }
+                        if srp_elem_bytes(w1) != 1 || srp_elem_bytes(w2) != 1 {
+                            tree_ok = false
+                            <-
+                        }
+                        srp_push_unique($&diff_iis, dii)
+                    } else {
+                        if mode_kind == 1 { tree_ok = false  <- }
+                        mode_kind = 2
+                        if !srp_extract_narrow_load(f, bi, &ndef, &def_blk, &def_ii, fa, $&b1, $&o1, $&w1, $&l1) ||
+                           !srp_extract_narrow_load(f, bi, &ndef, &def_blk, &def_ii, fb, $&b2, $&o2, $&w2, $&l2) {
+                            tree_ok = false
+                            <-
+                        }
+                        if srp_elem_bytes(w1) != 1 && srp_elem_bytes(w2) != 1 {
+                            tree_ok = false
+                            <-
+                        }
+                    }
+                    if pi == 0 {
+                        ref_ba = b1
+                        ref_bb = b2
+                        ref_wa = w1
+                        ref_wb = w2
+                    } else {
+                        if b1 == ref_ba && b2 == ref_bb && w1 == ref_wa && w2 == ref_wb {
+                        } else if b2 == ref_ba && b1 == ref_bb && w2 == ref_wa && w1 == ref_wb {
+                            tb := b1  b1 = b2  b2 = tb
+                            to := o1  o1 = o2  o2 = to
+                            tw := w1  w1 = w2  w2 = tw
+                        } else {
+                            tree_ok = false
+                            <-
+                        }
+                    }
+                    off_as.push(o1)
+                    off_bs.push(o2)
+                    srp_push_unique($&load_iis, l1)
+                    srp_push_unique($&load_iis, l2)
+                }
+                if !tree_ok || mode_kind == 0 { -> }
+
+                es_a := srp_elem_bytes(ref_wa)
+                es_b := srp_elem_bytes(ref_wb)
+                if es_a <= 0 || es_b <= 0 { -> }
+                $min_oa := off_as[0]
+                $min_ob := off_bs[0]
+                for k in 1:nlanes {
+                    if off_as[k] < min_oa {
+                        min_oa = off_as[k]
+                        min_ob = off_bs[k]
+                    }
+                }
+                $seen_lane := []bool{}
+                for _ in 0:nlanes { seen_lane.push(false) }
+                for k in 0:nlanes {
+                    da := off_as[k] - min_oa
+                    if da < 0 || (da % es_a) != 0 { tree_ok = false  <- }
+                    lane := da / es_a
+                    if lane < 0 || lane >= nlanes || seen_lane[lane] { tree_ok = false  <- }
+                    if off_bs[k] != min_ob + lane * es_b { tree_ok = false  <- }
+                    seen_lane[lane] = true
+                }
+                if !tree_ok { -> }
+
+                // Verify instruction ordering in `bi`: no memory-clobbering instruction lies between the earliest lane load and `root_ii`,
+                // and `seeds[0]` (if present) is not defined inside `tree_iis`/`diff_iis` or after `root_ii`.
+                $is_load_ii := []bool{}
+                for _ in 0:f.instrs.len { is_load_ii.push(false) }
+                for li in 0:load_iis.len { is_load_ii[load_iis[li]] = true }
+                $seen_first_load := false
+                $seed_t := -1
+                if seeds.len == 1 { seed_t = seeds[0] }
+                $seen_seed_after_root := false
+                $seen_root := false
+                for idx in 0:blk_iis.len {
+                    cii := blk_iis[idx]
+                    if is_load_ii[cii] { seen_first_load = true }
+                    if cii == root_ii { seen_root = true }
+                    cins := &f.instrs[cii]
+                    ck := cins.kind
+                    if seen_first_load && !seen_root {
+                        if ck == mir.MI_STORE_PTR || ck == mir.MI_VOLATILE_STORE || ck == mir.MI_VSTORE128 ||
+                           ck == mir.MI_CALL || ck == mir.MI_CALL_IND || ck == mir.MI_ASM {
+                            tree_ok = false
+                            <-
+                        }
+                    }
+                    if seen_root && seed_t >= 0 && seed_t < nt && def_ii[seed_t] == cii {
+                        seen_seed_after_root = true
+                    }
+                }
+                if !tree_ok || seen_seed_after_root { -> }
+                if seed_t >= 0 && seed_t < nt && def_ii[seed_t] >= 0 {
+                    sii := def_ii[seed_t]
+                    for ti in 0:tree_iis.len {
+                        if tree_iis[ti] == sii { tree_ok = false }
+                    }
+                    for di in 0:diff_iis.len {
+                        if diff_iis[di] == sii { tree_ok = false }
+                    }
+                    if !tree_ok { -> }
+                }
+
+                // Emit packed 4x32 SIMD instructions immediately before `root_ii`!
+                line := f.instrs[root_ii].line
+                $pa := ref_ba
+                if min_oa != 0 {
+                    pa = mir.alloc_temp(f)
+                    narrow_insert_before(f, bi, root_ii, new_instr(mir.MI_BIN, pa, mir.BIN_ADD, ref_ba, mir.alloc_const(f, min_oa), line))
+                }
+                $pb := ref_bb
+                if min_ob != 0 {
+                    if ref_bb == ref_ba && min_ob == min_oa {
+                        pb = pa
+                    } else {
+                        pb = mir.alloc_temp(f)
+                        narrow_insert_before(f, bi, root_ii, new_instr(mir.MI_BIN, pb, mir.BIN_ADD, ref_bb, mir.alloc_const(f, min_ob), line))
+                    }
+                }
+                vmode_a := srp_vload_mode(ref_wa)
+                vmode_b := srp_vload_mode(ref_wb)
+                ngroups := nlanes >> 2
+                $vacc := -1
+                for gi in 0:ngroups {
+                    va := slp_alloc_vtemp(f)
+                    narrow_insert_before(f, bi, root_ii, new_instr(mir.MI_VLOAD128, va, pa, gi * 4 * es_a, vmode_a, line))
+                    $vb := va
+                    if !(pb == pa && gi * 4 * es_a == gi * 4 * es_b && vmode_a == vmode_b) {
+                        vb = slp_alloc_vtemp(f)
+                        narrow_insert_before(f, bi, root_ii, new_instr(mir.MI_VLOAD128, vb, pb, gi * 4 * es_b, vmode_b, line))
+                    }
+                    $vterm := -1
+                    if mode_kind == 1 {
+                        vdiff := slp_alloc_vtemp(f)
+                        narrow_insert_before(f, bi, root_ii, new_instr(mir.MI_VBIN128, vdiff, mir.BIN_V32_SUB, va, vb, line))
+                        vterm = slp_alloc_vtemp(f)
+                        narrow_insert_before(f, bi, root_ii, new_instr(mir.MI_VBIN128, vterm, mir.BIN_V32_MUL, vdiff, vdiff, line))
+                    } else {
+                        vterm = slp_alloc_vtemp(f)
+                        narrow_insert_before(f, bi, root_ii, new_instr(mir.MI_VBIN128, vterm, mir.BIN_V32_MUL, va, vb, line))
+                    }
+                    if vacc < 0 {
+                        vacc = vterm
+                    } else {
+                        vnext := slp_alloc_vtemp(f)
+                        narrow_insert_before(f, bi, root_ii, new_instr(mir.MI_VBIN128, vnext, mir.BIN_V32_ADD, vacc, vterm, line))
+                        vacc = vnext
+                    }
+                }
+
+                w01 := mir.alloc_temp(f)
+                narrow_insert_before(f, bi, root_ii, new_instr(mir.MI_VEXTRACT, w01, vacc, -1, 1, line))
+                w23 := mir.alloc_temp(f)
+                narrow_insert_before(f, bi, root_ii, new_instr(mir.MI_VEXTRACT, w23, vacc, -1, 2, line))
+                hsum := mir.alloc_temp(f)
+                nonneg_fast := mode_kind == 1 || (ref_wa > 0 && ref_wb > 0)
+                if nonneg_fast {
+                    wsum := mir.alloc_temp(f)
+                    narrow_insert_before(f, bi, root_ii, new_instr(mir.MI_BIN, wsum, mir.BIN_ADD, w01, w23, line))
+                    lo32 := mir.alloc_temp(f)
+                    narrow_insert_before(f, bi, root_ii, new_instr(mir.MI_BIN, lo32, mir.BIN_AND, wsum, mir.alloc_const(f, 4294967295), line))
+                    hi32 := mir.alloc_temp(f)
+                    narrow_insert_before(f, bi, root_ii, new_instr(mir.MI_BIN, hi32, mir.BIN_SHR, wsum, mir.alloc_const(f, 32), line))
+                    narrow_insert_before(f, bi, root_ii, new_instr(mir.MI_BIN, hsum, mir.BIN_ADD, lo32, hi32, line))
+                } else {
+                    c32 := mir.alloc_const(f, 32)
+                    s0_l := mir.alloc_temp(f)
+                    narrow_insert_before(f, bi, root_ii, new_instr(mir.MI_BIN, s0_l, mir.BIN_SHL, w01, c32, line))
+                    s0 := mir.alloc_temp(f)
+                    narrow_insert_before(f, bi, root_ii, new_instr(mir.MI_BIN, s0, mir.BIN_SHR, s0_l, c32, line))
+                    s1 := mir.alloc_temp(f)
+                    narrow_insert_before(f, bi, root_ii, new_instr(mir.MI_BIN, s1, mir.BIN_SHR, w01, c32, line))
+                    s2_l := mir.alloc_temp(f)
+                    narrow_insert_before(f, bi, root_ii, new_instr(mir.MI_BIN, s2_l, mir.BIN_SHL, w23, c32, line))
+                    s2 := mir.alloc_temp(f)
+                    narrow_insert_before(f, bi, root_ii, new_instr(mir.MI_BIN, s2, mir.BIN_SHR, s2_l, c32, line))
+                    s3 := mir.alloc_temp(f)
+                    narrow_insert_before(f, bi, root_ii, new_instr(mir.MI_BIN, s3, mir.BIN_SHR, w23, c32, line))
+                    s01 := mir.alloc_temp(f)
+                    narrow_insert_before(f, bi, root_ii, new_instr(mir.MI_BIN, s01, mir.BIN_ADD, s0, s1, line))
+                    s23 := mir.alloc_temp(f)
+                    narrow_insert_before(f, bi, root_ii, new_instr(mir.MI_BIN, s23, mir.BIN_ADD, s2, s3, line))
+                    narrow_insert_before(f, bi, root_ii, new_instr(mir.MI_BIN, hsum, mir.BIN_ADD, s01, s23, line))
+                }
+
+                // Rewrite `root_ii` to produce `root_t` and NOP dead internal nodes.
+                if seed_t != -1 {
+                    f.instrs[root_ii].kind = mir.MI_BIN
+                    f.instrs[root_ii].a = root_t
+                    f.instrs[root_ii].b = mir.BIN_ADD
+                    f.instrs[root_ii].c = seed_t
+                    f.instrs[root_ii].d = hsum
+                    f.instrs[root_ii].sym = 0
+                } else {
+                    f.instrs[root_ii].kind = mir.MI_COPY
+                    f.instrs[root_ii].a = root_t
+                    f.instrs[root_ii].b = hsum
+                    f.instrs[root_ii].c = -1
+                    f.instrs[root_ii].d = -1
+                    f.instrs[root_ii].sym = 0
+                }
+                for ti in 0:tree_iis.len {
+                    tii := tree_iis[ti]
+                    if tii != root_ii { f.instrs[tii].kind = mir.MI_NOP }
+                }
+                for di in 0:diff_iis.len {
+                    f.instrs[diff_iis[di]].kind = mir.MI_NOP
+                }
+                opt_count_uses(f, $&use_cnt)
+                for li in 0:load_iis.len {
+                    lii := load_iis[li]
+                    la := f.instrs[lii].a
+                    if la >= 0 && la < use_cnt.len && use_cnt[la] == 0 {
+                        f.instrs[lii].kind = mir.MI_NOP
+                    }
+                }
+                changed = true
+                did_one = true
+            }
+            if did_one { <- }
+        }
+        if !did_one { <- }
+    }
+    << changed
+}

@@ -1,0 +1,1111 @@
+@xu/codegen
+// Size and local-count optimization plan for WASM codegen (wasm32):
+//  1. Scalar promotion: non-address-taken, single-slot MIR locals map
+//     directly to WASM locals (params 0..nparams-1 in place!), eliminating
+//     $fp frame spills/reloads and often eliminating the frame altogether.
+//  2. Temp liveness + graph coloring: reduces 10k+ uncolored MIR temps down to
+//     minimal reused WASM i64 locals (easily staying well under Wasm3's 900 limit).
+//  3. Frequency-sorted slot indices: most-referenced scalars/colors get local
+//     indices < 128 (1-byte LEB128 instead of 2 bytes).
+//  4. Single-use operand-stack / local.tee / compare-to-branch forwarding.
+
+#xu/rtabi
+#xu/mir
+
+const WASM_OPT_MAX_TEMPS = 32768
+const WASM_OPT_MAX_BLOCKS = 4096
+const WASM_BITS_PER_WORD = 60
+
+struct WasmOptPlan {
+    frame_size int
+    local_off []int
+    scalar_slot []int
+    temp_slot []int
+    temp_uses []int
+    is_v128_temp []bool
+    n_extra_i64 int
+    n_v128 int
+    fp_slot int
+    bb_slot int
+    blk_noreturn []bool
+    flat_single bool
+    has_backedge bool
+    need_bb bool
+    open_blks []int
+    blk_rank []int
+    disp_targets []int
+    disp_idx []int
+}
+
+fn wasm_is_cmp_bin(op int) bool {
+    << (op >= mir.BIN_EQ && op <= mir.BIN_GE) ||
+       (op >= mir.BIN_FEQ && op <= mir.BIN_FGE) ||
+       (op >= mir.BIN_F32_EQ && op <= mir.BIN_F32_GE)
+}
+
+fn wasm_bin_swap_op(op int) int {
+    if op == mir.BIN_ADD || op == mir.BIN_MUL ||
+       op == mir.BIN_AND || op == mir.BIN_OR || op == mir.BIN_XOR ||
+       op == mir.BIN_EQ || op == mir.BIN_NE ||
+       op == mir.BIN_FADD || op == mir.BIN_FMUL ||
+       op == mir.BIN_FEQ || op == mir.BIN_FNE ||
+       op == mir.BIN_F32_ADD || op == mir.BIN_F32_MUL ||
+       op == mir.BIN_F32_EQ || op == mir.BIN_F32_NE {
+        << op
+    }
+    if op == mir.BIN_LT { << mir.BIN_GT }
+    if op == mir.BIN_GT { << mir.BIN_LT }
+    if op == mir.BIN_LE { << mir.BIN_GE }
+    if op == mir.BIN_GE { << mir.BIN_LE }
+    if op == mir.BIN_FLT { << mir.BIN_FGT }
+    if op == mir.BIN_FGT { << mir.BIN_FLT }
+    if op == mir.BIN_FLE { << mir.BIN_FGE }
+    if op == mir.BIN_FGE { << mir.BIN_FLE }
+    if op == mir.BIN_F32_LT { << mir.BIN_F32_GT }
+    if op == mir.BIN_F32_GT { << mir.BIN_F32_LT }
+    if op == mir.BIN_F32_LE { << mir.BIN_F32_GE }
+    if op == mir.BIN_F32_GE { << mir.BIN_F32_LE }
+    << -1
+}
+
+fn wasm_inv_int_cmp(op int) int {
+    if op == mir.BIN_EQ { << mir.BIN_NE }
+    if op == mir.BIN_NE { << mir.BIN_EQ }
+    if op == mir.BIN_LT { << mir.BIN_GE }
+    if op == mir.BIN_GE { << mir.BIN_LT }
+    if op == mir.BIN_GT { << mir.BIN_LE }
+    if op == mir.BIN_LE { << mir.BIN_GT }
+    << -1
+}
+
+fn wasm_instr_def(ins &mir.MInstr) int {
+    k := ins.kind
+    if k == mir.MI_LOAD_LOCAL || k == mir.MI_ADDR || k == mir.MI_LOAD_PTR ||
+       k == mir.MI_BIN || k == mir.MI_UN || k == mir.MI_COPY ||
+       k == mir.MI_SELECT || k == mir.MI_CALL || k == mir.MI_CALL_IND ||
+       k == mir.MI_STR_CONST || k == mir.MI_LOAD_FN_ADDR ||
+       k == mir.MI_VLOAD128 || k == mir.MI_VBIN128 || k == mir.MI_VPACK128 ||
+       k == mir.MI_VEXTRACT {
+        << ins.a
+    }
+    << -1
+}
+
+fn wasm_collect_uses(f &mir.MFn, ins &mir.MInstr, out $&[]int, out_n $&int) {
+    $n := 0
+    k := ins.kind
+    if k == mir.MI_STORE_LOCAL || k == mir.MI_COPY || k == mir.MI_LOAD_PTR {
+        if n < out.len { out[n] = ins.b } else { out.push(ins.b) }
+        n += 1
+    } else if k == mir.MI_STORE_PTR {
+        if n < out.len { out[n] = ins.a } else { out.push(ins.a) }
+        n += 1
+        if n < out.len { out[n] = ins.b } else { out.push(ins.b) }
+        n += 1
+    } else if k == mir.MI_BIN || k == mir.MI_UN {
+        if n < out.len { out[n] = ins.c } else { out.push(ins.c) }
+        n += 1
+        if k == mir.MI_BIN {
+            if n < out.len { out[n] = ins.d } else { out.push(ins.d) }
+            n += 1
+        }
+    } else if k == mir.MI_SELECT {
+        if n < out.len { out[n] = ins.c } else { out.push(ins.c) }
+        n += 1
+        if n < out.len { out[n] = ins.d } else { out.push(ins.d) }
+        n += 1
+        if n < out.len { out[n] = ins.b } else { out.push(ins.b) }
+        n += 1
+    } else if k == mir.MI_CALL || k == mir.MI_CALL_IND {
+        $a := ins.c
+        while a >= 0 {
+            v := f.margs[a].v
+            if n < out.len { out[n] = v } else { out.push(v) }
+            n += 1
+            a = f.margs[a].next
+        }
+        if k == mir.MI_CALL_IND {
+            if n < out.len { out[n] = ins.b } else { out.push(ins.b) }
+            n += 1
+        }
+    } else if k == mir.MI_VLOAD128 || k == mir.MI_VEXTRACT {
+        if n < out.len { out[n] = ins.b } else { out.push(ins.b) }
+        n += 1
+    } else if k == mir.MI_VSTORE128 {
+        if n < out.len { out[n] = ins.a } else { out.push(ins.a) }
+        n += 1
+        if n < out.len { out[n] = ins.b } else { out.push(ins.b) }
+        n += 1
+    } else if k == mir.MI_VPACK128 {
+        if n < out.len { out[n] = ins.b } else { out.push(ins.b) }
+        n += 1
+        if ins.d == 1 {
+            if n < out.len { out[n] = ins.c } else { out.push(ins.c) }
+            n += 1
+        }
+    } else if k == mir.MI_VBIN128 {
+        if n < out.len { out[n] = ins.c } else { out.push(ins.c) }
+        n += 1
+        vop := ins.b
+        if !(vop == mir.BIN_V2D_SWAP || vop == mir.BIN_V4F_NEG || vop == mir.BIN_V2D_NEG ||
+             vop == mir.BIN_V2D_I32LO_TO_F64 || vop == mir.BIN_V2D_I32HI_TO_F64 ||
+             (vop >= mir.BIN_V32_SHL_I && vop <= mir.BIN_V32_USHR_I) ||
+             (vop >= mir.BIN_V2D_SHL_I && vop <= mir.BIN_V2D_USHR_I) ||
+             vop == mir.BIN_V32_SHUFFLE) {
+            if n < out.len { out[n] = ins.d } else { out.push(ins.d) }
+            n += 1
+        }
+    }
+    *out_n = n
+}
+
+fn wasm_instr_accepts_top(f &mir.MFn, ins &mir.MInstr, plan &WasmOptPlan, t int) bool {
+    if t < 0 {
+        << false
+    }
+    k := ins.kind
+    if k == mir.MI_STORE_LOCAL {
+        << ins.a >= 0 && ins.a < plan.scalar_slot.len && plan.scalar_slot[ins.a] >= 0 && ins.c <= 0 && ins.d != 16 && ins.b == t
+    } else if k == mir.MI_LOAD_PTR {
+        << ins.b == t
+    } else if k == mir.MI_COPY {
+        << ins.b == t && !(ins.b >= 0 && ins.b < plan.is_v128_temp.len && plan.is_v128_temp[ins.b])
+    } else if k == mir.MI_STORE_PTR {
+        << ins.a == t
+    } else if k == mir.MI_UN {
+        << ins.c == t
+    } else if k == mir.MI_BIN {
+        << ins.c == t || (ins.d == t && wasm_bin_swap_op(ins.b) >= 0)
+    } else if k == mir.MI_SELECT {
+        << ins.d == t || ins.c == t
+    } else if k == mir.MI_CALL {
+        << ins.c >= 0 && f.margs[ins.c].v == t
+    } else if k == mir.MI_CALL_IND {
+        if ins.c >= 0 {
+            << f.margs[ins.c].v == t
+        }
+        << ins.b == t
+    }
+    << false
+}
+
+fn wasm_next_accepts(f &mir.MFn, plan &WasmOptPlan, bi int, start_ii int, t int) bool {
+    if t < 0 {
+        << false
+    }
+    $ii := start_ii
+    while ii >= 0 {
+        ins := &f.instrs[ii]
+        if ins.kind != mir.MI_NOP {
+            << wasm_instr_accepts_top(f, ins, plan, t)
+        }
+        if ii == f.blocks[bi].tail {
+            <-
+        }
+        ii = ins.next
+    }
+    if bi < plan.blk_noreturn.len && plan.blk_noreturn[bi] {
+        << false
+    }
+    blk := &f.blocks[bi]
+    if blk.tkind == mir.TKIND_RETURN || blk.tkind == mir.TKIND_BRANCH {
+        << blk.ta == t
+    }
+    << false
+}
+
+fn wasm_next_consumes_f64(f &mir.MFn, plan &WasmOptPlan, bi int, start_ii int, t int) bool {
+    if t < 0 || t >= plan.temp_uses.len || plan.temp_uses[t] != 1 {
+        << false
+    }
+    $ii := start_ii
+    while ii >= 0 {
+        ins := &f.instrs[ii]
+        if ins.kind != mir.MI_NOP {
+            if ins.kind == mir.MI_BIN && ins.b >= mir.BIN_FADD && ins.b <= mir.BIN_FGE {
+                << ins.c == t || (ins.d == t && wasm_bin_swap_op(ins.b) >= 0)
+            }
+            if ins.kind == mir.MI_UN && (ins.b == mir.UN_F2I || ins.b == mir.UN_FSQRT || ins.b == mir.UN_F32_STORE) {
+                << ins.c == t
+            }
+            << false
+        }
+        if ii == f.blocks[bi].tail {
+            <-
+        }
+        ii = ins.next
+    }
+    << false
+}
+
+fn wasm_is_last_before_branch(f &mir.MFn, bi int, next_ii int) bool {
+    $ii := next_ii
+    while ii >= 0 {
+        if f.instrs[ii].kind != mir.MI_NOP {
+            << false
+        }
+        if ii == f.blocks[bi].tail {
+            <-
+        }
+        ii = f.instrs[ii].next
+    }
+    << f.blocks[bi].tkind == mir.TKIND_BRANCH
+}
+
+fn wasm_plan_fn(f &mir.MFn) WasmOptPlan {
+    nl := f.locals.len
+    nt := f.temps.len
+    nb := f.blocks.len
+
+    $addr_taken := []bool{}
+    $multi_slot := []bool{}
+    $local_refs := []int{}
+    $has_scalar_access := []bool{}
+    $has_v128_access := []bool{}
+    for li in 0:nl {
+        addr_taken.push(false)
+        $ms := li < f.locals_nslots.len && f.locals_nslots[li] > 1
+        multi_slot.push(ms)
+        local_refs.push(0)
+        has_scalar_access.push(false)
+        has_v128_access.push(false)
+    }
+
+    $temp_uses := []int{}
+    $temp_refs := []int{}
+    $is_v128_temp := []bool{}
+    for _ in 0:nt {
+        temp_uses.push(0)
+        temp_refs.push(0)
+        is_v128_temp.push(false)
+    }
+
+    $blk_noreturn := []bool{}
+    for _ in 0:nb {
+        blk_noreturn.push(false)
+    }
+
+    $uses_buf := []int{}
+    $uses_n := 0
+    for bi in 0:nb {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_ADDR {
+                if ins.b >= 0 && ins.b < nl {
+                    addr_taken[ins.b] = true
+                }
+            } else if k == mir.MI_LOAD_LOCAL {
+                if ins.b >= 0 && ins.b < nl {
+                    local_refs[ins.b] += 1
+                    if ins.d == 16 {
+                        has_v128_access[ins.b] = true
+                        if ins.a >= 0 && ins.a < nt {
+                            is_v128_temp[ins.a] = true
+                        }
+                    } else {
+                        has_scalar_access[ins.b] = true
+                    }
+                    if ins.c > 0 {
+                        multi_slot[ins.b] = true
+                    }
+                }
+            } else if k == mir.MI_STORE_LOCAL {
+                if ins.a >= 0 && ins.a < nl {
+                    local_refs[ins.a] += 1
+                    if ins.d == 16 {
+                        has_v128_access[ins.a] = true
+                    } else {
+                        has_scalar_access[ins.a] = true
+                    }
+                    if ins.c > 0 {
+                        multi_slot[ins.a] = true
+                    }
+                }
+            } else if k == mir.MI_VLOAD128 || k == mir.MI_VBIN128 || k == mir.MI_VPACK128 {
+                if ins.a >= 0 && ins.a < nt {
+                    is_v128_temp[ins.a] = true
+                }
+            } else if k == mir.MI_CALL {
+                if is_noreturn_call(mir.mfn_sval_ref(f, ins.sym)) {
+                    blk_noreturn[bi] = true
+                }
+            }
+            if k != mir.MI_NOP {
+                d := wasm_instr_def(ins)
+                if d >= 0 && d < nt {
+                    temp_refs[d] += 1
+                }
+                wasm_collect_uses(f, ins, $&uses_buf, $&uses_n)
+                for ui in 0:uses_n {
+                    u := uses_buf[ui]
+                    if u >= 0 && u < nt {
+                        temp_uses[u] += 1
+                        temp_refs[u] += 1
+                    }
+                }
+            }
+            if ii == f.blocks[bi].tail {
+                <-
+            }
+            ii = ins.next
+        }
+        if !blk_noreturn[bi] {
+            blk := &f.blocks[bi]
+            if blk.tkind == mir.TKIND_RETURN || blk.tkind == mir.TKIND_BRANCH || blk.tkind == mir.TKIND_SWITCH {
+                if blk.ta >= 0 && blk.ta < nt {
+                    temp_uses[blk.ta] += 1
+                    temp_refs[blk.ta] += 1
+                }
+            }
+        }
+    }
+
+    $copy_chg := true
+    while copy_chg {
+        copy_chg = false
+        for bi in 0:nb {
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                if ins.kind == mir.MI_COPY && ins.b >= 0 && ins.b < nt && is_v128_temp[ins.b] &&
+                   ins.a >= 0 && ins.a < nt && !is_v128_temp[ins.a] {
+                    is_v128_temp[ins.a] = true
+                    copy_chg = true
+                }
+                if ii == f.blocks[bi].tail { <- }
+                ii = ins.next
+            }
+        }
+    }
+
+    // Partition locals into promoted WASM scalar locals, promoted v128 locals, vs linear-memory frame slots.
+    $off := 0
+    $local_off := []int{}
+    $scalar_slot := []int{}
+    $extra_locals := []int{}
+    $v128_locals := []int{}
+    for li in 0:nl {
+        if !addr_taken[li] && has_v128_access[li] && !has_scalar_access[li] && li >= f.nparams {
+            local_off.push(-1)
+            scalar_slot.push(-1)
+            if local_refs[li] > 0 {
+                v128_locals.push(li)
+            }
+        } else if !addr_taken[li] && !multi_slot[li] && !has_v128_access[li] {
+            local_off.push(-1)
+            if li < f.nparams {
+                scalar_slot.push(li)
+            } else {
+                scalar_slot.push(-1)
+                if local_refs[li] > 0 {
+                    extra_locals.push(li)
+                }
+            }
+        } else {
+            scalar_slot.push(-1)
+            local_off.push(off)
+            $ns := 1
+            if li < f.locals_nslots.len && f.locals_nslots[li] > 1 {
+                ns = f.locals_nslots[li]
+            }
+            off += ns * 8
+        }
+    }
+    frame_size := (off + 15) / 16 * 16
+
+    // Color live temps via backward dataflow + interference graph.
+    $colors := []int{}
+    $vcolors := []int{}
+    for _ in 0:nt {
+        colors.push(-1)
+        vcolors.push(-1)
+    }
+    $ncolors := 0
+    $nvcolors := 0
+
+    if nt > 0 && nt <= WASM_OPT_MAX_TEMPS && nb > 0 && nb <= WASM_OPT_MAX_BLOCKS {
+        nw := (nt + WASM_BITS_PER_WORD - 1) / WASM_BITS_PER_WORD
+        $use_mask := []int{}
+        $def_mask := []int{}
+        $live_in := []int{}
+        $live_out := []int{}
+        for _ in 0:nb * nw {
+            use_mask.push(0)
+            def_mask.push(0)
+            live_in.push(0)
+            live_out.push(0)
+        }
+
+        // Per-block instruction vector (stored flat with block ranges).
+        $blk_head := []int{}
+        $blk_count := []int{}
+        $flat_ins := []int{}
+        for bi in 0:nb {
+            base := bi * nw
+            blk_head.push(flat_ins.len)
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                if ins.kind != mir.MI_NOP {
+                    flat_ins.push(ii)
+                    wasm_collect_uses(f, ins, $&uses_buf, $&uses_n)
+                    for ui in 0:uses_n {
+                        u := uses_buf[ui]
+                        if u >= 0 && u < nt && !cg_bs_get(&def_mask, base, u) {
+                            cg_bs_set($&use_mask, base, u)
+                        }
+                    }
+                    d := wasm_instr_def(ins)
+                    if d >= 0 && d < nt {
+                        cg_bs_set($&def_mask, base, d)
+                    }
+                }
+                if ii == f.blocks[bi].tail {
+                    <-
+                }
+                ii = ins.next
+            }
+            blk_count.push(flat_ins.len - blk_head[bi])
+            if !blk_noreturn[bi] {
+                blk := &f.blocks[bi]
+                if blk.tkind == mir.TKIND_RETURN || blk.tkind == mir.TKIND_BRANCH || blk.tkind == mir.TKIND_SWITCH {
+                    tu := blk.ta
+                    if tu >= 0 && tu < nt && !cg_bs_get(&def_mask, base, tu) {
+                        cg_bs_set($&use_mask, base, tu)
+                    }
+                }
+            }
+        }
+
+        // Iterative backward dataflow fixed point.
+        $changed := true
+        while changed {
+            changed = false
+            $bi := nb - 1
+            while bi >= 0 {
+                base := bi * nw
+                for w in 0:nw {
+                    live_out[base + w] = 0
+                }
+                if !blk_noreturn[bi] {
+                    blk := &f.blocks[bi]
+                    if blk.tkind == mir.TKIND_JUMP {
+                        s := blk.ta
+                        if s >= 0 && s < nb {
+                            sbase := s * nw
+                            for w in 0:nw {
+                                live_out[base + w] = live_in[sbase + w]
+                            }
+                        }
+                    } else if blk.tkind == mir.TKIND_BRANCH {
+                        s1 := blk.tb
+                        s2 := blk.tc
+                        if s1 >= 0 && s1 < nb {
+                            s1b := s1 * nw
+                            for w in 0:nw {
+                                live_out[base + w] = live_out[base + w] | live_in[s1b + w]
+                            }
+                        }
+                        if s2 >= 0 && s2 < nb {
+                            s2b := s2 * nw
+                            for w in 0:nw {
+                                live_out[base + w] = live_out[base + w] | live_in[s2b + w]
+                            }
+                        }
+                    } else if blk.tkind == mir.TKIND_SWITCH {
+                        sw_s := mir.switch_succs(f, bi)
+                        for si in 0:sw_s.len {
+                            s := sw_s[si]
+                            if s >= 0 && s < nb {
+                                sb := s * nw
+                                for w in 0:nw {
+                                    live_out[base + w] = live_out[base + w] | live_in[sb + w]
+                                }
+                            }
+                        }
+                    }
+                }
+                for w in 0:nw {
+                    nw := use_mask[base + w] | (live_out[base + w] & (def_mask[base + w] ^ -1))
+                    if nw != live_in[base + w] {
+                        live_in[base + w] = nw
+                        changed = true
+                    }
+                }
+                bi -= 1
+            }
+        }
+
+        // Build exact sparse interference adjacency lists.
+        $adj := [][]int{}
+        $last_edge := []int{}
+        for _ in 0:nt {
+            adj.push([]int{})
+            last_edge.push(-1)
+        }
+        $live := []int{}
+        for _ in 0:nw {
+            live.push(0)
+        }
+        $step_id := 0
+        for bi in 0:nb {
+            base := bi * nw
+            for w in 0:nw {
+                live[w] = live_out[base + w]
+            }
+            if !blk_noreturn[bi] {
+                blk := &f.blocks[bi]
+                if blk.tkind == mir.TKIND_RETURN || blk.tkind == mir.TKIND_BRANCH || blk.tkind == mir.TKIND_SWITCH {
+                    if blk.ta >= 0 && blk.ta < nt {
+                        cg_bs_set($&live, 0, blk.ta)
+                    }
+                }
+            }
+            h := blk_head[bi]
+            cnt := blk_count[bi]
+            $k := cnt - 1
+            while k >= 0 {
+                ins_idx := flat_ins[h + k]
+                ins := &f.instrs[ins_idx]
+                d := wasm_instr_def(ins)
+                if d >= 0 && d < nt && temp_uses[d] > 0 {
+                    step_id += 1
+                    for w in 0:nw {
+                        $m := live[w]
+                        if m == 0 {
+                            ->
+                        }
+                        $tbase := w * WASM_BITS_PER_WORD
+                        while m != 0 {
+                            if (m & 1023) == 0 {
+                                m = m >> 10
+                                tbase += 10
+                                ->
+                            }
+                            if (m & 1) != 0 {
+                                t := tbase
+                                if t < nt && t != d && last_edge[t] != step_id {
+                                    last_edge[t] = step_id
+                                    adj[d].push(t)
+                                    adj[t].push(d)
+                                }
+                            }
+                            m = m >> 1
+                            tbase += 1
+                        }
+                    }
+                    cg_bs_clear($&live, 0, d)
+                }
+                wasm_collect_uses(f, ins, $&uses_buf, $&uses_n)
+                for ui in 0:uses_n {
+                    u := uses_buf[ui]
+                    if u >= 0 && u < nt {
+                        cg_bs_set($&live, 0, u)
+                    }
+                }
+                k -= 1
+            }
+        }
+        // Any temps live-in at function entry must also mutually interfere.
+        $entry_live := []int{}
+        for w in 0:nw {
+            $m := live_in[w]
+            $tbase := w * WASM_BITS_PER_WORD
+            while m != 0 {
+                if (m & 1) != 0 && tbase < nt {
+                    entry_live.push(tbase)
+                }
+                m = m >> 1
+                tbase += 1
+            }
+        }
+        for i in 0:entry_live.len {
+            ti := entry_live[i]
+            for j in i + 1:entry_live.len {
+                tj := entry_live[j]
+                adj[ti].push(tj)
+                adj[tj].push(ti)
+            }
+        }
+
+        // Order active temps descending by interference degree.
+        $active := []int{}
+        $deg := []int{}
+        for t in 0:nt {
+            deg.push(adj[t].len)
+            if temp_uses[t] > 0 {
+                active.push(t)
+            }
+        }
+        cg_sort_desc($&active, &deg)
+
+        $used_stamp := []int{}
+        for _ in 0:nt + 1 {
+            used_stamp.push(0)
+        }
+        $stamp := 0
+        for ai in 0:active.len {
+            t := active[ai]
+            stamp += 1
+            is_v := is_v128_temp[t]
+            nbs := &adj[t]
+            for ni in 0:nbs.len {
+                nb_t := nbs[ni]
+                if is_v128_temp[nb_t] == is_v {
+                    $c := -1
+                    if is_v { c = vcolors[nb_t] } else { c = colors[nb_t] }
+                    if c >= 0 {
+                        used_stamp[c] = stamp
+                    }
+                }
+            }
+            $c := 0
+            while c < used_stamp.len && used_stamp[c] == stamp {
+                c += 1
+            }
+            if is_v {
+                vcolors[t] = c
+                if c + 1 > nvcolors {
+                    nvcolors = c + 1
+                }
+            } else {
+                colors[t] = c
+                if c + 1 > ncolors {
+                    ncolors = c + 1
+                }
+            }
+        }
+    } else if nt > 0 {
+        for t in 0:nt {
+            if temp_uses[t] > 0 {
+                if is_v128_temp[t] {
+                    vcolors[t] = nvcolors
+                    nvcolors += 1
+                } else {
+                    colors[t] = ncolors
+                    ncolors += 1
+                }
+            }
+        }
+    }
+
+    // Rank extra scalars + colored temp slots descending by static ref count.
+    $pool_kind := []int{} // 0 = scalar local id, 1 = temp color id
+    $pool_id := []int{}
+    $pool_score := []int{}
+    $pool_order := []int{}
+
+    for li in extra_locals {
+        pool_order.push(pool_kind.len)
+        pool_kind.push(0)
+        pool_id.push(li)
+        pool_score.push(local_refs[li])
+    }
+
+    $color_refs := []int{}
+    for _ in 0:ncolors {
+        color_refs.push(0)
+    }
+    for t in 0:nt {
+        c := colors[t]
+        if c >= 0 && c < ncolors {
+            color_refs[c] += temp_refs[t]
+        }
+    }
+    for c in 0:ncolors {
+        pool_order.push(pool_kind.len)
+        pool_kind.push(1)
+        pool_id.push(c)
+        pool_score.push(color_refs[c])
+    }
+
+    cg_sort_desc($&pool_order, &pool_score)
+
+    $color_slot := []int{}
+    for _ in 0:ncolors {
+        color_slot.push(f.nparams)
+    }
+    for rank in 0:pool_order.len {
+        pi := pool_order[rank]
+        slot := f.nparams + rank
+        if pool_kind[pi] == 0 {
+            scalar_slot[pool_id[pi]] = slot
+        } else {
+            color_slot[pool_id[pi]] = slot
+        }
+    }
+
+    $temp_slot := []int{}
+    for t in 0:nt {
+        c := colors[t]
+        if c >= 0 && c < ncolors {
+            temp_slot.push(color_slot[c])
+        } else {
+            temp_slot.push(f.nparams)
+        }
+    }
+
+    n_extra := pool_order.len
+    $next_slot := f.nparams + n_extra
+    $fp_slot := -1
+    if frame_size > 0 {
+        fp_slot = next_slot
+        next_slot += 1
+    }
+    flat_single := nb == 1 && (f.blocks[0].tkind == mir.TKIND_RETURN || (f.blocks[0].tkind == mir.TKIND_JUMP && blk_noreturn[0]))
+
+    $has_backedge := false
+    $need_bb := false
+    $need_blk := []bool{}
+    $disp_idx := []int{}
+    $blk_rank := []int{}
+    for _ in 0:nb {
+        need_blk.push(false)
+        disp_idx.push(-1)
+        blk_rank.push(-1)
+    }
+    if nb > 0 && !flat_single {
+        for bi in 0:nb {
+            if !(bi < blk_noreturn.len && blk_noreturn[bi]) {
+                blk := &f.blocks[bi]
+                if blk.tkind == mir.TKIND_JUMP {
+                    t := blk.ta
+                    if t >= 0 && t < nb {
+                        if t <= bi {
+                            has_backedge = true
+                            if t != 0 {
+                                need_bb = true
+                            }
+                        } else if t > bi + 1 {
+                            need_blk[t] = true
+                        }
+                    }
+                } else if blk.tkind == mir.TKIND_BRANCH {
+                    t1 := blk.tb
+                    if t1 >= 0 && t1 < nb {
+                        if t1 <= bi {
+                            has_backedge = true
+                            if t1 != 0 {
+                                need_bb = true
+                            }
+                        } else if t1 > bi + 1 {
+                            need_blk[t1] = true
+                        }
+                    }
+                    t2 := blk.tc
+                    if t2 >= 0 && t2 < nb {
+                        if t2 <= bi {
+                            has_backedge = true
+                            if t2 != 0 {
+                                need_bb = true
+                            }
+                        } else if t2 > bi + 1 {
+                            need_blk[t2] = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    $disp_targets := []int{}
+    if need_bb && nb > 0 {
+        need_blk[0] = true
+        disp_idx[0] = 0
+        disp_targets.push(0)
+        for bi in 0:nb {
+            if !(bi < blk_noreturn.len && blk_noreturn[bi]) {
+                blk := &f.blocks[bi]
+                if blk.tkind == mir.TKIND_JUMP {
+                    t := blk.ta
+                    if t >= 0 && t <= bi && disp_idx[t] < 0 {
+                        need_blk[t] = true
+                        disp_idx[t] = disp_targets.len
+                        disp_targets.push(t)
+                    }
+                } else if blk.tkind == mir.TKIND_BRANCH {
+                    t1 := blk.tb
+                    if t1 >= 0 && t1 <= bi && disp_idx[t1] < 0 {
+                        need_blk[t1] = true
+                        disp_idx[t1] = disp_targets.len
+                        disp_targets.push(t1)
+                    }
+                    t2 := blk.tc
+                    if t2 >= 0 && t2 <= bi && disp_idx[t2] < 0 {
+                        need_blk[t2] = true
+                        disp_idx[t2] = disp_targets.len
+                        disp_targets.push(t2)
+                    }
+                }
+            }
+        }
+    }
+
+    $open_blks := []int{}
+    for bi in 0:nb {
+        if need_blk[bi] {
+            blk_rank[bi] = open_blks.len
+            open_blks.push(bi)
+        }
+    }
+
+    $bb_slot := -1
+    if need_bb {
+        bb_slot = next_slot
+        next_slot += 1
+    }
+
+    v128_base := next_slot
+    for vi in 0:v128_locals.len {
+        scalar_slot[v128_locals[vi]] = v128_base + vi
+    }
+    vcolor_base := v128_base + v128_locals.len
+    for t in 0:nt {
+        if is_v128_temp[t] {
+            vc := vcolors[t]
+            if vc >= 0 && vc < nvcolors {
+                temp_slot[t] = vcolor_base + vc
+            }
+        }
+    }
+    n_v128 := v128_locals.len + nvcolors
+
+    $plan := WasmOptPlan{
+        frame_size: frame_size,
+        local_off: local_off,
+        scalar_slot: scalar_slot,
+        temp_slot: temp_slot,
+        temp_uses: temp_uses,
+        is_v128_temp: is_v128_temp,
+        n_extra_i64: n_extra,
+        n_v128: n_v128,
+        fp_slot: fp_slot,
+        bb_slot: bb_slot,
+        blk_noreturn: blk_noreturn,
+        flat_single: flat_single,
+        has_backedge: has_backedge,
+        need_bb: need_bb,
+        open_blks: open_blks,
+        blk_rank: blk_rank,
+        disp_targets: disp_targets,
+        disp_idx: disp_idx
+    }
+    wasm_reorder_locals(f, $&plan)
+    << plan
+}
+
+fn wasm_sleb_len(v int) int {
+    $n := v
+    $k := 0
+    while true {
+        x := n & 127
+        n = n >> 7
+        k += 1
+        if (n == 0 && (x & 64) == 0) || (n == -1 && (x & 64) != 0) {
+            << k
+        }
+    }
+    << k
+}
+
+struct WConstPool {
+    vals []int
+    ht_keys []int
+    ht_idx []int
+}
+
+fn wconst_hash(v int) int {
+    $x := v ^ ((v >> 32) & 0xFFFFFFFF)
+    x = (x ^ ((x >> 16) & 0xFFFFFFFF)) * 0x45d9f3b
+    x = x ^ ((x >> 16) & 0xFFFFFFFF)
+    if x < 0 { x = 0 - x }
+    << x
+}
+
+fn wconst_find(cp &WConstPool, v int) int {
+    cap := cp.ht_idx.len
+    if cap == 0 {
+        << -1
+    }
+    $h := wconst_hash(v) & (cap - 1)
+    while cp.ht_idx[h] >= 0 {
+        if cp.ht_keys[h] == v {
+            << cp.ht_idx[h]
+        }
+        h = (h + 1) & (cap - 1)
+    }
+    << -1
+}
+
+struct WConstAcc {
+    vals []int
+    i64_uses []int
+    f64_uses []int
+    hkeys []int
+    hidx []int
+}
+
+fn wconst_note_val(acc $&WConstAcc, v int, f64_mode bool) {
+    if wasm_sleb_len(v) < 5 {
+        <<
+    }
+    $cap := acc.hidx.len
+    $h := wconst_hash(v) & (cap - 1)
+    while acc.hidx[h] >= 0 {
+        if acc.hkeys[h] == v {
+            ci := acc.hidx[h]
+            if f64_mode { acc.f64_uses[ci] += 1 } else { acc.i64_uses[ci] += 1 }
+            <<
+        }
+        h = (h + 1) & (cap - 1)
+    }
+    if acc.vals.len * 2 >= cap {
+        new_cap := cap * 2
+        $nkeys := []int{}
+        $nidx := []int{}
+        for _ in 0:new_cap {
+            nkeys.push(0)
+            nidx.push(-1)
+        }
+        for i in 0:acc.vals.len {
+            kv := acc.vals[i]
+            $nh := wconst_hash(kv) & (new_cap - 1)
+            while nidx[nh] >= 0 {
+                nh = (nh + 1) & (new_cap - 1)
+            }
+            nkeys[nh] = kv
+            nidx[nh] = i
+        }
+        acc.hkeys = nkeys
+        acc.hidx = nidx
+        cap = new_cap
+        h = wconst_hash(v) & (cap - 1)
+        while acc.hidx[h] >= 0 {
+            h = (h + 1) & (cap - 1)
+        }
+    }
+    ci := acc.vals.len
+    acc.vals.push(v)
+    if f64_mode {
+        acc.i64_uses.push(0)
+        acc.f64_uses.push(1)
+    } else {
+        acc.i64_uses.push(1)
+        acc.f64_uses.push(0)
+    }
+    acc.hkeys[h] = v
+    acc.hidx[h] = ci
+}
+
+fn wconst_note_op(acc $&WConstAcc, f &mir.MFn, opnd int, f64_mode bool) {
+    if opnd <= -2 {
+        wconst_note_val(acc, f.consts[0 - opnd - 2], f64_mode)
+    }
+}
+
+fn wasm_build_const_pool(m &mir.Mir) WConstPool {
+    cap := 256
+    $acc := WConstAcc{vals: []int{}, i64_uses: []int{}, f64_uses: []int{}, hkeys: []int{}, hidx: []int{}}
+    for _ in 0:cap {
+        acc.hkeys.push(0)
+        acc.hidx.push(-1)
+    }
+
+    for fi in 0:m.fns.len {
+        f := &m.fns[fi]
+        for bi in 0:f.blocks.len {
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                k := ins.kind
+                if k == mir.MI_STORE_LOCAL || k == mir.MI_COPY {
+                    wconst_note_op($&acc, f, ins.b, false)
+                } else if k == mir.MI_LOAD_PTR {
+                    wconst_note_op($&acc, f, ins.b, false)
+                } else if k == mir.MI_STORE_PTR {
+                    wconst_note_op($&acc, f, ins.a, false)
+                    wconst_note_op($&acc, f, ins.b, false)
+                } else if k == mir.MI_BIN {
+                    if ins.b >= mir.BIN_F32_ADD && ins.b <= mir.BIN_F32_GE {
+                        // f32.const is always 5B; skip global pool
+                    } else if ins.b >= mir.BIN_FADD && ins.b <= mir.BIN_FGE {
+                        wconst_note_op($&acc, f, ins.c, true)
+                        wconst_note_op($&acc, f, ins.d, true)
+                    } else {
+                        wconst_note_op($&acc, f, ins.c, false)
+                        wconst_note_op($&acc, f, ins.d, false)
+                    }
+                } else if k == mir.MI_UN {
+                    f64m := ins.b == mir.UN_F2I || ins.b == mir.UN_FSQRT || ins.b == mir.UN_F32_STORE
+                    wconst_note_op($&acc, f, ins.c, f64m)
+                } else if k == mir.MI_SELECT {
+                    wconst_note_op($&acc, f, ins.c, false)
+                    wconst_note_op($&acc, f, ins.d, false)
+                    wconst_note_op($&acc, f, ins.b, false)
+                } else if k == mir.MI_CALL || k == mir.MI_CALL_IND {
+                    $a := ins.c
+                    while a >= 0 {
+                        wconst_note_op($&acc, f, f.margs[a].v, false)
+                        a = f.margs[a].next
+                    }
+                    if k == mir.MI_CALL_IND {
+                        wconst_note_op($&acc, f, ins.b, false)
+                    }
+                }
+                if ii == f.blocks[bi].tail {
+                    <-
+                }
+                ii = ins.next
+            }
+            blk := &f.blocks[bi]
+            if blk.tkind == mir.TKIND_RETURN || blk.tkind == mir.TKIND_BRANCH {
+                wconst_note_op($&acc, f, blk.ta, false)
+            }
+        }
+    }
+
+    $order := []int{}
+    $gains := []int{}
+    for i in 0:acc.vals.len {
+        slen := wasm_sleb_len(acc.vals[i])
+        $f64_inline := 2 + slen
+        if f64_inline > 9 { f64_inline = 9 }
+        gain := acc.i64_uses[i] * (slen - 1) + acc.f64_uses[i] * (f64_inline - 3) - (3 + slen)
+        gains.push(gain)
+        if gain > 0 {
+            order.push(i)
+        }
+    }
+    cg_sort_desc($&order, &gains)
+
+    $vals := []int{}
+    for rank in 0:order.len {
+        ci := order[rank]
+        if vals.len < 127 || gains[ci] - (acc.i64_uses[ci] + acc.f64_uses[ci]) > 0 {
+            vals.push(acc.vals[ci])
+        }
+    }
+
+    $tcap := 16
+    while tcap < vals.len * 2 {
+        tcap = tcap * 2
+    }
+    $tkeys := []int{}
+    $tidx := []int{}
+    for _ in 0:tcap {
+        tkeys.push(0)
+        tidx.push(-1)
+    }
+    for i in 0:vals.len {
+        v := vals[i]
+        $h := wconst_hash(v) & (tcap - 1)
+        while tidx[h] >= 0 {
+            h = (h + 1) & (tcap - 1)
+        }
+        tkeys[h] = v
+        tidx[h] = i
+    }
+    << WConstPool{vals: vals, ht_keys: tkeys, ht_idx: tidx}
+}

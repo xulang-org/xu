@@ -1,0 +1,1962 @@
+@xu/codegen
+
+#xu/rtabi
+#xu/mir
+#xu/mc
+#xu/target
+
+const R_FP = 29
+const R_LR = 30
+const R_SP = 31
+const R_IP0 = 16
+const R_IP1 = 17
+const R_STATE = 28
+// Slot 11 in the process-wide layout in runtime/core.
+const A64_HWCAP_OFFSET = rtabi.CPU_FEAT_OFFSET
+
+const FV_CONST = 0
+const FV_PARAM = 1
+const FV_BIN = 2
+const FV_OR = 3
+const FV_AND = 4
+const FV_UGE = 5
+
+// C FFI pseudo calls (runtime/core ffi.xu).
+//   -8: call x1 with the call block at x2: copy the stack words, load
+//       x0-x7, d0-d7 and x8, call, store x0, x1 and d0-d3 back.
+//   -9: address of the loader slots (dlopen, dlsym, dlerror), which the
+//       dynamic executable writer has the system loader bind.
+// The loader slots and the published state word are FFI_GOT_LABEL (4
+// words: dlopen, dlsym, dlerror, state). ELF images keep them in the code
+// segment, which is writable; the Mach-O writer places them in __DATA and
+// the driver defines the label there.
+pub const FFI_GOT_LABEL = "__xu_ffi_got"
+pub const FFI_STATE_LABEL = "__xu_ffi_state"
+// Place --emit-obj FFI GOT (dlopen, dlsym, dlerror; 24B) at words 320..322,
+// clear of runtime spinlocks (bytes 2048..2431) and closure slots (3072..4607).
+const FFI_OBJ_GOT_OFFSET = rtabi.FFI_OBJ_GOT_OFFSET
+
+fn a64_patch_adr(cb $&mc.CodeBuffer, at int, rd int) {
+    disp := cb.len() - at
+    cb.patch_u32_le(at, 0x10000000 | ((disp & 3) << 29) | ((disp >> 2) << 5) | rd)
+}
+
+struct A64Frame {
+    out_area int
+    size int
+    local_off []int
+    temp_off []int
+    asm_save_off int
+}
+
+// ===== encoders =====
+
+fn e32(cb $&mc.CodeBuffer, w int) {
+    cb.emit_u32_le(w & 0xffffffff)
+}
+
+fn a64_mov_imm(cb $&mc.CodeBuffer, rd int, v int) {
+    $nz := 0
+    $nn := 0
+    for hw in 0:4 {
+        chunk := (v >> (16 * hw)) & 0xffff
+        if chunk != 0 { nz += 1 }
+        if chunk != 0xffff { nn += 1 }
+    }
+    if rd >= 0 && rd < 31 && nz >= 2 && nn >= 2 {
+        enc := a64_encode_bitmask64(v)
+        if enc >= 0 {
+            e32(cb, 0xB2000000 | (enc << 10) | (31 << 5) | rd)
+            <<
+        }
+    }
+    if nn < nz {
+        $first := true
+        for hw in 0:4 {
+            chunk := (v >> (16 * hw)) & 0xffff
+            if chunk != 0xffff {
+                inv := chunk ^ 0xffff
+                if first {
+                    e32(cb, 0x92800000 | (hw << 21) | (inv << 5) | rd)
+                    first = false
+                } else {
+                    e32(cb, 0xF2800000 | (hw << 21) | (chunk << 5) | rd)
+                }
+            }
+        }
+        if first {
+            e32(cb, 0x92800000 | rd)
+        }
+        <<
+    }
+    $first := true
+    for hw in 0:4 {
+        chunk := (v >> (16 * hw)) & 0xffff
+        if chunk != 0 {
+            if first {
+                e32(cb, 0xD2800000 | (hw << 21) | (chunk << 5) | rd)
+                first = false
+            } else {
+                e32(cb, 0xF2800000 | (hw << 21) | (chunk << 5) | rd)
+            }
+        }
+    }
+    if first {
+        e32(cb, 0xD2800000 | rd)
+    }
+}
+
+fn a64_mov(cb $&mc.CodeBuffer, rd int, rm int) {
+    if rd == rm {
+        <<
+    }
+    e32(cb, 0xAA0003E0 | (rm << 16) | rd)
+}
+
+// rd = rn + imm (rn/rd may be sp); imm >= 0.
+fn a64_add_imm(cb $&mc.CodeBuffer, rd int, rn int, imm int) {
+    if imm == 0 && rd == rn {
+        <<
+    }
+    if imm < 4096 {
+        e32(cb, 0x91000000 | (imm << 10) | (rn << 5) | rd)
+        <<
+    }
+    if imm < 16777216 && (imm & 0xfff) == 0 {
+        e32(cb, 0x91400000 | ((imm >> 12) << 10) | (rn << 5) | rd)
+        <<
+    }
+    if imm < 16777216 {
+        e32(cb, 0x91400000 | ((imm >> 12) << 10) | (rn << 5) | rd)
+        e32(cb, 0x91000000 | ((imm & 0xfff) << 10) | (rd << 5) | rd)
+        <<
+    }
+    a64_mov_imm(cb, R_IP0, imm)
+    e32(cb, 0x8B206000 | (R_IP0 << 16) | (rn << 5) | rd)
+}
+
+fn a64_sub_sp(cb $&mc.CodeBuffer, imm int) {
+    if imm == 0 {
+        <<
+    }
+    if imm < 4096 {
+        e32(cb, 0xD1000000 | (imm << 10) | (R_SP << 5) | R_SP)
+        <<
+    }
+    if imm < 16777216 && (imm & 0xfff) == 0 {
+        e32(cb, 0xD1400000 | ((imm >> 12) << 10) | (R_SP << 5) | R_SP)
+        <<
+    }
+    if imm < 16777216 {
+        e32(cb, 0xD1400000 | ((imm >> 12) << 10) | (R_SP << 5) | R_SP)
+        e32(cb, 0xD1000000 | ((imm & 0xfff) << 10) | (R_SP << 5) | R_SP)
+        <<
+    }
+    a64_mov_imm(cb, R_IP0, imm)
+    e32(cb, 0xCB206000 | (R_IP0 << 16) | (R_SP << 5) | R_SP)
+}
+
+// Load/store of width 1, -1, 2, -2, 4, -4 or 8 bytes at [rn + off].
+fn a64_mem(cb $&mc.CodeBuffer, store bool, width_code int, rt int, rn int, off int) {
+    $width := 8
+    $scaled := off / 8
+    $base_imm := 0xF9400000
+    $base_reg := 0xF8606800
+    $base_unscaled := 0xF8400000
+    if store {
+        base_imm = 0xF9000000
+        base_reg = 0xF8206800
+        base_unscaled = 0xF8000000
+    }
+    if width_code == 1 || width_code == -1 {
+        width = 1
+        scaled = off
+        if store {
+            base_imm = 0x39000000
+            base_reg = 0x38206800
+            base_unscaled = 0x38000000
+        } else if width_code == -1 {
+            base_imm = 0x39800000
+            base_reg = 0x38A06800
+            base_unscaled = 0x38800000
+        } else {
+            base_imm = 0x39400000
+            base_reg = 0x38606800
+            base_unscaled = 0x38400000
+        }
+    } else if width_code == 2 || width_code == -2 {
+        width = 2
+        scaled = off / 2
+        if store {
+            base_imm = 0x79000000
+            base_reg = 0x78206800
+            base_unscaled = 0x78000000
+        } else if width_code == -2 {
+            base_imm = 0x79800000
+            base_reg = 0x78A06800
+            base_unscaled = 0x78800000
+        } else {
+            base_imm = 0x79400000
+            base_reg = 0x78606800
+            base_unscaled = 0x78400000
+        }
+    } else if width_code == 4 || width_code == -4 {
+        width = 4
+        scaled = off / 4
+        if store {
+            base_imm = 0xB9000000
+            base_reg = 0xB8206800
+            base_unscaled = 0xB8000000
+        } else if width_code == -4 {
+            base_imm = 0xB9800000
+            base_reg = 0xB8A06800
+            base_unscaled = 0xB8800000
+        } else {
+            base_imm = 0xB9400000
+            base_reg = 0xB8606800
+            base_unscaled = 0xB8400000
+        }
+    }
+    if off >= 0 && off % width == 0 && scaled < 4096 {
+        e32(cb, base_imm | (scaled << 10) | (rn << 5) | rt)
+        <<
+    }
+    if off >= -256 && off <= 255 {
+        e32(cb, base_unscaled | ((off & 511) << 12) | (rn << 5) | rt)
+        <<
+    }
+    a64_mov_imm(cb, R_IP1, off)
+    e32(cb, base_reg | (R_IP1 << 16) | (rn << 5) | rt)
+}
+
+fn a64_ldr(cb $&mc.CodeBuffer, rt int, rn int, off int) {
+    a64_mem(cb, false, 8, rt, rn, off)
+}
+
+fn a64_mem_idx(cb $&mc.CodeBuffer, store bool, width_code int, rt int, rn int, rm int, shift_s int) {
+    $base_reg := 0xF8606800
+    if width_code == -1 {
+        if store { base_reg = 0x38206800 }
+        else { base_reg = 0x38A06800 }
+    } else if width_code == -2 {
+        if store { base_reg = 0x78206800 }
+        else { base_reg = 0x78A06800 }
+    } else if width_code == -4 {
+        if store { base_reg = 0xB8206800 }
+        else { base_reg = 0xB8A06800 }
+    } else if width_code == 1 {
+        base_reg = 0x38606800
+        if store { base_reg = base_reg & 0xFFBFFFFF }
+    } else if width_code == 2 {
+        base_reg = 0x78606800
+        if store { base_reg = base_reg & 0xFFBFFFFF }
+    } else if width_code == 4 {
+        base_reg = 0xB8606800
+        if store { base_reg = base_reg & 0xFFBFFFFF }
+    } else {
+        if store { base_reg = base_reg & 0xFFBFFFFF }
+    }
+    if shift_s > 0 {
+        base_reg = base_reg | 0x1000
+    }
+    e32(cb, base_reg | (rm << 16) | (rn << 5) | rt)
+}
+
+fn a64_str(cb $&mc.CodeBuffer, rt int, rn int, off int) {
+    a64_mem(cb, true, 8, rt, rn, off)
+}
+
+fn a64_rrr(cb $&mc.CodeBuffer, base int, rd int, rn int, rm int) {
+    e32(cb, base | (rm << 16) | (rn << 5) | rd)
+}
+
+fn a64_cmp(cb $&mc.CodeBuffer, rn int, rm int) {
+    e32(cb, 0xEB00001F | (rm << 16) | (rn << 5))
+}
+
+fn a64_cset(cb $&mc.CodeBuffer, rd int, cond int) {
+    e32(cb, 0x9A9F07E0 | ((cond ^ 1) << 12) | rd)
+}
+
+fn a64_branch_reloc(cb $&mc.CodeBuffer, relocs $&[]mc.Reloc, word int, label string, kind int) {
+    off := cb.len()
+    e32(cb, word)
+    relocs.push(mc.reloc_new(off, label + "", kind, 0))
+}
+
+// rd = run-time address of label: adr of this point plus a link-time
+// displacement literal (ABS64 with addend -here yields label - here),
+// using caller-specified scratch register `sc` (must satisfy sc != rd).
+fn a64_fn_addr_sc(cb $&mc.CodeBuffer, relocs $&[]mc.Reloc, rd int, label string, sc int) {
+    // Keep the inline 8-byte literal at (here + 12) 8-byte aligned so
+    // baremetal targets with the MMU off never fault on ldr sc.
+    if cb.len() % 8 == 0 {
+        e32(cb, 0xD503201F) // nop
+    }
+    here := cb.len()
+    e32(cb, 0x10000000 | rd)
+    e32(cb, 0x58000040 | sc)
+    e32(cb, 0x14000003)
+    relocs.push(mc.reloc_new(cb.len(), label + "", mc.RELOC_ABS64, 0 - here))
+    e32(cb, 0)
+    e32(cb, 0)
+    a64_rrr(cb, 0x8B000000, rd, rd, sc)
+}
+
+fn a64_fn_addr(cb $&mc.CodeBuffer, relocs $&[]mc.Reloc, rd int, label string) {
+    a64_fn_addr_sc(cb, relocs, rd, label, R_IP0)
+}
+
+// ===== frame =====
+
+fn a64_frame(f &mir.MFn) A64Frame {
+    << frame_layout(f, 8)
+}
+
+fn a64_frame_ra(f &mir.MFn, ra &RaInfo, opt bool) A64Frame {
+    if opt {
+        << frame_layout_ra_opt(f, 8, ra, true)
+    }
+    << frame_layout_ra(f, 8, ra, opt)
+}
+
+fn frame_layout_ra(f &mir.MFn, reg_args int, ra &RaInfo, opt bool) A64Frame {
+    $max_args := 0
+    $max_asm_args := 0
+    $has_asm_ops := false
+    for i in 0:f.instrs.len {
+        if f.instrs[i].kind == mir.MI_CALL || f.instrs[i].kind == mir.MI_CALL_IND {
+            $n := 0
+            $a := f.instrs[i].c
+            while a >= 0 {
+                n += 1
+                a = f.margs[a].next
+            }
+            if n > max_args {
+                max_args = n
+            }
+        } else if f.instrs[i].kind == mir.MI_ASM && (f.instrs[i].c >= 0 || (mir.mfn_sval_len(f, f.instrs[i].sym) >= 5 && (*mir.mfn_sval_ref(f, f.instrs[i].sym))[0:5] == "@ops:")) {
+            has_asm_ops = true
+            if f.instrs[i].c >= 0 {
+                $n := 0
+                $a := f.instrs[i].c
+                while a >= 0 {
+                    n += 1
+                    a = f.margs[a].next
+                }
+                if n > max_asm_args {
+                    max_asm_args = n
+                }
+            }
+        }
+    }
+    $out_area := 0
+    if max_args > reg_args {
+        out_area = (max_args - reg_args) * 8
+    }
+    $off := out_area
+    $local_used := []bool{}
+    for i in 0:f.locals.len {
+        local_used.push(!opt || i < f.nparams)
+    }
+    if opt {
+        for bi in 0:f.blocks.len {
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                k := ins.kind
+                if (k == mir.MI_ADDR || k == mir.MI_LOAD_LOCAL) && ins.b >= 0 && ins.b < local_used.len {
+                    local_used[ins.b] = true
+                } else if k == mir.MI_STORE_LOCAL && ins.a >= 0 && ins.a < local_used.len {
+                    local_used[ins.a] = true
+                }
+                ii = ins.next
+            }
+        }
+    }
+    $loffs := []int{}
+    $has_huge_loc := false
+    for i in 0:f.locals.len {
+        $n := 1
+        if i < f.locals_nslots.len && f.locals_nslots[i] > 1 {
+            n = f.locals_nslots[i]
+        }
+        if opt && (!local_used[i] || (i < ra.local_reg.len && ra.local_reg[i] >= 0 && n <= 1)) {
+            loffs.push(-1)
+        } else if opt && i >= f.nparams && n > 64 {
+            loffs.push(-2)
+            has_huge_loc = true
+        } else {
+            if n >= 2 && (off % 16) != 0 {
+                off += 8
+            }
+            loffs.push(off)
+            off += n * 8
+        }
+    }
+    $uses := []int{}
+    if opt {
+        uses = temp_use_counts(f)
+    }
+    $toffs := []int{}
+    for i in 0:f.temps.len {
+        $in_reg := opt && i < ra.temp_reg.len && ra.temp_reg[i] >= 0
+        $is_dead := opt && i < uses.len && uses[i] == 0
+        $is_remat := opt && ra_is_remat(ra, i)
+        if in_reg || is_dead || is_remat {
+            toffs.push(-1)
+        } else {
+            $ns := 1
+            if i < f.temps_nslots.len && f.temps_nslots[i] > 1 {
+                ns = f.temps_nslots[i]
+            }
+            if opt && ns <= 1 && i < ra.temp_alias.len && ra.temp_alias[i] >= 0 {
+                al := ra.temp_alias[i]
+                if al < loffs.len && loffs[al] >= 0 {
+                    toffs.push(loffs[al])
+                    ->
+                }
+            }
+            if ns > 1 && (off % 16) != 0 {
+                off += 8
+            }
+            toffs.push(off)
+            off += ns * 8
+        }
+    }
+    if has_huge_loc {
+        for i in 0:f.locals.len {
+            if loffs[i] == -2 {
+                n := f.locals_nslots[i]
+                if (off % 16) != 0 {
+                    off += 8
+                }
+                loffs[i] = off
+                off += n * 8
+            }
+        }
+    }
+    $asm_save_off := -1
+    if has_asm_ops || max_asm_args > 0 {
+        if (off % 16) != 0 {
+            off += 8
+        }
+        asm_save_off = off
+        off += 96 + 2 * max_asm_args * 8
+    }
+    size := (off + 15) / 16 * 16
+    << A64Frame{out_area: out_area, size: size, local_off: loffs, temp_off: toffs, asm_save_off: asm_save_off}
+}
+
+// The frame for a backend passing the first reg_args arguments in
+// registers and the rest in the caller's outgoing area.
+fn frame_layout(f &mir.MFn, reg_args int) A64Frame {
+    empty_ra := ra_none(f)
+    << frame_layout_ra(f, reg_args, &empty_ra, false)
+}
+
+// Frame-pointer-relative offset of each local (both backends share the
+// layout: sp = fp - frame size).
+pub fn frame_local_fp_offsets(f &mir.MFn) []int {
+    fr := a64_frame(f)
+    $out := []int{}
+    for i in 0:fr.local_off.len {
+        out.push(fr.local_off[i] - fr.size)
+    }
+    << out
+}
+
+// Operand (temp or constant) into register rd.
+fn a64_operand(cb $&mc.CodeBuffer, f &mir.MFn, fr &A64Frame, ra &RaInfo, rd int, v int) {
+    if v <= -2 {
+        a64_mov_imm(cb, rd, f.consts[0 - v - 2])
+        <<
+    }
+    if v >= 0 && v < fr.temp_off.len {
+        if a64_emit_remat(cb, f, fr, ra, rd, v) {
+            <<
+        }
+        if fr.temp_off[v] >= 0 {
+            a64_ldr(cb, rd, R_SP, fr.temp_off[v])
+        }
+        <<
+    }
+    a64_mov_imm(cb, rd, 0)
+}
+
+fn a64_set_temp(cb $&mc.CodeBuffer, fr &A64Frame, t int, rs int) {
+    if t >= 0 && t < fr.temp_off.len {
+        if fr.temp_off[t] >= 0 {
+            a64_str(cb, rs, R_SP, fr.temp_off[t])
+        }
+    }
+}
+
+fn a64_fmov_dx(cb $&mc.CodeBuffer, fd int, xn int) {
+    e32(cb, 0x9E670000 | (xn << 5) | fd)
+}
+
+fn a64_fmov_xd(cb $&mc.CodeBuffer, xd int, fx int) {
+    e32(cb, 0x9E660000 | (fx << 5) | xd)
+}
+
+fn a64_fmov_dd(cb $&mc.CodeBuffer, fd int, fx int) {
+    e32(cb, 0x1E604000 | (fx << 5) | fd)
+}
+
+fn a64_fmem(cb $&mc.CodeBuffer, store bool, dt int, rn int, off int) {
+    if off >= 0 && off % 8 == 0 && off / 8 < 4096 {
+        $base_imm := 0xFD400000
+        if store { base_imm = 0xFD000000 }
+        e32(cb, base_imm | ((off / 8) << 10) | (rn << 5) | dt)
+        <<
+    }
+    if off >= -256 && off <= 255 {
+        $base_unscaled := 0xFC400000
+        if store { base_unscaled = 0xFC000000 }
+        e32(cb, base_unscaled | ((off & 511) << 12) | (rn << 5) | dt)
+        <<
+    }
+    a64_mov_imm(cb, R_IP1, off)
+    $base_reg := 0xFC606800
+    if store { base_reg = 0xFC206800 }
+    e32(cb, base_reg | (R_IP1 << 16) | (rn << 5) | dt)
+}
+
+fn a64_fmem32(cb $&mc.CodeBuffer, store bool, st int, rn int, off int) {
+    if off >= 0 && off % 4 == 0 && off / 4 < 4096 {
+        $base_imm := 0xBD400000
+        if store { base_imm = 0xBD000000 }
+        e32(cb, base_imm | ((off / 4) << 10) | (rn << 5) | st)
+        <<
+    }
+    if off >= -256 && off <= 255 {
+        $base_unscaled := 0xBC400000
+        if store { base_unscaled = 0xBC000000 }
+        e32(cb, base_unscaled | ((off & 511) << 12) | (rn << 5) | st)
+        <<
+    }
+    a64_mov_imm(cb, R_IP1, off)
+    $base_reg := 0xBC606800
+    if store { base_reg = 0xBC206800 }
+    e32(cb, base_reg | (R_IP1 << 16) | (rn << 5) | st)
+}
+
+fn a64_qmov(cb $&mc.CodeBuffer, vd int, vn int) {
+    if vd != vn {
+        e32(cb, 0x4EA01C00 | (vn << 16) | (vn << 5) | vd)
+    }
+}
+
+fn a64_qmem(cb $&mc.CodeBuffer, store bool, vt int, rn int, off int) {
+    if off >= 0 && (off & 15) == 0 && (off >> 4) < 4096 {
+        $opc := 0x3DC00000
+        if store { opc = 0x3D800000 }
+        e32(cb, opc | ((off >> 4) << 10) | (rn << 5) | vt)
+        <<
+    }
+    if off >= -256 && off <= 255 {
+        $opc := 0x3CC00000
+        if store { opc = 0x3C800000 }
+        e32(cb, opc | ((off & 511) << 12) | (rn << 5) | vt)
+        <<
+    }
+    a64_mov_imm(cb, R_IP1, off)
+    $opc := 0x3CE06800
+    if store { opc = 0x3CA06800 }
+    e32(cb, opc | (R_IP1 << 16) | (rn << 5) | vt)
+}
+
+fn a64_vsrc(cb $&mc.CodeBuffer, fr &A64Frame, ra &RaInfo, v int, v_scratch int) int {
+    r := a64_temp_reg(ra, v)
+    if r >= 32 {
+        << r - 32
+    }
+    if v >= 0 && v < fr.temp_off.len && fr.temp_off[v] >= 0 {
+        a64_qmem(cb, false, v_scratch, R_SP, fr.temp_off[v])
+    }
+    << v_scratch
+}
+
+fn a64_vdst(ra &RaInfo, t int, v_scratch int) int {
+    r := a64_temp_reg(ra, t)
+    if r >= 32 {
+        << r - 32
+    }
+    << v_scratch
+}
+
+fn a64_vput(cb $&mc.CodeBuffer, fr &A64Frame, ra &RaInfo, t int, vs int) {
+    r := a64_temp_reg(ra, t)
+    if r >= 32 {
+        a64_qmov(cb, r - 32, vs)
+        <<
+    }
+    if t >= 0 && t < fr.temp_off.len && fr.temp_off[t] >= 0 {
+        a64_qmem(cb, true, vs, R_SP, fr.temp_off[t])
+    }
+}
+
+fn a64_vbin(cb $&mc.CodeBuffer, op int, vd int, vn int, vm int) {
+    $opc := 0x6E201C00 // EOR.16B
+    if op == mir.BIN_FADD { opc = 0x4E60D400 }
+    else if op == mir.BIN_FSUB { opc = 0x4EE0D400 }
+    else if op == mir.BIN_FMUL { opc = 0x6E60DC00 }
+    else if op == mir.BIN_FDIV { opc = 0x6E60FC00 }
+    else if op == mir.BIN_F32_ADD { opc = 0x4E20D400 }
+    else if op == mir.BIN_F32_SUB { opc = 0x4EA0D400 }
+    else if op == mir.BIN_F32_MUL { opc = 0x6E20DC00 }
+    else if op == mir.BIN_F32_DIV { opc = 0x6E20FC00 }
+    else if op == mir.BIN_ADD { opc = 0x4EE08400 }
+    else if op == mir.BIN_SUB { opc = 0x6EE08400 }
+    else if op == mir.BIN_AND { opc = 0x4E201C00 }
+    else if op == mir.BIN_OR { opc = 0x4EA01C00 }
+    a64_rrr(cb, opc, vd, vn, vm)
+}
+
+// rd = rn op rm on f64 bit patterns, through d0/d1.
+fn a64_fbin(cb $&mc.CodeBuffer, op int, rd int, rn int, rm int) {
+    e32(cb, 0x9E670000 | (rn << 5) | 0)
+    e32(cb, 0x9E670000 | (rm << 5) | 1)
+    if op <= mir.BIN_FDIV {
+        $base := 0x1E602800
+        if op == mir.BIN_FSUB { base = 0x1E603800 }
+        else if op == mir.BIN_FMUL { base = 0x1E600800 }
+        else if op == mir.BIN_FDIV { base = 0x1E601800 }
+        a64_rrr(cb, base, 0, 0, 1)
+        e32(cb, 0x9E660000 | (0 << 5) | rd)
+        <<
+    }
+    // fcmp d0, d1; MI/LS keep unordered results false.
+    e32(cb, 0x1E602000 | (1 << 16) | (0 << 5))
+    $cond := target.ARM64_COND_EQ
+    if op == mir.BIN_FNE { cond = target.ARM64_COND_NE }
+    else if op == mir.BIN_FLT { cond = target.ARM64_COND_MI }
+    else if op == mir.BIN_FLE { cond = target.ARM64_COND_LS }
+    else if op == mir.BIN_FGT { cond = target.ARM64_COND_GT }
+    else if op == mir.BIN_FGE { cond = target.ARM64_COND_GE }
+    a64_cset(cb, rd, cond)
+}
+
+// rd = rn op rm on f32 bit patterns (low 32 bits), through s0/s1.
+fn a64_f32bin(cb $&mc.CodeBuffer, op int, rd int, rn int, rm int) {
+    e32(cb, 0x1E270000 | (rn << 5) | 0)
+    e32(cb, 0x1E270000 | (rm << 5) | 1)
+    if op <= mir.BIN_F32_DIV {
+        $base := 0x1E202800
+        if op == mir.BIN_F32_SUB { base = 0x1E203800 }
+        else if op == mir.BIN_F32_MUL { base = 0x1E200800 }
+        else if op == mir.BIN_F32_DIV { base = 0x1E201800 }
+        a64_rrr(cb, base, 0, 0, 1)
+        e32(cb, 0x1E260000 | (0 << 5) | rd)
+        <<
+    }
+    // fcmp s0, s1; MI/LS keep unordered results false.
+    e32(cb, 0x1E202000 | (1 << 16) | (0 << 5))
+    a64_cset(cb, rd, a64_fcond_of(mir.BIN_FEQ + (op - mir.BIN_F32_EQ)))
+}
+
+// rd = conversion of rn (scvtf / fcvtzs through d0).
+fn a64_un(cb $&mc.CodeBuffer, op int, rd int, rn int) {
+    if op == mir.UN_I2F {
+        e32(cb, 0x9E620000 | (rn << 5) | 0)
+        e32(cb, 0x9E660000 | (0 << 5) | rd)
+    } else if op == mir.UN_F2I {
+        e32(cb, 0x9E670000 | (rn << 5) | 0)
+        e32(cb, 0x9E780000 | (0 << 5) | rd)
+    } else if op == mir.UN_FSQRT {
+        e32(cb, 0x9E670000 | (rn << 5) | 0)
+        e32(cb, 0x1E61C000 | (0 << 5) | 0)
+        e32(cb, 0x9E660000 | (0 << 5) | rd)
+    } else {
+        e32(cb, 0xD4200000)
+    }
+}
+
+fn a64_div_mode(f &mir.MFn, sym int) int {
+    if mir.mfn_sval_eq(f, sym, "u32") { << 2 }
+    if mir.mfn_sval_eq(f, sym, "u") { << 1 }
+    << 0
+}
+
+// rd = rn op rm (x11 is scratch for MOD; MULH is smulh).
+// div_mode: 0 = signed 64-bit, 1 = unsigned 64-bit ("u"), 2 = unsigned 32-bit ("u32").
+fn a64_bin(cb $&mc.CodeBuffer, op int, rd int, rn int, rm int, div_mode int) {
+    if op >= mir.BIN_FADD && op <= mir.BIN_FGE {
+        a64_fbin(cb, op, rd, rn, rm)
+        <<
+    }
+    if op >= mir.BIN_F32_ADD && op <= mir.BIN_F32_GE {
+        a64_f32bin(cb, op, rd, rn, rm)
+        <<
+    }
+    if op == mir.BIN_ADD { a64_rrr(cb, 0x8B000000, rd, rn, rm) }
+    else if op == mir.BIN_SUB { a64_rrr(cb, 0xCB000000, rd, rn, rm) }
+    else if op == mir.BIN_MUL { a64_rrr(cb, 0x9B007C00, rd, rn, rm) }
+    else if op == mir.BIN_DIV {
+        $opc := 0x9AC00C00
+        if div_mode == 2 { opc = 0x1AC00800 }
+        else if div_mode == 1 { opc = 0x9AC00800 }
+        a64_rrr(cb, opc, rd, rn, rm)
+    }
+    else if op == mir.BIN_MOD {
+        if div_mode == 2 {
+            a64_rrr(cb, 0x1AC00800, 11, rn, rm)
+            // msub wd, w11, wm, wn
+            e32(cb, 0x1B008000 | (rm << 16) | (rn << 10) | (11 << 5) | rd)
+        } else {
+            $opc := 0x9AC00C00
+            if div_mode == 1 { opc = 0x9AC00800 }
+            a64_rrr(cb, opc, 11, rn, rm)
+            // msub rd, x11, rm, rn
+            e32(cb, 0x9B008000 | (rm << 16) | (rn << 10) | (11 << 5) | rd)
+        }
+    }
+    else if op == mir.BIN_AND { a64_rrr(cb, 0x8A000000, rd, rn, rm) }
+    else if op == mir.BIN_OR { a64_rrr(cb, 0xAA000000, rd, rn, rm) }
+    else if op == mir.BIN_XOR { a64_rrr(cb, 0xCA000000, rd, rn, rm) }
+    else if op == mir.BIN_SHL { a64_rrr(cb, 0x9AC02000, rd, rn, rm) }
+    else if op == mir.BIN_SHR { a64_rrr(cb, 0x9AC02800, rd, rn, rm) }
+    else if op == mir.BIN_MULH { a64_rrr(cb, 0x9B407C00, rd, rn, rm) }
+    else if op == mir.BIN_MULH_U { a64_rrr(cb, 0x9BC07C00, rd, rn, rm) }
+    else if op == mir.BIN_ROTR32 { a64_rrr(cb, 0x1AC02C00, rd, rn, rm) }
+    else if op == mir.BIN_ROTR64 { a64_rrr(cb, 0x9AC02C00, rd, rn, rm) }
+    else if op == mir.BIN_BSWAP32 { e32(cb, 0x5AC00800 | (rn << 5) | rd) }
+    else {
+        a64_cmp(cb, rn, rm)
+        a64_cset(cb, rd, a64_cond_of_u(op, div_mode == 1))
+    }
+}
+
+// ===== allocated values =====
+
+fn a64_temp_reg(ra &RaInfo, v int) int {
+    if v >= 0 && v < ra.temp_reg.len {
+        << ra.temp_reg[v]
+    }
+    << -1
+}
+
+fn a64_is_fp_temp(ra &RaInfo, v int) bool {
+    << v >= 0 && v < ra.fp_mask.len && ra.fp_mask[v]
+}
+
+// The register holding operand v: its own, or scratch loaded with it.
+fn a64_src(cb $&mc.CodeBuffer, f &mir.MFn, fr &A64Frame, ra &RaInfo, v int, scratch int) int {
+    r := a64_temp_reg(ra, v)
+    if r >= 0 && r < 32 {
+        << r
+    }
+    if r >= 32 {
+        a64_fmov_xd(cb, scratch, r - 32)
+        << scratch
+    }
+    a64_operand(cb, f, fr, ra, scratch, v)
+    << scratch
+}
+
+fn a64_fp64_imm8(c int) int {
+    if (c & 281474976710655) != 0 { << -1 }
+    biased := (c >> 52) & 0x7FF
+    if biased < 1020 || biased > 1027 { << -1 }
+    $sign := 0
+    if c < 0 { sign = 128 }
+    << sign | ((biased & 7) << 4) | ((c >> 48) & 15)
+}
+
+// Operand v into register rd (GPR < 32 or FPR >= 32).
+fn a64_load_to(cb $&mc.CodeBuffer, f &mir.MFn, fr &A64Frame, ra &RaInfo, rd int, v int) {
+    r := a64_temp_reg(ra, v)
+    if rd >= 32 {
+        fd := rd - 32
+        if r >= 32 {
+            if r != rd {
+                a64_fmov_dd(cb, fd, r - 32)
+            }
+        } else if r >= 0 {
+            a64_fmov_dx(cb, fd, r)
+        } else if v <= -2 && f.consts[0 - v - 2] == 0 {
+            a64_fmov_dx(cb, fd, 31)
+        } else if v >= 0 && v < ra.remat_const.len && ra.remat_const[v] >= 0 {
+            c := f.consts[ra.remat_const[v]]
+            if c == 0 {
+                a64_fmov_dx(cb, fd, 31)
+            } else {
+                imm8 := a64_fp64_imm8(c)
+                if imm8 >= 0 {
+                    e32(cb, 0x1E601000 | (imm8 << 13) | fd)
+                } else {
+                    a64_mov_imm(cb, 9, c)
+                    a64_fmov_dx(cb, fd, 9)
+                }
+            }
+        } else if v >= 0 && v < fr.temp_off.len {
+            if fr.temp_off[v] >= 0 {
+                a64_fmem(cb, false, fd, R_SP, fr.temp_off[v])
+            }
+        } else if v <= -2 {
+            imm8 := a64_fp64_imm8(f.consts[0 - v - 2])
+            if imm8 >= 0 {
+                e32(cb, 0x1E601000 | (imm8 << 13) | fd)
+            } else {
+                a64_mov_imm(cb, 9, f.consts[0 - v - 2])
+                a64_fmov_dx(cb, fd, 9)
+            }
+        } else {
+            a64_fmov_dx(cb, fd, 31)
+        }
+        <<
+    }
+    if r >= 0 && r < 32 {
+        if r != rd {
+            a64_mov(cb, rd, r)
+        }
+        <<
+    }
+    if r >= 32 {
+        a64_fmov_xd(cb, rd, r - 32)
+        <<
+    }
+    a64_operand(cb, f, fr, ra, rd, v)
+}
+
+// The GPR to compute temp t into.
+fn a64_dst(ra &RaInfo, t int, scratch int) int {
+    r := a64_temp_reg(ra, t)
+    if r >= 0 && r < 32 {
+        << r
+    }
+    << scratch
+}
+
+// Temp t now has its value in register rs (GPR < 32 or FPR >= 32).
+fn a64_put(cb $&mc.CodeBuffer, fr &A64Frame, ra &RaInfo, t int, rs int) {
+    if t < 0 {
+        <<
+    }
+    r := a64_temp_reg(ra, t)
+    if r >= 32 {
+        fd := r - 32
+        if rs >= 32 {
+            if r != rs {
+                a64_fmov_dd(cb, fd, rs - 32)
+            }
+        } else {
+            a64_fmov_dx(cb, fd, rs)
+        }
+        <<
+    }
+    if r >= 0 {
+        if rs >= 32 {
+            a64_fmov_xd(cb, r, rs - 32)
+        } else if r != rs {
+            a64_mov(cb, r, rs)
+        }
+        <<
+    }
+    if rs >= 32 {
+        if t < fr.temp_off.len && fr.temp_off[t] >= 0 {
+            a64_fmem(cb, true, rs - 32, R_SP, fr.temp_off[t])
+        }
+        <<
+    }
+    a64_set_temp(cb, fr, t, rs)
+}
+
+fn a64_fsrc(cb $&mc.CodeBuffer, f &mir.MFn, fr &A64Frame, ra &RaInfo, v int, d_scratch int) int {
+    r := a64_temp_reg(ra, v)
+    if r >= 32 {
+        << r - 32
+    }
+    a64_load_to(cb, f, fr, ra, 32 + d_scratch, v)
+    << d_scratch
+}
+
+fn a64_fdst(ra &RaInfo, t int, d_scratch int) int {
+    r := a64_temp_reg(ra, t)
+    if r >= 32 {
+        << r - 32
+    }
+    << d_scratch
+}
+
+fn a64_fcond_of(op int) int {
+    if op == mir.BIN_FNE { << target.ARM64_COND_NE }
+    if op == mir.BIN_FLT { << target.ARM64_COND_MI }
+    if op == mir.BIN_FLE { << target.ARM64_COND_LS }
+    if op == mir.BIN_FGT { << target.ARM64_COND_GT }
+    if op == mir.BIN_FGE { << target.ARM64_COND_GE }
+    << target.ARM64_COND_EQ
+}
+
+fn a64_is_fcmp(op int) bool {
+    << op >= mir.BIN_FEQ && op <= mir.BIN_FGE
+}
+
+fn a64_is_f32cmp(op int) bool {
+    << op >= mir.BIN_F32_EQ && op <= mir.BIN_F32_GE
+}
+
+fn a64_fneg_operand(f &mir.MFn, ra &RaInfo, ins &mir.MInstr) int {
+    if ins.b != mir.BIN_XOR {
+        << -1
+    }
+    sb := -9223372036854775807 - 1
+    $val := -1
+    if ins.d <= -2 && f.consts[0 - ins.d - 2] == sb {
+        val = ins.c
+    } else if ins.c <= -2 && f.consts[0 - ins.c - 2] == sb {
+        val = ins.d
+    } else {
+        << -1
+    }
+    if a64_temp_reg(ra, ins.a) >= 32 || a64_temp_reg(ra, val) >= 32 {
+        << val
+    }
+    << -1
+}
+
+fn a64_fabs_operand(f &mir.MFn, ra &RaInfo, ins &mir.MInstr) int {
+    if ins.b != mir.BIN_AND {
+        << -1
+    }
+    am := 9223372036854775807
+    $val := -1
+    if ins.d <= -2 && f.consts[0 - ins.d - 2] == am {
+        val = ins.c
+    } else if ins.c <= -2 && f.consts[0 - ins.c - 2] == am {
+        val = ins.d
+    } else {
+        << -1
+    }
+    if a64_temp_reg(ra, ins.a) >= 32 || a64_temp_reg(ra, val) >= 32 {
+        << val
+    }
+    << -1
+}
+
+fn a64_cond_of_u(op int, is_u bool) int {
+    if op == mir.BIN_NE { << target.ARM64_COND_NE }
+    if is_u {
+        if op == mir.BIN_LT { << target.ARM64_COND_CC }
+        if op == mir.BIN_LE { << target.ARM64_COND_LS }
+        if op == mir.BIN_GT { << target.ARM64_COND_HI }
+        if op == mir.BIN_GE { << target.ARM64_COND_CS }
+    }
+    if op == mir.BIN_LT { << target.ARM64_COND_LT }
+    if op == mir.BIN_LE { << target.ARM64_COND_LE }
+    if op == mir.BIN_GT { << target.ARM64_COND_GT }
+    if op == mir.BIN_GE { << target.ARM64_COND_GE }
+    << target.ARM64_COND_EQ
+}
+
+fn a64_cond_of(op int) int {
+    << a64_cond_of_u(op, false)
+}
+
+fn a64_is_icmp(op int) bool {
+    << op >= mir.BIN_EQ && op <= mir.BIN_GE
+}
+
+fn a64_u64_shr(x int, k int) int {
+    if k <= 0 { << x }
+    if k >= 64 { << 0 }
+    if k == 1 { << (x >> 1) & 9223372036854775807 }
+    << (x >> k) & ((1 << (64 - k)) - 1)
+}
+
+fn a64_encode_bitmask64(v int) int {
+    if v == 0 || v == -1 { << -1 }
+    $sz := 64
+    $p := v
+    hi32 := a64_u64_shr(p, 32)
+    lo32 := p & 4294967295
+    if hi32 == lo32 {
+        sz = 32
+        p = lo32
+        while sz > 2 {
+            half := sz / 2
+            mask := (1 << half) - 1
+            if (p & mask) == ((p >> half) & mask) {
+                sz = half
+                p = p & mask
+            } else {
+                <-
+            }
+        }
+    }
+    $immr := 0
+    $ones := 0
+    if (p & 1) == 0 {
+        $tz := 1
+        while tz < sz && ((p >> tz) & 1) == 0 {
+            tz += 1
+        }
+        if tz >= sz { << -1 }
+        q := a64_u64_shr(p, tz)
+        if (q & (q + 1)) != 0 { << -1 }
+        while (q >> ones) != 0 { ones += 1 }
+        immr = (sz - tz) & (sz - 1)
+    } else {
+        $emask := -1
+        if sz < 64 { emask = (1 << sz) - 1 }
+        np := p ^ emask
+        if np == 0 { << -1 }
+        $tz := 1
+        while tz < sz && ((np >> tz) & 1) == 0 {
+            tz += 1
+        }
+        if tz >= sz { << -1 }
+        q := a64_u64_shr(np, tz)
+        if (q & (q + 1)) != 0 { << -1 }
+        $zeros := 0
+        while (q >> zeros) != 0 { zeros += 1 }
+        ones = sz - zeros
+        start1 := (tz + zeros) & (sz - 1)
+        immr = (sz - start1) & (sz - 1)
+    }
+    if ones < 1 || ones >= sz { << -1 }
+    $nbit := 0
+    $imms := 0
+    if sz == 64 {
+        nbit = 1
+        imms = ones - 1
+    } else {
+        imms = ((64 - sz * 2) & 63) | (ones - 1)
+    }
+    << (nbit << 12) | (immr << 6) | imms
+}
+
+// Encode non-negative 12-bit immediate (unshifted or lsl #12) into bits [22:10], or -1.
+fn a64_imm12_enc(cv int) int {
+    if cv >= 0 && cv < 4096 {
+        << cv << 10
+    }
+    if cv > 0 && (cv & 4095) == 0 && (cv >> 12) <= 4095 {
+        << (1 << 22) | ((cv >> 12) << 10)
+    }
+    << -1
+}
+
+fn a64_can_cmp_imm(f &mir.MFn, v int) bool {
+    if v <= -2 {
+        c := f.consts[0 - v - 2]
+        if a64_imm12_enc(c) >= 0 { << true }
+        if c < 0 && c >= -16773120 && a64_imm12_enc(0 - c) >= 0 { << true }
+    }
+    << false
+}
+
+// cmp c, d using the immediate form when d allows it.
+fn a64_cmp_vals(cb $&mc.CodeBuffer, f &mir.MFn, fr &A64Frame, ra &RaInfo, c int, d int) {
+    rn := a64_src(cb, f, fr, ra, c, 9)
+    if d <= -2 {
+        cv := f.consts[0 - d - 2]
+        enc := a64_imm12_enc(cv)
+        if enc >= 0 {
+            e32(cb, 0xF100001F | enc | (rn << 5))
+            <<
+        }
+        if cv < 0 && cv >= -16773120 {
+            nenc := a64_imm12_enc(0 - cv)
+            if nenc >= 0 {
+                e32(cb, 0xB100001F | nenc | (rn << 5))
+                <<
+            }
+        }
+    }
+    rm := a64_src(cb, f, fr, ra, d, 10)
+    a64_cmp(cb, rn, rm)
+}
+
+fn a64_mul_pow2_plus1(cv int) int {
+    if cv <= 2 { << -1 }
+    p := cv - 1
+    if (p & (p - 1)) != 0 { << -1 }
+    $k := 0
+    $v := p
+    while v > 1 {
+        v = v >> 1
+        k += 1
+    }
+    if k >= 1 && k <= 62 { << k }
+    << -1
+}
+
+fn a64_preserves_nzcv(k int, ins &mir.MInstr, ii int, idx_mode &[]int) bool {
+    if ii < idx_mode.len && idx_mode[ii] == 1 {
+        << true
+    }
+    if ii < idx_mode.len && idx_mode[ii] == 4 {
+        << false
+    }
+    if k == mir.MI_NOP || k == mir.MI_STORE_LOCAL || k == mir.MI_LOAD_LOCAL ||
+       k == mir.MI_COPY || k == mir.MI_ADDR || k == mir.MI_STR_CONST {
+        << true
+    }
+    if (k == mir.MI_LOAD_PTR || k == mir.MI_STORE_PTR) && (ii >= idx_mode.len || idx_mode[ii] == 0) {
+        << true
+    }
+    if k == mir.MI_BIN &&
+       (ins.b == mir.BIN_ADD || ins.b == mir.BIN_SUB || ins.b == mir.BIN_MUL ||
+        ins.b == mir.BIN_SHL || ins.b == mir.BIN_SHR || ins.b == mir.BIN_AND ||
+        ins.b == mir.BIN_OR || ins.b == mir.BIN_XOR) {
+        << true
+    }
+    << false
+}
+
+fn a64_count_same_bb_selects(f &mir.MFn, idx_mode &[]int, ii int, cond_t int) int {
+    $cnt := 0
+    $ni := f.instrs[ii].next
+    while ni >= 0 {
+        nins := &f.instrs[ni]
+        if ni < idx_mode.len && idx_mode[ni] == 1 {
+            if nins.a == cond_t { <- }
+            ni = nins.next
+            ->
+        }
+        nk := nins.kind
+        if nk == mir.MI_SELECT {
+            if nins.b != cond_t || nins.a == cond_t || nins.c == cond_t || nins.d == cond_t {
+                <-
+            }
+            cnt += 1
+            ni = nins.next
+            ->
+        }
+        if a64_preserves_nzcv(nk, nins, ni, idx_mode) {
+            if a64_defines(nk) && nins.a == cond_t {
+                <-
+            }
+            ni = nins.next
+        } else {
+            <-
+        }
+    }
+    << cnt
+}
+
+fn a64_feeds_select(f &mir.MFn, idx_mode &[]int, ii int, cond_t int, need_uses int) bool {
+    if need_uses <= 0 {
+        << false
+    }
+    $matched := 0
+    $ni := f.instrs[ii].next
+    while ni >= 0 {
+        if ni < idx_mode.len && idx_mode[ni] == 1 {
+            if f.instrs[ni].a == cond_t { << false }
+            ni = f.instrs[ni].next
+            ->
+        }
+        nk := f.instrs[ni].kind
+        if nk == mir.MI_SELECT {
+            if f.instrs[ni].b != cond_t || f.instrs[ni].c == cond_t || f.instrs[ni].d == cond_t || f.instrs[ni].a == cond_t {
+                << false
+            }
+            matched += 1
+            if matched == need_uses {
+                << true
+            }
+            ni = f.instrs[ni].next
+            ->
+        }
+        // Only skip instructions guaranteed not to modify NZCV flags or read/write cond_t.
+        if nk == mir.MI_NOP {
+            ni = f.instrs[ni].next
+        } else if nk == mir.MI_STORE_LOCAL && f.instrs[ni].b != cond_t {
+            ni = f.instrs[ni].next
+        } else if nk == mir.MI_LOAD_LOCAL && f.instrs[ni].a != cond_t {
+            ni = f.instrs[ni].next
+        } else if nk == mir.MI_ADDR && f.instrs[ni].a != cond_t {
+            ni = f.instrs[ni].next
+        } else if nk == mir.MI_STR_CONST && f.instrs[ni].a != cond_t {
+            ni = f.instrs[ni].next
+        } else if nk == mir.MI_COPY && f.instrs[ni].a != cond_t && f.instrs[ni].b != cond_t {
+            ni = f.instrs[ni].next
+        } else if (nk == mir.MI_LOAD_PTR || nk == mir.MI_STORE_PTR) &&
+                  (ni >= idx_mode.len || idx_mode[ni] == 0) &&
+                  f.instrs[ni].a != cond_t && f.instrs[ni].b != cond_t {
+            ni = f.instrs[ni].next
+        } else if nk == mir.MI_BIN &&
+                  (f.instrs[ni].b == mir.BIN_ADD || f.instrs[ni].b == mir.BIN_SUB ||
+                   f.instrs[ni].b == mir.BIN_MUL || f.instrs[ni].b == mir.BIN_SHL ||
+                   f.instrs[ni].b == mir.BIN_SHR || f.instrs[ni].b == mir.BIN_AND ||
+                   f.instrs[ni].b == mir.BIN_OR || f.instrs[ni].b == mir.BIN_XOR) &&
+                  f.instrs[ni].a != cond_t && f.instrs[ni].c != cond_t && f.instrs[ni].d != cond_t {
+            ni = f.instrs[ni].next
+        } else {
+            << false
+        }
+    }
+    << false
+}
+
+fn a64_feeds_branch(f &mir.MFn, idx_mode &[]int, ii int, cond_t int) bool {
+    $ni := f.instrs[ii].next
+    while ni >= 0 {
+        if ni < idx_mode.len && idx_mode[ni] == 4 {
+            << false
+        }
+        if ni < idx_mode.len && idx_mode[ni] == 1 {
+            if f.instrs[ni].a == cond_t { << false }
+            ni = f.instrs[ni].next
+            ->
+        }
+        nk := f.instrs[ni].kind
+        if nk == mir.MI_NOP {
+            ni = f.instrs[ni].next
+        } else if nk == mir.MI_STORE_LOCAL && f.instrs[ni].b != cond_t {
+            ni = f.instrs[ni].next
+        } else if nk == mir.MI_LOAD_LOCAL && f.instrs[ni].a != cond_t {
+            ni = f.instrs[ni].next
+        } else if nk == mir.MI_ADDR && f.instrs[ni].a != cond_t {
+            ni = f.instrs[ni].next
+        } else if nk == mir.MI_STR_CONST && f.instrs[ni].a != cond_t {
+            ni = f.instrs[ni].next
+        } else if nk == mir.MI_COPY && f.instrs[ni].a != cond_t && f.instrs[ni].b != cond_t {
+            ni = f.instrs[ni].next
+        } else if (nk == mir.MI_LOAD_PTR || nk == mir.MI_STORE_PTR) &&
+                  (ni >= idx_mode.len || idx_mode[ni] == 0) &&
+                  f.instrs[ni].a != cond_t && f.instrs[ni].b != cond_t {
+            ni = f.instrs[ni].next
+        } else if nk == mir.MI_BIN &&
+                  (f.instrs[ni].b == mir.BIN_ADD || f.instrs[ni].b == mir.BIN_SUB ||
+                   f.instrs[ni].b == mir.BIN_MUL || f.instrs[ni].b == mir.BIN_SHL ||
+                   f.instrs[ni].b == mir.BIN_SHR || f.instrs[ni].b == mir.BIN_AND ||
+                   f.instrs[ni].b == mir.BIN_OR || f.instrs[ni].b == mir.BIN_XOR) &&
+                  f.instrs[ni].a != cond_t && f.instrs[ni].c != cond_t && f.instrs[ni].d != cond_t {
+            ni = f.instrs[ni].next
+        } else {
+            << false
+        }
+    }
+    << true
+}
+
+fn a64_can_bin_imm(f &mir.MFn, op int, d int) bool {
+    if d > -2 { << false }
+    cv := f.consts[0 - d - 2]
+    if op == mir.BIN_ADD || op == mir.BIN_SUB {
+        << a64_imm12_enc(cv) >= 0 || (cv < 0 && cv >= -16773120 && a64_imm12_enc(0 - cv) >= 0)
+    }
+    if op == mir.BIN_MUL {
+        << a64_mul_pow2_plus1(cv) > 0
+    }
+    if op == mir.BIN_SHL || op == mir.BIN_SHR || op == mir.BIN_ROTR32 || op == mir.BIN_ROTR64 || op == mir.BIN_BSWAP32 {
+        << true
+    }
+    if op == mir.BIN_AND && cv == 4294967295 {
+        << true
+    }
+    if op == mir.BIN_XOR && cv == -1 {
+        << true
+    }
+    if op == mir.BIN_AND || op == mir.BIN_OR || op == mir.BIN_XOR {
+        << a64_encode_bitmask64(cv) >= 0
+    }
+    << false
+}
+
+// Integer op with a constant right operand as one instruction; false when
+// no such form applies.
+fn a64_bin_imm(cb $&mc.CodeBuffer, f &mir.MFn, op int, rd int, rn int, d int) bool {
+    if d > -2 { << false }
+    cv := f.consts[0 - d - 2]
+    if op == mir.BIN_ADD {
+        enc := a64_imm12_enc(cv)
+        if enc >= 0 {
+            e32(cb, 0x91000000 | enc | (rn << 5) | rd)
+            << true
+        }
+        if cv < 0 && cv >= -16773120 {
+            nenc := a64_imm12_enc(0 - cv)
+            if nenc >= 0 {
+                e32(cb, 0xD1000000 | nenc | (rn << 5) | rd)
+                << true
+            }
+        }
+    }
+    if op == mir.BIN_SUB {
+        enc := a64_imm12_enc(cv)
+        if enc >= 0 {
+            e32(cb, 0xD1000000 | enc | (rn << 5) | rd)
+            << true
+        }
+        if cv < 0 && cv >= -16773120 {
+            nenc := a64_imm12_enc(0 - cv)
+            if nenc >= 0 {
+                e32(cb, 0x91000000 | nenc | (rn << 5) | rd)
+                << true
+            }
+        }
+    }
+    if op == mir.BIN_MUL {
+        k := a64_mul_pow2_plus1(cv)
+        if k > 0 {
+            // add rd, rn, rn, lsl #k
+            e32(cb, 0x8B000000 | (rn << 16) | (k << 10) | (rn << 5) | rd)
+            << true
+        }
+    }
+    if op == mir.BIN_SHL || op == mir.BIN_SHR {
+        sh := cv & 63
+        if op == mir.BIN_SHR {
+            // asr rd, rn, #sh
+            e32(cb, 0x9340FC00 | (sh << 16) | (rn << 5) | rd)
+        } else {
+            // lsl rd, rn, #sh
+            e32(cb, 0xD3400000 | (((64 - sh) & 63) << 16) | ((63 - sh) << 10) | (rn << 5) | rd)
+        }
+        << true
+    }
+    if op == mir.BIN_ROTR32 {
+        k := cv & 31
+        if k == 0 {
+            e32(cb, 0x2A0003E0 | (rn << 16) | rd)
+        } else {
+            e32(cb, 0x13800000 | (rn << 16) | (k << 10) | (rn << 5) | rd)
+        }
+        << true
+    }
+    if op == mir.BIN_BSWAP32 {
+        e32(cb, 0x5AC00800 | (rn << 5) | rd)
+        << true
+    }
+    if op == mir.BIN_ROTR64 {
+        k := cv & 63
+        if k == 0 {
+            a64_mov(cb, rd, rn)
+        } else {
+            e32(cb, 0x93C00000 | (rn << 16) | (k << 10) | (rn << 5) | rd)
+        }
+        << true
+    }
+    if op == mir.BIN_AND && cv == 4294967295 {
+        e32(cb, 0x2A0003E0 | (rn << 16) | rd)
+        << true
+    }
+    if op == mir.BIN_XOR && cv == -1 {
+        e32(cb, 0xAA2003E0 | (rn << 16) | rd)
+        << true
+    }
+    if op == mir.BIN_AND || op == mir.BIN_OR || op == mir.BIN_XOR {
+        enc := a64_encode_bitmask64(cv)
+        if enc >= 0 {
+            $opc := 0x92000000
+            if op == mir.BIN_OR { opc = 0xB2000000 }
+            else if op == mir.BIN_XOR { opc = 0xD2000000 }
+            e32(cb, opc | (enc << 10) | (rn << 5) | rd)
+            << true
+        }
+    }
+    << false
+}
+
+// Count trailing 1-bits when m == (1 << w) - 1 with 1 <= w <= 62, else 0.
+fn a64_mask_ones(m int) int {
+    if m <= 0 || (m & (m + 1)) != 0 {
+        << 0
+    }
+    $w := 0
+    $v := m
+    while v != 0 {
+        v = v >> 1
+        w += 1
+    }
+    << w
+}
+
+// Two adjacent instructions done as one, the first's result read only by
+// the second: 1 for sub-asr63, 2 for integer msub, 3 for fp fmadd,
+// 4 for fp fmsub, 5 for integer madd, 6 for 32-bit masked ALU,
+// 7 for ubfx, 8 for bic/orn/eon, 9 for vector fmla.2d, 10 for vector fmls.2d. 0 otherwise.
+fn a64_fuse2(f &mir.MFn, ins &mir.MInstr, uses &[]int, idx_mode &[]int) int {
+    if ins.a < 0 || ins.a >= uses.len || uses[ins.a] != 1 || ins.next < 0 {
+        << 0
+    }
+    if ins.next < idx_mode.len && idx_mode[ins.next] != 0 {
+        << 0
+    }
+    if ins.kind == mir.MI_VBIN128 {
+        if ins.b == mir.BIN_FMUL {
+            nx := ~f.instrs[ins.next]
+            if nx.kind == mir.MI_VBIN128 {
+                if nx.b == mir.BIN_FADD && ((nx.c == ins.a && nx.d != ins.a) || (nx.d == ins.a && nx.c != ins.a)) {
+                    << 9
+                }
+                if nx.b == mir.BIN_FSUB && nx.d == ins.a && nx.c != ins.a {
+                    << 10
+                }
+            }
+        }
+        if ins.b == mir.BIN_V32_MUL {
+            nx := ~f.instrs[ins.next]
+            if nx.kind == mir.MI_VBIN128 {
+                if nx.b == mir.BIN_V32_ADD && ((nx.c == ins.a && nx.d != ins.a) || (nx.d == ins.a && nx.c != ins.a)) {
+                    << 11
+                }
+                if nx.b == mir.BIN_V32_SUB && nx.d == ins.a && nx.c != ins.a {
+                    << 12
+                }
+            }
+        }
+        << 0
+    }
+    if ins.kind != mir.MI_BIN {
+        << 0
+    }
+    nx := ~f.instrs[ins.next]
+    if nx.kind != mir.MI_BIN {
+        << 0
+    }
+    if ins.b == mir.BIN_SHR && ins.c >= 0 && ins.d <= -2 && nx.b == mir.BIN_AND && nx.a >= 0 {
+        sh := f.consts[0 - ins.d - 2]
+        if sh >= 1 && sh <= 63 {
+            $mv := 0
+            if nx.c == ins.a && nx.d <= -2 {
+                mv = nx.d
+            } else if nx.d == ins.a && nx.c <= -2 {
+                mv = nx.c
+            }
+            if mv <= -2 {
+                w := a64_mask_ones(f.consts[0 - mv - 2])
+                if w >= 1 && sh + w <= 64 {
+                    << 7
+                }
+            }
+        }
+    }
+    if ins.b == mir.BIN_XOR && (nx.b == mir.BIN_AND || nx.b == mir.BIN_OR || nx.b == mir.BIN_XOR) && nx.a >= 0 {
+        has_not := (ins.c >= 0 && ins.d <= -2 && f.consts[0 - ins.d - 2] == -1) ||
+                   (ins.d >= 0 && ins.c <= -2 && f.consts[0 - ins.c - 2] == -1)
+        if has_not && ((nx.c == ins.a && nx.d >= 0 && nx.d != ins.a) || (nx.d == ins.a && nx.c >= 0 && nx.c != ins.a)) {
+            << 8
+        }
+    }
+    if ins.b == mir.BIN_FMUL {
+        if nx.b == mir.BIN_FADD && ((nx.c == ins.a && nx.d != ins.a) || (nx.d == ins.a && nx.c != ins.a)) {
+            << 3
+        }
+        if nx.b == mir.BIN_FSUB && nx.d == ins.a && nx.c != ins.a {
+            << 4
+        }
+        << 0
+    }
+    if nx.b == mir.BIN_AND && nx.a >= 0 &&
+       ((nx.c == ins.a && nx.d <= -2 && f.consts[0 - nx.d - 2] == 4294967295) ||
+        (nx.d == ins.a && nx.c <= -2 && f.consts[0 - nx.c - 2] == 4294967295)) {
+        if ins.b == mir.BIN_ADD || ins.b == mir.BIN_SUB || ins.b == mir.BIN_MUL ||
+           ins.b == mir.BIN_OR || ins.b == mir.BIN_XOR {
+            << 6
+        }
+    }
+    if ins.b == mir.BIN_MUL {
+        mul_imm := (ins.c > -2 && a64_can_bin_imm(f, mir.BIN_MUL, ins.d)) || (ins.d > -2 && a64_can_bin_imm(f, mir.BIN_MUL, ins.c))
+        if nx.b == mir.BIN_SUB && nx.d == ins.a && nx.c != ins.a {
+            if !(mul_imm && nx.c <= -2 && f.consts[0 - nx.c - 2] == 0) {
+                << 2
+            }
+        }
+        if nx.b == mir.BIN_ADD && ((nx.c == ins.a && nx.d != ins.a) || (nx.d == ins.a && nx.c != ins.a)) {
+            if !mul_imm {
+                << 5
+            }
+        }
+        << 0
+    }
+    if nx.b != mir.BIN_SUB || nx.d != ins.a || nx.c == ins.a {
+        << 0
+    }
+    if ins.b == mir.BIN_SHR && ins.c >= 0 && nx.c == ins.c && ins.d <= -2 && f.consts[0 - ins.d - 2] == 63 {
+        << 1
+    }
+    << 0
+}
+
+// For a block ending in t1 = x < 0; t2 = x >= n; t3 = t1 | t2 (tagged
+// "bounds"); branch t3, with each temp read once: the three instruction
+// ids, x and n. Empty otherwise.
+fn a64_bounds_check(f &mir.MFn, bi int, uses &[]int, opt bool) []int {
+    $out := []int{}
+    blk := ~f.blocks[bi]
+    if !opt || blk.tkind != mir.TKIND_BRANCH {
+        << out
+    }
+    $ids := []int{}
+    $ii := blk.head
+    while ii >= 0 {
+        ids.push(ii)
+        ii = f.instrs[ii].next
+    }
+    if ids.len < 3 {
+        << out
+    }
+    i1 := ~f.instrs[ids[ids.len - 3]]
+    i2 := ~f.instrs[ids[ids.len - 2]]
+    i3 := ~f.instrs[ids[ids.len - 1]]
+    if i3.kind != mir.MI_BIN || i3.b != mir.BIN_OR || (!mir.mfn_sval_eq(f, i3.sym, "bounds") && !mir.mfn_sval_eq(f, i3.sym, "bce_guard")) || i3.a != blk.ta {
+        << out
+    }
+    if i1.kind != mir.MI_BIN || i1.b != mir.BIN_LT || i2.kind != mir.MI_BIN || i2.b != mir.BIN_GE {
+        << out
+    }
+    if i3.c != i1.a || i3.d != i2.a || i1.c != i2.c || i1.d > -2 || f.consts[0 - i1.d - 2] != 0 {
+        << out
+    }
+    if i1.a < 0 || i2.a < 0 || i3.a < 0 || uses[i1.a] != 1 || uses[i2.a] != 1 || uses[i3.a] != 1 {
+        << out
+    }
+    out.push(ids[ids.len - 3])
+    out.push(ids[ids.len - 2])
+    out.push(ids[ids.len - 1])
+    out.push(i1.c)
+    out.push(i2.d)
+    << out
+}
+
+fn a64_ccmp_nzcv(cond int, want_true bool) int {
+    // AArch64 NZCV = N(8)|Z(4)|C(2)|V(1).
+    if cond == target.ARM64_COND_EQ {
+        if want_true { << 4 }
+        << 0
+    }
+    if cond == target.ARM64_COND_NE {
+        if want_true { << 0 }
+        << 4
+    }
+    if cond == target.ARM64_COND_CS {
+        if want_true { << 2 }
+        << 0
+    }
+    if cond == target.ARM64_COND_CC {
+        if want_true { << 0 }
+        << 2
+    }
+    if cond == target.ARM64_COND_HI {
+        if want_true { << 2 }
+        << 4
+    }
+    if cond == target.ARM64_COND_LS {
+        if want_true { << 4 }
+        << 2
+    }
+    if cond == target.ARM64_COND_GE {
+        if want_true { << 0 }
+        << 8
+    }
+    if cond == target.ARM64_COND_LT {
+        if want_true { << 8 }
+        << 0
+    }
+    if cond == target.ARM64_COND_GT {
+        if want_true { << 0 }
+        << 4
+    }
+    // ARM64_COND_LE
+    if want_true { << 4 }
+    << 0
+}
+
+fn a64_can_ccmp_imm(f &mir.MFn, v int) bool {
+    if v <= -2 {
+        cv := f.consts[0 - v - 2]
+        << cv >= -31 && cv <= 31
+    }
+    << false
+}
+
+fn a64_ccmp_vals(cb $&mc.CodeBuffer, f &mir.MFn, fr &A64Frame, ra &RaInfo, c int, d int, nzcv int, cc_cond int) {
+    rn := a64_src(cb, f, fr, ra, c, 9)
+    if d <= -2 {
+        cv := f.consts[0 - d - 2]
+        if cv >= 0 && cv <= 31 {
+            // ccmp xn, #imm5, #nzcv, cond
+            e32(cb, 0xFA400800 | (cv << 16) | (cc_cond << 12) | (rn << 5) | nzcv)
+            <<
+        }
+        if cv < 0 && cv >= -31 {
+            ncv := 0 - cv
+            // ccmn xn, #imm5, #nzcv, cond
+            e32(cb, 0xBA400800 | (ncv << 16) | (cc_cond << 12) | (rn << 5) | nzcv)
+            <<
+        }
+    }
+    rm := a64_src(cb, f, fr, ra, d, 10)
+    // ccmp xn, xm, #nzcv, cond
+    e32(cb, 0xFA400000 | (rm << 16) | (cc_cond << 12) | (rn << 5) | nzcv)
+}
+
+fn a64_ccmp_check(f &mir.MFn, bi int, uses &[]int, idx_mode &[]int, opt bool) []int {
+    $out := []int{}
+    blk := ~f.blocks[bi]
+    if !opt || blk.tkind != mir.TKIND_BRANCH {
+        << out
+    }
+    $ids := []int{}
+    $ii := blk.head
+    while ii >= 0 {
+        if f.instrs[ii].kind != mir.MI_NOP {
+            ids.push(ii)
+        }
+        ii = f.instrs[ii].next
+    }
+    if ids.len < 3 {
+        << out
+    }
+    id1 := ids[ids.len - 3]
+    id2 := ids[ids.len - 2]
+    id3 := ids[ids.len - 1]
+    if (id1 < idx_mode.len && idx_mode[id1] != 0) ||
+       (id2 < idx_mode.len && idx_mode[id2] != 0) ||
+       (id3 < idx_mode.len && idx_mode[id3] != 0) {
+        << out
+    }
+    i1 := ~f.instrs[id1]
+    i2 := ~f.instrs[id2]
+    i3 := ~f.instrs[id3]
+    if i3.kind != mir.MI_BIN || (i3.b != mir.BIN_AND && i3.b != mir.BIN_OR) || i3.a != blk.ta {
+        << out
+    }
+    if i1.kind != mir.MI_BIN || !a64_is_icmp(i1.b) || i2.kind != mir.MI_BIN || !a64_is_icmp(i2.b) {
+        << out
+    }
+    if i1.a < 0 || i1.a >= uses.len || i2.a < 0 || i2.a >= uses.len || i3.a < 0 || i3.a >= uses.len {
+        << out
+    }
+    if uses[i1.a] != 1 || uses[i2.a] != 1 || uses[i3.a] != 1 {
+        << out
+    }
+    if !((i3.c == i1.a && i3.d == i2.a) || (i3.c == i2.a && i3.d == i1.a)) {
+        << out
+    }
+    if i2.c == i1.a || i2.d == i1.a {
+        << out
+    }
+    out.push(id1)
+    out.push(id2)
+    out.push(id3)
+    << out
+}
+
+fn a64_ctz_pow2(x int) int {
+    $v := x
+    $k := 0
+    while (v & 1) == 0 {
+        v = v >> 1
+        k += 1
+    }
+    << k
+}
+
+fn a64_emit_mul_const(cb $&mc.CodeBuffer, rd int, rn int, cv int) bool {
+    if cv <= 2 { << false }
+    // Family 1: cv = 2^k - 1 (k in 2..62)
+    if (cv & 1) == 1 && cv <= 4611686018427387903 {
+        p1 := cv + 1
+        if (p1 & cv) == 0 {
+            k := a64_ctz_pow2(p1)
+            if k >= 2 && k <= 62 {
+                // lsl x10, rn, #k ; sub rd, x10, rn
+                e32(cb, 0xD3400000 | (((64 - k) & 63) << 16) | ((63 - k) << 10) | (rn << 5) | 10)
+                e32(cb, 0xCB000000 | (rn << 16) | (10 << 5) | rd)
+                << true
+            }
+        }
+    }
+    // Family 2: cv = (2^k + 1) << s (k in 1..61, s in 1..61, k + s <= 62)
+    if (cv & 1) == 0 {
+        s := a64_ctz_pow2(cv)
+        base := cv >> s
+        k := a64_mul_pow2_plus1(base)
+        if s >= 1 && s <= 61 && k >= 1 && k + s <= 62 {
+            // add x10, rn, rn, lsl #k ; lsl rd, x10, #s
+            e32(cb, 0x8B000000 | (rn << 16) | (k << 10) | (rn << 5) | 10)
+            e32(cb, 0xD3400000 | (((64 - s) & 63) << 16) | ((63 - s) << 10) | (10 << 5) | rd)
+            << true
+        }
+    }
+    // Family 3: cv = 2^a + 2^b + 1 (1 <= b < a <= 62)
+    if (cv & 1) == 1 {
+        rem := cv - 1
+        lsb := rem & (0 - rem)
+        hi := rem - lsb
+        if hi > lsb && (hi & (hi - 1)) == 0 {
+            b := a64_ctz_pow2(lsb)
+            a := a64_ctz_pow2(hi)
+            if b >= 1 && a > b && a <= 62 {
+                // add x10, rn, rn, lsl #b ; add rd, x10, rn, lsl #a
+                e32(cb, 0x8B000000 | (rn << 16) | (b << 10) | (rn << 5) | 10)
+                e32(cb, 0x8B000000 | (rn << 16) | (a << 10) | (10 << 5) | rd)
+                << true
+            }
+        }
+    }
+    << false
+}
+
+struct StrFix {
+    adr_off int
+    bytes string
+}
+
+fn a64_mem_off_imm_ok(aw int, off int) bool {
+    if off >= -256 && off <= 255 {
+        << true
+    }
+    << off >= 0 && aw > 0 && (off % aw) == 0 && (off / aw) < 4096
+}
+
+// Returns bitmask of IP scratch registers safe to expose to the register allocator
+// in a small pure leaf function: bit 0 = R_IP0 (x16), bit 1 = R_IP1 (x17).
+fn a64_pure_leaf_ip_mask(f &mir.MFn) int {
+    if f.is_interrupt || f.is_naked || f.nparams > 8 || f.instrs.len >= 2000 || f.locals.len >= 64 {
+        << 0
+    }
+    $total_slots := 0
+    for li in 0:f.locals.len {
+        $ns := 1
+        if li < f.locals_nslots.len && f.locals_nslots[li] > 1 {
+            ns = f.locals_nslots[li]
+        }
+        total_slots += ns
+    }
+    for ti in 0:f.temps.len {
+        $ns := 1
+        if ti < f.temps_nslots.len && f.temps_nslots[ti] > 1 {
+            ns = f.temps_nslots[ti]
+        }
+        total_slots += ns
+    }
+    // Worst-case frame (locals + temps + compact +16 + callee saves +136) stays < 2048B (< 4096B).
+    if total_slots > 200 {
+        << 0
+    }
+    $can_ip0 := true
+    $can_ip1 := true
+    $has_v128 := false
+    $has_addr := false
+    $has_addr_risk_off := false
+    for bi in 0:f.blocks.len {
+        if f.blocks[bi].tkind == mir.TKIND_SWITCH {
+            << 0
+        }
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            ik := ins.kind
+            if ik == mir.MI_CALL || ik == mir.MI_CALL_IND || ik == mir.MI_ASM ||
+               ik == mir.MI_CRYPTO_CRC32 || ik == mir.MI_CRYPTO_AES {
+                << 0
+            }
+            if ik == mir.MI_LOAD_FN_ADDR {
+                can_ip0 = false
+            } else if ik == mir.MI_ADDR {
+                has_addr = true
+            } else if ik == mir.MI_LOAD_PTR || ik == mir.MI_STORE_PTR ||
+                      ik == mir.MI_VOLATILE_LOAD || ik == mir.MI_VOLATILE_STORE {
+                $aw := 8
+                if ins.d == 1 || ins.d == -1 { aw = 1 }
+                else if ins.d == 2 || ins.d == -2 { aw = 2 }
+                else if ins.d == 4 || ins.d == -4 { aw = 4 }
+                if !a64_mem_off_imm_ok(aw, ins.c) {
+                    can_ip1 = false
+                }
+                if ins.c < 0 || (ins.c % aw) != 0 || ins.c > 2000 * aw {
+                    has_addr_risk_off = true
+                }
+            } else if ik == mir.MI_VLOAD128 || ik == mir.MI_VSTORE128 {
+                has_v128 = true
+                $aw := 16
+                if ins.d == 2 || ins.d == 4 { aw = 8 }
+                else if ins.d == 1 || ins.d == 3 { aw = 4 }
+                if !a64_mem_off_imm_ok(aw, ins.c) {
+                    can_ip1 = false
+                }
+                if ins.c < 0 || (ins.c % aw) != 0 || ins.c > 2000 * aw {
+                    has_addr_risk_off = true
+                }
+            } else if (ik >= mir.MI_VBIN128 && ik <= mir.MI_VEXTRACT) ||
+                      ((ik == mir.MI_LOAD_LOCAL || ik == mir.MI_STORE_LOCAL) && ins.d == 16) {
+                has_v128 = true
+            }
+            ii = ins.next
+        }
+    }
+    // Remat local_off + ins.c can cross 255B unaligned or 4095*aw; 8B-aligned qmem > 255B falls back to R_IP1.
+    if has_addr && (has_addr_risk_off || has_v128) {
+        can_ip1 = false
+    }
+    if has_v128 && total_slots > 24 {
+        can_ip1 = false
+    }
+    $mask := 0
+    if can_ip0 { mask = mask | 1 }
+    if can_ip1 { mask = mask | 2 }
+    << mask
+}
+
+// lines receives (code offset, source line) pairs where the line changes.
+// Registers for allocated values: callee-saved x19-x27 (x28 is the state
+// block) and the scratch registers no sequence below uses.
+fn a64_ra(f &mir.MFn, opt bool, no_fp bool) RaInfo {
+    << a64_ra_ex(f, opt, no_fp, false)
+}
+
+fn a64_ra_ex(f &mir.MFn, opt bool, no_fp bool, fast_ra bool) RaInfo {
+    if !opt {
+        << ra_none(f)
+    }
+    $callee := []int{}
+    for r in 19:28 {
+        callee.push(r)
+    }
+    $caller := []int{}
+    for r in 0:9 {
+        caller.push(r)
+    }
+    for r in 12:16 {
+        caller.push(r)
+    }
+    ip_mask := a64_pure_leaf_ip_mask(f)
+    if (ip_mask & 1) != 0 {
+        caller.push(R_IP0)
+    }
+    if (ip_mask & 2) != 0 {
+        caller.push(R_IP1)
+    }
+    inline_bits := a64_inline_bits_ok(f, no_fp)
+    if fast_ra {
+        << ra_alloc_fast(f, &callee, &caller, inline_bits, true)
+    }
+    $has_v128 := false
+    for ii in 0:f.instrs.len {
+        k := f.instrs[ii].kind
+        if (k >= mir.MI_VLOAD128 && k <= mir.MI_VEXTRACT) ||
+           ((k == mir.MI_LOAD_LOCAL || k == mir.MI_STORE_LOCAL) && f.instrs[ii].d == 16) {
+            has_v128 = true
+            <-
+        }
+    }
+    $fp_callee := []int{}
+    $fp_caller := []int{}
+    if !no_fp {
+        for r in 8:16 {
+            fp_callee.push(32 + r)
+        }
+        $fp_lo := 2
+        if has_v128 { fp_lo = 3 }
+        for r in fp_lo:8 {
+            fp_caller.push(32 + r)
+        }
+        for r in 16:32 {
+            fp_caller.push(32 + r)
+        }
+    }
+    $arg_regs := []int{}
+    for r in 0:8 {
+        arg_regs.push(r)
+    }
+    << ra_alloc_fp_hints_ex(f, &callee, &caller, &fp_callee, &fp_caller, &arg_regs, 0, inline_bits)
+}
+
+fn a64_is_clobber_call(f &mir.MFn, ins &mir.MInstr) bool {
+    << ins.kind == mir.MI_CALL_IND || (ins.kind == mir.MI_CALL && !is_noreturn_call(mir.mfn_sval_ref(f, ins.sym)) && (!bits_hw_entry(mir.mfn_sval_ref(f, ins.sym), true) || is_map_ctrl_simd_entry(mir.mfn_sval_ref(f, ins.sym))) && !inline_atomic_call(f, ins, true))
+}
+
+fn a64_copy_params(cb $&mc.CodeBuffer, f &mir.MFn, fr &A64Frame, ra &RaInfo) {
+    $nreg := f.nparams
+    if nreg > 8 { nreg = 8 }
+    $loc := []int{}
+    $dst := []int{}
+    $done := []bool{}
+    for i in 0:nreg {
+        lr := ra.local_reg[i]
+        loc.push(i)
+        dst.push(lr)
+        if lr < 0 {
+            a64_str(cb, i, R_SP, fr.local_off[i])
+            done.push(true)
+        } else if lr >= 32 {
+            a64_fmov_dx(cb, lr - 32, i)
+            done.push(true)
+        } else if lr == i {
+            done.push(true)
+        } else {
+            done.push(false)
+        }
+    }
+    for _ in 0:nreg * 2 + 2 {
+        $progressed := false
+        $first_undone := -1
+        for i in 0:nreg {
+            if done[i] { -> }
+            if first_undone < 0 { first_undone = i }
+            $busy := false
+            for j in 0:nreg {
+                if !done[j] && j != i && loc[j] == dst[i] {
+                    busy = true
+                    <-
+                }
+            }
+            if !busy {
+                a64_mov(cb, dst[i], loc[i])
+                done[i] = true
+                progressed = true
+            }
+        }
+        if first_undone < 0 { <- }
+        if !progressed {
+            a64_mov(cb, 9, loc[first_undone])
+            loc[first_undone] = 9
+        }
+    }
+    for i in 8:f.nparams {
+        lr := ra.local_reg[i]
+        off := 16 + (i - 8) * 8
+        if lr >= 32 {
+            a64_fmem(cb, false, lr - 32, R_FP, off)
+        } else if lr >= 0 {
+            a64_ldr(cb, lr, R_FP, off)
+        } else {
+            a64_ldr(cb, 9, R_FP, off)
+            a64_str(cb, 9, R_SP, fr.local_off[i])
+        }
+    }
+}
+
+// lines receives (code offset, source line) pairs where the line changes.
+// opt keeps values in registers (ra_alloc); otherwise every value lives in
+// its frame slot.
+fn a64_defines(k int) bool {
+    << mir.instr_defines_a(k)
+}
+
+fn a64_reads_temp(f &mir.MFn, ins &mir.MInstr, t int) bool {
+    k := ins.kind
+    if k == mir.MI_NOP || k == mir.MI_LOAD_LOCAL || k == mir.MI_ADDR ||
+       k == mir.MI_STR_CONST || k == mir.MI_LOAD_FN_ADDR {
+        << false
+    }
+    if k == mir.MI_COPY || k == mir.MI_STORE_LOCAL { << ins.b == t }
+    if k == mir.MI_LOAD_PTR { << ins.b == t }
+    if k == mir.MI_STORE_PTR { << ins.a == t || ins.b == t }
+    if k == mir.MI_BIN { << ins.c == t || ins.d == t }
+    if k == mir.MI_UN { << ins.c == t }
+    if k == mir.MI_SELECT { << ins.b == t || ins.c == t || ins.d == t }
+    if k == mir.MI_VLOAD128 { << ins.b == t }
+    if k == mir.MI_VSTORE128 { << ins.a == t || ins.b == t }
+    if k == mir.MI_VBIN128 { << ins.c == t || ins.d == t }
+    if k == mir.MI_VPACK128 { << ins.b == t || (ins.d != 0 && ins.c == t) }
+    if k == mir.MI_VEXTRACT { << ins.b == t }
+    if k == mir.MI_CALL || k == mir.MI_CALL_IND {
+        if k == mir.MI_CALL_IND && ins.b == t { << true }
+        $mi := ins.c
+        while mi >= 0 {
+            if f.margs[mi].v == t { << true }
+            mi = f.margs[mi].next
+        }
+        << false
+    }
+    << true
+}

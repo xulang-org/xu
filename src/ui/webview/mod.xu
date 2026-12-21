@@ -1,0 +1,1393 @@
+@ui/webview
+
+#errors
+#ui
+#os
+#strings
+#strconv
+#ui/internal/codec
+#unicode/utf8
+
+// Content backend for ui.Window: system WebView + IPC (`#ui/webview`).
+// attach() registers a ContentPlugin with per-OS host sources; #ui shell picks
+// the current OS at App.run(). Shell/window/menu/tray stay in #ui.
+//
+// two content modes (no local HTTP server in either):
+//   1. Local — stage_www_root / bind_ipc_www + xu://app/ (scheme flag "xu"; host intercepts).
+//      Packed oneexe sets XU_UI_WWW=:mem: and serves www/icon from the binary (no TEMP extract).
+//   2. Remote — load_url("http(s)://…"); we do not serve that origin. Adapted remote pages
+//      may still call xu://app/__xu/* (and optional xu://app/ static) into the app.
+// UI host must be statically linked (pack_*ui_oneexe.py); no external host process.
+
+// Maximum WebView invoke request body accepted from IPC, in bytes.
+const MAX_INVOKE_BODY_BYTES = 65536
+// Maximum WebView event queue read for delivery to the host, in bytes.
+const MAX_EMIT_QUEUE_BYTES = 1048576
+
+pub struct WebView {
+    generation int
+    pub id int
+    pub window_id int
+    pub html string
+    pub url string
+    pub ipc_names []string
+    pub emit_q []string
+    pub sim int
+    backend Backend
+    backend_handle int
+}
+
+pub fn attach(w $&ui.Window) WebView {
+    id := w.id
+    _ := ui.register_content_plugin(ui.content_plugin_webview())
+    w.bind_content(ui.CONTENT_WEBVIEW,id) >>> (err) { << WebView{generation: 0,id: 0,window_id: 0,html: "",url: "",ipc_names: []string{},emit_q: []string{},sim: 0,backend: system_backend(),backend_handle: 0} }
+    << WebView{generation: w.generation,id: id, window_id: w.id, html: "", url: "", ipc_names: []string{}, emit_q: []string{}, sim: 0, backend: system_backend(), backend_handle: 0}
+}
+
+// Bind a WebView to a native child allocated by #ui or #ui/widgets.
+pub fn bind_native(view &ui.NativeView) WebView {
+    identity := view.identity()
+    if identity.canvas_id <= 1073741824 || identity.generation <= 0 { >> errors.new("webview: invalid native child") }
+    << WebView{generation: identity.generation,id: identity.canvas_id,window_id: identity.window_id,html: "",url: "",ipc_names: []string{},emit_q: []string{},sim: 0,backend: system_backend(),backend_handle: 0}
+}
+
+// Create a WebView backed by a pluggable in-process engine (for example Horizon).
+pub fn open_embedded(backend &Backend, cfg &BackendConfig) WebView {
+    if !backend.is_embedded() { >> errors.new("webview: expected an embedded backend") }
+    h := backend.create(cfg) >>>
+    << WebView{
+        generation: 1,
+        id: h,
+        window_id: 0,
+        html: "",
+        url: "",
+        ipc_names: []string{},
+        emit_q: []string{},
+        sim: 0,
+        backend: backend.clone(),
+        backend_handle: h
+    }
+}
+
+// Wrap an existing handle created by an embedded WebView backend.
+pub fn wrap_embedded(backend &Backend, handle int) WebView {
+    if !backend.is_embedded() || handle <= 0 { >> errors.new("webview: invalid embedded backend handle") }
+    << WebView{
+        generation: 1,
+        id: handle,
+        window_id: 0,
+        html: "",
+        url: "",
+        ipc_names: []string{},
+        emit_q: []string{},
+        sim: 0,
+        backend: backend.clone(),
+        backend_handle: handle
+    }
+}
+
+pub fn (wv &WebView) is_embedded() bool {
+    << wv.backend.is_embedded() && wv.backend_handle > 0
+}
+
+pub fn (wv &WebView) backend_name() string {
+    if wv.is_embedded() { << wv.backend.name }
+    << "system"
+}
+
+pub fn (wv &WebView) handle() int {
+    << wv.backend_handle
+}
+
+fn (wv &WebView) write_slot(name string,body string) int {
+    if wv.id != wv.window_id { << ui.write_native_view_slot(wv.id,wv.generation,name,body) >>> }
+    << ui.write_window_slot(wv.window_id,wv.generation,name,body) >>>
+}
+pub fn (wv &WebView) command(line string) int {
+    if wv.is_embedded() { << wv.backend.command(wv.backend_handle, line) >>> }
+    if wv.id != wv.window_id { << ui.native_view_command(wv.id,wv.generation,line) >>> }
+    w := ui.Window{id: wv.window_id,generation: wv.generation,title: "",width: 0,height: 0,content_kind: ui.CONTENT_WEBVIEW,content_backend_id: wv.id,closed: 0}
+    << w.content_command(line) >>>
+}
+
+fn require_wv_host() int {
+    os := ui.target_os()
+    if os != ui.OS_MACOS && os != ui.OS_LINUX && os != ui.OS_WINDOWS {
+        >> errors.new("webview: unsupported on this target")
+    }
+    if env_get("XU_UI_SIM") == "1" {
+        << 1
+    }
+    if !ui.host_enabled() {
+        >> errors.new("webview: host not available")
+    }
+    << 2
+}
+
+// Same mailbox as #ui host. Pack → ":xu:"; real XU_UI_TMP only for non-pack/dev.
+fn wv_tmp() string {
+    d := env_get("XU_UI_TMP")
+    if d.len > 0 && d != ":xu:" && d != ":mem:" {
+        << d + ""
+    }
+    if env_get("XU_UI_PACK") == "1" || env_get("XU_UI_WWW") == ":mem:" {
+        << ":xu:"
+    }
+    << tmp_dir()
+}
+
+fn worker_trace(step string) {
+    // Pack: no disk worker trace (mailbox-only). Optional when XU_UI_TMP is a real dir.
+    d := env_get("XU_UI_TMP")
+    if d.len == 0 || d == ":xu:" {
+        <<
+    }
+    _ := write_file(d + "/xu_worker_trace.txt", step + "\n") >>> (err) {
+        <<
+    }
+}
+
+fn page_html_path() string {
+    << wv_tmp() + "/xu_ui_page.html"
+}
+
+fn page_url_path() string {
+    << wv_tmp() + "/xu_ui_page.url"
+}
+
+fn ipc_req_path() string {
+    << wv_tmp() + "/xu_ui_ipc_req.txt"
+}
+
+fn ipc_resp_path() string {
+    << wv_tmp() + "/xu_ui_ipc_resp.txt"
+}
+
+fn emit_q_path() string {
+    << wv_tmp() + "/xu_ui_emit_q.txt"
+}
+
+fn scheme_flag_path() string {
+    << wv_tmp() + "/xu_ui_scheme.txt"
+}
+
+fn www_root_flag_path() string {
+    << wv_tmp() + "/xu_ui_www_root.txt"
+}
+
+fn bridge_js_path() string {
+    << wv_tmp() + "/xu_ui_bridge.js"
+}
+
+pub fn www_root_path() string {
+    << www_root_flag_path()
+}
+
+fn www_has_index(dir &string) bool {
+    _ := read_file(dir + "/index.html") >>> (err) {
+        << false
+    }
+    << true
+}
+
+fn abs_www_dir(dir &string) string {
+    d := dir + ""
+    if d.len == 0 {
+        << d
+    }
+    b0 := d[0] & 255
+    if b0 == 47 {
+        << d
+    }
+    // Windows drive: C:\ or C:/
+    if d.len >= 3 {
+        b1 := d[1] & 255
+        b2 := d[2] & 255
+        if b1 == 58 && (b2 == 92 || b2 == 47) {
+            << d
+        }
+    }
+    wd := os.getwd()
+    if wd.len == 0 {
+        << d
+    }
+    << wd + "/" + d
+}
+
+fn pack_www_mem() bool {
+    env := env_get("XU_UI_WWW")
+    if env == ":mem:" {
+        << true
+    }
+    if env_get("XU_UI_PACK") == "1" {
+        << true
+    }
+    << false
+}
+
+// Resolve www dir: pack/:mem: always wins (never materialize www/ under TEMP).
+// Else: XU_UI_WWW path > explicit dir with index.html > ./www/index.html.
+pub fn resolve_www_dir(want string) string {
+    if pack_www_mem() {
+        << ":mem:"
+    }
+    env := env_get("XU_UI_WWW")
+    if env == ":mem:" {
+        << ":mem:"
+    }
+    if env.len > 0 {
+        if !www_has_index(&env) {
+            >> errors.new("webview: XU_UI_WWW missing index.html: " + env)
+        }
+        << abs_www_dir(&env)
+    }
+    if want == ":mem:" {
+        << ":mem:"
+    }
+    if want.len > 0 && www_has_index(&want) {
+        << abs_www_dir(&want)
+    }
+    w := "www"
+    if www_has_index(&w) {
+        << abs_www_dir(&w)
+    }
+    // Packed oneexe / missing disk tree: host serves xu_pack_www_files from the binary.
+    << ":mem:"
+}
+
+fn ensure_bridge_ref(dir &string) int {
+    d := dir + ""
+    if d == ":mem:" {
+        << 0
+    }
+    idx_path := d + "/index.html"
+    body := read_file(idx_path) >>>
+    // Page may mention window.__XU__ without loading the bridge — require explicit script.
+    if strings.contains(&body, "__xu/bridge") {
+        << 0
+    }
+    tag := "<script src=\"xu://app/__xu/bridge.js\"></script>\n"
+    $out := body + ""
+    if strings.contains(&out, "</head>") {
+        out = strings.replace(&out, "</head>", tag + "</head>", 1)
+    } else {
+        out = tag + out
+    }
+    // Staged index overlay under TMP; host prefers it for / and /index.html.
+    write_file(wv_tmp() + "/xu_ui_www_index.html", out) >>>
+    << 0
+}
+
+pub fn stage_www_root(dir0 string) int {
+    dir := resolve_www_dir(dir0) >>>
+    write_file(www_root_flag_path(), dir + "") >>>
+    write_file(page_url_path(), app_scheme_url()) >>>
+    write_file(scheme_flag_path(), "xu") >>>
+    if dir == ":mem:" {
+        // Pack serves www + __xu/bridge.js from PE. Do not write www tree / bridge / brand to TEMP.
+        << 0
+    }
+    // Dev / disk www: bridge file for host inject + optional brand copy.
+    write_file(bridge_js_path(), bridge_script()) >>>
+    ovr := write_file(wv_tmp() + "/xu_ui_www_index.html", "") >>> (err) {
+        << 0
+    }
+    if ovr < 0 {
+    }
+    br := ensure_bridge_ref(&dir) >>> (err) {
+        << 0
+    }
+    if br < 0 {
+    }
+    if wv_tmp() != ":xu:" {
+        write_file(ipc_req_path(), "") >>>
+        write_file(ipc_resp_path(), "") >>>
+        write_file(emit_q_path(), "") >>>
+    }
+    // Fallback single-file page (host uses if www miss).
+    idx := read_file(dir + "/index.html") >>> (err) {
+        << 0
+    }
+    pg := write_file(page_html_path(), idx) >>> (err) {
+        << 0
+    }
+    if pg < 0 {
+    }
+    mk := os.mkdir_all(wv_tmp() + "/brand") >>> (err) {
+        << 0
+    }
+    if mk < 0 {
+    }
+    stage_brand_named("xu_app_logo.png")
+    stage_brand_named("xu_app_icon.png")
+    stage_brand_named("xu_classic.svg")
+    stage_brand_named("xu_classic.png")
+    stage_brand_named("icon.png")
+    << 0
+}
+
+fn stage_page_and_assets(page string) int {
+    // Compat: materialize inline HTML as a one-file www tree under TMP.
+    base := wv_tmp() + "/xu_ui_www"
+    mk2 := os.mkdir_all(base + "") >>> (err) {
+        << 0
+    }
+    if mk2 < 0 {
+    }
+    write_file(base + "/index.html", page + "") >>>
+    << stage_www_root(base + "") >>>
+}
+
+// --- XUN wire format for IPC (https://github.com/xulang-org/xun) ---
+// Request / emit event:
+//   name: ping
+//   payload: hi
+// Response:
+//   ok: true
+//   result: pong:hi
+
+fn xun_needs_s_tag(s string) bool {
+    if s.len == 0 {
+        << true
+    }
+    $i := 0
+    while i < s.len {
+        b := s[i] & 255
+        if b == 10 || b == 13 || b == 9 || b == 35 || b == 58 {
+            << true
+        }
+        if i == 0 && (b == 32 || b == 33 || b == 64 || b == 36) {
+            << true
+        }
+        i = i + 1
+    }
+    << false
+}
+
+fn xun_escape_line(s string) string {
+    $out := ""
+    $i := 0
+    while i < s.len {
+        b := s[i] & 255
+        if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 0 {
+            out.push_str("\\0")
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1
+    }
+    << out
+}
+
+fn xun_scalar(s string) string {
+    t := xun_escape_line(s + "")
+    if xun_needs_s_tag(t + "") {
+        << "!s " + t
+    }
+    << t + ""
+}
+
+pub fn ipc_encode_xun(name string, payload string) string {
+    << "name: " + xun_scalar(name) + "\npayload: " + xun_scalar(payload) + "\n"
+}
+
+pub fn ipc_encode_result(ok bool, result string, err string) string {
+    if ok {
+        << "ok: true\nresult: " + xun_scalar(result) + "\n"
+    }
+    << "ok: false\nerror: " + xun_scalar(err) + "\n"
+}
+
+fn ipc_line_field(line0 string, key string) string {
+    line := trim_shell_cr(line0 + "")
+    // Strip leading spaces (host/bridge never indent; tolerate anyway).
+    $s := line + ""
+    while s.len > 0 {
+        b := s[0] & 255
+        if b == 32 || b == 9 {
+            s = s[1:s.len]
+        } else {
+            <-
+        }
+    }
+    pref := key + ": "
+    if s.len >= pref.len {
+        $ok := true
+        $i := 0
+        while i < pref.len {
+            if (s[i] & 255) != (pref[i] & 255) {
+                ok = false
+                <-
+            }
+            i = i + 1
+        }
+        if ok {
+            v := s[pref.len:s.len]
+            if v.len >= 3 {
+                if (v[0] & 255) == 33 && (v[1] & 255) == 115 && (v[2] & 255) == 32 {
+                    << v[3:v.len]
+                }
+            }
+            << v
+        }
+    }
+    pref2 := key + ":"
+    if s == pref2 {
+        << ""
+    }
+    << ""
+}
+
+// IPC wire format is a tiny XUN subset (name/payload/ok/result/error lines).
+// Do NOT run the full encoding/xun tree parser here — untrusted/misrouted
+// bodies (HTML, JS, binary) have caused index-OOB in Doc accessors on Windows.
+fn ipc_decode_field(raw0 &string, key string) string {
+    raw := raw0 + ""
+    if raw.len == 0 {
+        << ""
+    }
+    $i := 0
+    $start := 0
+    while i <= raw.len {
+        $hit := false
+        if i == raw.len {
+            hit = true
+        } else {
+            b := raw[i] & 255
+            if b == 10 || b == 13 {
+                hit = true
+            }
+        }
+        if hit {
+            if i > start {
+                v := ipc_line_field(raw[start:i], key)
+                // Distinguish "missing key" from "key: " empty value: check prefix.
+                line := trim_shell_cr(raw[start:i])
+                $s := line + ""
+                while s.len > 0 {
+                    b0 := s[0] & 255
+                    if b0 == 32 || b0 == 9 {
+                        s = s[1:s.len]
+                    } else {
+                        <-
+                    }
+                }
+                pref := key + ":"
+                if s.len >= pref.len {
+                    $matched := true
+                    $j := 0
+                    while j < pref.len {
+                        if (s[j] & 255) != (pref[j] & 255) {
+                            matched = false
+                            <-
+                        }
+                        j = j + 1
+                    }
+                    if matched {
+                        << v
+                    }
+                }
+            }
+            if i < raw.len {
+                b := raw[i] & 255
+                i = i + 1
+                if b == 13 && i < raw.len {
+                    if (raw[i] & 255) == 10 {
+                        i = i + 1
+                    }
+                }
+            } else {
+                i = i + 1
+            }
+            start = i
+        } else {
+            i = i + 1
+        }
+    }
+    << ""
+}
+
+pub fn ipc_decode_name(raw string) string {
+    << ipc_decode_field(&raw, "name")
+}
+
+pub fn ipc_decode_payload(raw string) string {
+    << ipc_decode_field(&raw, "payload")
+}
+
+pub fn ipc_decode_result(raw string) string {
+    // Prefer simple line decode; fall back to raw text for diagnostics.
+    ok := ipc_decode_field(&raw, "ok")
+    if ok == "false" || ok == "0" {
+        e := ipc_decode_field(&raw, "error")
+        if e.len > 0 {
+            << e
+        }
+        << "error"
+    }
+    r := ipc_decode_field(&raw, "result")
+    if r.len > 0 || ok == "true" || ok == "1" {
+        << r
+    }
+    << raw + ""
+}
+
+// Same-origin xu://app bridge; bodies are XUN documents.
+// macOS: WKScriptMessageHandlerWithReply (postMessage → Promise). Emit is host-pushed.
+pub fn bridge_script() string {
+    // Generated from host/xu_webview_bridge.js.
+    << "/* Embedded by sync_ui_webview_bridge.py; keep bridge and native protocol together. */\nwindow.__XU__=window.__XU__||{};\n(function(X){\n  'use strict';\n  var B='xu://app/__xu',pending=new Map(),listeners=new Map(),closed=false;\n  var encoder=new TextEncoder(),decoder=new TextDecoder('utf-8',{fatal:true});\n  function error(name,message){var e=new Error(message);e.name=name;return e;}\n  X._deliver=function(name,payload){var callback=listeners.get(name);if(callback)try{callback(payload);}catch(e){setTimeout(function(){throw e;},0);}};\n  X._accept=function(text){var o={};String(text||'').split('\\n').forEach(function(line){var i=line.indexOf(': ');if(i>0){var value=line.slice(i+2);o[line.slice(0,i)]=value.indexOf('!s ')===0?value.slice(3):value;}});if(o.name!=null)X._deliver(o.name,o.payload||'');};\n  X.listen=function(name,callback){if(typeof callback!=='function')throw new TypeError('listener must be a function');name=String(name);listeners.set(name,callback);return function(){if(listeners.get(name)===callback)listeners.delete(name);};};\n  X.invoke=function(name,payload,options){\n    options=options||{};var timeout=options.timeoutMs==null?30000:Number(options.timeoutMs),signal=options.signal;\n    if(closed)return Promise.reject(error('AbortError','page closed'));\n    if(pending.size>=64)return Promise.reject(error('QuotaExceededError','64 requests already pending'));\n    if(!Number.isInteger(timeout)||timeout<1||timeout>3600000)return Promise.reject(new RangeError('timeoutMs must be 1..3600000'));\n    if(signal&&signal.aborted)return Promise.reject(error('AbortError','request cancelled'));\n    var n=encoder.encode(String(name==null?'':name)),p=encoder.encode(String(payload==null?'':payload));\n    if(!n.length||n.length>256||16+n.length+p.length>1048576)return Promise.reject(new RangeError('invoke exceeds the 1 MiB request limit'));\n    var random=new Uint8Array(16);crypto.getRandomValues(random);var id=Array.from(random,function(b){return b.toString(16).padStart(2,'0');}).join('');\n    var body=new Uint8Array(16+n.length+p.length),view=new DataView(body.buffer);\n    body.set([88,87,86,49]);view.setUint32(4,timeout,true);view.setUint32(8,n.length,true);view.setUint32(12,p.length,true);body.set(n,16);body.set(p,16+n.length);\n    var controller=new AbortController(),settled=false,timer,abortListener,resolve,reject;\n    var promise=new Promise(function(a,b){resolve=a;reject=b;});\n    function finish(failed,value){if(settled)return false;settled=true;pending.delete(id);clearTimeout(timer);if(signal&&abortListener)signal.removeEventListener('abort',abortListener);if(failed)reject(value);else resolve(value);return true;}\n    function cancel(name){if(settled)return false;fetch(B+'/cancel2/'+id,{method:'POST'}).catch(function(){});controller.abort();return finish(true,error(name||'AbortError',name==='TimeoutError'?'request timed out':'request cancelled'));}\n    promise.id=id;promise.cancel=function(){return cancel('AbortError');};pending.set(id,promise);\n    timer=setTimeout(function(){cancel('TimeoutError');},timeout);\n    if(signal){abortListener=function(){cancel('AbortError');};signal.addEventListener('abort',abortListener,{once:true});}\n    fetch(B+'/invoke2/'+id,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:body,signal:controller.signal}).then(function(response){return response.arrayBuffer();}).then(function(buffer){\n      if(settled)return;var bytes=new Uint8Array(buffer),v=new DataView(buffer);\n      if(bytes.length<12||decoder.decode(bytes.subarray(0,4))!=='XWO1'||v.getUint32(8,true)!==bytes.length-12)throw new Error('invalid native response');\n      var status=v.getUint32(4,true),value=decoder.decode(bytes.subarray(12));\n      if(status)finish(true,error(status===1?'AbortError':status===2?'TimeoutError':'Error',value||'native request failed'));else finish(false,value);\n    }).catch(function(e){finish(true,e);});\n    return promise;\n  };\n  addEventListener('pagehide',function(){closed=true;Array.from(pending.values()).forEach(function(p){p.cancel();});});\n  addEventListener('pageshow',function(){closed=false;});\n  window.invoke=X.invoke;window.listen=X.listen;\n})(window.__XU__);\n"
+}
+
+pub fn app_scheme_url() string {
+    << "xu://app/"
+}
+
+// Deprecated: TCP IPC address (use bind_ipc + xu://app/).
+pub fn default_ipc_addr() string {
+    << "127.0.0.1:19287"
+}
+
+pub fn default_ipc_port() string {
+    << "19287"
+}
+
+pub fn (wv $&WebView) load_html(html string) int {
+    if wv.is_embedded() {
+        wv.html = html + ""
+        wv.url = app_scheme_url()
+        wv.backend.load_html(wv.backend_handle, app_scheme_url(), html) >>>
+        << 0
+    }
+    mode := require_wv_host() >>>
+    wv.html = html + ""
+    wv.url = ""
+    if mode == 2 {
+        $body := html + ""
+        if wv.id != wv.window_id && body.len == 0 { body = "<!doctype html><html></html>" }
+        wv.write_slot("xu_ui_page.html",body) >>>
+        wv.write_slot("xu_ui_page.url","") >>>
+    }
+    wv.sim = 1
+    << 0
+}
+
+fn ascii_lower_str(s &string) string {
+    $out := ""
+    $i := 0
+    while i < s.len {
+        b := (*s)[i] & 255
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1
+    }
+    << out
+}
+
+struct UrlOrigin {
+    valid bool
+    scheme string
+    host string
+    port string
+    has_userinfo bool
+}
+
+fn parse_url_origin(url &string) UrlOrigin {
+    invalid := UrlOrigin{valid: false, scheme: "", host: "", port: "", has_userinfo: false}
+    $sep := -1
+    $i := 0
+    while i + 2 < url.len {
+        if ((*url)[i] & 255) == 58 && ((*url)[i + 1] & 255) == 47 && ((*url)[i + 2] & 255) == 47 {
+            sep = i
+            <-
+        }
+        i = i + 1
+    }
+    if sep <= 0 { << invalid }
+    scheme_raw := (*url)[0:sep]
+    scheme := ascii_lower_str(&scheme_raw)
+    auth_start := sep + 3
+    $auth_end := url.len
+    $j := auth_start
+    while j < url.len {
+        b := (*url)[j] & 255
+        if b == 47 || b == 63 || b == 35 {
+            auth_end = j
+            <-
+        }
+        j = j + 1
+    }
+    authority := (*url)[auth_start:auth_end]
+    $has_userinfo := false
+    $host_start := 0
+    $k := 0
+    while k < authority.len {
+        if (authority[k] & 255) == 64 {
+            has_userinfo = true
+            host_start = k + 1
+        }
+        k = k + 1
+    }
+    host_port := authority[host_start:authority.len]
+    $host_raw := host_port + ""
+    $port := ""
+    if host_port.len > 0 && (host_port[0] & 255) == 91 {
+        // IPv6 literal [addr]:port
+        $rb := -1
+        $m := 1
+        while m < host_port.len {
+            if (host_port[m] & 255) == 93 {
+                rb = m
+                <-
+            }
+            m = m + 1
+        }
+        if rb > 0 {
+            host_raw = host_port[0:rb + 1]
+            if rb + 1 < host_port.len && (host_port[rb + 1] & 255) == 58 {
+                port = host_port[rb + 2:host_port.len]
+            }
+        }
+    } else {
+        $colon := -1
+        $m := 0
+        while m < host_port.len {
+            if (host_port[m] & 255) == 58 {
+                colon = m
+                <-
+            }
+            m = m + 1
+        }
+        if colon >= 0 {
+            host_raw = host_port[0:colon]
+            port = host_port[colon + 1:host_port.len]
+        }
+    }
+    << UrlOrigin{valid: true, scheme: scheme, host: ascii_lower_str(&host_raw), port: port, has_userinfo: has_userinfo}
+}
+
+fn is_local_app_origin(url &string) bool {
+    o := parse_url_origin(url)
+    if !o.valid || o.has_userinfo { << false }
+    if o.scheme == "xu" {
+        << o.host == "app" && o.port.len == 0
+    }
+    if o.host != "app.xu" { << false }
+    if o.scheme == "http" { << o.port.len == 0 || o.port == "80" }
+    if o.scheme == "https" { << o.port.len == 0 || o.port == "443" }
+    << false
+}
+
+pub fn (wv $&WebView) load_url(url string) int {
+    $k := 0
+    while k < url.len {
+        b := url[k] & 255
+        if b == 0 || b == 10 || b == 13 {
+            >> errors.new("webview: invalid control character in URL")
+        }
+        k = k + 1
+    }
+    if wv.is_embedded() {
+        wv.url = url + ""
+        wv.html = ""
+        wv.backend.load_url(wv.backend_handle, url) >>>
+        << 0
+    }
+    mode := require_wv_host() >>>
+    wv.url = url + ""
+    wv.html = ""
+    if mode == 2 {
+        wv.write_slot("xu_ui_page.url",url) >>>
+        origin := parse_url_origin(&url)
+        // Remote http(s): clear local-scheme flag unless exact local app origin.
+        if origin.valid && (origin.scheme == "http" || origin.scheme == "https") {
+            if !is_local_app_origin(&url) {
+                wv.write_slot("xu_ui_scheme.txt","") >>>
+                wv.write_slot("xu_ui_page.html","") >>>
+                wv.sim = 1
+                << 0
+            }
+        }
+        // xu://app/ (local intercept) — do not wipe www / staged page.
+        if !is_local_app_origin(&url) {
+            wv.write_slot("xu_ui_page.html","") >>>
+        }
+    }
+    wv.sim = 1
+    << 0
+}
+
+// load_remote: remote HTTP(S) document; Xu does not host it. xu:// IPC still available to adapted pages.
+pub fn (wv $&WebView) load_remote(url string) int {
+    << wv.load_url(url) >>>
+}
+
+pub fn (wv $&WebView) load_file(path string) int {
+    body := ui.load_asset(path) >>>
+    << wv.load_html(body) >>>
+}
+
+fn eval_js_path() string {
+    << wv_tmp() + "/xu_ui_eval.js"
+}
+
+// Queue JS for the native WKWebView host (file bridge). No-op under XU_UI_SIM=1.
+pub fn native_eval(js string) int {
+    if env_get("XU_UI_SIM") == "1" {
+        << 0
+    }
+    write_file(eval_js_path(),js + "") >>>
+    << 0
+}
+
+pub fn native_reload() int {
+    << ui.append_wv_cmd("reload") >>>
+}
+
+pub fn native_open_devtools() int {
+    << ui.append_wv_cmd("devtools") >>>
+}
+
+// zoom_percent: 100 = 1.0, 125 = 1.25, …
+pub fn native_set_zoom(zoom_percent int) int {
+    if zoom_percent < 25 {
+        << ui.append_wv_cmd("zoom\t0.25") >>>
+    }
+    if zoom_percent > 500 {
+        << ui.append_wv_cmd("zoom\t5") >>>
+    }
+    // Integer percent → "1.25" style factor without float fmt.
+    whole := zoom_percent / 100
+    frac := zoom_percent % 100
+    $s := str(whole) + "."
+    if frac < 10 {
+        s = s + "0" + str(frac)
+    } else {
+        s = s + str(frac)
+    }
+    << ui.append_wv_cmd("zoom\t" + s) >>>
+}
+
+pub fn native_go_back() int {
+    << ui.append_wv_cmd("back") >>>
+}
+
+pub fn native_go_forward() int {
+    << ui.append_wv_cmd("forward") >>>
+}
+
+pub fn native_stop() int {
+    << ui.append_wv_cmd("stop") >>>
+}
+
+pub fn native_print() int {
+    << ui.append_wv_cmd("print") >>>
+}
+
+// Eval JS and wait for stringified result (or "err:…").
+pub fn native_eval_result(js string) string {
+    << default_web_request(ui.REQUEST_WEBVIEW_EVAL,&js) >>> (err) { << "" }
+}
+
+pub fn native_find(text string) int {
+    value := default_web_request(ui.REQUEST_WEBVIEW_FIND,&text) >>> (err) { << 0 }
+    << strconv.atoi(&value) >>> (err) { << 0 }
+}
+
+pub fn native_find_clear() int {
+    << ui.append_wv_cmd("find_clear") >>> (err) {
+        << 0
+    }
+}
+
+pub fn native_set_user_agent(ua string) int {
+    if !ui.host_enabled() {
+        << 0
+    }
+    write_file(ui.host_tmp() + "/xu_ui_ua.txt", ua) >>> (err) {
+        << 0
+    }
+    << ui.append_wv_cmd("set_ua") >>> (err) {
+        << 0
+    }
+}
+
+// Returns "x y w h" in screen coordinates.
+
+pub fn native_inject_css(css string) int {
+    if !ui.host_enabled() {
+        << 0
+    }
+    write_file(ui.host_tmp() + "/xu_ui_inject.css", css) >>> (err) {
+        << 0
+    }
+    << ui.append_wv_cmd("inject_css") >>> (err) {
+        << 0
+    }
+}
+
+pub fn native_clear_cache() int {
+    << ui.append_wv_cmd("clear_cache") >>> (err) {
+        << 0
+    }
+}
+
+pub fn native_set_muted(on int) int {
+    if on != 0 {
+        << ui.append_wv_cmd("mute") >>> (err) {
+            << 0
+        }
+    }
+    << ui.append_wv_cmd("unmute") >>> (err) {
+        << 0
+    }
+}
+
+pub fn native_set_background(hex string) int {
+    if hex.len == 0 {
+        << -1
+    }
+    $i := 0
+    while i < hex.len {
+        b := hex[i] & 255
+        if b == 0 || b == 9 || b == 10 || b == 13 {
+            << -1
+        }
+        i = i + 1
+    }
+    << ui.append_wv_cmd("bgcolor\t" + hex) >>> (err) {
+        << 0
+    }
+}
+
+pub fn native_set_context_menu(on int) int {
+    if on != 0 {
+        << ui.append_wv_cmd("context_menu\t1") >>> (err) {
+            << 0
+        }
+    }
+    << ui.append_wv_cmd("context_menu\t0") >>> (err) {
+        << 0
+    }
+}
+
+pub fn native_set_magnification(on int) int {
+    if on != 0 {
+        << ui.append_wv_cmd("magnify\t1") >>> (err) {
+            << 0
+        }
+    }
+    << ui.append_wv_cmd("magnify\t0") >>> (err) {
+        << 0
+    }
+}
+
+// Returns lines "name=value;domain=…;path=…".
+pub fn native_cookies_get() string {
+    empty := ""
+    << default_web_request(ui.REQUEST_WEBVIEW_COOKIES_GET,&empty) >>> (err) { << "" }
+}
+
+pub fn native_cookies_clear() int {
+    empty := ""
+    _ := default_web_request(ui.REQUEST_WEBVIEW_COOKIES_CLEAR,&empty) >>> (err) { << -1 }
+    << 0
+}
+
+pub fn native_cookie_set(name string, value string, domain string) int {
+    $target := domain + ""
+    if target.len == 0 { target = "127.0.0.1" }
+    body := cookie_request(&name,&value,&target) >>> (err) { << -1 }
+    _ := default_web_request(ui.REQUEST_WEBVIEW_COOKIE_SET,&body) >>> (err) { << -1 }
+    << 0
+}
+
+
+pub fn (wv $&WebView) eval(js string) string {
+    if wv.is_embedded() {
+        << wv.backend.eval_js(wv.backend_handle, js) >>>
+    }
+    target := wv.request_target() >>>
+    options := ui.RequestOptions{timeout_ms: 5000}
+    result := ui.webview_request_wait(&target,ui.REQUEST_WEBVIEW_EVAL,&js,&options) >>>
+    if result.status != ui.REQUEST_COMPLETED { >> errors.new("webview: evaluation failed") }
+    << result.value + ""
+}
+
+pub fn (wv $&WebView) on(name string) {
+    wv.ipc_names.push(name + "")
+}
+
+pub fn (wv $&WebView) invoke(name string, payload string, dispatch fn(string, string) string) string {
+    n := wv.ipc_names.len
+    if n < 0 {
+        << ""
+    }
+    << dispatch(name, payload)
+}
+
+pub fn bus_emit(emit_ch chan string, name string, payload string) {
+    emit_ch <- ipc_encode_xun(name, payload)
+}
+
+fn append_native_record(record string, wait bool) int {
+    if wv_tmp() != ":xu:" { >> errors.new("webview: native notifications require the in-process host") }
+    protocol := read_file(":xu:/__ui_protocol") >>>
+    if protocol != "XUI2" { >> errors.new("webview: notification host protocol is unavailable") }
+    if record.len == 0 || record.len > MAX_EMIT_QUEUE_BYTES { >> errors.new("webview: notification is too large") }
+    $path := ":xu:/__emit_append"
+    if wait { path = ":xu:/__emit_append_wait" }
+    accepted := write_file(path, record) >>>
+    if accepted != record.len { >> errors.new("webview: notification queue rejected the record") }
+    << 0
+}
+
+// Nonblocking enqueue. A full/closed queue or oversize record returns an error.
+// The existing XUN payload format is retained; record boundaries are atomic.
+pub fn native_emit(name string, payload string) int {
+    << append_native_record(ipc_encode_xun(name, payload), false) >>>
+}
+
+pub fn retry_emit(event &ui.Event) int {
+    if event.kind != ui.EV_EMIT_FAILED { >> errors.new("webview: expected an emit failure") }
+    << append_native_record(event.menu_id + "", false) >>>
+}
+
+pub fn (wv $&WebView) emit(name string, payload string) int {
+    if wv.is_embedded() {
+        << wv.backend.emit(wv.backend_handle, name, payload) >>>
+    }
+    js := "window.__XU_EMIT__&&window.__XU_EMIT__(" + json_str(name) + "," + json_str(payload) + ");"
+    wv.emit_q.push(js)
+    << 0
+}
+
+pub fn (wv &WebView) register_route(prefix string, mime string, body string) int {
+    if !wv.is_embedded() { >> errors.new("webview: register_route requires an embedded backend") }
+    << wv.backend.register_route(wv.backend_handle, prefix, mime, body) >>>
+}
+
+pub fn (wv &WebView) drain_invokes() []BackendInvoke {
+    if !wv.is_embedded() { << []BackendInvoke{} }
+    << wv.backend.drain_invokes(wv.backend_handle) >>>
+}
+
+pub fn (wv &WebView) reply_invoke(req_id int, ok bool, value string) int {
+    if !wv.is_embedded() { >> errors.new("webview: reply_invoke requires an embedded backend") }
+    << wv.backend.reply_invoke(wv.backend_handle, req_id, ok, value) >>>
+}
+
+pub fn (wv &WebView) resize(w int, h int, dpr int) int {
+    if !wv.is_embedded() { << 0 }
+    << wv.backend.resize(wv.backend_handle, w, h, dpr) >>>
+}
+
+pub fn (wv &WebView) set_dark_mode(dark bool) int {
+    if !wv.is_embedded() { << 0 }
+    << wv.backend.set_dark_mode(wv.backend_handle, dark) >>>
+}
+
+pub fn (wv &WebView) set_zoom(zoom_pct int) int {
+    if !wv.is_embedded() { << 0 }
+    << wv.backend.set_zoom(wv.backend_handle, zoom_pct) >>>
+}
+
+pub fn (wv &WebView) send_mouse(kind int, x int, y int, button int, mods int) bool {
+    if !wv.is_embedded() { << false }
+    << wv.backend.send_mouse(wv.backend_handle, kind, x, y, button, mods) >>>
+}
+
+pub fn (wv &WebView) send_wheel(x int, y int, dx int, dy int) bool {
+    if !wv.is_embedded() { << false }
+    << wv.backend.send_wheel(wv.backend_handle, x, y, dx, dy) >>>
+}
+
+pub fn (wv &WebView) send_key(key int, mods int, down bool) bool {
+    if !wv.is_embedded() { << false }
+    << wv.backend.send_key(wv.backend_handle, key, mods, down) >>>
+}
+
+pub fn (wv &WebView) send_text(text string) bool {
+    if !wv.is_embedded() { << false }
+    << wv.backend.send_text(wv.backend_handle, text) >>>
+}
+
+pub fn (wv &WebView) send_touch(phase int, touch_id int, x int, y int) bool {
+    if !wv.is_embedded() { << false }
+    << wv.backend.send_touch(wv.backend_handle, phase, touch_id, x, y) >>>
+}
+
+pub fn (wv &WebView) tick(dt_ms int) bool {
+    if !wv.is_embedded() { << false }
+    << wv.backend.tick(wv.backend_handle, dt_ms) >>>
+}
+
+pub fn (wv &WebView) render_rgba(w int, h int, dpr int) BackendFrame {
+    if !wv.is_embedded() { >> errors.new("webview: render_rgba requires an embedded backend") }
+    << wv.backend.render_rgba(wv.backend_handle, w, h, dpr) >>>
+}
+
+pub fn (wv &WebView) state() BackendState {
+    if !wv.is_embedded() { << empty_state() }
+    << wv.backend.state(wv.backend_handle) >>>
+}
+
+pub fn (wv &WebView) cursor(x int, y int) int {
+    if !wv.is_embedded() { << ui.CURSOR_DEFAULT }
+    << wv.backend.cursor(wv.backend_handle, x, y) >>>
+}
+
+pub fn (wv $&WebView) close() int {
+    if wv.backend.is_embedded() && wv.backend_handle > 0 {
+        h := wv.backend_handle
+        wv.backend_handle = 0
+        << wv.backend.destroy(h) >>>
+    }
+    << 0
+}
+
+pub fn (wv $&WebView) emit_pending_count() int {
+    << wv.emit_q.len
+}
+
+pub fn (wv $&WebView) clear_emits() {
+    wv.emit_q = []string{}
+}
+
+fn json_hex_nibble(n int) int {
+    if n < 10 { << 48 + n }
+    << 87 + n
+}
+
+fn json_push_u16(out $&string, code int) {
+    out.push_str("\\u")
+    out.push_byte(json_hex_nibble((code >> 12) & 15))
+    out.push_byte(json_hex_nibble((code >> 8) & 15))
+    out.push_byte(json_hex_nibble((code >> 4) & 15))
+    out.push_byte(json_hex_nibble(code & 15))
+}
+
+fn json_str(s string) string {
+    $out := "\""
+    $i := 0
+    while i < s.len {
+        b := s[i] & 255
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 8 {
+            out.push_str("\\b")
+        } else if b == 12 {
+            out.push_str("\\f")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b < 32 || b == 127 || b == 60 || b == 62 || b == 38 {
+            // Escape ASCII controls and HTML-significant characters (<, >, &) per RFC 8259 + safe script embedding.
+            json_push_u16($&out, b)
+        } else if b == 0xE2 && i + 2 < s.len && (s[i + 1] & 255) == 0x80 {
+            b2 := s[i + 2] & 255
+            if b2 == 0xA8 {
+                out.push_str("\\u2028")
+                i = i + 3
+                ->
+            } else if b2 == 0xA9 {
+                out.push_str("\\u2029")
+                i = i + 3
+                ->
+            } else {
+                out.push_byte(b)
+            }
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1
+    }
+    out.push_byte(34)
+    << out
+}
+
+fn path_only(p string) string {
+    $i := 0
+    while i < p.len {
+        if (p[i] & 255) == 63 {
+            << p[0:i]
+        }
+        i = i + 1
+    }
+    << p + ""
+}
+
+fn split_invoke(body string) string {
+    $i := 0
+    while i < body.len {
+        if (body[i] & 255) == 10 {
+            << body[0:i]
+        }
+        i = i + 1
+    }
+    << body + ""
+}
+
+fn invoke_payload(body string) string {
+    $i := 0
+    while i < body.len {
+        if (body[i] & 255) == 10 {
+            << body[(i + 1):body.len]
+        }
+        i = i + 1
+    }
+    << ""
+}
+
+fn shell_event_path() string {
+    << wv_tmp() + "/xu_ui_shell_event.txt"
+}
+
+fn trim_shell_cr(s string) string {
+    $out := s + ""
+    while out.len > 0 {
+        c := out[out.len - 1] & 255
+        if c == 13 {
+            out = out[0:out.len - 1]
+        } else {
+            <-
+        }
+    }
+    << out
+}
+
+fn push_shell_payload(shell_ch chan ui.Event, pl0 string) {
+    pl := trim_shell_cr(pl0 + "")
+    if pl.len > 0 {
+        $preview := pl + ""
+        if preview.len > 48 {
+            preview = preview[0:48]
+        }
+        worker_trace("push_shell [" + preview + "]")
+    }
+    ui.push_host_event(shell_ch, pl0)
+}
+
+fn stage_brand_named(name string) {
+    body := read_file_or_empty("brand/" + name)
+    if body.len == 0 {
+        <<
+    }
+    w := write_file(wv_tmp() + "/brand/" + name, body) >>> (err) {
+        <<
+    }
+    if w < 0 {
+    }
+}
+
+fn read_file_or_empty(path string) string {
+    body := read_file(path) >>> (err) {
+        << ""
+    }
+    << body
+}
+
+fn ipc_idle_park() {
+    // Invoke-only park; the host bridges notifications across predicate/wait.
+    n := write_file(":xu:/__ipc_wait", "50") >>> (err) {
+        sleep_ns(10000000)
+        <<
+    }
+    if n == 0 {
+        sleep_ns(10000000)
+    }
+}
+
+// The registry retains a dispatch lease after cancellation until this worker
+// returns, so cancelling slow handlers cannot create unbounded worker tasks.
+fn dispatch_web_request(id int,dispatch fn(string,string) string) {
+    packet := read_file_or_empty(":xu:/__web_invoke_packet/" + str(id))
+    if packet.len == 0 { << }
+    request := decode_invoke_request(&packet) >>> (err) { reply_invoke(&packet,"invalid WebView request",4)
+        << }
+    reply_invoke(&packet,dispatch(request.name,request.payload),0)
+}
+
+fn process_one_invoke(dispatch fn(string, string) string, emit_ch chan string, shell_ch chan ui.Event) {
+    id := next_dispatch_id()
+    if id > 0 { xu dispatch_web_request(id,dispatch)
+        << }
+    // Scheme invoke: Host xu_ui_invoke_sync ↔ __invoke_take / __invoke_reply (no req/resp files).
+    $sync := 0
+    $raw := read_file_or_empty(":xu:/__invoke_take")
+    if raw.len > 0 {
+        sync = 1
+    } else {
+        // Legacy: menu/tray may still post xu_ui_ipc_req.txt
+        raw = read_file_or_empty(ipc_req_path())
+        if raw.len == 0 {
+            <<
+        }
+        write_file(ipc_req_path(), "") >>> (err) {
+            <<
+        }
+    }
+    // Cap runaway bodies (misrouted HTML/binary must not enter decode).
+    if raw.len > MAX_INVOKE_BODY_BYTES {
+        worker_trace("invoke reject huge len=" + str(raw.len))
+        enc := ipc_encode_result(false, "", "invoke body too large")
+        if sync == 1 {
+            write_file(":xu:/__invoke_reply", enc) >>> (err) { << }
+        } else {
+            write_file(ipc_resp_path(), enc) >>> (err) { << }
+        }
+        <<
+    }
+    $preview := raw + ""
+    if preview.len > 80 {
+        preview = preview[0:80]
+    }
+    worker_trace("invoke len=" + str(raw.len) + " preview=[" + preview + "]")
+    raw = trim_shell_cr(raw + "")
+    worker_trace("invoke decode")
+    $name := ipc_decode_name(raw + "")
+    $payload := ipc_decode_payload(raw + "")
+    // Legacy fallback: name\\npayload (pre-XUN).
+    if name.len == 0 {
+        name = split_invoke(raw + "")
+        payload = invoke_payload(raw + "")
+        // If legacy split returned the whole blob as "name", treat as unknown.
+        if name.len > 64 || strings.contains(&name, "<") || strings.contains(&name, "{") {
+            name = ""
+            payload = ""
+        }
+    }
+    name = trim_shell_cr(name + "")
+    payload = trim_shell_cr(payload + "")
+    worker_trace("invoke name=[" + name + "]")
+    is_menu := name == "menu"
+    is_tray := name == "tray"
+    is_shell := name == "shell"
+    worker_trace("invoke dispatch")
+    out := dispatch(name + "", payload + "")
+    worker_trace("invoke dispatched")
+    if is_menu || is_tray {
+        $kind := ui.EV_MENU_CLICKED
+        if is_tray {
+            kind = ui.EV_TRAY_MENU_CLICKED
+        }
+        mid := payload + ""
+        shell_ch <- ui.Event{kind: kind, window_id: 0, menu_id: mid, width: 0, height: 0}
+        select {
+            emit_ch <- ipc_encode_xun(name + "", payload + "") {
+            }
+            else {
+            }
+        }
+    }
+    if is_shell {
+        push_shell_payload(shell_ch, payload + "")
+    }
+    enc := ipc_encode_result(true, out + "", "")
+    if sync == 1 {
+        write_file(":xu:/__invoke_reply", enc) >>> (err) {
+            <<
+        }
+    } else {
+        write_file(ipc_resp_path(), enc) >>> (err) {
+            <<
+        }
+    }
+    worker_trace("invoke done")
+}
+
+fn report_emit_failure(msg &string, reason int, shell_ch chan ui.Event) {
+    shell_ch <- ui.Event{kind: ui.EV_EMIT_FAILED, window_id: 0, menu_id: *msg + "", width: msg.len, height: reason}
+}
+
+fn write_emit_record(msg string, shell_ch chan ui.Event) {
+    if msg.len > MAX_EMIT_QUEUE_BYTES {
+        report_emit_failure(&msg, 1, shell_ch)
+        <<
+    }
+    if wv_tmp() == ":xu:" {
+        // Wait for bounded native capacity on this dedicated emit worker.
+        // The message remains owned here and the channel supplies backpressure.
+        append_native_record(msg + "", true) >>> (err) {
+            report_emit_failure(&msg, 2, shell_ch)
+            <<
+        }
+        <<
+    }
+    // Explicit file mode remains a development compatibility path.
+    cur := read_file_or_empty(emit_q_path())
+    if cur.len + msg.len + 1 > MAX_EMIT_QUEUE_BYTES {
+        report_emit_failure(&msg, 2, shell_ch)
+        <<
+    }
+    write_file(emit_q_path(), cur + (msg + "") + string_from_byte(30)) >>> (err) {
+        report_emit_failure(&msg, 2, shell_ch)
+        <<
+    }
+}
+
+fn ipc_mailbox_prime() {
+    // A live in-process host may already have published input or requests.
+    if wv_tmp() == ":xu:" { << }
+    // Ensure ":xu:" slots exist so idle poll does not hit missing-slot paths.
+    write_file(shell_event_path(), "") >>> (err) { << }
+    write_file(ipc_req_path(), "") >>> (err) { << }
+    write_file(ipc_resp_path(), "") >>> (err) { << }
+    write_file(emit_q_path(), "") >>> (err) { << }
+}
+
+// bind_ipc_www: #ui/webview xu://app/ scheme intercept. Host serves static files from www_dir;
+// this loop handles XUN invoke + emit (no TCP listen in Xu).
+// Host shell events are pumped by #ui (new_app / new_app_events), not here.
+fn ipc_emit_drain_loop(emit_ch chan string, shell_ch chan ui.Event) {
+    while true {
+        msg := <-emit_ch
+        if msg.len == 0 { << }
+        write_emit_record(msg, shell_ch)
+    }
+}
+
+pub fn bind_ipc_www(www_dir string, dispatch fn(string, string) string, emit_ch chan string, shell_ch chan ui.Event) int {
+    worker_trace("bind_ipc_www begin")
+    stage_www_root(www_dir) >>>
+    ipc_mailbox_prime()
+    // Emit drain MUST NOT share the invoke thread.
+    xu ipc_emit_drain_loop(emit_ch, shell_ch)
+    worker_trace("bind_ipc_www loop")
+    while true {
+        if !dispatch_running() { <- }
+        process_one_invoke(dispatch, emit_ch, shell_ch)
+        ipc_idle_park()
+    }
+    << 0
+}
+
+// bind_ipc: inline HTML → TMP www/index.html, then same as bind_ipc_www.
+pub fn bind_ipc(page string, dispatch fn(string, string) string, emit_ch chan string, shell_ch chan ui.Event) int {
+    stage_page_and_assets(page) >>>
+    ipc_mailbox_prime()
+    xu ipc_emit_drain_loop(emit_ch, shell_ch)
+    while true {
+        if !dispatch_running() { <- }
+        process_one_invoke(dispatch, emit_ch, shell_ch)
+        ipc_idle_park()
+    }
+    << 0
+}
+
+// Deprecated: TCP listen IPC. Use bind_ipc_www / bind_ipc + xu://app/.
+pub fn serve_ipc(addr string, page string, dispatch fn(string, string) string, emit_ch chan string, shell_ch chan ui.Event) int {
+    >> errors.new("webview: serve_ipc removed; use bind_ipc_www + xu://app/")
+}

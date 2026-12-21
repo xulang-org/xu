@@ -1,0 +1,916 @@
+@net/http
+
+#crypto/tls
+#errors
+#os
+#strings
+core #runtime/core
+
+// ServeMux is an HTTP request multiplexer (aligned with Go `http.ServeMux` 1.22).
+// Supports optional method prefixes ("GET /items/{id}"), single-segment
+// wildcards ({id}), catch-all wildcards ({path...}), trailing-slash subtrees
+// ("/static/"), exact end anchors ("/{$}"), 405 Method Not Allowed with Allow,
+// and middleware via use() / MuxNext.
+//
+// Routes are precompiled at registration time into a segment prefix decision
+// tree (MuxTrieNode) so serve_http dispatches in O(path_depth) without
+// re-parsing patterns on every request.
+
+const SEG_LITERAL = 0
+const SEG_PARAM = 1
+const SEG_CATCHALL = 2
+const SEG_END_ANCHOR = 3
+
+pub struct MuxNext {
+    middlewares []fn(Context, $&MuxNext)
+    index int
+    final_handler fn(Context)
+    matched bool
+    allow_header string
+}
+
+pub fn (nx $&MuxNext) next(c Context) {
+    if nx.index < nx.middlewares.len {
+        mw := nx.middlewares[nx.index]
+        nx.index += 1
+        mw(c, nx)
+        <<
+    }
+    if nx.matched {
+        h := nx.final_handler
+        h(c)
+        <<
+    }
+    if nx.allow_header.len > 0 {
+        extra := "Allow: " + nx.allow_header + "\r\n"
+        c.text_extra(405, extra, "405 method not allowed\n") >>> (err) { << }
+        <<
+    }
+    c.text(404, "404 page not found\n") >>> (err) { << }
+}
+
+struct ParsedPattern {
+    method string
+    path string
+    trailing_slash bool
+    has_wildcards bool
+    has_end_anchor bool
+    segs []string
+    kinds []int
+    names []string
+}
+
+struct MuxTrieNode {
+    lit_keys []string
+    lit_kids []int
+    param_kid int
+    exact_routes []int
+    catchall_routes []int
+    subtree_routes []int
+}
+
+fn new_mux_trie_node() MuxTrieNode {
+    << MuxTrieNode{
+        lit_keys: []string{},
+        lit_kids: []int{},
+        param_kid: -1,
+        exact_routes: []int{},
+        catchall_routes: []int{},
+        subtree_routes: []int{}
+    }
+}
+
+pub struct ServeMux {
+    pub patterns []string
+    pub handlers []fn(Context)
+    middlewares []fn(Context, $&MuxNext)
+    compiled []ParsedPattern
+    trie []MuxTrieNode
+}
+
+pub fn new_serve_mux() ServeMux {
+    $nodes := []MuxTrieNode{}
+    nodes.push(new_mux_trie_node())
+    << ServeMux{
+        patterns: []string{},
+        handlers: []fn(Context){},
+        middlewares: []fn(Context, $&MuxNext){},
+        compiled: []ParsedPattern{},
+        trie: nodes
+    }
+}
+
+fn (m $&ServeMux) trie_ensure_lit(node int, seg string) int {
+    for i in 0:m.trie[node].lit_keys.len {
+        if m.trie[node].lit_keys[i] == seg {
+            << m.trie[node].lit_kids[i]
+        }
+    }
+    kid := m.trie.len
+    m.trie.push(new_mux_trie_node())
+    m.trie[node].lit_keys.push(seg + "")
+    m.trie[node].lit_kids.push(kid)
+    << kid
+}
+
+fn (m $&ServeMux) trie_ensure_param(node int) int {
+    if m.trie[node].param_kid >= 0 {
+        << m.trie[node].param_kid
+    }
+    kid := m.trie.len
+    m.trie.push(new_mux_trie_node())
+    m.trie[node].param_kid = kid
+    << kid
+}
+
+fn (m $&ServeMux) trie_insert_route(route_idx int) {
+    if m.trie.len == 0 {
+        m.trie.push(new_mux_trie_node())
+    }
+    has_wc := m.compiled[route_idx].has_wildcards
+    has_end := m.compiled[route_idx].has_end_anchor
+    tr_slash := m.compiled[route_idx].trailing_slash
+    n := m.compiled[route_idx].segs.len
+    // Literal trailing-slash subtree (e.g. "/" or "/static/").
+    if !has_wc && !has_end && tr_slash {
+        $cur := 0
+        $limit := n
+        if limit > 0 && m.compiled[route_idx].segs[limit - 1].len == 0 {
+            limit -= 1
+        }
+        for i in 0:limit {
+            seg := m.compiled[route_idx].segs[i] + ""
+            cur = m.trie_ensure_lit(cur, seg)
+        }
+        m.trie[cur].subtree_routes.push(route_idx)
+        <<
+    }
+    // End anchor (e.g. "/{$}" or "/users/{$}" or "/users/{id}/{$}").
+    if has_end {
+        prefix_count := n - 1
+        if prefix_count == 0 {
+            m.trie[0].exact_routes.push(route_idx)
+            <<
+        }
+        $cur := 0
+        for i in 0:prefix_count {
+            k := m.compiled[route_idx].kinds[i]
+            if k == SEG_LITERAL {
+                seg := m.compiled[route_idx].segs[i] + ""
+                cur = m.trie_ensure_lit(cur, seg)
+            } else if k == SEG_PARAM {
+                cur = m.trie_ensure_param(cur)
+            }
+        }
+        // Matching request "/users/" splits into ["users", ""].
+        cur = m.trie_ensure_lit(cur, "")
+        m.trie[cur].exact_routes.push(route_idx)
+        <<
+    }
+    // Catch-all at last segment (e.g. "/files/{path...}" or "/{path...}").
+    if n > 0 && m.compiled[route_idx].kinds[n - 1] == SEG_CATCHALL {
+        $cur := 0
+        for i in 0:(n - 1) {
+            k := m.compiled[route_idx].kinds[i]
+            if k == SEG_LITERAL {
+                seg := m.compiled[route_idx].segs[i] + ""
+                cur = m.trie_ensure_lit(cur, seg)
+            } else if k == SEG_PARAM {
+                cur = m.trie_ensure_param(cur)
+            }
+        }
+        m.trie[cur].catchall_routes.push(route_idx)
+        <<
+    }
+    // Exact literal or single-segment param route.
+    $cur := 0
+    for i in 0:n {
+        k := m.compiled[route_idx].kinds[i]
+        if k == SEG_LITERAL {
+            seg := m.compiled[route_idx].segs[i] + ""
+            cur = m.trie_ensure_lit(cur, seg)
+        } else if k == SEG_PARAM {
+            cur = m.trie_ensure_param(cur)
+        }
+    }
+    m.trie[cur].exact_routes.push(route_idx)
+}
+
+pub fn (m $&ServeMux) handle_func(pattern string, handler fn(Context)) {
+    route_idx := m.patterns.len
+    m.patterns.push(pattern + "")
+    m.handlers.push(handler)
+    m.compiled.push(parse_mux_pattern(pattern + ""))
+    m.trie_insert_route(route_idx)
+}
+
+pub fn (m $&ServeMux) use(mw fn(Context, $&MuxNext)) {
+    m.middlewares.push(mw)
+}
+
+fn split_pattern_method(raw &string) []string {
+    $sp := -1
+    for i in 0:raw.len {
+        c := (*raw)[i] & 255
+        if c == 32 || c == 9 {
+            sp = i
+            <-
+        }
+        if c == 47 {
+            <-
+        }
+    }
+    if sp > 0 {
+        meth_raw := (*raw)[0:sp]
+        meth := ascii_upper_str(&meth_raw)
+        $rest_start := sp + 1
+        while rest_start < raw.len && (((*raw)[rest_start] & 255) == 32 || ((*raw)[rest_start] & 255) == 9) {
+            rest_start += 1
+        }
+        rest := (*raw)[rest_start:raw.len]
+        << [meth, rest]
+    }
+    << ["", raw + ""]
+}
+
+fn split_path_segments(path &string) []string {
+    $segs := []string{}
+    if path.len == 0 {
+        << segs
+    }
+    $start := 0
+    if ((*path)[0] & 255) == 47 {
+        start = 1
+    }
+    if start >= path.len {
+        << segs
+    }
+    $i := start
+    while i <= path.len {
+        if i == path.len || ((*path)[i] & 255) == 47 {
+            segs.push((*path)[start:i])
+            start = i + 1
+        }
+        i += 1
+    }
+    << segs
+}
+
+fn parse_mux_pattern(raw string) ParsedPattern {
+    mp := split_pattern_method(&raw)
+    meth := mp[0]
+    pat_path := mp[1]
+    trailing := pat_path.len > 0 && (pat_path[pat_path.len - 1] & 255) == 47
+    raw_segs := split_path_segments(&pat_path)
+    $segs := []string{}
+    $kinds := []int{}
+    $names := []string{}
+    $has_wild := false
+    $has_anchor := false
+    for i in 0:raw_segs.len {
+        seg := raw_segs[i]
+        if seg.len == 3 && (seg[0] & 255) == 123 && (seg[1] & 255) == 36 && (seg[2] & 255) == 125 {
+            has_anchor = true
+            segs.push(seg)
+            kinds.push(SEG_END_ANCHOR)
+            names.push("")
+        } else if seg.len >= 3 && (seg[0] & 255) == 123 && (seg[seg.len - 1] & 255) == 125 {
+            has_wild = true
+            inner := seg[1:(seg.len - 1)]
+            if strings.has_suffix(&inner, "...") && inner.len > 3 {
+                nm := inner[0:(inner.len - 3)]
+                segs.push(seg)
+                kinds.push(SEG_CATCHALL)
+                names.push(nm)
+            } else {
+                segs.push(seg)
+                kinds.push(SEG_PARAM)
+                names.push(inner)
+            }
+        } else {
+            segs.push(seg)
+            kinds.push(SEG_LITERAL)
+            names.push("")
+        }
+    }
+    << ParsedPattern{
+        method: meth,
+        path: pat_path,
+        trailing_slash: trailing,
+        has_wildcards: has_wild,
+        has_end_anchor: has_anchor,
+        segs: segs,
+        kinds: kinds,
+        names: names
+    }
+}
+
+struct MuxMatch {
+    matched bool
+    tier int
+    literal_segs int
+    literal_bytes int
+    method_exact int
+    param_keys []string
+    param_vals []string
+}
+
+fn no_mux_match() MuxMatch {
+    << MuxMatch{matched: false, tier: 0, literal_segs: 0, literal_bytes: 0, method_exact: 0, param_keys: []string{}, param_vals: []string{}}
+}
+
+fn match_pattern_path(pp &ParsedPattern, req_path &string, req_segs &[]string) MuxMatch {
+    if !pp.has_wildcards && !pp.has_end_anchor {
+        if !pp.trailing_slash {
+            if pp.path == *req_path {
+                << MuxMatch{matched: true, tier: 4, literal_segs: pp.segs.len, literal_bytes: pp.path.len, method_exact: 0, param_keys: []string{}, param_vals: []string{}}
+            }
+            << no_mux_match()
+        }
+        if strings.has_prefix(req_path, pp.path) {
+            << MuxMatch{matched: true, tier: 1, literal_segs: pp.segs.len, literal_bytes: pp.path.len, method_exact: 0, param_keys: []string{}, param_vals: []string{}}
+        }
+        << no_mux_match()
+    }
+    if pp.has_end_anchor {
+        // E.g. "/{$}" -> segs=[SEG_END_ANCHOR], or "/users/{$}" -> segs=["users", SEG_END_ANCHOR].
+        prefix_count := pp.segs.len - 1
+        if prefix_count == 0 {
+            if *req_path == "/" {
+                << MuxMatch{matched: true, tier: 4, literal_segs: 1, literal_bytes: 1, method_exact: 0, param_keys: []string{}, param_vals: []string{}}
+            }
+            << no_mux_match()
+        }
+        // Must have prefix_count + 1 segments in req_segs with last segment empty ("/users/").
+        if req_segs.len != prefix_count + 1 || req_segs[req_segs.len - 1].len != 0 {
+            << no_mux_match()
+        }
+        $pkeys := []string{}
+        $pvals := []string{}
+        $lsegs := 0
+        $lbytes := 0
+        $has_p := false
+        for i in 0:prefix_count {
+            k := pp.kinds[i]
+            if k == SEG_LITERAL {
+                if req_segs[i] != pp.segs[i] { << no_mux_match() }
+                lsegs += 1
+                lbytes += pp.segs[i].len
+            } else if k == SEG_PARAM {
+                if req_segs[i].len == 0 { << no_mux_match() }
+                has_p = true
+                pkeys.push(pp.names[i])
+                pvals.push(req_segs[i])
+            } else {
+                << no_mux_match()
+            }
+        }
+        $tier := 4
+        if has_p { tier = 3 }
+        << MuxMatch{matched: true, tier: tier, literal_segs: lsegs, literal_bytes: lbytes, method_exact: 0, param_keys: pkeys, param_vals: pvals}
+    }
+    // Check catch-all at last segment.
+    n := pp.segs.len
+    if n > 0 && pp.kinds[n - 1] == SEG_CATCHALL {
+        prefix_count := n - 1
+        if req_segs.len < prefix_count {
+            << no_mux_match()
+        }
+        $pkeys := []string{}
+        $pvals := []string{}
+        $lsegs := 0
+        $lbytes := 0
+        for i in 0:prefix_count {
+            k := pp.kinds[i]
+            if k == SEG_LITERAL {
+                if req_segs[i] != pp.segs[i] { << no_mux_match() }
+                lsegs += 1
+                lbytes += pp.segs[i].len
+            } else if k == SEG_PARAM {
+                if req_segs[i].len == 0 { << no_mux_match() }
+                pkeys.push(pp.names[i])
+                pvals.push(req_segs[i])
+            } else {
+                << no_mux_match()
+            }
+        }
+        // Must have either exact segment count (if prefix_count == 0 -> "/") or trailing slash / remaining segments.
+        if prefix_count > 0 && req_segs.len == prefix_count {
+            << no_mux_match()
+        }
+        $rest := ""
+        for i in prefix_count:req_segs.len {
+            if i > prefix_count {
+                rest.push_byte(47)
+            }
+            rest.push_str(req_segs[i])
+        }
+        pkeys.push(pp.names[n - 1])
+        pvals.push(rest)
+        << MuxMatch{matched: true, tier: 2, literal_segs: lsegs, literal_bytes: lbytes, method_exact: 0, param_keys: pkeys, param_vals: pvals}
+    }
+    // Single-segment params without catch-all.
+    if req_segs.len != n {
+        << no_mux_match()
+    }
+    $pkeys := []string{}
+    $pvals := []string{}
+    $lsegs := 0
+    $lbytes := 0
+    for i in 0:n {
+        k := pp.kinds[i]
+        if k == SEG_LITERAL {
+            if req_segs[i] != pp.segs[i] { << no_mux_match() }
+            lsegs += 1
+            lbytes += pp.segs[i].len
+        } else if k == SEG_PARAM {
+            if req_segs[i].len == 0 { << no_mux_match() }
+            pkeys.push(pp.names[i])
+            pvals.push(req_segs[i])
+        } else {
+            << no_mux_match()
+        }
+    }
+    << MuxMatch{matched: true, tier: 3, literal_segs: lsegs, literal_bytes: lbytes, method_exact: 0, param_keys: pkeys, param_vals: pvals}
+}
+
+fn mux_match_better(cand &MuxMatch, best &MuxMatch) bool {
+    if !best.matched { << true }
+    if cand.tier != best.tier { << cand.tier > best.tier }
+    if cand.literal_segs != best.literal_segs { << cand.literal_segs > best.literal_segs }
+    if cand.literal_bytes != best.literal_bytes { << cand.literal_bytes > best.literal_bytes }
+    << cand.method_exact > best.method_exact
+}
+
+fn add_unique_method(list $&[]string, m string) {
+    for i in 0:list.len {
+        if list[i] == m { << }
+    }
+    list.push(m)
+}
+
+fn copy_mux_match(dst $&MuxMatch, src &MuxMatch) {
+    dst.matched = src.matched
+    dst.tier = src.tier
+    dst.literal_segs = src.literal_segs
+    dst.literal_bytes = src.literal_bytes
+    dst.method_exact = src.method_exact
+    $ks := []string{}
+    $vs := []string{}
+    for i in 0:src.param_keys.len {
+        ks.push(src.param_keys[i] + "")
+        vs.push(src.param_vals[i] + "")
+    }
+    dst.param_keys = ks
+    dst.param_vals = vs
+}
+
+fn dummy_mux_handler(c Context) {}
+
+fn eval_mux_candidate(pp &ParsedPattern, route_idx int, req_path &string, req_segs &[]string, req_meth &string, best $&MuxMatch, best_idx $&int, allowed $&[]string) {
+    $mm := match_pattern_path(pp, req_path, req_segs)
+    if !mm.matched {
+        <<
+    }
+    if pp.method.len == 0 {
+        mm.method_exact = 1
+        if mux_match_better(&mm, best) {
+            copy_mux_match(best, &mm)
+            *best_idx = route_idx
+        }
+    } else if pp.method == *req_meth {
+        mm.method_exact = 3
+        if mux_match_better(&mm, best) {
+            copy_mux_match(best, &mm)
+            *best_idx = route_idx
+        }
+    } else if *req_meth == "HEAD" && pp.method == "GET" {
+        mm.method_exact = 2
+        if mux_match_better(&mm, best) {
+            copy_mux_match(best, &mm)
+            *best_idx = route_idx
+        }
+    } else {
+        add_unique_method(allowed, pp.method + "")
+        if pp.method == "GET" {
+            add_unique_method(allowed, "HEAD")
+        }
+    }
+}
+
+fn (m &ServeMux) trie_eval_node(node int, depth int, req_path &string, req_segs &[]string, req_meth &string, best $&MuxMatch, best_idx $&int, allowed $&[]string) {
+    nd := &m.trie[node]
+    for si in 0:nd.subtree_routes.len {
+        ri := nd.subtree_routes[si]
+        eval_mux_candidate(&m.compiled[ri], ri, req_path, req_segs, req_meth, best, best_idx, allowed)
+    }
+    for ci in 0:nd.catchall_routes.len {
+        ri := nd.catchall_routes[ci]
+        eval_mux_candidate(&m.compiled[ri], ri, req_path, req_segs, req_meth, best, best_idx, allowed)
+    }
+    if depth == req_segs.len {
+        for ei in 0:nd.exact_routes.len {
+            ri := nd.exact_routes[ei]
+            eval_mux_candidate(&m.compiled[ri], ri, req_path, req_segs, req_meth, best, best_idx, allowed)
+        }
+        <<
+    }
+    seg := &req_segs[depth]
+    for li in 0:nd.lit_keys.len {
+        if nd.lit_keys[li] == *seg {
+            m.trie_eval_node(nd.lit_kids[li], depth + 1, req_path, req_segs, req_meth, best, best_idx, allowed)
+            <-
+        }
+    }
+    if nd.param_kid >= 0 && seg.len > 0 {
+        m.trie_eval_node(nd.param_kid, depth + 1, req_path, req_segs, req_meth, best, best_idx, allowed)
+    }
+}
+
+struct MuxScore {
+    matched bool
+    tier int
+    lsegs int
+    lbytes int
+    mexact int
+}
+
+fn mux_score_better(tier int, lsegs int, lbytes int, mexact int, best &MuxScore) bool {
+    if !best.matched { << true }
+    if tier != best.tier { << tier > best.tier }
+    if lsegs != best.lsegs { << lsegs > best.lsegs }
+    if lbytes != best.lbytes { << lbytes > best.lbytes }
+    << mexact > best.mexact
+}
+
+fn match_pattern_spans(pp &ParsedPattern, req_path &string, seg_lo &[32]int, seg_hi &[32]int, n_segs int, tier_out $&int, lsegs_out $&int, lbytes_out $&int) bool {
+    if !pp.has_wildcards && !pp.has_end_anchor {
+        if !pp.trailing_slash {
+            if pp.path == *req_path {
+                *tier_out = 4
+                *lsegs_out = pp.segs.len
+                *lbytes_out = pp.path.len
+                << true
+            }
+            << false
+        }
+        if req_path.len >= pp.path.len && core.p25_view_eq_raw(req_path, 0, &pp.path, 0, pp.path.len) {
+            *tier_out = 1
+            *lsegs_out = pp.segs.len
+            *lbytes_out = pp.path.len
+            << true
+        }
+        << false
+    }
+    if pp.has_end_anchor {
+        prefix_count := pp.segs.len - 1
+        if prefix_count == 0 {
+            if req_path.len == 1 && ((*req_path)[0] & 255) == 47 {
+                *tier_out = 4
+                *lsegs_out = 1
+                *lbytes_out = 1
+                << true
+            }
+            << false
+        }
+        if n_segs != prefix_count + 1 || seg_hi[n_segs - 1] != seg_lo[n_segs - 1] {
+            << false
+        }
+        $lsegs := 0
+        $lbytes := 0
+        $has_p := false
+        for i in 0:prefix_count {
+            k := pp.kinds[i]
+            lo := seg_lo[i]
+            hi := seg_hi[i]
+            if k == SEG_LITERAL {
+                if !core.str_range_eq(req_path, lo, hi, &pp.segs[i]) { << false }
+                lsegs += 1
+                lbytes += pp.segs[i].len
+            } else if k == SEG_PARAM {
+                if hi <= lo { << false }
+                has_p = true
+            } else {
+                << false
+            }
+        }
+        if has_p { *tier_out = 3 } else { *tier_out = 4 }
+        *lsegs_out = lsegs
+        *lbytes_out = lbytes
+        << true
+    }
+    n := pp.segs.len
+    if n > 0 && pp.kinds[n - 1] == SEG_CATCHALL {
+        prefix_count := n - 1
+        if n_segs < prefix_count || (prefix_count > 0 && n_segs == prefix_count) {
+            << false
+        }
+        $lsegs := 0
+        $lbytes := 0
+        for i in 0:prefix_count {
+            k := pp.kinds[i]
+            lo := seg_lo[i]
+            hi := seg_hi[i]
+            if k == SEG_LITERAL {
+                if !core.str_range_eq(req_path, lo, hi, &pp.segs[i]) { << false }
+                lsegs += 1
+                lbytes += pp.segs[i].len
+            } else if k == SEG_PARAM {
+                if hi <= lo { << false }
+            } else {
+                << false
+            }
+        }
+        *tier_out = 2
+        *lsegs_out = lsegs
+        *lbytes_out = lbytes
+        << true
+    }
+    if n_segs != n { << false }
+    $lsegs := 0
+    $lbytes := 0
+    for i in 0:n {
+        k := pp.kinds[i]
+        lo := seg_lo[i]
+        hi := seg_hi[i]
+        if k == SEG_LITERAL {
+            if !core.str_range_eq(req_path, lo, hi, &pp.segs[i]) { << false }
+            lsegs += 1
+            lbytes += pp.segs[i].len
+        } else if k == SEG_PARAM {
+            if hi <= lo { << false }
+        } else {
+            << false
+        }
+    }
+    *tier_out = 3
+    *lsegs_out = lsegs
+    *lbytes_out = lbytes
+    << true
+}
+
+fn eval_mux_candidate_fast(pp &ParsedPattern, route_idx int, req_path &string, seg_lo &[32]int, seg_hi &[32]int, n_segs int, req_meth &string, best $&MuxScore, best_idx $&int, allowed $&[]string) {
+    $tier := 0
+    $lsegs := 0
+    $lbytes := 0
+    if !match_pattern_spans(pp, req_path, seg_lo, seg_hi, n_segs, $&tier, $&lsegs, $&lbytes) {
+        <<
+    }
+    $mexact := 0
+    if pp.method.len == 0 {
+        mexact = 1
+    } else if pp.method == *req_meth {
+        mexact = 3
+    } else if *req_meth == "HEAD" && pp.method == "GET" {
+        mexact = 2
+    } else {
+        add_unique_method(allowed, core.str_clone_ref(&pp.method))
+        if pp.method == "GET" {
+            add_unique_method(allowed, "HEAD")
+        }
+        <<
+    }
+    if mux_score_better(tier, lsegs, lbytes, mexact, best) {
+        best.matched = true
+        best.tier = tier
+        best.lsegs = lsegs
+        best.lbytes = lbytes
+        best.mexact = mexact
+        *best_idx = route_idx
+    }
+}
+
+fn (m &ServeMux) trie_eval_node_fast(node int, depth int, req_path &string, seg_lo &[32]int, seg_hi &[32]int, n_segs int, req_meth &string, best $&MuxScore, best_idx $&int, allowed $&[]string) {
+    nd := &m.trie[node]
+    for si in 0:nd.subtree_routes.len {
+        ri := nd.subtree_routes[si]
+        eval_mux_candidate_fast(&m.compiled[ri], ri, req_path, seg_lo, seg_hi, n_segs, req_meth, best, best_idx, allowed)
+    }
+    for ci in 0:nd.catchall_routes.len {
+        ri := nd.catchall_routes[ci]
+        eval_mux_candidate_fast(&m.compiled[ri], ri, req_path, seg_lo, seg_hi, n_segs, req_meth, best, best_idx, allowed)
+    }
+    if depth == n_segs {
+        for ei in 0:nd.exact_routes.len {
+            ri := nd.exact_routes[ei]
+            eval_mux_candidate_fast(&m.compiled[ri], ri, req_path, seg_lo, seg_hi, n_segs, req_meth, best, best_idx, allowed)
+        }
+        <<
+    }
+    lo := seg_lo[depth]
+    hi := seg_hi[depth]
+    lit_kid := core.p27_mux_find_lit_kid(&nd.lit_keys, &nd.lit_kids, req_path, lo, hi)
+    if lit_kid >= 0 {
+        m.trie_eval_node_fast(lit_kid, depth + 1, req_path, seg_lo, seg_hi, n_segs, req_meth, best, best_idx, allowed)
+    }
+    if nd.param_kid >= 0 && hi > lo {
+        m.trie_eval_node_fast(nd.param_kid, depth + 1, req_path, seg_lo, seg_hi, n_segs, req_meth, best, best_idx, allowed)
+    }
+}
+
+fn extract_mux_params(pp &ParsedPattern, req_path &string, seg_lo &[32]int, seg_hi &[32]int, n_segs int, out_keys $&[]string, out_vals $&[]string) {
+    if !pp.has_wildcards { << }
+    if pp.has_end_anchor {
+        prefix_count := pp.segs.len - 1
+        for i in 0:prefix_count {
+            if pp.kinds[i] == SEG_PARAM {
+                out_keys.push(core.str_clone_ref(&pp.names[i]))
+                out_vals.push(core.str_slice_ref(req_path, seg_lo[i], seg_hi[i]))
+            }
+        }
+        <<
+    }
+    n := pp.segs.len
+    if n > 0 && pp.kinds[n - 1] == SEG_CATCHALL {
+        prefix_count := n - 1
+        for i in 0:prefix_count {
+            if pp.kinds[i] == SEG_PARAM {
+                out_keys.push(core.str_clone_ref(&pp.names[i]))
+                out_vals.push(core.str_slice_ref(req_path, seg_lo[i], seg_hi[i]))
+            }
+        }
+        last_idx := n - 1
+        out_keys.push(core.str_clone_ref(&pp.names[last_idx]))
+        if n_segs <= prefix_count {
+            out_vals.push("")
+        } else {
+            out_vals.push(core.str_slice_ref(req_path, seg_lo[prefix_count], seg_hi[n_segs - 1]))
+        }
+        <<
+    }
+    for i in 0:n {
+        if pp.kinds[i] == SEG_PARAM {
+            out_keys.push(core.str_clone_ref(&pp.names[i]))
+            out_vals.push(core.str_slice_ref(req_path, seg_lo[i], seg_hi[i]))
+        }
+    }
+}
+
+pub fn (m &ServeMux) serve_http(c Context) {
+    $cc := c
+    qpos := core.p25_view_find_byte_raw(&cc.req.path, 0, cc.req.path.len, 63)
+    $qstripped := ""
+    $req_path := &cc.req.path
+    if qpos >= 0 {
+        qstripped = core.str_slice_ref(&cc.req.path, 0, qpos)
+        req_path = &qstripped
+    }
+    req_meth_raw := &cc.req.method
+    $req_meth_owned := ""
+    $use_owned_meth := false
+    if core.p27_has_lower_ascii_raw(req_meth_raw) {
+        req_meth_owned = ascii_upper_str(req_meth_raw)
+        use_owned_meth = true
+    }
+    $best_idx := -1
+    $allowed := []string{}
+    $seg_lo := [32]int{}
+    $seg_hi := [32]int{}
+    n_segs := core.p27_mux_split_segs_stack(req_path, $&seg_lo, $&seg_hi)
+    if n_segs >= 0 && m.compiled.len == m.patterns.len && m.trie.len > 0 {
+        $score := MuxScore{matched: false, tier: 0, lsegs: 0, lbytes: 0, mexact: 0}
+        if use_owned_meth {
+            m.trie_eval_node_fast(0, 0, req_path, &seg_lo, &seg_hi, n_segs, &req_meth_owned, $&score, $&best_idx, $&allowed)
+        } else {
+            m.trie_eval_node_fast(0, 0, req_path, &seg_lo, &seg_hi, n_segs, req_meth_raw, $&score, $&best_idx, $&allowed)
+        }
+        if best_idx >= 0 {
+            $pks := []string{}
+            $pvs := []string{}
+            extract_mux_params(&m.compiled[best_idx], req_path, &seg_lo, &seg_hi, n_segs, $&pks, $&pvs)
+            cc.param_keys = pks
+            cc.param_vals = pvs
+        }
+    } else {
+        $rm := ""
+        if use_owned_meth { rm = req_meth_owned } else { rm = core.str_clone_ref(req_meth_raw) }
+        req_segs := split_path_segments(req_path)
+        $best := no_mux_match()
+        if m.compiled.len == m.patterns.len && m.trie.len > 0 {
+            m.trie_eval_node(0, 0, req_path, &req_segs, &rm, $&best, $&best_idx, $&allowed)
+        } else {
+            $i := 0
+            while i < m.patterns.len {
+                pp := parse_mux_pattern(m.patterns[i] + "")
+                eval_mux_candidate(&pp, i, req_path, &req_segs, &rm, $&best, $&best_idx, $&allowed)
+                i += 1
+            }
+        }
+        if best_idx >= 0 {
+            $pks := []string{}
+            $pvs := []string{}
+            for k in 0:best.param_keys.len {
+                pks.push(best.param_keys[k] + "")
+                pvs.push(best.param_vals[k] + "")
+            }
+            cc.param_keys = pks
+            cc.param_vals = pvs
+        }
+    }
+    $allow_hdr := ""
+    if best_idx < 0 && allowed.len > 0 {
+        for k in 0:allowed.len {
+            if k > 0 { allow_hdr.push_str(", ") }
+            allow_hdr.push_str(allowed[k])
+        }
+    }
+    if m.middlewares.len > 0 {
+        $fh := dummy_mux_handler
+        if best_idx >= 0 {
+            fh = m.handlers[best_idx]
+        }
+        $mws := []fn(Context, $&MuxNext){}
+        for k in 0:m.middlewares.len {
+            mws.push(m.middlewares[k])
+        }
+        $nx := MuxNext{
+            middlewares: mws,
+            index: 0,
+            final_handler: fh,
+            matched: best_idx >= 0,
+            allow_header: allow_hdr
+        }
+        nx.next(cc)
+        <<
+    }
+    if best_idx >= 0 {
+        h := m.handlers[best_idx]
+        h(cc)
+        <<
+    }
+    if allow_hdr.len > 0 {
+        extra := "Allow: " + allow_hdr + "\r\n"
+        cc.text_extra(405, extra, "405 method not allowed\n") >>> (err) { << }
+        <<
+    }
+    cc.text(404, "404 page not found\n") >>> (err) { << }
+}
+
+pub fn (m &ServeMux) clone() ServeMux {
+    $out := new_serve_mux()
+    for i in 0:m.patterns.len {
+        out.handle_func(m.patterns[i] + "", m.handlers[i])
+    }
+    for i in 0:m.middlewares.len {
+        out.use(m.middlewares[i])
+    }
+    << out
+}
+
+fn mux_state_clone(m &ServeMux) ServeMux {
+    << m.clone()
+}
+
+fn mux_state_handle(m &ServeMux, c Context) {
+    m.serve_http(c)
+}
+
+pub fn (s &Server) serve_mux(mux &ServeMux) int {
+    options := server_options()
+    << s.serve_mux_with_options(mux, options) >>>
+}
+
+pub fn (s &Server) serve_mux_with_options(mux &ServeMux, options ServerOptions) int {
+    err_msg := serve_with_state_result(s, mux.clone(), mux_state_clone, mux_state_handle, options)
+    if err_msg.len > 0 { >> errors.new(err_msg) }
+    << 0
+}
+
+pub fn (s &Server) serve_mux_tls(cfg &tls.Config, mux &ServeMux) int {
+    options := server_options()
+    << s.serve_mux_tls_with_options(cfg, mux, options) >>>
+}
+
+pub fn (s &Server) serve_mux_tls_with_options(cfg &tls.Config, mux &ServeMux, options ServerOptions) int {
+    err_msg := serve_tls_with_state_result(s, cfg, mux.clone(), mux_state_clone, mux_state_handle, options)
+    if err_msg.len > 0 { >> errors.new(err_msg) }
+    << 0
+}
+
+pub fn (s &Server) serve_mux_tls_h2(cfg &tls.Config, mux &ServeMux) int {
+    options := server_options()
+    << s.serve_mux_tls_h2_with_options(cfg, mux, options) >>>
+}
+
+pub fn (s &Server) serve_mux_tls_h2_with_options(cfg &tls.Config, mux &ServeMux, options ServerOptions) int {
+    err_msg := serve_tls_h2_with_state_result(s, cfg, mux.clone(), mux_state_clone, mux_state_handle, options)
+    if err_msg.len > 0 { >> errors.new(err_msg) }
+    << 0
+}
+
+pub fn (m &ServeMux) listen_and_serve(addr string) int {
+    $s := new_server()
+    s.listen(addr) >>>
+    << s.serve_mux(m) >>>
+}
+
+pub fn (m &ServeMux) listen_and_serve_tls(addr string, cert_file string, key_file string) int {
+    cert_pem := os.read(cert_file + "") >>>
+    key_pem := os.read(key_file + "") >>>
+    $cfg := tls.new_config("")
+    cfg.cert_pem = cert_pem
+    cfg.key_pem = key_pem
+    $s := new_server()
+    s.listen(addr) >>>
+    << s.serve_mux_tls(&cfg, m) >>>
+}

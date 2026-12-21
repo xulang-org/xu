@@ -1,0 +1,440 @@
+@xu/opt
+// MIR-level real-frame bounded coroutine stack classifier.
+//
+// Runs before DFE so newly selected medium/tiny spawn variants are retained and
+// unused spawn variants are stripped. Computes conservative worst-case frame
+// heights directly from MIR locals/temps/outgoing args and traverses the
+// call graph (including generics, may_throw wrappers, xu.scope wrappers, and
+// select loops) to route bounded coroutines to 16 KiB tiny or 64 KiB medium
+// zero-syscall stack slabs.
+
+#xu/mir
+#xu/rtabi
+
+const CS_INF = 999999999
+const CS_TINY_LIMIT = 8192
+const CS_MED_LIMIT = 49152
+
+fn cs_starts_with(s &string, p string) bool {
+    if s.len < p.len { << false }
+    for i in 0:p.len {
+        if (*s)[i] != p[i] { << false }
+    }
+    << true
+}
+
+fn cs_fn_self_frame(f &mir.MFn) int {
+    if f.is_extern || f.is_naked || f.is_interrupt {
+        << CS_INF
+    }
+    $max_args := 0
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        while ii >= 0 && ii < f.instrs.len {
+            ins := &f.instrs[ii]
+            if ins.kind == mir.MI_CALL || ins.kind == mir.MI_CALL_IND {
+                $n := 0
+                $a := ins.c
+                while a >= 0 && a < f.margs.len {
+                    n += 1
+                    a = f.margs[a].next
+                }
+                if n > max_args { max_args = n }
+            }
+            ii = ins.next
+        }
+    }
+    // Prologue + callee-saved + caller-save scratch headroom.
+    $bytes := 320
+    if max_args > 8 {
+        bytes += (max_args - 8) * 8
+    }
+    for li in 0:f.locals.len {
+        $ns := 1
+        if li < f.locals_nslots.len && f.locals_nslots[li] > 1 {
+            ns = f.locals_nslots[li]
+        }
+        if ns > 16777216 { << CS_INF }
+        if ns >= 2 { bytes += 8 }
+        bytes += ns * 8
+        if bytes >= CS_INF { << CS_INF }
+    }
+    for ti in 0:f.temps.len {
+        $ns := 1
+        if ti < f.temps_nslots.len && f.temps_nslots[ti] > 1 {
+            ns = f.temps_nslots[ti]
+        }
+        if ns > 16777216 { << CS_INF }
+        if ns >= 2 { bytes += 8 }
+        bytes += ns * 8
+        if bytes >= CS_INF { << CS_INF }
+    }
+    << ((bytes + 15) / 16) * 16
+}
+
+fn cs_syscall_budget(ins &mir.MInstr, f &mir.MFn, is_windows bool) int {
+    if ins.c < 0 || ins.c >= f.margs.len { << CS_INF }
+    v := f.margs[ins.c].v
+    if v > -2 { << CS_INF }
+    cidx := 0 - v - 2
+    if cidx < 0 || cidx >= f.consts.len { << CS_INF }
+    nr := f.consts[cidx]
+    if nr == -1 || nr == -2 || nr == -3 || nr == -4 || nr == -5 ||
+       nr == -10 || nr == -15 || nr == -18 {
+        << 64
+    }
+    if !is_windows && nr > 0 && nr < 1000 {
+        << 64
+    }
+    << CS_INF
+}
+
+fn cs_runtime_budget(lbl &string, ins &mir.MInstr, f &mir.MFn, is_windows bool) int {
+    if *lbl == "__xu_syscall" {
+        << cs_syscall_budget(ins, f, is_windows)
+    }
+    if *lbl == "__xu_globals" ||
+       cs_starts_with(lbl, "__xu_atomic_") {
+        << 64
+    }
+    pfx := rtabi.CORE_PREFIX
+    if !cs_starts_with(lbl, pfx) {
+        << -1
+    }
+    s := (*lbl)[pfx.len:lbl.len]
+    if s == "alloc" || s == "alloc_unzeroed" || s == "free" ||
+       s == "free_owned" || s == "realloc" ||
+       s == "index_panic" || s == "rt_panic" || s == "fatal_no_memory" ||
+       s == "type_assert_fail" || s == "iface_tag_panic" || s == "assert_fail" ||
+       s == "backtrace" ||
+       cs_starts_with(&s, "mem_") || cs_starts_with(&s, "str_") ||
+       cs_starts_with(&s, "slice_") || cs_starts_with(&s, "arr_") ||
+       cs_starts_with(&s, "bytes_") || cs_starts_with(&s, "desc_") ||
+       cs_starts_with(&s, "box_") || cs_starts_with(&s, "intrin_") ||
+       cs_starts_with(&s, "map_") || cs_starts_with(&s, "float64_") ||
+       cs_starts_with(&s, "sf_") {
+        << 2048
+    }
+    if cs_starts_with(&s, "print_") || s == "write_fd" {
+        if is_windows { << 16384 }
+        << 2048
+    }
+    if cs_starts_with(&s, "chan_") || s == "task_yield" || s == "task_block" ||
+       s == "task_poll" || s == "task_exit" || s == "task_others" ||
+       s == "task_empty_args" || s == "sched_epoch" {
+        << 3072
+    }
+    if cs_starts_with(&s, "task_spawn") || s == "spawn" {
+        << 16384
+    }
+    << CS_INF
+}
+
+fn cs_const_val(f &mir.MFn, op int) int {
+    if op > -2 { << -1 }
+    idx := 0 - op - 2
+    if idx < 0 || idx >= f.consts.len { << -1 }
+    << f.consts[idx]
+}
+
+fn cs_is_box_release_call_ind(f &mir.MFn, bi int, call_ii int) bool {
+    ins := &f.instrs[call_ii]
+    if ins.b < 0 || ins.c < 0 || ins.c >= f.margs.len { << false }
+    if f.margs[ins.c].next >= 0 { << false }
+    arg0 := f.margs[ins.c].v
+    if arg0 < 0 { << false }
+
+    $ii := f.blocks[bi].head
+    $last_arg_def := -1
+    while ii >= 0 && ii < f.instrs.len {
+        if ii == call_ii { <- }
+        if f.instrs[ii].a == arg0 {
+            last_arg_def = ii
+        }
+        ii = f.instrs[ii].next
+    }
+    if last_arg_def < 0 { << false }
+    dins := &f.instrs[last_arg_def]
+    if dins.kind != mir.MI_BIN || dins.b != mir.BIN_ADD || cs_const_val(f, dins.d) != 24 {
+        << false
+    }
+
+    for pbi in 0:f.blocks.len {
+        pb := &f.blocks[pbi]
+        if pb.tkind == mir.TKIND_BRANCH && pb.ta == ins.b && pb.tb == bi {
+            $pii := pb.head
+            while pii >= 0 && pii < f.instrs.len {
+                pins := &f.instrs[pii]
+                if pins.kind == mir.MI_LOAD_PTR && pins.a == ins.b && pins.c == 8 && pins.d == 8 {
+                    << true
+                }
+                pii = pins.next
+            }
+        }
+    }
+    << false
+}
+
+fn cs_fn_bound(
+    u &mir.Mir,
+    by_label &mir.LabelIndex,
+    fi int,
+    state $&[]int,
+    bounds $&[]int,
+    box_drop_targets &[]int,
+    is_windows bool
+) int {
+    if fi < 0 || fi >= u.fns.len { << CS_INF }
+    if state[fi] == 1 { << CS_INF }
+    if state[fi] == 2 { << bounds[fi] }
+    state[fi] = 1
+    f := &u.fns[fi]
+    self_sz := cs_fn_self_frame(f)
+    if self_sz >= CS_INF {
+        state[fi] = 2
+        bounds[fi] = CS_INF
+        << CS_INF
+    }
+    $max_callee := 0
+    $unbounded := false
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        while ii >= 0 && ii < f.instrs.len {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_ASM || k == mir.MI_INTERFACE_METHOD || k == mir.MI_MAKE_CLOSURE {
+                unbounded = true
+                <-
+            }
+            if k == mir.MI_CALL_IND {
+                if !cs_is_box_release_call_ind(f, bi, ii) {
+                    unbounded = true
+                    <-
+                }
+                for di in 0:box_drop_targets.len {
+                    cb := cs_fn_bound(u, by_label, box_drop_targets[di], state, bounds, box_drop_targets, is_windows)
+                    if cb >= CS_INF {
+                        unbounded = true
+                        <-
+                    }
+                    if cb > max_callee { max_callee = cb }
+                }
+                if unbounded { <- }
+            }
+            if k == mir.MI_CALL {
+                lbl := mir.mfn_sval_ref(f, ins.sym)
+                rb := cs_runtime_budget(lbl, ins, f, is_windows)
+                if rb >= 0 {
+                    if rb >= CS_INF {
+                        unbounded = true
+                        <-
+                    }
+                    if rb > max_callee { max_callee = rb }
+                } else {
+                    cfi := by_label.get(lbl)
+                    if cfi < 0 {
+                        unbounded = true
+                        <-
+                    }
+                    cb := cs_fn_bound(u, by_label, cfi, state, bounds, box_drop_targets, is_windows)
+                    if cb >= CS_INF {
+                        unbounded = true
+                        <-
+                    }
+                    if cb > max_callee { max_callee = cb }
+                }
+            }
+            ii = ins.next
+        }
+        if unbounded { <- }
+    }
+    state[fi] = 2
+    if unbounded || self_sz + max_callee >= CS_INF {
+        bounds[fi] = CS_INF
+        << CS_INF
+    }
+    total := self_sz + max_callee
+    bounds[fi] = total
+    << total
+}
+
+fn cs_marg_at(f &mir.MFn, head int, idx int) int {
+    $a := head
+    $i := 0
+    while a >= 0 && a < f.margs.len {
+        if i == idx { << a }
+        i += 1
+        a = f.margs[a].next
+    }
+    << -1
+}
+
+fn cs_resolve_fn_label(f &mir.MFn, bi int, call_ii int, fn_temp int) string {
+    if fn_temp < 0 { << "" }
+    $cur_t := fn_temp
+    $resolved := false
+    for _ in 0:8 {
+        $found_def := false
+        $ii := f.blocks[bi].head
+        $last_def := -1
+        while ii >= 0 && ii < f.instrs.len {
+            if ii == call_ii { <- }
+            ins := &f.instrs[ii]
+            if (ins.kind == mir.MI_LOAD_FN_ADDR || ins.kind == mir.MI_COPY) && ins.a == cur_t {
+                last_def = ii
+            }
+            ii = ins.next
+        }
+        if last_def < 0 { << "" }
+        dins := &f.instrs[last_def]
+        if dins.kind == mir.MI_LOAD_FN_ADDR {
+            resolved = true
+            << mir.mfn_sval(f, dins.sym)
+        }
+        if dins.kind == mir.MI_COPY && dins.b >= 0 {
+            cur_t = dins.b
+            found_def = true
+        }
+        if !found_def { << "" }
+    }
+    if !resolved { << "" }
+    << ""
+}
+
+fn cs_unit_has_spawn(u &mir.Mir) bool {
+    for fi in 0:u.fns.len {
+        f := &u.fns[fi]
+        for ii in 0:f.instrs.len {
+            ins := &f.instrs[ii]
+            if ins.kind == mir.MI_CALL {
+                lbl := mir.mfn_sval_ref(f, ins.sym)
+                if *lbl == rtabi.RT_TASK_SPAWN ||
+                   *lbl == rtabi.RT_TASK_SPAWN_WORD ||
+                   *lbl == rtabi.RT_TASK_SPAWN_INLINE {
+                    << true
+                }
+            }
+        }
+    }
+    << false
+}
+
+pub fn opt_coro_stack_unit(u $&mir.Mir, is_windows bool) int {
+    if u.fns.len == 0 || !cs_unit_has_spawn(u) { << 0 }
+
+    $by_label := mir.label_index_new(u.fns.len + 16)
+    for fi in 0:u.fns.len {
+        by_label.put(&u.fns[fi].label, fi)
+    }
+
+    tiny_lbl := rtabi.RT_TASK_SPAWN_TINY
+    med_lbl := rtabi.RT_TASK_SPAWN_MED
+    word_tier_lbl := rtabi.RT_TASK_SPAWN_WORD_TIER
+    inline_tier_lbl := rtabi.RT_TASK_SPAWN_INLINE_TIER
+    has_tiny := by_label.get(&tiny_lbl) >= 0
+    has_med := by_label.get(&med_lbl) >= 0
+    has_word_tier := by_label.get(&word_tier_lbl) >= 0
+    has_inline_tier := by_label.get(&inline_tier_lbl) >= 0
+
+    $state := []int{}
+    $bounds := []int{}
+    $seen_drop := []bool{}
+    state.resize_zero(u.fns.len)
+    bounds.resize_zero(u.fns.len)
+    seen_drop.resize_zero(u.fns.len)
+    $box_drop_targets := []int{}
+    for sfi in 0:u.fns.len {
+        sf := &u.fns[sfi]
+        for sii in 0:sf.instrs.len {
+            if sf.instrs[sii].kind == mir.MI_LOAD_FN_ADDR {
+                slbl := mir.mfn_sval_ref(sf, sf.instrs[sii].sym)
+                if cs_starts_with(slbl, "_xu_resource_drop_") {
+                    dfi := by_label.get(slbl)
+                    if dfi >= 0 && !seen_drop[dfi] {
+                        seen_drop[dfi] = true
+                        box_drop_targets.push(dfi)
+                    }
+                }
+            }
+        }
+    }
+
+    $upgraded := 0
+    for fi in 0:u.fns.len {
+        f := &u.fns[fi]
+        for bi in 0:f.blocks.len {
+            $ii := f.blocks[bi].head
+            while ii >= 0 && ii < f.instrs.len {
+                ins := &f.instrs[ii]
+                if ins.kind == mir.MI_CALL {
+                    lbl := mir.mfn_sval(f, ins.sym)
+                    $kind := 0
+                    if lbl == rtabi.RT_TASK_SPAWN { kind = 1 }
+                    else if lbl == rtabi.RT_TASK_SPAWN_WORD { kind = 2 }
+                    else if lbl == rtabi.RT_TASK_SPAWN_INLINE { kind = 3 }
+                    if kind > 0 {
+                        $flag_ok := true
+                        $flag_arg := -1
+                        if kind == 2 {
+                            flag_arg = cs_marg_at(f, ins.c, 4)
+                            if flag_arg < 0 || cs_const_val(f, f.margs[flag_arg].v) != 0 {
+                                flag_ok = false
+                            }
+                        } else if kind == 3 {
+                            flag_arg = cs_marg_at(f, ins.c, 5)
+                            if flag_arg < 0 || cs_const_val(f, f.margs[flag_arg].v) != 0 {
+                                flag_ok = false
+                            }
+                        }
+                        if flag_ok {
+                            a1 := cs_marg_at(f, ins.c, 1)
+                            if a1 >= 0 {
+                                tgt_lbl := cs_resolve_fn_label(f, bi, ii, f.margs[a1].v)
+                                if tgt_lbl.len > 0 {
+                                    tfi := by_label.get(&tgt_lbl)
+                                    if tfi >= 0 {
+                                        bound := cs_fn_bound(u, &by_label, tfi, $&state, $&bounds, &box_drop_targets, is_windows)
+                                        $tier := 0
+                                        if bound <= CS_TINY_LIMIT { tier = 1 }
+                                        else if bound <= CS_MED_LIMIT { tier = 2 }
+                                        if tier == 1 {
+                                            if kind == 1 && has_tiny {
+                                                u.fns[fi].instrs[ii].sym = mir.mfn_intern_sval_str($&u.fns[fi], rtabi.RT_TASK_SPAWN_TINY)
+                                                upgraded += 1
+                                            } else if kind == 2 {
+                                                c1 := mir.alloc_const($&u.fns[fi], 1)
+                                                u.fns[fi].margs[flag_arg].v = c1
+                                                upgraded += 1
+                                            } else if kind == 3 {
+                                                c1 := mir.alloc_const($&u.fns[fi], 1)
+                                                u.fns[fi].margs[flag_arg].v = c1
+                                                upgraded += 1
+                                            }
+                                        } else if tier == 2 {
+                                            if kind == 1 && has_med {
+                                                u.fns[fi].instrs[ii].sym = mir.mfn_intern_sval_str($&u.fns[fi], rtabi.RT_TASK_SPAWN_MED)
+                                                upgraded += 1
+                                            } else if kind == 2 && has_word_tier {
+                                                u.fns[fi].instrs[ii].sym = mir.mfn_intern_sval_str($&u.fns[fi], rtabi.RT_TASK_SPAWN_WORD_TIER)
+                                                c2 := mir.alloc_const($&u.fns[fi], 2)
+                                                u.fns[fi].margs[flag_arg].v = c2
+                                                upgraded += 1
+                                            } else if kind == 3 && has_inline_tier {
+                                                u.fns[fi].instrs[ii].sym = mir.mfn_intern_sval_str($&u.fns[fi], rtabi.RT_TASK_SPAWN_INLINE_TIER)
+                                                c2 := mir.alloc_const($&u.fns[fi], 2)
+                                                u.fns[fi].margs[flag_arg].v = c2
+                                                upgraded += 1
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ii = ins.next
+            }
+        }
+    }
+    << upgraded
+}

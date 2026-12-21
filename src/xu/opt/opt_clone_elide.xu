@@ -1,0 +1,1932 @@
+@xu/opt
+
+#xu/mir
+
+#xu/rtabi
+// Read-only string clone and drop elision.
+//
+// When `_xu_runtime_core_bytes_new(&out, src_ptr, src_len)` initializes a local
+// descriptor (and at most one direct descriptor copy local) whose payload and
+// pointer only flow to read-only loads, read-only calls, and compiler-generated
+// conditional `free_owned`/`str_free` cleanups, and no reachable heap/aliasing
+// mutation can occur between `ci` and the final read, replace `bytes_new` with
+// a borrowed `{ptr: src_ptr, len: src_len, cap: 0}` descriptor store. Subsequent
+// GVN/fold/CFG simplification folds away the cleanup branch and redundant loads.
+
+fn ce_readonly_call(gw &GvnWork, label &string) bool {
+    if *label == rtabi.RT_DESC_PTR ||
+       *label == rtabi.RT_STR_PTR ||
+       *label == rtabi.RT_HOST_CSTR {
+        << false
+    }
+    if gvn_is_readonly_native(label) {
+        << true
+    }
+    << gw.call_effects.get(label) == 0
+}
+
+fn ce_is_container_mut_call(label &string) bool {
+    << *label == rtabi.RT_SLICE_PUSH ||
+       *label == rtabi.RT_DESC_RESERVE ||
+       *label == rtabi.RT_STR_PUSH_BYTE ||
+       *label == rtabi.RT_STR_PUSH_BYTE_SLOW ||
+       *label == rtabi.RT_STR_PUSH ||
+       *label == rtabi.RT_STR_PUSH_SLOW ||
+       *label == rtabi.RT_BYTES_NEW ||
+       *label == rtabi.RT_INTRIN_MAKE_INTS ||
+       *label == rtabi.RT_INTRIN_MAKE_BYTES ||
+       *label == rtabi.RT_INTRIN_MAKE_STRING ||
+       *label == rtabi.RT_INTRIN_MAKE_F32S ||
+       *label == rtabi.RT_INTRIN_MAKE_F64S
+}
+
+fn ce_is_vec_copy_call(label &string) bool {
+    << *label == "__xu_vec_copy8" || *label == "__xu_vec_copy16" ||
+       *label == "__xu_vec_copy32" || *label == "__xu_vec_copy64"
+}
+
+fn ce_is_raw_vec_call(label &string) bool {
+    << *label == "__xu_vec_fill8" || *label == "__xu_vec_fill16" ||
+       *label == "__xu_vec_fill32" || *label == "__xu_vec_fill64" ||
+       ce_is_vec_copy_call(label) ||
+       *label == "__xu_vec_sum8" || *label == "__xu_vec_sum64"
+}
+
+fn ce_is_resource_drop_call(label &string) bool {
+    pfx := "_xu_resource_drop_"
+    if label.len <= pfx.len { << false }
+    for i in 0:pfx.len {
+        if (*label)[i] != pfx[i] { << false }
+    }
+    << true
+}
+
+fn ce_is_empty_ptr_init(f &mir.MFn, def_cnt &[]int, def_ii &[]int, bv int) bool {
+    if bv <= -2 && 0 - bv - 2 < f.consts.len && f.consts[0 - bv - 2] == 0 {
+        << true
+    }
+    if bv >= 0 && bv < def_cnt.len && def_cnt[bv] == 1 && def_ii[bv] >= 0 {
+        d := def_ii[bv]
+        if f.instrs[d].kind == mir.MI_STR_CONST && mir.mfn_sval_len(f, f.instrs[d].sym) == 0 {
+            << true
+        }
+    }
+    << false
+}
+
+fn ce_analyze_locals(
+    f &mir.MFn, gw &GvnWork, def_cnt &[]int, def_ii &[]int, addr_local &[]int, addr_off &[]int,
+    loc_escaped $&[]bool, loc_fresh_buf $&[]bool, buf_owner $&[]int
+) {
+    nt := f.temps.len
+    nl := f.locals_nslots.len
+    nb := f.blocks.len
+    for _ in 0:nl {
+        loc_escaped.push(false)
+        loc_fresh_buf.push(false)
+    }
+    for _ in 0:nt {
+        buf_owner.push(-1)
+    }
+
+    // Track whether any non-readonly/non-container use lets &local escape.
+    $raw_data_owner := []int{}
+    for _ in 0:nt { raw_data_owner.push(-1) }
+    $local_bad_fresh := []bool{}
+    for l in 0:nl {
+        local_bad_fresh.push(l < f.nparams || f.locals_nslots[l] != 3)
+    }
+
+    for bi in 0:nb {
+        tk := f.blocks[bi].tkind
+        if tk == mir.TKIND_BRANCH || tk == mir.TKIND_RETURN {
+            ta := f.blocks[bi].ta
+            if ta >= 0 && ta < nt && addr_local[ta] >= 0 {
+                loc_escaped[addr_local[ta]] = true
+            }
+        }
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_LOAD_LOCAL && ins.b >= 0 && ins.b < nl {
+                local_bad_fresh[ins.b] = true
+            } else if k == mir.MI_STORE_LOCAL {
+                if ins.a >= 0 && ins.a < nl { local_bad_fresh[ins.a] = true }
+                if ins.b >= 0 && ins.b < nt && addr_local[ins.b] >= 0 {
+                    loc_escaped[addr_local[ins.b]] = true
+                }
+            } else if k == mir.MI_COPY {
+                if ins.b >= 0 && ins.b < nt && addr_local[ins.b] >= 0 &&
+                   !(ins.a >= 0 && ins.a < nt && def_cnt[ins.a] == 1 && addr_local[ins.a] == addr_local[ins.b]) {
+                    loc_escaped[addr_local[ins.b]] = true
+                }
+            } else if k == mir.MI_VOLATILE_LOAD || k == mir.MI_VLOAD128 || k == mir.MI_VEXTRACT {
+                if ins.b >= 0 && ins.b < nt && addr_local[ins.b] >= 0 {
+                    loc_escaped[addr_local[ins.b]] = true
+                }
+            } else if k == mir.MI_UN {
+                if ins.c >= 0 && ins.c < nt && addr_local[ins.c] >= 0 {
+                    loc_escaped[addr_local[ins.c]] = true
+                }
+            } else if k == mir.MI_SELECT {
+                if ins.b >= 0 && ins.b < nt && addr_local[ins.b] >= 0 { loc_escaped[addr_local[ins.b]] = true }
+                if ins.c >= 0 && ins.c < nt && addr_local[ins.c] >= 0 { loc_escaped[addr_local[ins.c]] = true }
+                if ins.d >= 0 && ins.d < nt && addr_local[ins.d] >= 0 { loc_escaped[addr_local[ins.d]] = true }
+            } else if k == mir.MI_BIN {
+                in_bounds_off := ins.b == mir.BIN_ADD && ins.a >= 0 && ins.a < nt && addr_local[ins.a] >= 0
+                if !in_bounds_off {
+                    if ins.c >= 0 && ins.c < nt && addr_local[ins.c] >= 0 { loc_escaped[addr_local[ins.c]] = true }
+                    if ins.d >= 0 && ins.d < nt && addr_local[ins.d] >= 0 { loc_escaped[addr_local[ins.d]] = true }
+                }
+            } else if k == mir.MI_VOLATILE_STORE || k == mir.MI_VSTORE128 {
+                if ins.a >= 0 && ins.a < nt && addr_local[ins.a] >= 0 { loc_escaped[addr_local[ins.a]] = true }
+                if ins.b >= 0 && ins.b < nt && addr_local[ins.b] >= 0 { loc_escaped[addr_local[ins.b]] = true }
+            } else if k == mir.MI_LOAD_PTR {
+                if ins.b >= 0 && ins.b < nt && addr_local[ins.b] >= 0 {
+                    bl := addr_local[ins.b]
+                    if (ins.d == 8 || ins.d == 0) && ins.c + addr_off[ins.b] == 0 {
+                        if ins.a >= 0 && ins.a < nt && def_cnt[ins.a] == 1 {
+                            raw_data_owner[ins.a] = bl
+                        } else {
+                            local_bad_fresh[bl] = true
+                        }
+                    }
+                }
+            } else if k == mir.MI_STORE_PTR {
+                if ins.b >= 0 && ins.b < nt && addr_local[ins.b] >= 0 {
+                    loc_escaped[addr_local[ins.b]] = true
+                }
+                if ins.a >= 0 && ins.a < nt && addr_local[ins.a] >= 0 {
+                    al := addr_local[ins.a]
+                    if ins.c + addr_off[ins.a] == 0 {
+                        // Allow storing only constant 0 or empty string literal (empty descriptor init).
+                        if !ce_is_empty_ptr_init(f, def_cnt, def_ii, ins.b) {
+                            local_bad_fresh[al] = true
+                        }
+                    }
+                }
+            } else if k == mir.MI_CALL_IND || (k == mir.MI_ASM && ins.c >= 0) {
+                if k == mir.MI_CALL_IND && ins.b >= 0 && ins.b < nt && addr_local[ins.b] >= 0 {
+                    loc_escaped[addr_local[ins.b]] = true
+                }
+                cargs := opt_collect_margs(f, ins.c)
+                for ai in 0:cargs.len {
+                    av := cargs[ai]
+                    if av >= 0 && av < nt && addr_local[av] >= 0 {
+                        loc_escaped[addr_local[av]] = true
+                    }
+                }
+            } else if k == mir.MI_CALL {
+                cargs := opt_collect_margs(f, ins.c)
+                is_ro := ce_readonly_call(gw, mir.mfn_sval_ref(f, ins.sym)) || gvn_is_noreturn(mir.mfn_sval_ref(f, ins.sym)) ||
+                         mir.mfn_sval_eq(f, ins.sym, rtabi.RT_FREE_OWNED) || mir.mfn_sval_eq(f, ins.sym, rtabi.RT_STR_FREE)
+                is_cmut := ce_is_container_mut_call(mir.mfn_sval_ref(f, ins.sym))
+                is_rdrop := ce_is_resource_drop_call(mir.mfn_sval_ref(f, ins.sym))
+                for ai in 0:cargs.len {
+                    av := cargs[ai]
+                    if av >= 0 && av < nt && addr_local[av] >= 0 {
+                        al := addr_local[av]
+                        if !is_ro {
+                            if is_cmut && ai == 0 && addr_off[av] == 0 {
+                                // arg0 container mutation does not escape address
+                            } else if is_rdrop && ai == 0 && addr_off[av] == 0 {
+                                // Scope-exit resource drop glue frees al without escaping &al.
+                                // _xu_resource_drop_* remains forbidden inside live_body in Step 5.
+                                local_bad_fresh[al] = true
+                            } else if mir.mfn_sval_eq(f, ins.sym, rtabi.RT_SLICE_PUSH) && ai == 1 && addr_off[av] == 0 {
+                                // Pushing a string/slice value by copy marks it non-fresh for buffer ownership, but does not escape its address.
+                                local_bad_fresh[al] = true
+                            } else {
+                                loc_escaped[al] = true
+                            }
+                        }
+                    }
+                }
+            }
+            ii = ins.next
+        }
+    }
+
+    // Propagate raw_data_owner through copies and pointer arithmetic before auditing escapes.
+    for _ in 0:6 {
+        $rd_changed := false
+        for bi in 0:nb {
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                k := ins.kind
+                a := ins.a
+                if k == mir.MI_COPY && ins.b >= 0 && ins.b < nt && raw_data_owner[ins.b] >= 0 {
+                    rl := raw_data_owner[ins.b]
+                    if a >= 0 && a < nt && def_cnt[a] == 1 {
+                        if raw_data_owner[a] < 0 {
+                            raw_data_owner[a] = rl
+                            rd_changed = true
+                        } else if raw_data_owner[a] != rl {
+                            local_bad_fresh[rl] = true
+                            local_bad_fresh[raw_data_owner[a]] = true
+                        }
+                    } else {
+                        local_bad_fresh[rl] = true
+                    }
+                } else if k == mir.MI_BIN {
+                    $rc := -1
+                    $rd := -1
+                    if ins.c >= 0 && ins.c < nt { rc = raw_data_owner[ins.c] }
+                    if ins.d >= 0 && ins.d < nt { rd = raw_data_owner[ins.d] }
+                    if rc >= 0 || rd >= 0 {
+                        if ins.b == mir.BIN_ADD && a >= 0 && a < nt && def_cnt[a] == 1 && (rc < 0 || rd < 0 || rc == rd) {
+                            $rl := rc
+                            if rl < 0 { rl = rd }
+                            if raw_data_owner[a] < 0 {
+                                raw_data_owner[a] = rl
+                                rd_changed = true
+                            } else if raw_data_owner[a] != rl {
+                                local_bad_fresh[rl] = true
+                                local_bad_fresh[raw_data_owner[a]] = true
+                            }
+                        } else if (ins.b == mir.BIN_EQ || ins.b == mir.BIN_NE) && ((rc >= 0 && rd < 0 && ins.d <= -2 && f.consts[0 - ins.d - 2] == 0) || (rd >= 0 && rc < 0 && ins.c <= -2 && f.consts[0 - ins.c - 2] == 0)) {
+                            // Pure null-pointer check does not escape raw_data_owner.
+                        } else {
+                            if rc >= 0 { local_bad_fresh[rc] = true }
+                            if rd >= 0 { local_bad_fresh[rd] = true }
+                        }
+                    }
+                } else if k == mir.MI_UN && ins.c >= 0 && ins.c < nt && raw_data_owner[ins.c] >= 0 {
+                    local_bad_fresh[raw_data_owner[ins.c]] = true
+                } else if k == mir.MI_SELECT {
+                    if ins.b >= 0 && ins.b < nt && raw_data_owner[ins.b] >= 0 { local_bad_fresh[raw_data_owner[ins.b]] = true }
+                    if ins.c >= 0 && ins.c < nt && raw_data_owner[ins.c] >= 0 { local_bad_fresh[raw_data_owner[ins.c]] = true }
+                    if ins.d >= 0 && ins.d < nt && raw_data_owner[ins.d] >= 0 { local_bad_fresh[raw_data_owner[ins.d]] = true }
+                } else if k == mir.MI_VOLATILE_LOAD && ins.b >= 0 && ins.b < nt && raw_data_owner[ins.b] >= 0 {
+                    local_bad_fresh[raw_data_owner[ins.b]] = true
+                }
+                ii = ins.next
+            }
+        }
+        if !rd_changed { <- }
+    }
+
+    // Also audit that data pointers loaded from fresh buffers never escape or get stored into other descriptors/memory.
+    for bi in 0:nb {
+        tk := f.blocks[bi].tkind
+        if (tk == mir.TKIND_BRANCH || tk == mir.TKIND_RETURN) && f.blocks[bi].ta >= 0 && f.blocks[bi].ta < nt {
+            rl := raw_data_owner[f.blocks[bi].ta]
+            if rl >= 0 { local_bad_fresh[rl] = true }
+        }
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if (k == mir.MI_STORE_PTR || k == mir.MI_STORE_LOCAL || k == mir.MI_VOLATILE_STORE) && ins.b >= 0 && ins.b < nt {
+                rl := raw_data_owner[ins.b]
+                if rl >= 0 { local_bad_fresh[rl] = true }
+            } else if k == mir.MI_CALL_IND || (k == mir.MI_ASM && ins.c >= 0) {
+                if k == mir.MI_CALL_IND && ins.b >= 0 && ins.b < nt && raw_data_owner[ins.b] >= 0 {
+                    local_bad_fresh[raw_data_owner[ins.b]] = true
+                }
+                cargs := opt_collect_margs(f, ins.c)
+                for ai in 0:cargs.len {
+                    av := cargs[ai]
+                    if av >= 0 && av < nt && raw_data_owner[av] >= 0 {
+                        local_bad_fresh[raw_data_owner[av]] = true
+                    }
+                }
+            } else if k == mir.MI_CALL {
+                is_ro := ce_readonly_call(gw, mir.mfn_sval_ref(f, ins.sym)) || gvn_is_noreturn(mir.mfn_sval_ref(f, ins.sym)) ||
+                         mir.mfn_sval_eq(f, ins.sym, rtabi.RT_FREE_OWNED) || ce_is_raw_vec_call(mir.mfn_sval_ref(f, ins.sym))
+                if !is_ro {
+                    cargs := opt_collect_margs(f, ins.c)
+                    for ai in 0:cargs.len {
+                        av := cargs[ai]
+                        if av >= 0 && av < nt && raw_data_owner[av] >= 0 {
+                            local_bad_fresh[raw_data_owner[av]] = true
+                        }
+                    }
+                }
+            }
+            ii = ins.next
+        }
+    }
+
+    for l in 0:nl {
+        if !loc_escaped[l] && !local_bad_fresh[l] {
+            loc_fresh_buf[l] = true
+        }
+    }
+    for t in 0:nt {
+        rl := raw_data_owner[t]
+        if rl >= 0 && loc_fresh_buf[rl] {
+            buf_owner[t] = rl
+        }
+    }
+    for _ in 0:4 {
+        for bi in 0:nb {
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                a := ins.a
+                if a >= 0 && a < nt && def_cnt[a] == 1 && buf_owner[a] < 0 {
+                    if ins.kind == mir.MI_COPY && ins.b >= 0 && ins.b < nt && buf_owner[ins.b] >= 0 {
+                        buf_owner[a] = buf_owner[ins.b]
+                    } else if ins.kind == mir.MI_BIN && ins.b == mir.BIN_ADD {
+                        $oc := -1
+                        $od := -1
+                        if ins.c >= 0 && ins.c < nt { oc = buf_owner[ins.c] }
+                        if ins.d >= 0 && ins.d < nt { od = buf_owner[ins.d] }
+                        if oc >= 0 && (od < 0 || od == oc) {
+                            buf_owner[a] = oc
+                        } else if od >= 0 && oc < 0 {
+                            buf_owner[a] = od
+                        }
+                    }
+                }
+                ii = ins.next
+            }
+        }
+    }
+}
+
+fn ce_trace_slice_base(
+    f &mir.MFn, def_cnt &[]int, def_ii &[]int, addr_local &[]int, addr_off &[]int, loc_escaped &[]bool, cur int, depth int
+) int {
+    nt := f.temps.len
+    nl := f.locals_nslots.len
+    if depth <= 0 || cur < 0 || cur >= nt || def_cnt[cur] != 1 || def_ii[cur] < 0 { << -1 }
+    d := def_ii[cur]
+    ins := &f.instrs[d]
+    if ins.kind == mir.MI_COPY {
+        << ce_trace_slice_base(f, def_cnt, def_ii, addr_local, addr_off, loc_escaped, ins.b, depth - 1)
+    }
+    if ins.kind == mir.MI_LOAD_PTR && (ins.d == 8 || ins.d == 0) && ins.b >= 0 && ins.b < nt && ins.c + addr_off[ins.b] == 0 {
+        l := addr_local[ins.b]
+        if l >= 0 && l < nl && !loc_escaped[l] && f.locals_nslots[l] == 3 {
+            << l
+        }
+        << -1
+    }
+    if ins.kind == mir.MI_BIN && ins.b == mir.BIN_ADD {
+        lc := ce_trace_slice_base(f, def_cnt, def_ii, addr_local, addr_off, loc_escaped, ins.c, depth - 1)
+        ld := ce_trace_slice_base(f, def_cnt, def_ii, addr_local, addr_off, loc_escaped, ins.d, depth - 1)
+        if lc >= 0 && ld < 0 { << lc }
+        if ld >= 0 && lc < 0 { << ld }
+    }
+    << -1
+}
+
+fn ce_local_has_nonzero_ptr_store(f &mir.MFn, def_cnt &[]int, def_ii &[]int, addr_local &[]int, addr_off &[]int, l int) bool {
+    nt := addr_local.len
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind == mir.MI_STORE_PTR && ins.a >= 0 && ins.a < nt && addr_local[ins.a] == l {
+                off := addr_off[ins.a] + ins.c
+                if off < 8 && !ce_is_empty_ptr_init(f, def_cnt, def_ii, ins.b) {
+                    << true
+                }
+            }
+            ii = ins.next
+        }
+    }
+    << false
+}
+
+fn ce_resolve_src_local(
+    f &mir.MFn, def_cnt &[]int, def_ii &[]int, addr_local &[]int, addr_off &[]int, loc_escaped &[]bool, src_ptr_t int
+) int {
+    nt := f.temps.len
+    nl := f.locals_nslots.len
+    if src_ptr_t < 0 || src_ptr_t >= nt || def_cnt[src_ptr_t] != 1 || def_ii[src_ptr_t] < 0 {
+        << -1
+    }
+    d0 := def_ii[src_ptr_t]
+    ins0 := &f.instrs[d0]
+    if ins0.kind != mir.MI_LOAD_PTR || (ins0.d != 8 && ins0.d != 0) || ins0.c != 0 {
+        << -1
+    }
+    b0 := ins0.b
+    if b0 < 0 || b0 >= nt { << -1 }
+    if addr_local[b0] >= 0 {
+        if addr_off[b0] != 0 { << -1 }
+        l := addr_local[b0]
+        if l < nl && !loc_escaped[l] && f.locals_nslots[l] == 3 && !ce_local_has_nonzero_ptr_store(f, def_cnt, def_ii, addr_local, addr_off, l) {
+            << l
+        }
+        << -1
+    }
+    // Trace derived pointer into a non-escaped local []string slice: load8 [addr(l_slice)+0] + offset.
+    ls := ce_trace_slice_base(f, def_cnt, def_ii, addr_local, addr_off, loc_escaped, b0, 6)
+    if ls >= 0 && !ce_local_has_nonzero_ptr_store(f, def_cnt, def_ii, addr_local, addr_off, ls) {
+        << ls
+    }
+    << -1
+}
+
+fn ce_block_is_free_only(f &mir.MFn, b int, ptr_roots &[]bool) bool {
+    if b < 0 || b >= f.blocks.len { << false }
+    if f.blocks[b].tkind != mir.TKIND_JUMP { << false }
+    $call_ii := -1
+    $ii := f.blocks[b].head
+    while ii >= 0 {
+        ins := &f.instrs[ii]
+        if ins.kind != mir.MI_NOP {
+            if call_ii >= 0 || ins.kind != mir.MI_CALL || !mir.mfn_sval_eq(f, ins.sym, rtabi.RT_FREE_OWNED) {
+                << false
+            }
+            call_ii = ii
+        }
+        ii = ins.next
+    }
+    if call_ii < 0 { << false }
+    args := opt_collect_margs(f, f.instrs[call_ii].c)
+    if args.len != 1 { << false }
+    pv := args[0]
+    << pv >= 0 && pv < ptr_roots.len && ptr_roots[pv]
+}
+
+fn ce_local_ok_for_ptr_store(f &mir.MFn, l int) bool {
+    if l < 0 || l >= f.locals_nslots.len { << false }
+    << f.locals_nslots[l] == 1
+}
+
+// Checks whether a non-aliasing local cleanup condition guarantees cap == 0 skips free.
+fn ce_is_cleanup_cap_branch(f &mir.MFn, br_bi int, cond_t int, is_gt bool, ptr_roots &[]bool) bool {
+    blk := &f.blocks[br_bi]
+    if blk.tkind != mir.TKIND_BRANCH || blk.ta != cond_t { << false }
+    // For cap > 0, free block is blk.tb jumping to blk.tc;
+    // for cap <= 0 or cap == 0, free block is blk.tc jumping to blk.tb.
+    if is_gt {
+        << ce_block_is_free_only(f, blk.tb, ptr_roots) && f.blocks[blk.tb].ta == blk.tc
+    }
+    << ce_block_is_free_only(f, blk.tc, ptr_roots) && f.blocks[blk.tc].ta == blk.tb
+}
+
+fn ce_try_elide_one(
+    f $&mir.MFn, gw &GvnWork, ci int, ci_bi int, def_cnt &[]int, def_ii &[]int, addr_local &[]int, addr_off &[]int,
+    loc_escaped &[]bool, loc_fresh_buf &[]bool, buf_owner &[]int
+) bool {
+    nt := f.temps.len
+    nl := f.locals_nslots.len
+    nb := f.blocks.len
+    args := opt_collect_margs(f, f.instrs[ci].c)
+    if args.len != 3 { << false }
+    out_t := args[0]
+    src_ptr_t := args[1]
+    src_len_t := args[2]
+    if out_t < 0 || out_t >= nt || src_ptr_t < 0 || src_ptr_t >= nt {
+        << false
+    }
+    src_len_ok := (src_len_t >= 0 && src_len_t < nt && def_cnt[src_len_t] == 1) ||
+                  (src_len_t <= -2 && 0 - src_len_t - 2 < f.consts.len && f.consts[0 - src_len_t - 2] >= 0)
+    if def_cnt[src_ptr_t] != 1 || !src_len_ok {
+        << false
+    }
+    l_tmp := addr_local[out_t]
+    if l_tmp < 0 || l_tmp >= nl || addr_off[out_t] != 0 || f.locals_nslots[l_tmp] != 3 {
+        << false
+    }
+
+    // 1. Audit l_tmp direct local ops & collect loads from l_tmp.
+    $ptr_roots := []bool{}
+    $len_roots := []bool{}
+    $cap_roots := []bool{}
+    for _ in 0:nt {
+        ptr_roots.push(false)
+        len_roots.push(false)
+        cap_roots.push(false)
+    }
+
+    for bi in 0:nb {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_LOAD_LOCAL && ins.b == l_tmp { << false }
+            if k == mir.MI_STORE_LOCAL && ins.a == l_tmp { << false }
+            if k == mir.MI_STORE_PTR && ins.a >= 0 && ins.a < nt && addr_local[ins.a] == l_tmp {
+                << false
+            }
+            if k == mir.MI_LOAD_PTR && ins.b >= 0 && ins.b < nt && addr_local[ins.b] == l_tmp {
+                if ins.d != 8 && ins.d != 0 { << false }
+                if ins.a < 0 || ins.a >= nt || def_cnt[ins.a] != 1 { << false }
+                off := ins.c + addr_off[ins.b]
+                if off == 0 { ptr_roots[ins.a] = true }
+                else if off == 8 { len_roots[ins.a] = true }
+                else if off == 16 { cap_roots[ins.a] = true }
+                else { << false }
+            }
+            if ii != ci && (k == mir.MI_CALL || k == mir.MI_CALL_IND || (k == mir.MI_ASM && ins.c >= 0)) {
+                cargs := opt_collect_margs(f, ins.c)
+                for ai in 0:cargs.len {
+                    av := cargs[ai]
+                    if av >= 0 && av < nt && addr_local[av] == l_tmp {
+                        if addr_off[av] != 0 || k != mir.MI_CALL || (!ce_readonly_call(gw, mir.mfn_sval_ref(f, ins.sym)) && !mir.mfn_sval_eq(f, ins.sym, rtabi.RT_STR_FREE)) {
+                            << false
+                        }
+                    }
+                }
+            }
+            ii = ins.next
+        }
+    }
+
+    // 2. Detect optional single descriptor copy local l_dst (`p := parts[j]`).
+    $l_dst := -1
+    $init_s0 := -1
+    $init_s1 := -1
+    $init_s2 := -1
+    $si := f.instrs[ci].next
+    while si >= 0 {
+        sins := &f.instrs[si]
+        if sins.kind == mir.MI_STORE_PTR && sins.a >= 0 && sins.a < nt && sins.b >= 0 && sins.b < nt {
+            cand_l := addr_local[sins.a]
+            if cand_l >= 0 && cand_l != l_tmp && cand_l < nl && f.locals_nslots[cand_l] == 3 &&
+               (sins.d == 8 || sins.d == 0) {
+                soff := sins.c + addr_off[sins.a]
+                if l_dst < 0 || l_dst == cand_l {
+                    if soff == 0 && ptr_roots[sins.b] && init_s0 < 0 {
+                        l_dst = cand_l
+                        init_s0 = si
+                    } else if soff == 8 && len_roots[sins.b] && init_s1 < 0 {
+                        l_dst = cand_l
+                        init_s1 = si
+                    } else if soff == 16 && cap_roots[sins.b] && init_s2 < 0 {
+                        l_dst = cand_l
+                        init_s2 = si
+                    }
+                }
+            }
+        }
+        si = sins.next
+    }
+    if l_dst >= 0 {
+        if init_s0 < 0 || init_s1 < 0 || init_s2 < 0 { << false }
+        for bi in 0:nb {
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                k := ins.kind
+                if k == mir.MI_LOAD_LOCAL && ins.b == l_dst { << false }
+                if k == mir.MI_STORE_LOCAL && ins.a == l_dst { << false }
+                if k == mir.MI_STORE_PTR && ins.a >= 0 && ins.a < nt && addr_local[ins.a] == l_dst {
+                    if ii != init_s0 && ii != init_s1 && ii != init_s2 {
+                        << false
+                    }
+                }
+                if k == mir.MI_LOAD_PTR && ins.b >= 0 && ins.b < nt && addr_local[ins.b] == l_dst {
+                    if ins.d != 8 && ins.d != 0 { << false }
+                    if ins.a < 0 || ins.a >= nt || def_cnt[ins.a] != 1 { << false }
+                    off := ins.c + addr_off[ins.b]
+                    if off == 0 { ptr_roots[ins.a] = true }
+                    else if off == 8 { len_roots[ins.a] = true }
+                    else if off == 16 { cap_roots[ins.a] = true }
+                    else { << false }
+                }
+                ii = ins.next
+            }
+        }
+    }
+
+    // 3. Propagate pointer values through pure copies, base+off adds, and non-addressed scalar pointer locals.
+    $loc_addr_taken := []bool{}
+    $is_ptr_loc := []bool{}
+    for _ in 0:nl {
+        loc_addr_taken.push(false)
+        is_ptr_loc.push(false)
+    }
+    for bi in 0:nb {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            if f.instrs[ii].kind == mir.MI_ADDR && f.instrs[ii].b >= 0 && f.instrs[ii].b < nl {
+                loc_addr_taken[f.instrs[ii].b] = true
+            }
+            ii = f.instrs[ii].next
+        }
+    }
+    $is_ptr_val := []bool{}
+    for t in 0:nt { is_ptr_val.push(ptr_roots[t]) }
+    $prop := true
+    while prop {
+        prop = false
+        for bi in 0:nb {
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                a := ins.a
+                if ins.kind == mir.MI_STORE_LOCAL && ins.b >= 0 && ins.b < nt && is_ptr_val[ins.b] {
+                    if ins.c != 0 || a < f.nparams || a >= nl || f.locals_nslots[a] != 1 || loc_addr_taken[a] {
+                        << false
+                    }
+                    if !is_ptr_loc[a] {
+                        is_ptr_loc[a] = true
+                        prop = true
+                    }
+                } else if ins.kind == mir.MI_LOAD_LOCAL && ins.b >= 0 && ins.b < nl && is_ptr_loc[ins.b] {
+                    if ins.c != 0 || a < 0 || a >= nt || def_cnt[a] != 1 {
+                        << false
+                    }
+                    if !is_ptr_val[a] {
+                        is_ptr_val[a] = true
+                        prop = true
+                    }
+                } else if a >= 0 && a < nt && !is_ptr_val[a] {
+                    if ins.kind == mir.MI_COPY && ins.b >= 0 && ins.b < nt && is_ptr_val[ins.b] {
+                        if def_cnt[a] != 1 { << false }
+                        is_ptr_val[a] = true
+                        prop = true
+                    } else if ins.kind == mir.MI_BIN && ins.b == mir.BIN_ADD {
+                        $p_in := false
+                        if ins.c >= 0 && ins.c < nt && is_ptr_val[ins.c] { p_in = true }
+                        if ins.d >= 0 && ins.d < nt && is_ptr_val[ins.d] { p_in = true }
+                        if p_in {
+                            if def_cnt[a] != 1 { << false }
+                            is_ptr_val[a] = true
+                            prop = true
+                        }
+                    }
+                }
+                ii = ins.next
+            }
+        }
+    }
+
+    // 4. Audit EVERY use of addr(l_tmp), addr(l_dst), is_ptr_val, and cap_roots across f.
+    $cleanup_blks := []bool{}
+    for _ in 0:nb { cleanup_blks.push(false) }
+    $read_blks := []bool{}
+    for _ in 0:nb { read_blks.push(false) }
+    $last_read_in_ci_blk := -1
+    $has_read_before_ci := false
+
+    for bi in 0:nb {
+        $seen_ci_here := bi != ci_bi
+        if f.blocks[bi].tkind == mir.TKIND_BRANCH || f.blocks[bi].tkind == mir.TKIND_RETURN || f.blocks[bi].tkind == mir.TKIND_SWITCH {
+            ta := f.blocks[bi].ta
+            if ta >= 0 && ta < nt {
+                if is_ptr_val[ta] || cap_roots[ta] || addr_local[ta] == l_tmp || (l_dst >= 0 && addr_local[ta] == l_dst) {
+                    << false
+                }
+            }
+        }
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            if ii == ci {
+                seen_ci_here = true
+                ii = f.instrs[ii].next
+                ->
+            }
+            ins := &f.instrs[ii]
+            k := ins.kind
+            $touches_payload := false
+
+            // Check non-call operand slots.
+            if k == mir.MI_STORE_LOCAL && ins.b >= 0 && ins.b < nt {
+                bv := ins.b
+                if cap_roots[bv] || addr_local[bv] == l_tmp || (l_dst >= 0 && addr_local[bv] == l_dst) {
+                    << false
+                }
+                if is_ptr_val[bv] {
+                    if !(ins.c == 0 && ins.a >= 0 && ins.a < nl && is_ptr_loc[ins.a]) {
+                        << false
+                    }
+                    touches_payload = true
+                }
+            } else if k == mir.MI_LOAD_LOCAL {
+                if ins.b >= 0 && ins.b < nl && is_ptr_loc[ins.b] {
+                    touches_payload = true
+                }
+            } else if k == mir.MI_VLOAD128 && ins.b >= 0 && ins.b < nt {
+                bv := ins.b
+                if cap_roots[bv] || addr_local[bv] == l_tmp || (l_dst >= 0 && addr_local[bv] == l_dst) {
+                    << false
+                }
+                if is_ptr_val[bv] { touches_payload = true }
+            } else if k == mir.MI_COPY && ins.b >= 0 && ins.b < nt {
+                bv := ins.b
+                if cap_roots[bv] {
+                    << false
+                }
+                if (addr_local[bv] == l_tmp || (l_dst >= 0 && addr_local[bv] == l_dst)) &&
+                   !(ins.a >= 0 && ins.a < nt && def_cnt[ins.a] == 1 && addr_local[ins.a] == addr_local[bv]) {
+                    << false
+                }
+                if is_ptr_val[bv] { touches_payload = true }
+            } else if k == mir.MI_LOAD_PTR && ins.b >= 0 && ins.b < nt {
+                bv := ins.b
+                if cap_roots[bv] { << false }
+                if is_ptr_val[bv] { touches_payload = true }
+                else if addr_local[bv] == l_tmp || (l_dst >= 0 && addr_local[bv] == l_dst) {
+                    touches_payload = true
+                }
+            } else if k == mir.MI_STORE_PTR {
+                av := ins.a
+                bv := ins.b
+                if av >= 0 && av < nt {
+                    if is_ptr_val[av] || cap_roots[av] { << false }
+                    if addr_local[av] == l_tmp { << false }
+                    if l_dst >= 0 && addr_local[av] == l_dst && ii != init_s0 && ii != init_s1 && ii != init_s2 {
+                        << false
+                    }
+                }
+                if bv >= 0 && bv < nt {
+                    if addr_local[bv] == l_tmp || (l_dst >= 0 && addr_local[bv] == l_dst) { << false }
+                    if is_ptr_val[bv] && ii != init_s0 { << false }
+                    if cap_roots[bv] && ii != init_s2 { << false }
+                    if is_ptr_val[bv] && ii == init_s0 { touches_payload = true }
+                }
+            } else if k == mir.MI_UN && ins.c >= 0 && ins.c < nt {
+                cv := ins.c
+                if is_ptr_val[cv] || cap_roots[cv] || addr_local[cv] == l_tmp || (l_dst >= 0 && addr_local[cv] == l_dst) {
+                    << false
+                }
+            } else if k == mir.MI_SELECT {
+                vals := [ins.b, ins.c, ins.d]
+                for vi in 0:3 {
+                    vv := vals[vi]
+                    if vv >= 0 && vv < nt {
+                        if is_ptr_val[vv] || cap_roots[vv] || addr_local[vv] == l_tmp || (l_dst >= 0 && addr_local[vv] == l_dst) {
+                            << false
+                        }
+                    }
+                }
+            } else if k == mir.MI_BIN {
+                cv := ins.c
+                dv := ins.d
+                for si in 0:2 {
+                    $ov := cv
+                    $other := dv
+                    if si == 1 {
+                        ov = dv
+                        other = cv
+                    }
+                    if ov >= 0 && ov < nt {
+                        if addr_local[ov] == l_tmp || (l_dst >= 0 && addr_local[ov] == l_dst) {
+                            if !(ins.b == mir.BIN_ADD && ins.a >= 0 && ins.a < nt && addr_local[ins.a] == addr_local[ov]) {
+                                << false
+                            }
+                        }
+                        if is_ptr_val[ov] {
+                            if ins.b == mir.BIN_ADD {
+                                touches_payload = true
+                            } else if (ins.b == mir.BIN_EQ || ins.b == mir.BIN_NE) && other <= -2 && f.consts[0 - other - 2] == 0 {
+                                // Pure null-pointer guard (e.g. vec_copy fast-path check).
+                            } else {
+                                << false
+                            }
+                        }
+                        if cap_roots[ov] {
+                            // Allow only cleanup test: cap > 0, cap <= 0, cap == 0, cap != 0 feeding a single branch.
+                            if !(other <= -2 && f.consts[0 - other - 2] == 0 &&
+                                 ((si == 0 && (ins.b == mir.BIN_GT || ins.b == mir.BIN_LE || ins.b == mir.BIN_EQ || ins.b == mir.BIN_NE)) ||
+                                  (si == 1 && (ins.b == mir.BIN_EQ || ins.b == mir.BIN_NE)))) {
+                                << false
+                            }
+                            $gt_branch := (si == 0 && ins.b == mir.BIN_GT) || ins.b == mir.BIN_NE
+                            if !ce_is_cleanup_cap_branch(f, bi, ins.a, gt_branch, &ptr_roots) {
+                                << false
+                            }
+                            if gt_branch { cleanup_blks[f.blocks[bi].tb] = true }
+                            else { cleanup_blks[f.blocks[bi].tc] = true }
+                        }
+                    }
+                }
+            } else if k == mir.MI_CALL || k == mir.MI_CALL_IND || (k == mir.MI_ASM && ins.c >= 0) {
+                if k != mir.MI_CALL && ins.b >= 0 && ins.b < nt {
+                    if is_ptr_val[ins.b] || cap_roots[ins.b] || addr_local[ins.b] == l_tmp || (l_dst >= 0 && addr_local[ins.b] == l_dst) {
+                        << false
+                    }
+                }
+                cargs := opt_collect_margs(f, ins.c)
+                for ai in 0:cargs.len {
+                    av := cargs[ai]
+                    if av >= 0 && av < nt {
+                        if cap_roots[av] { << false }
+                        $is_target := false
+                        if addr_local[av] == l_tmp || (l_dst >= 0 && addr_local[av] == l_dst) {
+                            is_target = true
+                            if k != mir.MI_CALL ||
+                               (!ce_readonly_call(gw, mir.mfn_sval_ref(f, ins.sym)) &&
+                                !(mir.mfn_sval_eq(f, ins.sym, rtabi.RT_STR_FREE) && addr_off[av] == 0)) {
+                                << false
+                            }
+                            if !mir.mfn_sval_eq(f, ins.sym, rtabi.RT_STR_FREE) {
+                                touches_payload = true
+                            }
+                        } else if is_ptr_val[av] {
+                            is_target = true
+                            is_vc_src := k == mir.MI_CALL && (ce_is_vec_copy_call(mir.mfn_sval_ref(f, ins.sym)) || mir.mfn_sval_eq(f, ins.sym, rtabi.RT_BYTES_NEW)) && ai == 1
+                            if k != mir.MI_CALL || (!ce_readonly_call(gw, mir.mfn_sval_ref(f, ins.sym)) && !is_vc_src && !(mir.mfn_sval_eq(f, ins.sym, rtabi.RT_FREE_OWNED) && ai == 0 && ptr_roots[av])) {
+                                << false
+                            }
+                            if !mir.mfn_sval_eq(f, ins.sym, rtabi.RT_FREE_OWNED) {
+                                touches_payload = true
+                            } else {
+                                cleanup_blks[bi] = true
+                            }
+                        }
+                        _ := is_target
+                    }
+                }
+            } else if k != mir.MI_NOP && k != mir.MI_ADDR && k != mir.MI_STR_CONST && k != mir.MI_LOAD_FN_ADDR {
+                if ce_reads_marked(f, ins, &is_ptr_val) || ce_reads_marked(f, ins, &cap_roots) {
+                    << false
+                }
+            }
+
+            // Track reads (excluding free_owned cleanup and l_dst init stores).
+            if touches_payload && !cleanup_blks[bi] {
+                if bi == ci_bi {
+                    if seen_ci_here {
+                        last_read_in_ci_blk = ii
+                    } else {
+                        has_read_before_ci = true
+                        read_blks[bi] = true
+                    }
+                } else {
+                    read_blks[bi] = true
+                }
+            }
+            ii = ins.next
+        }
+    }
+
+    // 5. Backward CFG liveness audit from every read point, stopping at ci.
+    // Build predecessor lists + mark all instructions/blocks between ci and any reachable read.
+    $preds := [][]int{}
+    for _ in 0:nb { preds.push([]int{}) }
+    for b in 0:nb {
+        tk := f.blocks[b].tkind
+        if tk == mir.TKIND_JUMP {
+            s := f.blocks[b].ta
+            if s >= 0 && s < nb { preds[s].push(b) }
+        } else if tk == mir.TKIND_BRANCH {
+            sb := f.blocks[b].tb
+            sc := f.blocks[b].tc
+            if sb >= 0 && sb < nb { preds[sb].push(b) }
+            if sc >= 0 && sc < nb && sc != sb { preds[sc].push(b) }
+        }
+    }
+
+    $live_in := []bool{}
+    $live_body := []bool{}
+    for _ in 0:nb {
+        live_in.push(false)
+        live_body.push(false)
+    }
+    $wq := []int{}
+    for b in 0:nb {
+        if read_blks[b] {
+            live_body[b] = true
+            if b != ci_bi || has_read_before_ci {
+                live_in[b] = true
+                wq.push(b)
+            }
+        }
+    }
+    $qh := 0
+    while qh < wq.len {
+        b := wq[qh]
+        qh += 1
+        for pi in 0:preds[b].len {
+            p := preds[b][pi]
+            if !live_body[p] {
+                live_body[p] = true
+                if p != ci_bi && !live_in[p] {
+                    live_in[p] = true
+                    wq.push(p)
+                }
+            } else if p != ci_bi && !live_in[p] {
+                live_in[p] = true
+                wq.push(p)
+            }
+        }
+    }
+
+    // Resolve optional non-escaped source string / []string slice local for alias-aware elision.
+    $l_src := ce_resolve_src_local(f, def_cnt, def_ii, addr_local, addr_off, loc_escaped, src_ptr_t)
+    if l_src == l_tmp || (l_dst >= 0 && l_src == l_dst) {
+        l_src = -1
+    }
+    $src_data_val := []bool{}
+    if l_src >= 0 {
+        for _ in 0:nt { src_data_val.push(false) }
+        for bi in 0:nb {
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                if ins.kind == mir.MI_LOAD_PTR && (ins.d == 8 || ins.d == 0) &&
+                   ins.b >= 0 && ins.b < nt && addr_local[ins.b] == l_src &&
+                   ins.c + addr_off[ins.b] == 0 && ins.a >= 0 && ins.a < nt {
+                    src_data_val[ins.a] = true
+                }
+                ii = ins.next
+            }
+        }
+        $sprop := true
+        while sprop {
+            sprop = false
+            for bi in 0:nb {
+                $ii := f.blocks[bi].head
+                while ii >= 0 {
+                    ins := &f.instrs[ii]
+                    a := ins.a
+                    if a >= 0 && a < nt && !src_data_val[a] {
+                        if ins.kind == mir.MI_COPY && ins.b >= 0 && ins.b < nt && src_data_val[ins.b] {
+                            src_data_val[a] = true
+                            sprop = true
+                        } else if ins.kind == mir.MI_BIN && ins.b == mir.BIN_ADD &&
+                                  ((ins.c >= 0 && ins.c < nt && src_data_val[ins.c]) || (ins.d >= 0 && ins.d < nt && src_data_val[ins.d])) {
+                            src_data_val[a] = true
+                            sprop = true
+                        } else if ins.kind == mir.MI_LOAD_PTR && (ins.d == 8 || ins.d == 0) && ins.c == 0 &&
+                                  ins.b >= 0 && ins.b < nt && src_data_val[ins.b] {
+                            src_data_val[a] = true
+                            sprop = true
+                        }
+                    }
+                    ii = ins.next
+                }
+            }
+        }
+    }
+
+    // Check every instruction that can lie on a path after ci before reaching a read.
+    for b in 0:nb {
+        if b != ci_bi && !live_body[b] { -> }
+        $after_ci := b != ci_bi || live_in[b]
+        $stop_here := false
+        $need_tail_after_ci := b == ci_bi && live_in[b]
+        // Any block with live successor pushes reads backward through the whole block.
+        $check_all_in_blk := b != ci_bi && live_body[b]
+        $past_last_read := false
+        $ii := f.blocks[b].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if b == ci_bi {
+                if ii == ci {
+                    after_ci = true
+                    ii = ins.next
+                    ->
+                }
+                if !after_ci {
+                    ii = ins.next
+                    ->
+                }
+                if !need_tail_after_ci && !live_body[b] {
+                    $has_succ_live := false
+                    tk := f.blocks[b].tkind
+                    if tk == mir.TKIND_JUMP && f.blocks[b].ta >= 0 && f.blocks[b].ta < nb && live_in[f.blocks[b].ta] {
+                        has_succ_live = true
+                    } else if tk == mir.TKIND_BRANCH {
+                        sb := f.blocks[b].tb
+                        sc := f.blocks[b].tc
+                        if (sb >= 0 && sb < nb && live_in[sb]) || (sc >= 0 && sc < nb && live_in[sc]) {
+                            has_succ_live = true
+                        }
+                    }
+                    if !has_succ_live {
+                        if last_read_in_ci_blk < 0 {
+                            stop_here = true
+                        } else if past_last_read {
+                            stop_here = true
+                        }
+                    }
+                }
+                if stop_here { <- }
+            }
+            if check_all_in_blk || after_ci {
+                if ii != init_s0 && ii != init_s1 && ii != init_s2 {
+                    k := ins.kind
+                    if k == mir.MI_CALL_IND || k == mir.MI_VOLATILE_STORE || (k == mir.MI_ASM && ins.c >= 0) {
+                        << false
+                    }
+                    if k == mir.MI_CALL {
+                        $call_ok := ce_readonly_call(gw, mir.mfn_sval_ref(f, ins.sym)) || gvn_is_noreturn(mir.mfn_sval_ref(f, ins.sym)) ||
+                                    (cleanup_blks[b] && mir.mfn_sval_eq(f, ins.sym, rtabi.RT_FREE_OWNED))
+                        if !call_ok && l_src >= 0 {
+                            mcargs := opt_collect_margs(f, ins.c)
+                            $is_vc_mut := false
+                            if ce_is_container_mut_call(mir.mfn_sval_ref(f, ins.sym)) && mcargs.len >= 1 {
+                                a0 := mcargs[0]
+                                if a0 >= 0 && a0 < nt && addr_off[a0] == 0 {
+                                    al := addr_local[a0]
+                                    if al >= 0 && al != l_src && al != l_tmp && al != l_dst && loc_fresh_buf[al] {
+                                        call_ok = true
+                                    }
+                                }
+                            } else if ce_is_vec_copy_call(mir.mfn_sval_ref(f, ins.sym)) && mcargs.len == 3 {
+                                a0 := mcargs[0]
+                                if a0 >= 0 && a0 < nt && buf_owner[a0] >= 0 {
+                                    bo := buf_owner[a0]
+                                    if bo != l_src && bo != l_tmp && bo != l_dst && loc_fresh_buf[bo] {
+                                        call_ok = true
+                                        is_vc_mut = true
+                                    }
+                                }
+                            } else if mir.mfn_sval_eq(f, ins.sym, rtabi.RT_FREE_OWNED) && mcargs.len == 1 {
+                                a0 := mcargs[0]
+                                if a0 >= 0 && a0 < nt && buf_owner[a0] >= 0 {
+                                    bo := buf_owner[a0]
+                                    if bo != l_src && bo != l_tmp && bo != l_dst && loc_fresh_buf[bo] {
+                                        call_ok = true
+                                    }
+                                }
+                            }
+                            if call_ok {
+                                // Ensure no mutated/aliased argument touches l_src or its derived buffer pointers
+                                // (vec_copy arg1 is read-only src).
+                                for ai in 0:mcargs.len {
+                                    if is_vc_mut && ai == 1 { -> }
+                                    av := mcargs[ai]
+                                    if av >= 0 && av < nt && (addr_local[av] == l_src || src_data_val[av]) {
+                                        call_ok = false
+                                        <-
+                                    }
+                                }
+                            }
+                        }
+                        if !call_ok {
+                            << false
+                        }
+                    } else if k == mir.MI_STORE_PTR {
+                        $al0 := -1
+                        if ins.a >= 0 && ins.a < nt { al0 = addr_local[ins.a] }
+                        $st_ok := al0 >= 0 && al0 != l_src && al0 < loc_escaped.len && !loc_escaped[al0] && ce_local_ok_for_ptr_store(f, al0)
+                        if !st_ok && l_src >= 0 && ins.a >= 0 && ins.a < nt {
+                            al := addr_local[ins.a]
+                            bo := buf_owner[ins.a]
+                            if !src_data_val[ins.a] {
+                                if al >= 0 && al != l_src && al != l_tmp && al != l_dst && !loc_escaped[al] {
+                                    st_ok = true
+                                } else if bo >= 0 && bo != l_src && bo != l_tmp && bo != l_dst && loc_fresh_buf[bo] {
+                                    st_ok = true
+                                }
+                            }
+                        }
+                        if !st_ok {
+                            << false
+                        }
+                    }
+                }
+            }
+            if b == ci_bi && ii == last_read_in_ci_blk {
+                past_last_read = true
+            }
+            ii = ins.next
+        }
+    }
+
+    // 6. Rewrite bytes_new(&out, src_ptr, src_len) into borrowed descriptor stores {src_ptr, src_len, 0}.
+    zero_v := mir.alloc_const(f, 0)
+    old_next := f.instrs[ci].next
+    ln := f.instrs[ci].line
+    sc := f.instrs[ci].scope_id
+
+    $s_len := mir.minstr_new(mir.MI_STORE_PTR)
+    s_len.a = out_t
+    s_len.b = src_len_t
+    s_len.c = 8
+    s_len.d = 8
+    s_len.line = ln
+    s_len.scope_id = sc
+
+    $s_cap := mir.minstr_new(mir.MI_STORE_PTR)
+    s_cap.a = out_t
+    s_cap.b = zero_v
+    s_cap.c = 16
+    s_cap.d = 8
+    s_cap.line = ln
+    s_cap.scope_id = sc
+    s_cap.next = old_next
+
+    i_len := f.instrs.len
+    f.instrs.push(s_len)
+    i_cap := f.instrs.len
+    f.instrs.push(s_cap)
+    f.instrs[i_len].next = i_cap
+
+    f.instrs[ci].kind = mir.MI_STORE_PTR
+    f.instrs[ci].a = out_t
+    f.instrs[ci].b = src_ptr_t
+    f.instrs[ci].c = 0
+    f.instrs[ci].d = 8
+    f.instrs[ci].sym = 0
+    f.instrs[ci].next = i_len
+    if f.blocks[ci_bi].tail == ci {
+        f.blocks[ci_bi].tail = i_cap
+    }
+    << true
+}
+
+fn ce_is_owned_str_mut_call(label &string) bool {
+    << *label == rtabi.RT_STR_PUSH_BYTE ||
+       *label == rtabi.RT_STR_PUSH_BYTE_SLOW ||
+       *label == rtabi.RT_STR_PUSH ||
+       *label == rtabi.RT_STR_PUSH_SLOW ||
+       *label == rtabi.RT_BYTES_NEW ||
+       *label == rtabi.RT_INTRIN_MAKE_STRING ||
+       *label == rtabi.RT_STR_FREE
+}
+
+fn ce_reads_marked(f &mir.MFn, ins &mir.MInstr, mark &[]bool) bool {
+    k := ins.kind
+    if k == mir.MI_COPY || k == mir.MI_STORE_LOCAL || k == mir.MI_LOAD_PTR || k == mir.MI_VOLATILE_LOAD ||
+       k == mir.MI_CALL_IND || k == mir.MI_VLOAD128 || k == mir.MI_VEXTRACT {
+        if ins.b >= 0 && ins.b < mark.len && mark[ins.b] { << true }
+    }
+    if k == mir.MI_STORE_PTR || k == mir.MI_VOLATILE_STORE || k == mir.MI_VSTORE128 {
+        if ins.a >= 0 && ins.a < mark.len && mark[ins.a] { << true }
+        if ins.b >= 0 && ins.b < mark.len && mark[ins.b] { << true }
+    }
+    if k == mir.MI_BIN || k == mir.MI_VBIN128 {
+        if ins.c >= 0 && ins.c < mark.len && mark[ins.c] { << true }
+        if ins.d >= 0 && ins.d < mark.len && mark[ins.d] { << true }
+    }
+    if k == mir.MI_UN {
+        if ins.c >= 0 && ins.c < mark.len && mark[ins.c] { << true }
+    }
+    if k == mir.MI_SELECT || k == mir.MI_MADD || k == mir.MI_MSUB {
+        if ins.b >= 0 && ins.b < mark.len && mark[ins.b] { << true }
+        if ins.c >= 0 && ins.c < mark.len && mark[ins.c] { << true }
+        if ins.d >= 0 && ins.d < mark.len && mark[ins.d] { << true }
+    }
+    if k == mir.MI_VPACK128 {
+        if ins.b >= 0 && ins.b < mark.len && mark[ins.b] { << true }
+        if ins.d != 0 && ins.c >= 0 && ins.c < mark.len && mark[ins.c] { << true }
+    }
+    if (k == mir.MI_CALL || k == mir.MI_CALL_IND || k == mir.MI_ASM) && ins.c >= 0 {
+        cargs := opt_collect_margs(f, ins.c)
+        for ai in 0:cargs.len {
+            av := cargs[ai]
+            if av >= 0 && av < mark.len && mark[av] { << true }
+        }
+    }
+    << false
+}
+
+// Moves ownership `{ptr, len, cap}` from a dead non-escaping local string/Builder
+// `l_src` into `out_t` when `bytes_new(out_t, l_src.ptr, l_src.len)` runs outside
+// any loop and `l_src` is never touched afterwards except by its drop cleanup.
+fn ce_try_dead_src_move(
+    f $&mir.MFn, ci int, ci_bi int, def_cnt &[]int, def_ii &[]int,
+    addr_local &[]int, addr_off &[]int, loc_escaped &[]bool
+) bool {
+    nt := f.temps.len
+    nl := f.locals_nslots.len
+    nb := f.blocks.len
+    args := opt_collect_margs(f, f.instrs[ci].c)
+    if args.len != 3 { << false }
+    out_t := args[0]
+    src_ptr_t := args[1]
+    src_len_t := args[2]
+    if out_t < 0 || out_t >= nt || src_ptr_t < 0 || src_ptr_t >= nt || src_len_t < 0 || src_len_t >= nt {
+        << false
+    }
+    if def_cnt[src_ptr_t] != 1 || def_cnt[src_len_t] != 1 { << false }
+    dp := def_ii[src_ptr_t]
+    dl := def_ii[src_len_t]
+    if dp < 0 || dl < 0 { << false }
+    insp := &f.instrs[dp]
+    insl := &f.instrs[dl]
+    if insp.kind != mir.MI_LOAD_PTR || (insp.d != 8 && insp.d != 0) || insp.c != 0 { << false }
+    if insl.kind != mir.MI_LOAD_PTR || (insl.d != 8 && insl.d != 0) { << false }
+    base_src_t := insp.b
+    base_len_t := insl.b
+    if base_src_t < 0 || base_src_t >= nt || base_len_t < 0 || base_len_t >= nt { << false }
+    l_src := addr_local[base_src_t]
+    if l_src < f.nparams || l_src >= nl || addr_off[base_src_t] != 0 || loc_escaped[l_src] || f.locals_nslots[l_src] != 3 {
+        << false
+    }
+    if addr_local[base_len_t] != l_src || addr_off[base_len_t] + insl.c != 8 { << false }
+    if addr_local[out_t] == l_src { << false }
+
+    // Verify dp and dl both precede ci in ci_bi with no intervening call or store.
+    $seen_dp := false
+    $seen_dl := false
+    $seen_ci := false
+    $wi := f.blocks[ci_bi].head
+    while wi >= 0 {
+        if wi == dp { seen_dp = true }
+        if wi == dl { seen_dl = true }
+        if wi == ci {
+            seen_ci = true
+            <-
+        }
+        if seen_dp || seen_dl {
+            wk := f.instrs[wi].kind
+            if wk == mir.MI_CALL || wk == mir.MI_CALL_IND || wk == mir.MI_ASM ||
+               wk == mir.MI_STORE_PTR || wk == mir.MI_VOLATILE_STORE || wk == mir.MI_STORE_LOCAL {
+                << false
+            }
+        }
+        wi = f.instrs[wi].next
+    }
+    if !seen_dp || !seen_dl || !seen_ci { << false }
+
+    // Compute blocks reachable after ci_bi; reject if ci_bi lies in a loop.
+    $reach_after := []bool{}
+    for _ in 0:nb { reach_after.push(false) }
+    $rq := []int{}
+    tk0 := f.blocks[ci_bi].tkind
+    if tk0 == mir.TKIND_JUMP {
+        s := f.blocks[ci_bi].ta
+        if s >= 0 && s < nb && !reach_after[s] {
+            reach_after[s] = true
+            rq.push(s)
+        }
+    } else if tk0 == mir.TKIND_BRANCH {
+        sb := f.blocks[ci_bi].tb
+        sc := f.blocks[ci_bi].tc
+        if sb >= 0 && sb < nb && !reach_after[sb] {
+            reach_after[sb] = true
+            rq.push(sb)
+        }
+        if sc >= 0 && sc < nb && !reach_after[sc] {
+            reach_after[sc] = true
+            rq.push(sc)
+        }
+    } else if tk0 == mir.TKIND_SWITCH {
+        << false
+    }
+    $rqh := 0
+    while rqh < rq.len {
+        b := rq[rqh]
+        rqh += 1
+        tk := f.blocks[b].tkind
+        if tk == mir.TKIND_JUMP {
+            s := f.blocks[b].ta
+            if s >= 0 && s < nb && !reach_after[s] {
+                reach_after[s] = true
+                rq.push(s)
+            }
+        } else if tk == mir.TKIND_BRANCH {
+            sb := f.blocks[b].tb
+            sc := f.blocks[b].tc
+            if sb >= 0 && sb < nb && !reach_after[sb] {
+                reach_after[sb] = true
+                rq.push(sb)
+            }
+            if sc >= 0 && sc < nb && !reach_after[sc] {
+                reach_after[sc] = true
+                rq.push(sc)
+            }
+        } else if tk == mir.TKIND_SWITCH {
+            sw := mir.switch_succs(f, b)
+            for si in 0:sw.len {
+                sv := sw[si]
+                if sv >= 0 && sv < nb && !reach_after[sv] {
+                    reach_after[sv] = true
+                    rq.push(sv)
+                }
+            }
+        }
+    }
+    if reach_after[ci_bi] { << false }
+
+    // Audit global string-ownership invariant on l_src across all blocks of f.
+    $post_ptr_roots := []bool{}
+    $post_cap_roots := []bool{}
+    $pre_taint := []bool{}
+    for _ in 0:nt {
+        post_ptr_roots.push(false)
+        post_cap_roots.push(false)
+        pre_taint.push(false)
+    }
+    $src_ptr_uses := 0
+    for bi in 0:nb {
+        $is_after := reach_after[bi]
+        $in_ci_after := false
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if bi == ci_bi && ii == ci {
+                in_ci_after = true
+            }
+            after_here := is_after || (bi == ci_bi && in_ci_after && ii != ci)
+            if ii != ci {
+                if (k == mir.MI_COPY || k == mir.MI_STORE_LOCAL || k == mir.MI_LOAD_PTR || k == mir.MI_VOLATILE_LOAD || k == mir.MI_CALL_IND) && ins.b == src_ptr_t {
+                    src_ptr_uses += 1
+                }
+                if (k == mir.MI_STORE_PTR || k == mir.MI_VOLATILE_STORE) && (ins.a == src_ptr_t || ins.b == src_ptr_t) {
+                    src_ptr_uses += 1
+                }
+                if k == mir.MI_BIN && (ins.c == src_ptr_t || ins.d == src_ptr_t) { src_ptr_uses += 1 }
+                if k == mir.MI_UN && ins.c == src_ptr_t { src_ptr_uses += 1 }
+                if k == mir.MI_SELECT && (ins.b == src_ptr_t || ins.c == src_ptr_t || ins.d == src_ptr_t) { src_ptr_uses += 1 }
+                if (k == mir.MI_CALL || k == mir.MI_CALL_IND || k == mir.MI_ASM) && ins.c >= 0 {
+                    ca := opt_collect_margs(f, ins.c)
+                    for ai in 0:ca.len {
+                        if ca[ai] == src_ptr_t { src_ptr_uses += 1 }
+                    }
+                }
+            }
+            if k == mir.MI_LOAD_LOCAL && ins.b == l_src { << false }
+            if k == mir.MI_STORE_LOCAL && ins.a == l_src { << false }
+            if k == mir.MI_STORE_PTR && ins.a >= 0 && ins.a < nt && addr_local[ins.a] == l_src {
+                if after_here || (ins.d != 8 && ins.d != 0) { << false }
+                off := addr_off[ins.a] + ins.c
+                if off == 0 {
+                    is_z := ins.b <= -2 && f.consts[0 - ins.b - 2] == 0
+                    is_empty_lit := ins.b >= 0 && ins.b < nt && def_cnt[ins.b] == 1 && def_ii[ins.b] >= 0 &&
+                                    f.instrs[def_ii[ins.b]].kind == mir.MI_STR_CONST &&
+                                    mir.mfn_sval_len(f, f.instrs[def_ii[ins.b]].sym) == 0
+                    if !is_z && !is_empty_lit { << false }
+                } else if off == 8 || off == 16 {
+                    if !(ins.b <= -2 && f.consts[0 - ins.b - 2] == 0) { << false }
+                } else {
+                    << false
+                }
+            }
+            if k == mir.MI_LOAD_PTR && ins.b >= 0 && ins.b < nt && addr_local[ins.b] == l_src {
+                if ins.d != 8 && ins.d != 0 { << false }
+                if ins.a < 0 || ins.a >= nt || def_cnt[ins.a] != 1 { << false }
+                off := addr_off[ins.b] + ins.c
+                if after_here {
+                    if off == 0 { post_ptr_roots[ins.a] = true }
+                    else if off == 16 { post_cap_roots[ins.a] = true }
+                    else { << false }
+                } else if ii != dp && ii != dl && off == 0 {
+                    pre_taint[ins.a] = true
+                }
+            }
+            if (k == mir.MI_CALL || k == mir.MI_CALL_IND || (k == mir.MI_ASM && ins.c >= 0)) && ii != ci {
+                cargs := opt_collect_margs(f, ins.c)
+                for ai in 0:cargs.len {
+                    av := cargs[ai]
+                    if av >= 0 && av < nt && addr_local[av] == l_src {
+                        if k != mir.MI_CALL || ai != 0 || addr_off[av] != 0 || !ce_is_owned_str_mut_call(mir.mfn_sval_ref(f, ins.sym)) {
+                            << false
+                        }
+                        if after_here && !mir.mfn_sval_eq(f, ins.sym, rtabi.RT_STR_FREE) {
+                            << false
+                        }
+                    }
+                }
+            }
+            ii = ins.next
+        }
+        if (f.blocks[bi].tkind == mir.TKIND_BRANCH || f.blocks[bi].tkind == mir.TKIND_RETURN || f.blocks[bi].tkind == mir.TKIND_SWITCH) &&
+           f.blocks[bi].ta == src_ptr_t {
+            src_ptr_uses += 1
+        }
+    }
+    if src_ptr_uses != 0 { << false }
+
+    // Propagate pre-ci raw ptr taint and ensure no post-ci instruction reads it.
+    for _ in 0:6 {
+        $prog := false
+        for bi in 0:nb {
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                if mir.fold_defines(ins.kind) && ins.a >= 0 && ins.a < nt && !pre_taint[ins.a] && ce_reads_marked(f, ins, &pre_taint) {
+                    pre_taint[ins.a] = true
+                    prog = true
+                }
+                ii = ins.next
+            }
+        }
+        if !prog { <- }
+    }
+
+    // Verify post-ci cleanup uses of post_ptr_roots / post_cap_roots and absence of pre_taint reads.
+    for bi in 0:nb {
+        if bi != ci_bi && !reach_after[bi] { -> }
+        if (f.blocks[bi].tkind == mir.TKIND_BRANCH || f.blocks[bi].tkind == mir.TKIND_RETURN || f.blocks[bi].tkind == mir.TKIND_SWITCH) &&
+           f.blocks[bi].ta >= 0 && f.blocks[bi].ta < nt {
+            ta := f.blocks[bi].ta
+            if pre_taint[ta] || post_ptr_roots[ta] || post_cap_roots[ta] { << false }
+        }
+        $after_ci := bi != ci_bi
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            if bi == ci_bi && ii == ci {
+                after_ci = true
+                ii = f.instrs[ii].next
+                ->
+            }
+            if !after_ci {
+                ii = f.instrs[ii].next
+                ->
+            }
+            ins := &f.instrs[ii]
+            if ce_reads_marked(f, ins, &pre_taint) { << false }
+            if ce_reads_marked(f, ins, &post_ptr_roots) {
+                if ins.kind != mir.MI_CALL || !mir.mfn_sval_eq(f, ins.sym, rtabi.RT_FREE_OWNED) {
+                    << false
+                }
+                cargs := opt_collect_margs(f, ins.c)
+                if cargs.len != 1 || !ce_block_is_free_only(f, bi, &post_ptr_roots) {
+                    << false
+                }
+            }
+            if ce_reads_marked(f, ins, &post_cap_roots) {
+                if ins.kind != mir.MI_BIN { << false }
+                $si := -1
+                $other := -1
+                if ins.c >= 0 && ins.c < nt && post_cap_roots[ins.c] {
+                    si = 0
+                    other = ins.d
+                } else if ins.d >= 0 && ins.d < nt && post_cap_roots[ins.d] {
+                    si = 1
+                    other = ins.c
+                }
+                if si < 0 || !(other <= -2 && f.consts[0 - other - 2] == 0 &&
+                   ((si == 0 && (ins.b == mir.BIN_GT || ins.b == mir.BIN_LE || ins.b == mir.BIN_EQ || ins.b == mir.BIN_NE)) ||
+                    (si == 1 && (ins.b == mir.BIN_EQ || ins.b == mir.BIN_NE)))) {
+                    << false
+                }
+                gt_br := (si == 0 && ins.b == mir.BIN_GT) || ins.b == mir.BIN_NE
+                if !ce_is_cleanup_cap_branch(f, bi, ins.a, gt_br, &post_ptr_roots) {
+                    << false
+                }
+            }
+            ii = ins.next
+        }
+    }
+
+    // Transfer ownership {src_ptr_t, src_len_t, load8 [base_src_t+16]} to out_t and zero l_src.
+    cap_t := mir.alloc_temp(f)
+    zero_v := mir.alloc_const(f, 0)
+    old_next := f.instrs[ci].next
+    ln := f.instrs[ci].line
+    sc := f.instrs[ci].scope_id
+
+    $s_out0 := mir.minstr_new(mir.MI_STORE_PTR)
+    s_out0.a = out_t
+    s_out0.b = src_ptr_t
+    s_out0.c = 0
+    s_out0.d = 8
+    s_out0.line = ln
+    s_out0.scope_id = sc
+
+    $s_out1 := mir.minstr_new(mir.MI_STORE_PTR)
+    s_out1.a = out_t
+    s_out1.b = src_len_t
+    s_out1.c = 8
+    s_out1.d = 8
+    s_out1.line = ln
+    s_out1.scope_id = sc
+
+    $s_out2 := mir.minstr_new(mir.MI_STORE_PTR)
+    s_out2.a = out_t
+    s_out2.b = cap_t
+    s_out2.c = 16
+    s_out2.d = 8
+    s_out2.line = ln
+    s_out2.scope_id = sc
+
+    $z0 := mir.minstr_new(mir.MI_STORE_PTR)
+    z0.a = base_src_t
+    z0.b = zero_v
+    z0.c = 0
+    z0.d = 8
+    z0.line = ln
+
+    $z1 := mir.minstr_new(mir.MI_STORE_PTR)
+    z1.a = base_src_t
+    z1.b = zero_v
+    z1.c = 8
+    z1.d = 8
+    z1.line = ln
+
+    $z2 := mir.minstr_new(mir.MI_STORE_PTR)
+    z2.a = base_src_t
+    z2.b = zero_v
+    z2.c = 16
+    z2.d = 8
+    z2.line = ln
+    z2.next = old_next
+
+    i_o0 := f.instrs.len
+    f.instrs.push(s_out0)
+    i_o1 := f.instrs.len
+    f.instrs.push(s_out1)
+    i_o2 := f.instrs.len
+    f.instrs.push(s_out2)
+    i_z0 := f.instrs.len
+    f.instrs.push(z0)
+    i_z1 := f.instrs.len
+    f.instrs.push(z1)
+    i_z2 := f.instrs.len
+    f.instrs.push(z2)
+
+    f.instrs[i_o0].next = i_o1
+    f.instrs[i_o1].next = i_o2
+    f.instrs[i_o2].next = i_z0
+    f.instrs[i_z0].next = i_z1
+    f.instrs[i_z1].next = i_z2
+
+    f.instrs[ci].kind = mir.MI_LOAD_PTR
+    f.instrs[ci].a = cap_t
+    f.instrs[ci].b = base_src_t
+    f.instrs[ci].c = 16
+    f.instrs[ci].d = 8
+    f.instrs[ci].sym = 0
+    f.instrs[ci].next = i_o0
+    if f.blocks[ci_bi].tail == ci {
+        f.blocks[ci_bi].tail = i_z2
+    }
+    << true
+}
+
+fn ce_elide_zero_cap_frees(f $&mir.MFn, gw &GvnWork) bool {
+    nt := f.temps.len
+    nl := f.locals_nslots.len
+    nb := f.blocks.len
+    if nt == 0 || nl == 0 || nb == 0 { << false }
+
+    $def_cnt := []int{}
+    $def_ii := []int{}
+    $addr_local := []int{}
+    $addr_off := []int{}
+    for _ in 0:nt {
+        def_cnt.push(0)
+        def_ii.push(-1)
+        addr_local.push(-1)
+        addr_off.push(0)
+    }
+    $has_free_call := false
+    for bi in 0:nb {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if mir.fold_defines(ins.kind) && ins.a >= 0 && ins.a < nt {
+                def_cnt[ins.a] = def_cnt[ins.a] + 1
+                def_ii[ins.a] = ii
+                if ins.kind == mir.MI_ADDR && ins.c <= 0 && ins.b >= f.nparams && ins.b < nl {
+                    addr_local[ins.a] = ins.b
+                }
+            }
+            if ins.kind == mir.MI_CALL &&
+               (mir.mfn_sval_eq(f, ins.sym, rtabi.RT_STR_FREE) ||
+                mir.mfn_sval_eq(f, ins.sym, rtabi.RT_FREE_OWNED)) {
+                has_free_call = true
+            }
+            ii = ins.next
+        }
+    }
+    if !has_free_call { << false }
+
+    $bad_loc := []bool{}
+    for l in 0:nl {
+        bad_loc.push(l < f.nparams || f.locals_nslots[l] < 3)
+    }
+    for t in 0:nt {
+        if def_cnt[t] != 1 && addr_local[t] >= 0 {
+            bad_loc[addr_local[t]] = true
+            addr_local[t] = -1
+            addr_off[t] = 0
+        }
+    }
+    for _ in 0:3 {
+        $prog := false
+        for bi in 0:nb {
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                a := ins.a
+                if a >= 0 && a < nt && def_cnt[a] == 1 && addr_local[a] < 0 {
+                    if ins.kind == mir.MI_COPY && ins.b >= 0 && ins.b < nt && addr_local[ins.b] >= 0 {
+                        addr_local[a] = addr_local[ins.b]
+                        addr_off[a] = addr_off[ins.b]
+                        prog = true
+                    } else if ins.kind == mir.MI_BIN && ins.b == mir.BIN_ADD {
+                        $base := -1
+                        $delta := 0
+                        if ins.c >= 0 && ins.c < nt && addr_local[ins.c] >= 0 && ins.d <= -2 {
+                            base = ins.c
+                            delta = f.consts[0 - ins.d - 2]
+                        } else if ins.d >= 0 && ins.d < nt && addr_local[ins.d] >= 0 && ins.c <= -2 {
+                            base = ins.d
+                            delta = f.consts[0 - ins.c - 2]
+                        }
+                        if base >= 0 {
+                            al := addr_local[base]
+                            noff := addr_off[base] + delta
+                            if al >= 0 && al < nl && noff >= 0 && noff < f.locals_nslots[al] * 8 {
+                                addr_local[a] = al
+                                addr_off[a] = noff
+                                prog = true
+                            } else if al >= 0 && al < nl {
+                                bad_loc[al] = true
+                            }
+                        }
+                    }
+                }
+                ii = ins.next
+            }
+        }
+        if !prog { <- }
+    }
+
+    for bi in 0:nb {
+        tk := f.blocks[bi].tkind
+        if (tk == mir.TKIND_BRANCH || tk == mir.TKIND_RETURN || tk == mir.TKIND_SWITCH) &&
+           f.blocks[bi].ta >= 0 && f.blocks[bi].ta < nt && addr_local[f.blocks[bi].ta] >= 0 {
+            bad_loc[addr_local[f.blocks[bi].ta]] = true
+        }
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_ADDR {
+                if ins.b >= 0 && ins.b < nl && (ins.c > 0 || ins.a < 0 || ins.a >= nt || def_cnt[ins.a] != 1) {
+                    bad_loc[ins.b] = true
+                }
+            } else if k == mir.MI_LOAD_LOCAL {
+                if ins.b >= 0 && ins.b < nl { bad_loc[ins.b] = true }
+            } else if k == mir.MI_STORE_LOCAL {
+                if ins.a >= 0 && ins.a < nl { bad_loc[ins.a] = true }
+                if ins.b >= 0 && ins.b < nt && addr_local[ins.b] >= 0 { bad_loc[addr_local[ins.b]] = true }
+            } else if k == mir.MI_COPY {
+                if ins.b >= 0 && ins.b < nt && addr_local[ins.b] >= 0 &&
+                   !(ins.a >= 0 && ins.a < nt && def_cnt[ins.a] == 1 && addr_local[ins.a] == addr_local[ins.b]) {
+                    bad_loc[addr_local[ins.b]] = true
+                }
+            } else if k == mir.MI_LOAD_PTR {
+                // Reading from addr_local[ins.b] is safe.
+            } else if k == mir.MI_STORE_PTR {
+                if ins.b >= 0 && ins.b < nt && addr_local[ins.b] >= 0 {
+                    bad_loc[addr_local[ins.b]] = true
+                }
+            } else if k == mir.MI_BIN {
+                tracked_add := ins.b == mir.BIN_ADD && ins.a >= 0 && ins.a < nt && def_cnt[ins.a] == 1 && addr_local[ins.a] >= 0
+                if !tracked_add {
+                    if ins.c >= 0 && ins.c < nt && addr_local[ins.c] >= 0 { bad_loc[addr_local[ins.c]] = true }
+                    if ins.d >= 0 && ins.d < nt && addr_local[ins.d] >= 0 { bad_loc[addr_local[ins.d]] = true }
+                }
+            } else if k == mir.MI_UN {
+                if ins.c >= 0 && ins.c < nt && addr_local[ins.c] >= 0 { bad_loc[addr_local[ins.c]] = true }
+            } else if k == mir.MI_SELECT {
+                if ins.b >= 0 && ins.b < nt && addr_local[ins.b] >= 0 { bad_loc[addr_local[ins.b]] = true }
+                if ins.c >= 0 && ins.c < nt && addr_local[ins.c] >= 0 { bad_loc[addr_local[ins.c]] = true }
+                if ins.d >= 0 && ins.d < nt && addr_local[ins.d] >= 0 { bad_loc[addr_local[ins.d]] = true }
+            } else if k == mir.MI_VOLATILE_LOAD {
+                if ins.b >= 0 && ins.b < nt && addr_local[ins.b] >= 0 { bad_loc[addr_local[ins.b]] = true }
+            } else if k == mir.MI_VOLATILE_STORE {
+                if ins.a >= 0 && ins.a < nt && addr_local[ins.a] >= 0 { bad_loc[addr_local[ins.a]] = true }
+                if ins.b >= 0 && ins.b < nt && addr_local[ins.b] >= 0 { bad_loc[addr_local[ins.b]] = true }
+            } else if k == mir.MI_CALL {
+                is_ro := ce_readonly_call(gw, mir.mfn_sval_ref(f, ins.sym)) ||
+                         gvn_is_noreturn(mir.mfn_sval_ref(f, ins.sym)) ||
+                         mir.mfn_sval_eq(f, ins.sym, rtabi.RT_STR_FREE)
+                if !is_ro {
+                    cargs := opt_collect_margs(f, ins.c)
+                    for ai in 0:cargs.len {
+                        av := cargs[ai]
+                        if av >= 0 && av < nt && addr_local[av] >= 0 {
+                            bad_loc[addr_local[av]] = true
+                        }
+                    }
+                }
+            } else {
+                if ins.a >= 0 && ins.a < nt && addr_local[ins.a] >= 0 { bad_loc[addr_local[ins.a]] = true }
+                if ins.b >= 0 && ins.b < nt && addr_local[ins.b] >= 0 { bad_loc[addr_local[ins.b]] = true }
+                if ins.c >= 0 && ins.c < nt && addr_local[ins.c] >= 0 { bad_loc[addr_local[ins.c]] = true }
+                if ins.d >= 0 && ins.d < nt && addr_local[ins.d] >= 0 { bad_loc[addr_local[ins.d]] = true }
+                if (k == mir.MI_CALL_IND || k == mir.MI_ASM) && ins.c >= 0 {
+                    cargs := opt_collect_margs(f, ins.c)
+                    for ai in 0:cargs.len {
+                        av := cargs[ai]
+                        if av >= 0 && av < nt && addr_local[av] >= 0 {
+                            bad_loc[addr_local[av]] = true
+                        }
+                    }
+                }
+            }
+            ii = ins.next
+        }
+    }
+
+    $elided := false
+    for bi in 0:nb {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind == mir.MI_CALL && mir.mfn_sval_eq(f, ins.sym, rtabi.RT_FREE_OWNED) {
+                cargs := opt_collect_margs(f, ins.c)
+                if cargs.len == 1 {
+                    $pv := cargs[0]
+                    for _ in 0:4 {
+                        if pv >= 0 && pv < nt && def_cnt[pv] == 1 && def_ii[pv] >= 0 && f.instrs[def_ii[pv]].kind == mir.MI_COPY {
+                            pv = f.instrs[def_ii[pv]].b
+                        } else {
+                            <-
+                        }
+                    }
+                    if pv <= -2 && f.consts[0 - pv - 2] == 0 {
+                        f.instrs[ii].kind = mir.MI_NOP
+                        f.instrs[ii].a = -1
+                        f.instrs[ii].b = -1
+                        f.instrs[ii].c = -1
+                        f.instrs[ii].d = -1
+                        f.instrs[ii].sym = 0
+                        elided = true
+                    }
+                }
+            } else if ins.kind == mir.MI_CALL && mir.mfn_sval_eq(f, ins.sym, rtabi.RT_STR_FREE) {
+                cargs := opt_collect_margs(f, ins.c)
+                if cargs.len == 1 && cargs[0] >= 0 && cargs[0] < nt {
+                    av := cargs[0]
+                    l := addr_local[av]
+                    off := addr_off[av]
+                    if l >= f.nparams && l < nl && !bad_loc[l] && off >= 0 && (off & 7) == 0 &&
+                       off + 24 <= f.locals_nslots[l] * 8 {
+                        $cap_zero_ok := true
+                        $saw_zero_cap := false
+                        for sbi in 0:nb {
+                            $sii := f.blocks[sbi].head
+                            while sii >= 0 {
+                                sins := &f.instrs[sii]
+                                if sins.kind == mir.MI_STORE_PTR && sins.a >= 0 && sins.a < nt && addr_local[sins.a] == l {
+                                    soff := addr_off[sins.a] + sins.c
+                                    $sw := 8
+                                    if sins.d == 1 || sins.d == -1 { sw = 1 }
+                                    else if sins.d == 2 || sins.d == -2 { sw = 2 }
+                                    else if sins.d == 4 || sins.d == -4 { sw = 4 }
+                                    else if sins.d != 8 && sins.d != 0 { sw = 24 }
+                                    if soff < 0 || !(soff + sw <= off + 16 || off + 24 <= soff) {
+                                        $bv := sins.b
+                                        for _ in 0:4 {
+                                            if bv >= 0 && bv < nt && def_cnt[bv] == 1 && def_ii[bv] >= 0 && f.instrs[def_ii[bv]].kind == mir.MI_COPY {
+                                                bv = f.instrs[def_ii[bv]].b
+                                            } else {
+                                                <-
+                                            }
+                                        }
+                                        if soff == off + 16 && (sins.d == 8 || sins.d == 0) && bv <= -2 && f.consts[0 - bv - 2] <= 0 {
+                                            saw_zero_cap = true
+                                        } else {
+                                            cap_zero_ok = false
+                                            <-
+                                        }
+                                    }
+                                }
+                                sii = sins.next
+                            }
+                            if !cap_zero_ok { <- }
+                        }
+                        if cap_zero_ok && saw_zero_cap {
+                            f.instrs[ii].kind = mir.MI_NOP
+                            f.instrs[ii].a = -1
+                            f.instrs[ii].b = -1
+                            f.instrs[ii].c = -1
+                            f.instrs[ii].d = -1
+                            f.instrs[ii].sym = 0
+                            elided = true
+                        }
+                    }
+                }
+            }
+            ii = ins.next
+        }
+    }
+    << elided
+}
+
+pub fn opt_clone_elide(f $&mir.MFn, gw &GvnWork) bool {
+    if f.blocks.len == 0 || f.blocks.len > GVN_MAX_BLOCKS ||
+       f.instrs.len == 0 || f.instrs.len > GVN_MAX_INSTRS ||
+       f.locals_nslots.len == 0 {
+        << false
+    }
+    $changed := false
+    for _ in 0:16 {
+        nt := f.temps.len
+        $def_cnt := []int{}
+        $def_ii := []int{}
+        $addr_local := []int{}
+        $addr_off := []int{}
+        for _ in 0:nt {
+            def_cnt.push(0)
+            def_ii.push(-1)
+            addr_local.push(-1)
+            addr_off.push(0)
+        }
+        $cands := []int{}
+        $cand_bis := []int{}
+        for bi in 0:f.blocks.len {
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                if mir.fold_defines(ins.kind) && ins.a >= 0 && ins.a < nt {
+                    def_cnt[ins.a] = def_cnt[ins.a] + 1
+                    def_ii[ins.a] = ii
+                    if ins.kind == mir.MI_ADDR {
+                        addr_local[ins.a] = ins.b
+                    }
+                }
+                if ins.kind == mir.MI_CALL && mir.mfn_sval_eq(f, ins.sym, rtabi.RT_BYTES_NEW) {
+                    cands.push(ii)
+                    cand_bis.push(bi)
+                }
+                ii = ins.next
+            }
+        }
+        for t in 0:nt {
+            if def_cnt[t] != 1 {
+                addr_local[t] = -1
+                addr_off[t] = 0
+            }
+        }
+        if cands.len == 0 { <- }
+        for _ in 0:4 {
+            $prog := false
+            for bi in 0:f.blocks.len {
+                $ii := f.blocks[bi].head
+                while ii >= 0 {
+                    ins := &f.instrs[ii]
+                    a := ins.a
+                    if a >= 0 && a < nt && def_cnt[a] == 1 && addr_local[a] < 0 {
+                        if ins.kind == mir.MI_COPY && ins.b >= 0 && ins.b < nt && addr_local[ins.b] >= 0 {
+                            addr_local[a] = addr_local[ins.b]
+                            addr_off[a] = addr_off[ins.b]
+                            prog = true
+                        } else if ins.kind == mir.MI_BIN && ins.b == mir.BIN_ADD {
+                            $base := -1
+                            $delta := 0
+                            if ins.c >= 0 && ins.c < nt && addr_local[ins.c] >= 0 && ins.d <= -2 {
+                                base = ins.c
+                                delta = f.consts[0 - ins.d - 2]
+                            } else if ins.d >= 0 && ins.d < nt && addr_local[ins.d] >= 0 && ins.c <= -2 {
+                                base = ins.d
+                                delta = f.consts[0 - ins.c - 2]
+                            }
+                            if base >= 0 {
+                                al := addr_local[base]
+                                noff := addr_off[base] + delta
+                                if al >= 0 && al < f.locals_nslots.len && noff >= 0 && noff < f.locals_nslots[al] * 8 {
+                                    addr_local[a] = al
+                                    addr_off[a] = noff
+                                    prog = true
+                                }
+                            }
+                        }
+                    }
+                    ii = ins.next
+                }
+            }
+            if !prog { <- }
+        }
+        $loc_escaped := []bool{}
+        $loc_fresh_buf := []bool{}
+        $buf_owner := []int{}
+        ce_analyze_locals(f, gw, &def_cnt, &def_ii, &addr_local, &addr_off, $&loc_escaped, $&loc_fresh_buf, $&buf_owner)
+        $pass_changed := false
+        for ki in 0:cands.len {
+            if ce_try_elide_one(f, gw, cands[ki], cand_bis[ki], &def_cnt, &def_ii, &addr_local, &addr_off, &loc_escaped, &loc_fresh_buf, &buf_owner) ||
+               ce_try_dead_src_move(f, cands[ki], cand_bis[ki], &def_cnt, &def_ii, &addr_local, &addr_off, &loc_escaped) {
+                changed = true
+                pass_changed = true
+                <-
+            }
+        }
+        if !pass_changed { <- }
+    }
+    if ce_elide_zero_cap_frees(f, gw) {
+        changed = true
+    }
+    << changed
+}
+
+fn dr_is_pure_nonmem(ins &mir.MInstr) bool {
+    k := ins.kind
+    << k == mir.MI_NOP || k == mir.MI_ADDR || k == mir.MI_COPY ||
+       (k == mir.MI_BIN && ins.b == mir.BIN_ADD)
+}
+
+fn dr_emit_call(f $&mir.MFn, bb int, label &string, args &[]int, line int, sc int) int {
+    $first := -1
+    $prev := -1
+    for i in 0:args.len {
+        ni := f.margs.len
+        f.margs.push(mir.MArg{v: args[i], next: -1})
+        if prev < 0 { first = ni } else { f.margs[prev].next = ni }
+        prev = ni
+    }
+    d := mir.alloc_temp(f)
+    $ins := mir.minstr_new(mir.MI_CALL)
+    ins.a = d
+    ins.c = first
+    ins.sym = mir.mfn_intern_sval(f, label)
+    ins.line = line
+    ins.scope_id = sc
+    << mir.emit_to_bb(f, bb, ~ins)
+}
+
+fn dr_emit_bin(f $&mir.MFn, bb int, op int, c int, d int, line int, sc int) int {
+    dst := mir.alloc_temp(f)
+    $ins := mir.minstr_new(mir.MI_BIN)
+    ins.a = dst
+    ins.b = op
+    ins.c = c
+    ins.d = d
+    ins.line = line
+    ins.scope_id = sc
+    _ := mir.emit_to_bb(f, bb, ~ins)
+    << dst
+}

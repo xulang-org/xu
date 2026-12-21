@@ -1,0 +1,2621 @@
+@xu/codegen
+// Baseline Thumb-2 (ARMv7E-M) instruction selection for typed MIR, bare
+// metal on the Arm MPS2 AN386 board (Cortex-M4, as emulated by QEMU).
+//
+// The rv32_base.xu model: every temp is an 8-byte frame slot computed as
+// a low/high register pair; f64 arithmetic and 64-bit division call
+// runtime/core softfloat.xu.
+//   - argument 0 in r0:r1, 1 in r2:r3, the rest at [sp + 8*(i-2)] of the
+//     caller's outgoing area; result in r0:r1
+//   - frame: [r11] saved r11, [r11+8] lr (8-byte words), sp = r11 - frame
+//   - r10 holds the runtime state block
+// Code addresses carry the Thumb bit. The image starts with the vector
+// table and is linked at address 0.
+
+#xu/rtabi
+#xu/mir
+#xu/mc
+
+const TH_R0 = 0
+const TH_R1 = 1
+const TH_R2 = 2
+const TH_R3 = 3
+const TH_AL = 4
+const TH_AH = 5
+const TH_BL = 6
+const TH_BH = 7
+const TH_T5 = 8
+const TH_AT = 9
+const TH_STATE = 10
+const TH_FP = 11
+const TH_T4 = 12
+const TH_SP = 13
+const TH_LR = 14
+
+const TH_EQ = 0
+const TH_NE = 1
+const TH_CS = 2
+const TH_CC = 3
+const TH_HI = 8
+const TH_LS = 9
+const TH_GE = 10
+const TH_LT = 11
+
+// MPS2 AN386 memory map
+const TH_UART = 1073758208      // 0x40004000 CMSDK APB UART0
+const TH_STACK_TOP = 541065216  // 0x20400000, end of SSRAM2/3
+const TH_HEAP_CUR = 536870912   // 0x20000000: the heap cursor word
+const TH_SEMI_BLOCK = 536870920 // 0x20000008: semihosting parameters
+const TH_HEAP_BASE = 553648128  // 0x21000000, 16 MiB PSRAM
+const TH_HEAP_END = 570425344   // 0x22000000
+
+// ===== encoders =====
+
+fn t16(cb $&mc.CodeBuffer, h int) {
+    cb.emit_u8(h & 255)
+    cb.emit_u8((h >> 8) & 255)
+}
+
+fn t32(cb $&mc.CodeBuffer, w int) {
+    t16(cb, (w >> 16) & 0xffff)
+    t16(cb, w & 0xffff)
+}
+
+// Three-register data processing (add.w, and.w, ...): base | rn, rd, rm.
+fn th_rrr(cb $&mc.CodeBuffer, base int, rd int, rn int, rm int) {
+    t32(cb, base | (rn << 16) | (rd << 8) | rm)
+}
+
+fn th_li(cb $&mc.CodeBuffer, rd int, v int) {
+    u := v & 4294967295
+    if rd < 8 && u >= 0 && u <= 255 {
+        t16(cb, 0x2000 | (rd << 8) | u)
+        <<
+    }
+    if u == 4294967295 {
+        t32(cb, 0xF04F30FF | (rd << 8))
+        <<
+    }
+    if (u >> 8) == 16777215 {
+        t32(cb, 0xF06F0000 | (rd << 8) | ((u ^ 4294967295) & 255))
+        <<
+    }
+    lo := u & 0xffff
+    hi := (u >> 16) & 0xffff
+    if hi != 0 {
+        if hi == lo {
+            if (lo >> 8) == 0 {
+                t32(cb, 0xF04F0000 | (rd << 8) | th_imm12(0x100 | lo))
+                <<
+            }
+            if (lo & 255) == 0 {
+                t32(cb, 0xF04F0000 | (rd << 8) | th_imm12(0x200 | (lo >> 8)))
+                <<
+            }
+            if (lo & 255) == (lo >> 8) {
+                t32(cb, 0xF04F0000 | (rd << 8) | th_imm12(0x300 | (lo & 255)))
+                <<
+            }
+        }
+        $msb := 31
+        while msb > 15 && ((u >> msb) & 1) == 0 {
+            msb -= 1
+        }
+        shift := msb - 7
+        b8 := (u >> shift) & 255
+        if (b8 << shift) == u {
+            rot := 32 - shift
+            t32(cb, 0xF04F0000 | (rd << 8) | th_imm12((rot << 7) | (b8 & 127)))
+            <<
+        }
+    }
+    t32(cb, mc.thumb_mov16_word(0xF2400000, rd, lo))
+    if hi != 0 {
+        t32(cb, mc.thumb_mov16_word(0xF2C00000, rd, hi))
+    }
+}
+
+fn th_li_noflags(cb $&mc.CodeBuffer, rd int, v int) {
+    u := v & 4294967295
+    if u >= 0 && u <= 255 {
+        t32(cb, 0xF04F0000 | (rd << 8) | u)
+        <<
+    }
+    th_li(cb, rd, v)
+}
+
+fn th_mov(cb $&mc.CodeBuffer, rd int, rm int) {
+    t16(cb, 0x4600 | ((rd >> 3) << 7) | (rm << 3) | (rd & 7))
+}
+
+fn th_movz(cb $&mc.CodeBuffer, rd int) {
+    if rd < 8 {
+        t16(cb, 0x2000 | (rd << 8))
+        <<
+    }
+    t32(cb, 0xF04F0000 | (rd << 8))
+}
+
+// Shift by an immediate: kind 0 lsl, 1 lsr, 2 asr.
+fn th_shi(cb $&mc.CodeBuffer, kind int, rd int, rm int, n int) {
+    if rd < 8 && rm < 8 {
+        if n == 0 {
+            if rd != rm {
+                th_mov(cb, rd, rm)
+            }
+            <<
+        }
+        if kind == 0 && n >= 1 && n <= 31 {
+            t16(cb, 0x0000 | (n << 6) | (rm << 3) | rd)
+            <<
+        }
+        if kind == 1 && n >= 1 && n <= 32 {
+            t16(cb, 0x0800 | ((n & 31) << 6) | (rm << 3) | rd)
+            <<
+        }
+        if kind == 2 && n >= 1 && n <= 32 {
+            t16(cb, 0x1000 | ((n & 31) << 6) | (rm << 3) | rd)
+            <<
+        }
+    }
+    t32(cb, 0xEA4F0000 | (((n >> 2) & 7) << 12) | (rd << 8) | ((n & 3) << 6) | (kind << 4) | rm)
+}
+
+fn th_cmp_rr(cb $&mc.CodeBuffer, rn int, rm int) {
+    if rn < 8 && rm < 8 {
+        t16(cb, 0x4280 | (rm << 3) | rn)
+        <<
+    }
+    if rn < 15 && rm < 15 {
+        t16(cb, 0x4500 | ((rn >> 3) << 7) | (rm << 3) | (rn & 7))
+        <<
+    }
+    th_rrr(cb, 0xEBB00F00, 0, rn, rm)
+}
+
+fn th_bx_lr(cb $&mc.CodeBuffer) {
+    t16(cb, 0x4770)
+}
+
+fn th_blx(cb $&mc.CodeBuffer, rm int) {
+    t16(cb, 0x4780 | (rm << 3))
+}
+
+fn th_trap(cb $&mc.CodeBuffer) {
+    t16(cb, 0xDE00)
+}
+
+fn th_imm12(imm int) int {
+    << (((imm >> 11) & 1) << 26) | (((imm >> 8) & 7) << 12) | (imm & 0xff)
+}
+
+// rd = rn + imm for any imm (uses AT for large values).
+fn th_add_imm(cb $&mc.CodeBuffer, rd int, rn int, imm int) {
+    if imm == 0 {
+        if rd != rn {
+            th_mov(cb, rd, rn)
+        }
+        <<
+    }
+    if rd == TH_SP && rn == TH_SP && (imm & 3) == 0 {
+        if imm > 0 && imm <= 508 {
+            t16(cb, 0xB000 | (imm >> 2))
+            <<
+        }
+        if imm < 0 && imm >= -508 {
+            t16(cb, 0xB080 | ((0 - imm) >> 2))
+            <<
+        }
+    }
+    if rn == TH_SP && rd < 8 && imm >= 0 && imm <= 1020 && (imm & 3) == 0 {
+        t16(cb, 0xA800 | (rd << 8) | (imm >> 2))
+        <<
+    }
+    if rd == rn && rd < 8 {
+        if imm > 0 && imm <= 255 {
+            t16(cb, 0x3000 | (rd << 8) | imm)
+            <<
+        }
+        if imm < 0 && imm >= -255 {
+            t16(cb, 0x3800 | (rd << 8) | (0 - imm))
+            <<
+        }
+    }
+    if rd < 8 && rn < 8 {
+        if imm > 0 && imm <= 7 {
+            t16(cb, 0x1C00 | (imm << 6) | (rn << 3) | rd)
+            <<
+        }
+        if imm < 0 && imm >= -7 {
+            t16(cb, 0x1E00 | ((0 - imm) << 6) | (rn << 3) | rd)
+            <<
+        }
+    }
+    if imm >= 0 && imm < 4096 {
+        t32(cb, 0xF2000000 | (rn << 16) | (rd << 8) | th_imm12(imm))
+        <<
+    }
+    if imm < 0 && imm > -4096 {
+        t32(cb, 0xF2A00000 | (rn << 16) | (rd << 8) | th_imm12(0 - imm))
+        <<
+    }
+    th_li(cb, TH_AT, imm)
+    if rd == rn {
+        t16(cb, 0x4400 | ((rd >> 3) << 7) | (TH_AT << 3) | (rd & 7))
+    } else {
+        th_rrr(cb, 0xEB000000, rd, rn, TH_AT)
+    }
+}
+
+// Load/store of a 32-bit word, or width 1/2 zero-extended, at [rn + off].
+fn th_mem(cb $&mc.CodeBuffer, store bool, width int, rt int, rn int, off int) {
+    if width == 4 && rn == TH_SP && rt < 8 && off >= 0 && off <= 1020 && (off & 3) == 0 {
+        if store {
+            t16(cb, 0x9000 | (rt << 8) | (off >> 2))
+        } else {
+            t16(cb, 0x9800 | (rt << 8) | (off >> 2))
+        }
+        <<
+    }
+    if width == 4 && rn < 8 && rt < 8 && off >= 0 && off <= 124 && (off & 3) == 0 {
+        if store {
+            t16(cb, 0x6000 | ((off >> 2) << 6) | (rn << 3) | rt)
+        } else {
+            t16(cb, 0x6800 | ((off >> 2) << 6) | (rn << 3) | rt)
+        }
+        <<
+    }
+    if width == 1 && rn < 8 && rt < 8 && off >= 0 && off <= 31 {
+        if store {
+            t16(cb, 0x7000 | (off << 6) | (rn << 3) | rt)
+        } else {
+            t16(cb, 0x7800 | (off << 6) | (rn << 3) | rt)
+        }
+        <<
+    }
+    if width == 2 && rn < 8 && rt < 8 && off >= 0 && off <= 62 && (off & 1) == 0 {
+        if store {
+            t16(cb, 0x8000 | ((off >> 1) << 6) | (rn << 3) | rt)
+        } else {
+            t16(cb, 0x8800 | ((off >> 1) << 6) | (rn << 3) | rt)
+        }
+        <<
+    }
+    if off >= -255 && off < 0 && rn != 15 && rt != 13 && rt != 15 {
+        $neg_op := 0xF8500C00
+        if store {
+            neg_op = 0xF8400C00
+            if width == 1 { neg_op = 0xF8000C00 }
+            else if width == 2 { neg_op = 0xF8200C00 }
+        } else {
+            if width == 1 { neg_op = 0xF8100C00 }
+            else if width == 2 { neg_op = 0xF8300C00 }
+        }
+        t32(cb, neg_op | (rn << 16) | (rt << 12) | (0 - off))
+        <<
+    }
+    $base := rn
+    $o := off
+    if off < 0 || off >= 4096 {
+        th_li(cb, TH_AT, off)
+        t16(cb, 0x4400 | ((TH_AT >> 3) << 7) | (rn << 3) | (TH_AT & 7))
+        base = TH_AT
+        o = 0
+    }
+    $op := 0xF8D00000
+    if store {
+        op = 0xF8C00000
+        if width == 1 { op = 0xF8800000 }
+        else if width == 2 { op = 0xF8A00000 }
+    } else {
+        if width == 1 { op = 0xF8900000 }
+        else if width == 2 { op = 0xF8B00000 }
+    }
+    t32(cb, op | (base << 16) | (rt << 12) | o)
+}
+
+fn th_ldr(cb $&mc.CodeBuffer, rt int, rn int, off int) {
+    th_mem(cb, false, 4, rt, rn, off)
+}
+
+fn th_str(cb $&mc.CodeBuffer, rt int, rn int, off int) {
+    th_mem(cb, true, 4, rt, rn, off)
+}
+
+fn th_ld_pair(cb $&mc.CodeBuffer, lo int, hi int, rn int, off int) {
+    if rn < 8 && lo < 8 && hi < 8 && off >= 0 && off <= 120 && (off & 3) == 0 {
+        if lo == rn {
+            th_ldr(cb, hi, rn, off + 4)
+            th_ldr(cb, lo, rn, off)
+        } else {
+            th_ldr(cb, lo, rn, off)
+            th_ldr(cb, hi, rn, off + 4)
+        }
+        <<
+    }
+    if (rn == TH_SP || rn == TH_FP) && off >= 0 && off <= 1020 && (off & 3) == 0 && lo != hi && lo != rn && hi != rn && lo != 13 && lo != 15 && hi != 13 && hi != 15 {
+        t32(cb, 0xE9D00000 | (rn << 16) | (lo << 12) | (hi << 8) | (off >> 2))
+        <<
+    }
+    if (off >= 0 && off <= 4091) || (off >= -255 && off <= -4 && rn != 15) {
+        if lo == rn {
+            th_ldr(cb, hi, rn, off + 4)
+            th_ldr(cb, lo, rn, off)
+        } else {
+            th_ldr(cb, lo, rn, off)
+            th_ldr(cb, hi, rn, off + 4)
+        }
+        <<
+    }
+    th_li(cb, TH_AT, off)
+    t16(cb, 0x4400 | ((TH_AT >> 3) << 7) | (rn << 3) | (TH_AT & 7))
+    if lo == TH_AT {
+        t32(cb, 0xF8D00000 | (TH_AT << 16) | (hi << 12) | 4)
+        t32(cb, 0xF8D00000 | (TH_AT << 16) | (lo << 12))
+    } else {
+        t32(cb, 0xF8D00000 | (TH_AT << 16) | (lo << 12))
+        t32(cb, 0xF8D00000 | (TH_AT << 16) | (hi << 12) | 4)
+    }
+}
+
+fn th_st_pair(cb $&mc.CodeBuffer, lo int, hi int, rn int, off int) {
+    if rn < 8 && lo < 8 && hi < 8 && off >= 0 && off <= 120 && (off & 3) == 0 {
+        th_str(cb, lo, rn, off)
+        th_str(cb, hi, rn, off + 4)
+        <<
+    }
+    if (rn == TH_SP || rn == TH_FP) && off >= 0 && off <= 1020 && (off & 3) == 0 && lo != 13 && lo != 15 && hi != 13 && hi != 15 {
+        t32(cb, 0xE9C00000 | (rn << 16) | (lo << 12) | (hi << 8) | (off >> 2))
+        <<
+    }
+    if (off >= 0 && off <= 4091) || (off >= -255 && off <= -4 && rn != 15) {
+        th_str(cb, lo, rn, off)
+        th_str(cb, hi, rn, off + 4)
+        <<
+    }
+    th_li(cb, TH_AT, off)
+    t16(cb, 0x4400 | ((TH_AT >> 3) << 7) | (rn << 3) | (TH_AT & 7))
+    t32(cb, 0xF8C00000 | (TH_AT << 16) | (lo << 12))
+    t32(cb, 0xF8C00000 | (TH_AT << 16) | (hi << 12) | 4)
+}
+
+fn th_call(cb $&mc.CodeBuffer, relocs $&[]mc.Reloc, label string) {
+    relocs.push(mc.reloc_new(cb.len(), label + "", mc.RELOC_THUMB_CALL, 0))
+    t32(cb, 0)
+}
+
+fn th_jump(cb $&mc.CodeBuffer, relocs $&[]mc.Reloc, label string) {
+    relocs.push(mc.reloc_new(cb.len(), label + "", mc.RELOC_THUMB_JUMP, 0))
+    t32(cb, 0)
+}
+
+// rd = address of label (+ addend) via movw/movt/add rd, pc.
+fn th_adr(cb $&mc.CodeBuffer, relocs $&[]mc.Reloc, rd int, label string, addend int) {
+    relocs.push(mc.reloc_new(cb.len(), label + "", mc.RELOC_THUMB_PCREL, addend))
+    t32(cb, mc.thumb_mov16_word(0xF2400000, rd, 0))
+    t32(cb, mc.thumb_mov16_word(0xF2C00000, rd, 0))
+    t16(cb, 0x4478 | ((rd >> 3) << 7) | (rd & 7))
+}
+
+// Short conditional (cond >= 0) or unconditional branch, patched once the
+// target is known; within +-256 (+-2048) bytes.
+fn th_b_here(cb $&mc.CodeBuffer) int {
+    pos := cb.len()
+    t16(cb, 0)
+    << pos
+}
+
+fn th_b_patch(cb $&mc.CodeBuffer, pos int, cond int, target int) {
+    off := (target - (pos + 4)) >> 1
+    $h := 0xE000 | (off & 0x7ff)
+    if cond >= 0 {
+        h = 0xD000 | (cond << 8) | (off & 0xff)
+    }
+    cb.patch_u8(pos, h & 255)
+    cb.patch_u8(pos + 1, (h >> 8) & 255)
+}
+
+// AL = flags satisfy cond, AH = 0.
+fn th_setcc(cb $&mc.CodeBuffer, cond int) {
+    $mask := 12
+    if (cond & 1) != 0 {
+        mask = 4
+    }
+    t16(cb, 0xBF00 | (cond << 4) | mask)
+    t16(cb, 0x2000 | (TH_AL << 8) | 1)
+    t16(cb, 0x2000 | (TH_AL << 8))
+    th_movz(cb, TH_AH)
+}
+
+// ===== frame & dead-slot coloring =====
+
+fn th_defines_temp(k int) bool {
+    << k == mir.MI_LOAD_LOCAL || k == mir.MI_ADDR || k == mir.MI_LOAD_PTR ||
+       k == mir.MI_VOLATILE_LOAD || k == mir.MI_BIN || k == mir.MI_UN ||
+       k == mir.MI_COPY || k == mir.MI_CALL || k == mir.MI_CALL_IND ||
+       k == mir.MI_STR_CONST || k == mir.MI_LOAD_FN_ADDR || k == mir.MI_SELECT
+}
+
+fn th_mark_use(v int, bi int, pos int, ukind int, def_blk &[]int, def_pos &[]int, uses $&[]int, cross_blk $&[]bool, last_use_pos $&[]int, last_use_kind $&[]int) {
+    if v < 0 || v >= uses.len { << }
+    uses[v] += 1
+    if def_blk[v] != bi || pos <= def_pos[v] {
+        cross_blk[v] = true
+    } else if pos > last_use_pos[v] {
+        last_use_pos[v] = pos
+        last_use_kind[v] = ukind
+    } else if pos == last_use_pos[v] && ukind == 0 {
+        last_use_kind[v] = 0
+    }
+}
+
+fn th_val_zext32(f &mir.MFn, v int, temp_zext32 &[]bool) bool {
+    if v <= -2 {
+        c := f.consts[0 - v - 2]
+        << ((c >> 32) & 4294967295) == 0
+    }
+    if v >= 0 && v < temp_zext32.len {
+        << temp_zext32[v]
+    }
+    << false
+}
+
+fn th_is_cmp_op(op int) bool {
+    << op == mir.BIN_EQ || op == mir.BIN_NE || op == mir.BIN_LT ||
+       op == mir.BIN_GE || op == mir.BIN_GT || op == mir.BIN_LE
+}
+
+fn th_flip_cmp_op(op int) int {
+    if op == mir.BIN_LT { << mir.BIN_GT }
+    if op == mir.BIN_GT { << mir.BIN_LT }
+    if op == mir.BIN_LE { << mir.BIN_GE }
+    if op == mir.BIN_GE { << mir.BIN_LE }
+    << op
+}
+
+fn th_zext32_cmp_cond(op int) int {
+    if op == mir.BIN_EQ { << TH_EQ }
+    if op == mir.BIN_NE { << TH_NE }
+    if op == mir.BIN_LT { << TH_CC }
+    if op == mir.BIN_GE { << TH_CS }
+    if op == mir.BIN_GT { << TH_HI }
+    << TH_LS
+}
+
+fn th_snap_ubits(bits int) int {
+    if bits <= 0 { << 0 }
+    if bits <= 8 { << 8 }
+    if bits <= 16 { << 16 }
+    if bits <= 24 { << 24 }
+    if bits <= 32 { << 32 }
+    << 64
+}
+
+fn th_val_ubits(f &mir.MFn, v int, temp_ubits &[]int) int {
+    if v <= -2 {
+        c := f.consts[0 - v - 2]
+        if c == 0 { << 0 }
+        if ((c >> 32) & 4294967295) != 0 { << 64 }
+        if c <= 255 { << 8 }
+        if c <= 65535 { << 16 }
+        if c <= 16777215 { << 24 }
+        << 32
+    }
+    if v >= 0 && v < temp_ubits.len {
+        << temp_ubits[v]
+    }
+    << 64
+}
+
+fn th_ins_def_ubits(f &mir.MFn, ins &mir.MInstr, temp_ubits &[]int, local_ubits &[]int) int {
+    k := ins.kind
+    if k == mir.MI_ADDR || k == mir.MI_STR_CONST || k == mir.MI_LOAD_FN_ADDR {
+        << 32
+    }
+    if k == mir.MI_LOAD_PTR || k == mir.MI_VOLATILE_LOAD {
+        if ins.d == 1 { << 8 }
+        if ins.d == 2 { << 16 }
+        if ins.d == 4 { << 32 }
+        << 64
+    }
+    if k == mir.MI_COPY {
+        << th_val_ubits(f, ins.b, temp_ubits)
+    }
+    if k == mir.MI_SELECT {
+        u1 := th_val_ubits(f, ins.c, temp_ubits)
+        u2 := th_val_ubits(f, ins.d, temp_ubits)
+        if u1 >= u2 { << u1 }
+        << u2
+    }
+    if k == mir.MI_LOAD_LOCAL {
+        if ins.c <= 0 && ins.b >= 0 && ins.b < local_ubits.len {
+            << local_ubits[ins.b]
+        }
+        << 64
+    }
+    if k == mir.MI_BIN {
+        op := ins.b
+        if th_is_cmp_op(op) || op == mir.BIN_FEQ || op == mir.BIN_FNE ||
+           op == mir.BIN_FLT || op == mir.BIN_FGT || op == mir.BIN_FLE || op == mir.BIN_FGE {
+            << 8
+        }
+        u1 := th_val_ubits(f, ins.c, temp_ubits)
+        u2 := th_val_ubits(f, ins.d, temp_ubits)
+        if op == mir.BIN_AND {
+            if u1 <= u2 { << u1 }
+            << u2
+        }
+        if op == mir.BIN_OR || op == mir.BIN_XOR {
+            if u1 >= u2 { << u1 }
+            << u2
+        }
+        if op == mir.BIN_SHR {
+            if u1 <= 32 {
+                if u1 == 0 { << 0 }
+                if ins.d <= -2 {
+                    sh := f.consts[0 - ins.d - 2] & 63
+                    << th_snap_ubits(u1 - sh)
+                }
+                << u1
+            }
+            << 64
+        }
+        if op == mir.BIN_SHL {
+            if ins.d <= -2 && u1 <= 32 {
+                if u1 == 0 { << 0 }
+                sh := f.consts[0 - ins.d - 2] & 63
+                << th_snap_ubits(u1 + sh)
+            }
+            << 64
+        }
+        if op == mir.BIN_ADD {
+            if u1 == 0 { << u2 }
+            if u2 == 0 { << u1 }
+            $m := u1
+            if u2 > m { m = u2 }
+            if m <= 24 { << th_snap_ubits(m + 8) }
+            << 64
+        }
+        if op == mir.BIN_MUL {
+            if u1 == 0 || u2 == 0 { << 0 }
+            if u1 <= 32 && u2 <= 32 && u1 + u2 <= 32 {
+                << th_snap_ubits(u1 + u2)
+            }
+            << 64
+        }
+        if op == mir.BIN_DIV {
+            if u1 <= 32 && (u2 <= 32 || (ins.d <= -2 && f.consts[0 - ins.d - 2] > 0)) {
+                if ins.d <= -2 {
+                    pk := r32_pow2_shift62(f.consts[0 - ins.d - 2])
+                    if pk >= 1 { << th_snap_ubits(u1 - pk) }
+                }
+                << u1
+            }
+            << 64
+        }
+        if op == mir.BIN_MOD {
+            if u1 <= 32 && (u2 <= 32 || (ins.d <= -2 && f.consts[0 - ins.d - 2] > 0)) {
+                if ins.d <= -2 && f.consts[0 - ins.d - 2] > 0 {
+                    dc := f.consts[0 - ins.d - 2] - 1
+                    $du := 32
+                    if dc == 0 { du = 0 }
+                    else if dc <= 255 { du = 8 }
+                    else if dc <= 65535 { du = 16 }
+                    else if dc <= 16777215 { du = 24 }
+                    if du < u1 { << du }
+                }
+                << u1
+            }
+            << 64
+        }
+    }
+    << 64
+}
+
+fn th_next_non_nop(f &mir.MFn, start_ii int) int {
+    $ii := start_ii
+    while ii >= 0 {
+        if f.instrs[ii].kind != mir.MI_NOP {
+            << ii
+        }
+        ii = f.instrs[ii].next
+    }
+    << -1
+}
+
+fn th_analyze_frame(f &mir.MFn, out_fwd_next $&[]bool, out_temp_zext32 $&[]bool, out_local_zext32 $&[]bool, out_local_addr_taken $&[]bool) A64Frame {
+    nt := f.temps.len
+    nl := f.locals.len
+    $def_blk := []int{}
+    $def_pos := []int{}
+    $def_cnt := []int{}
+    $last_use_pos := []int{}
+    $last_use_kind := []int{}
+    $uses := []int{}
+    $cross_blk := []bool{}
+    $pool_idx := []int{}
+    for _ in 0:nt {
+        def_blk.push(-1)
+        def_pos.push(-1)
+        def_cnt.push(0)
+        last_use_pos.push(-1)
+        last_use_kind.push(0)
+        uses.push(0)
+        cross_blk.push(false)
+        pool_idx.push(-1)
+        out_fwd_next.push(false)
+        out_temp_zext32.push(false)
+    }
+    $local_used := []bool{}
+    $local_has_store := []bool{}
+    for _ in 0:nl {
+        local_used.push(false)
+        local_has_store.push(false)
+        out_local_zext32.push(false)
+        out_local_addr_taken.push(false)
+    }
+
+    $max_args := 0
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        $pos := 0
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_NOP {
+                ii = ins.next
+                ->
+            }
+            if th_defines_temp(k) && ins.a >= 0 && ins.a < nt {
+                t := ins.a
+                def_cnt[t] += 1
+                if def_blk[t] == -1 {
+                    def_blk[t] = bi
+                    def_pos[t] = pos
+                } else {
+                    cross_blk[t] = true
+                }
+            }
+            if k == mir.MI_LOAD_LOCAL && ins.b >= 0 && ins.b < nl {
+                local_used[ins.b] = true
+            } else if k == mir.MI_ADDR && ins.b >= 0 && ins.b < nl {
+                local_used[ins.b] = true
+                out_local_addr_taken[ins.b] = true
+            } else if k == mir.MI_STORE_LOCAL && ins.a >= 0 && ins.a < nl {
+                local_used[ins.a] = true
+                local_has_store[ins.a] = true
+            }
+            if k == mir.MI_CALL || k == mir.MI_CALL_IND {
+                $n := 0
+                $a := ins.c
+                while a >= 0 {
+                    n += 1
+                    a = f.margs[a].next
+                }
+                if n > max_args { max_args = n }
+            }
+            pos += 1
+            ii = ins.next
+        }
+    }
+
+    // Phase-10 6-level monotone unsigned bit-width (ubits in {0,8,16,24,32,64}) fixed-point zext32 analysis.
+    $temp_ubits := []int{}
+    for t in 0:nt {
+        $ns := 1
+        if t < f.temps_nslots.len && f.temps_nslots[t] > 1 { ns = f.temps_nslots[t] }
+        if def_cnt[t] == 1 && ns <= 1 {
+            temp_ubits.push(0)
+        } else {
+            temp_ubits.push(64)
+        }
+    }
+    $local_ubits := []int{}
+    for l in 0:nl {
+        $ns := 1
+        if l < f.locals_nslots.len && f.locals_nslots[l] > 1 { ns = f.locals_nslots[l] }
+        if l >= f.nparams && ns <= 1 && !out_local_addr_taken[l] && local_has_store[l] {
+            local_ubits.push(0)
+        } else {
+            local_ubits.push(64)
+        }
+    }
+    $z_changed := true
+    while z_changed {
+        z_changed = false
+        for bi in 0:f.blocks.len {
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                k := ins.kind
+                if k != mir.MI_NOP {
+                    if th_defines_temp(k) && ins.a >= 0 && ins.a < nt && temp_ubits[ins.a] < 64 {
+                        u := th_ins_def_ubits(f, ins, &temp_ubits, &local_ubits)
+                        if u > temp_ubits[ins.a] {
+                            temp_ubits[ins.a] = u
+                            z_changed = true
+                        }
+                    }
+                    if k == mir.MI_STORE_LOCAL && ins.a >= 0 && ins.a < nl && local_ubits[ins.a] < 64 {
+                        $u := 64
+                        if ins.c <= 0 {
+                            u = th_val_ubits(f, ins.b, &temp_ubits)
+                        }
+                        if u > local_ubits[ins.a] {
+                            local_ubits[ins.a] = u
+                            z_changed = true
+                        }
+                    }
+                }
+                ii = ins.next
+            }
+        }
+    }
+    for t in 0:nt {
+        out_temp_zext32[t] = temp_ubits[t] <= 32
+    }
+    for l in 0:nl {
+        out_local_zext32[l] = local_ubits[l] <= 32
+    }
+
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        $pos := 0
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_NOP {
+                ii = ins.next
+                ->
+            }
+            if k == mir.MI_STORE_LOCAL || k == mir.MI_LOAD_PTR || k == mir.MI_VOLATILE_LOAD || k == mir.MI_COPY {
+                th_mark_use(ins.b, bi, pos, 1, &def_blk, &def_pos, $&uses, $&cross_blk, $&last_use_pos, $&last_use_kind)
+            } else if k == mir.MI_STORE_PTR || k == mir.MI_VOLATILE_STORE {
+                th_mark_use(ins.a, bi, pos, 1, &def_blk, &def_pos, $&uses, $&cross_blk, $&last_use_pos, $&last_use_kind)
+                th_mark_use(ins.b, bi, pos, 1, &def_blk, &def_pos, $&uses, $&cross_blk, $&last_use_pos, $&last_use_kind)
+            } else if k == mir.MI_BIN {
+                th_mark_use(ins.c, bi, pos, 1, &def_blk, &def_pos, $&uses, $&cross_blk, $&last_use_pos, $&last_use_kind)
+                th_mark_use(ins.d, bi, pos, 1, &def_blk, &def_pos, $&uses, $&cross_blk, $&last_use_pos, $&last_use_kind)
+            } else if k == mir.MI_UN {
+                th_mark_use(ins.c, bi, pos, 1, &def_blk, &def_pos, $&uses, $&cross_blk, $&last_use_pos, $&last_use_kind)
+            } else if k == mir.MI_SELECT {
+                th_mark_use(ins.b, bi, pos, 1, &def_blk, &def_pos, $&uses, $&cross_blk, $&last_use_pos, $&last_use_kind)
+                th_mark_use(ins.c, bi, pos, 0, &def_blk, &def_pos, $&uses, $&cross_blk, $&last_use_pos, $&last_use_kind)
+                th_mark_use(ins.d, bi, pos, 0, &def_blk, &def_pos, $&uses, $&cross_blk, $&last_use_pos, $&last_use_kind)
+            } else if k == mir.MI_CALL {
+                $a := ins.c
+                $ai := 0
+                while a >= 0 {
+                    $uk := 0
+                    if ai <= 2 { uk = 1 }
+                    th_mark_use(f.margs[a].v, bi, pos, uk, &def_blk, &def_pos, $&uses, $&cross_blk, $&last_use_pos, $&last_use_kind)
+                    ai += 1
+                    a = f.margs[a].next
+                }
+            } else if k == mir.MI_CALL_IND {
+                $a := ins.c
+                $ai := 0
+                while a >= 0 {
+                    $uk := 0
+                    if ai <= 2 { uk = 1 }
+                    th_mark_use(f.margs[a].v, bi, pos, uk, &def_blk, &def_pos, $&uses, $&cross_blk, $&last_use_pos, $&last_use_kind)
+                    ai += 1
+                    a = f.margs[a].next
+                }
+                $fn_uk := 0
+                if ai <= 2 { fn_uk = 1 }
+                th_mark_use(ins.b, bi, pos, fn_uk, &def_blk, &def_pos, $&uses, $&cross_blk, $&last_use_pos, $&last_use_kind)
+            } else if k == mir.MI_ASM && ins.c >= 0 {
+                $a := ins.c
+                while a >= 0 {
+                    th_mark_use(f.margs[a].v, bi, pos, 0, &def_blk, &def_pos, $&uses, $&cross_blk, $&last_use_pos, $&last_use_kind)
+                    a = f.margs[a].next
+                }
+            }
+            pos += 1
+            ii = ins.next
+        }
+        blk := &f.blocks[bi]
+        if blk.tkind == mir.TKIND_RETURN || blk.tkind == mir.TKIND_BRANCH {
+            th_mark_use(blk.ta, bi, pos, 1, &def_blk, &def_pos, $&uses, $&cross_blk, $&last_use_pos, $&last_use_kind)
+        }
+    }
+
+    for t in 0:nt {
+        if t < f.temps_nslots.len && f.temps_nslots[t] > 1 {
+            cross_blk[t] = true
+        }
+        if uses[t] == 1 && !cross_blk[t] && def_blk[t] >= 0 && last_use_pos[t] == def_pos[t] + 1 && last_use_kind[t] == 1 {
+            out_fwd_next[t] = true
+        }
+    }
+
+    $max_pool4 := 0
+    $max_pool8 := 0
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        $slot4_free_at := []int{}
+        $slot8_free_at := []int{}
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if th_defines_temp(k) && ins.a >= 0 && ins.a < nt {
+                t := ins.a
+                if uses[t] > 0 && !out_fwd_next[t] && !cross_blk[t] && def_blk[t] == bi && pool_idx[t] < 0 {
+                    if out_temp_zext32[t] {
+                        $chosen := -1
+                        for s in 0:slot4_free_at.len {
+                            if slot4_free_at[s] < def_pos[t] {
+                                chosen = s
+                                <-
+                            }
+                        }
+                        if chosen >= 0 {
+                            slot4_free_at[chosen] = last_use_pos[t]
+                            pool_idx[t] = chosen
+                        } else {
+                            slot4_free_at.push(last_use_pos[t])
+                            pool_idx[t] = slot4_free_at.len - 1
+                        }
+                    } else {
+                        $chosen := -1
+                        for s in 0:slot8_free_at.len {
+                            if slot8_free_at[s] < def_pos[t] {
+                                chosen = s
+                                <-
+                            }
+                        }
+                        if chosen >= 0 {
+                            slot8_free_at[chosen] = last_use_pos[t]
+                            pool_idx[t] = chosen
+                        } else {
+                            slot8_free_at.push(last_use_pos[t])
+                            pool_idx[t] = slot8_free_at.len - 1
+                        }
+                    }
+                }
+            }
+            ii = ins.next
+        }
+        if slot4_free_at.len > max_pool4 {
+            max_pool4 = slot4_free_at.len
+        }
+        if slot8_free_at.len > max_pool8 {
+            max_pool8 = slot8_free_at.len
+        }
+    }
+
+    $out_area := 0
+    if max_args > 2 {
+        out_area = (max_args - 2) * 8
+    }
+    $off := out_area
+    // Phase-9: Pack 4-byte zext32 pooled temps, cross-block zext32 temps, and zext32 scalar locals first so more slots reach 16-bit [SP, #imm8*4].
+    pool4_base := off
+    off += max_pool4 * 4
+    $toffs := []int{}
+    for t in 0:nt {
+        if uses[t] == 0 || out_fwd_next[t] {
+            toffs.push(-1)
+        } else if !cross_blk[t] && pool_idx[t] >= 0 && out_temp_zext32[t] {
+            toffs.push(pool4_base + pool_idx[t] * 4)
+        } else {
+            toffs.push(-2)
+        }
+    }
+    for t in 0:nt {
+        if toffs[t] == -2 && (cross_blk[t] || pool_idx[t] < 0) && out_temp_zext32[t] {
+            $ns := 1
+            if t < f.temps_nslots.len && f.temps_nslots[t] > 1 { ns = f.temps_nslots[t] }
+            if ns == 1 {
+                toffs[t] = off
+                off += 4
+            }
+        }
+    }
+    $loffs := []int{}
+    for _ in 0:nl {
+        loffs.push(-1)
+    }
+    for i in 0:nl {
+        $n := 1
+        if i < f.locals_nslots.len && f.locals_nslots[i] > 1 { n = f.locals_nslots[i] }
+        if local_used[i] && n <= 1 && out_local_zext32[i] {
+            loffs[i] = off
+            off += 4
+        }
+    }
+    if (off & 7) != 0 {
+        off += 4
+    }
+    pool8_base := off
+    off += max_pool8 * 8
+    for t in 0:nt {
+        if toffs[t] == -2 && !cross_blk[t] && pool_idx[t] >= 0 && !out_temp_zext32[t] {
+            toffs[t] = pool8_base + pool_idx[t] * 8
+        }
+    }
+    for t in 0:nt {
+        if toffs[t] == -2 {
+            $ns := 1
+            if t < f.temps_nslots.len && f.temps_nslots[t] > 1 { ns = f.temps_nslots[t] }
+            if ns == 1 {
+                toffs[t] = off
+                off += 8
+            }
+        }
+    }
+    // Place 1-slot 8-byte scalar locals BEFORE multi-slot aggregate temps/locals so scalar slots stay in [sp, #0..1020].
+    for i in 0:nl {
+        $n := 1
+        if i < f.locals_nslots.len && f.locals_nslots[i] > 1 { n = f.locals_nslots[i] }
+        if local_used[i] && n <= 1 && loffs[i] < 0 {
+            loffs[i] = off
+            off += 8
+        }
+    }
+    for t in 0:nt {
+        if toffs[t] == -2 {
+            $ns := 1
+            if t < f.temps_nslots.len && f.temps_nslots[t] > 1 { ns = f.temps_nslots[t] }
+            if (off % 16) != 0 { off += 8 }
+            toffs[t] = off
+            off += ns * 8
+        }
+    }
+    for i in 0:nl {
+        $n := 1
+        if i < f.locals_nslots.len && f.locals_nslots[i] > 1 { n = f.locals_nslots[i] }
+        if local_used[i] && n > 1 {
+            if (off % 16) != 0 { off += 8 }
+            loffs[i] = off
+            off += n * 8
+        }
+    }
+
+    size := (off + 15) / 16 * 16
+    << A64Frame{out_area: out_area, size: size, local_off: loffs, temp_off: toffs, asm_save_off: -1}
+}
+
+fn th_need_hi(fr &A64Frame, t int, fwd_next &[]bool, temp_zext32 &[]bool) bool {
+    if t < 0 { << false }
+    if t < fwd_next.len && fwd_next[t] { << true }
+    if t < temp_zext32.len && temp_zext32[t] { << false }
+    << t < fr.temp_off.len && fr.temp_off[t] >= 0
+}
+
+fn th_operand(cb $&mc.CodeBuffer, f &mir.MFn, fr &A64Frame, lo int, hi int, v int, temp_zext32 &[]bool) {
+    if v <= -2 {
+        c := f.consts[0 - v - 2]
+        clo := c & 4294967295
+        chi := (c >> 32) & 4294967295
+        if clo == 0 { th_movz(cb, lo) } else { th_li(cb, lo, clo) }
+        if chi == 0 {
+            th_movz(cb, hi)
+        } else if chi == clo && hi != lo {
+            th_mov(cb, hi, lo)
+        } else {
+            th_li(cb, hi, chi)
+        }
+        <<
+    }
+    if v >= 0 && v < fr.temp_off.len && fr.temp_off[v] >= 0 {
+        off := fr.temp_off[v]
+        if v < temp_zext32.len && temp_zext32[v] {
+            th_ldr(cb, lo, TH_SP, off)
+            th_movz(cb, hi)
+        } else {
+            th_ld_pair(cb, lo, hi, TH_SP, off)
+        }
+        <<
+    }
+    th_movz(cb, lo)
+    th_movz(cb, hi)
+}
+
+fn th_operand_lo(cb $&mc.CodeBuffer, f &mir.MFn, fr &A64Frame, lo int, v int) {
+    if v <= -2 {
+        clo := f.consts[0 - v - 2] & 4294967295
+        if clo == 0 { th_movz(cb, lo) } else { th_li(cb, lo, clo) }
+        <<
+    }
+    if v >= 0 && v < fr.temp_off.len && fr.temp_off[v] >= 0 {
+        th_ldr(cb, lo, TH_SP, fr.temp_off[v])
+        <<
+    }
+    th_movz(cb, lo)
+}
+
+fn th_consume_operand(cb $&mc.CodeBuffer, f &mir.MFn, fr &A64Frame, lo int, hi int, v int, hot_t int, temp_zext32 &[]bool) {
+    if hot_t >= 0 && v == hot_t {
+        if lo != TH_AL {
+            th_mov(cb, lo, TH_AL)
+        }
+        if hi != TH_AH {
+            th_mov(cb, hi, TH_AH)
+        }
+        <<
+    }
+    th_operand(cb, f, fr, lo, hi, v, temp_zext32)
+}
+
+fn th_consume_lo(cb $&mc.CodeBuffer, f &mir.MFn, fr &A64Frame, lo int, v int, hot_t int) {
+    if hot_t >= 0 && v == hot_t {
+        if lo != TH_AL {
+            th_mov(cb, lo, TH_AL)
+        }
+        <<
+    }
+    th_operand_lo(cb, f, fr, lo, v)
+}
+
+fn th_set_temp(cb $&mc.CodeBuffer, fr &A64Frame, t int, lo int, hi int, temp_zext32 &[]bool) {
+    if t >= 0 && t < fr.temp_off.len && fr.temp_off[t] >= 0 {
+        off := fr.temp_off[t]
+        if t < temp_zext32.len && temp_zext32[t] {
+            th_str(cb, lo, TH_SP, off)
+        } else {
+            th_st_pair(cb, lo, hi, TH_SP, off)
+        }
+    }
+}
+
+fn th_produce_temp(cb $&mc.CodeBuffer, fr &A64Frame, t int, lo int, hi int, fwd_next &[]bool, hot_t $&int, temp_zext32 &[]bool) {
+    if t >= 0 && t < fwd_next.len && fwd_next[t] {
+        if lo != TH_AL {
+            th_mov(cb, TH_AL, lo)
+        }
+        if hi != TH_AH {
+            th_mov(cb, TH_AH, hi)
+        }
+        *hot_t = t
+        <<
+    }
+    th_set_temp(cb, fr, t, lo, hi, temp_zext32)
+    *hot_t = -1
+}
+
+// Emits comparison flags for integer relational ops (BIN_EQ..BIN_LE) and returns the Thumb condition code for true.
+fn th_emit_cmp_flags(cb $&mc.CodeBuffer, f &mir.MFn, fr &A64Frame, op int, lhs int, rhs int, hot_t int, temp_zext32 &[]bool) int {
+    $cop := op
+    $l := lhs
+    $r := rhs
+    if l <= -2 && r > -2 {
+        l = rhs
+        r = lhs
+        cop = th_flip_cmp_op(op)
+    }
+    if th_val_zext32(f, l, temp_zext32) && th_val_zext32(f, r, temp_zext32) {
+        if r <= -2 {
+            rc := f.consts[0 - r - 2] & 4294967295
+            if rc >= 0 && rc <= 255 {
+                th_consume_lo(cb, f, fr, TH_AL, l, hot_t)
+                t16(cb, 0x2800 | (TH_AL << 8) | rc)
+                << th_zext32_cmp_cond(cop)
+            }
+        }
+        if hot_t >= 0 && r == hot_t && l != hot_t {
+            th_mov(cb, TH_BL, TH_AL)
+            th_operand_lo(cb, f, fr, TH_AL, l)
+        } else {
+            th_consume_lo(cb, f, fr, TH_AL, l, hot_t)
+            th_consume_lo(cb, f, fr, TH_BL, r, hot_t)
+        }
+        th_cmp_rr(cb, TH_AL, TH_BL)
+        << th_zext32_cmp_cond(cop)
+    }
+    if r <= -2 && f.consts[0 - r - 2] == 0 {
+        if cop == mir.BIN_EQ || cop == mir.BIN_NE {
+            th_consume_operand(cb, f, fr, TH_AL, TH_AH, l, hot_t, temp_zext32)
+            t16(cb, 0x4300 | (TH_AH << 3) | TH_AL)
+            if cop == mir.BIN_EQ { << TH_EQ }
+            << TH_NE
+        }
+        if cop == mir.BIN_LT || cop == mir.BIN_GE {
+            if hot_t >= 0 && l == hot_t {
+                t16(cb, 0x2800 | (TH_AH << 8))
+            } else if l >= 0 && l < fr.temp_off.len && fr.temp_off[l] >= 0 && !(l < temp_zext32.len && temp_zext32[l]) {
+                th_ldr(cb, TH_AH, TH_SP, fr.temp_off[l] + 4)
+                t16(cb, 0x2800 | (TH_AH << 8))
+            } else {
+                th_consume_operand(cb, f, fr, TH_AL, TH_AH, l, hot_t, temp_zext32)
+                t16(cb, 0x2800 | (TH_AH << 8))
+            }
+            if cop == mir.BIN_LT { << TH_LT }
+            << TH_GE
+        }
+    }
+    if hot_t >= 0 && r == hot_t && l != hot_t {
+        th_mov(cb, TH_BL, TH_AL)
+        th_mov(cb, TH_BH, TH_AH)
+        th_operand(cb, f, fr, TH_AL, TH_AH, l, temp_zext32)
+    } else {
+        th_consume_operand(cb, f, fr, TH_AL, TH_AH, l, hot_t, temp_zext32)
+        th_consume_operand(cb, f, fr, TH_BL, TH_BH, r, hot_t, temp_zext32)
+    }
+    if cop == mir.BIN_EQ || cop == mir.BIN_NE {
+        t16(cb, 0x4040 | (TH_BL << 3) | TH_AL)
+        t16(cb, 0x4040 | (TH_BH << 3) | TH_AH)
+        t16(cb, 0x4300 | (TH_AH << 3) | TH_AL)
+        if cop == mir.BIN_EQ { << TH_EQ }
+        << TH_NE
+    }
+    if cop == mir.BIN_LT || cop == mir.BIN_GE {
+        th_cmp_rr(cb, TH_AL, TH_BL)
+        th_mov(cb, TH_R2, TH_AH)
+        t16(cb, 0x4180 | (TH_BH << 3) | TH_R2)
+        if cop == mir.BIN_LT { << TH_LT }
+        << TH_GE
+    }
+    th_cmp_rr(cb, TH_BL, TH_AL)
+    th_mov(cb, TH_R2, TH_BH)
+    t16(cb, 0x4180 | (TH_AH << 3) | TH_R2)
+    if cop == mir.BIN_GT { << TH_LT }
+    << TH_GE
+}
+
+// ===== operations: A = A op B =====
+
+fn th_helper(cb $&mc.CodeBuffer, relocs $&[]mc.Reloc, name string, swap bool) {
+    $x := TH_AL
+    $xh := TH_AH
+    $y := TH_BL
+    $yh := TH_BH
+    if swap {
+        x = TH_BL
+        xh = TH_BH
+        y = TH_AL
+        yh = TH_AH
+    }
+    th_mov(cb, TH_R0, x)
+    th_mov(cb, TH_R1, xh)
+    th_mov(cb, TH_R2, y)
+    th_mov(cb, TH_R3, yh)
+    th_call(cb, relocs, rtabi.CORE_PREFIX + name)
+    th_mov(cb, TH_AL, TH_R0)
+    th_mov(cb, TH_AH, TH_R1)
+}
+
+// AL = (x < y) (cond LT) or (x >= y) (GE), signed 64-bit.
+fn th_cmp64(cb $&mc.CodeBuffer, xl int, xh int, yl int, yh int, cond int) {
+    th_cmp_rr(cb, xl, yl)
+    if xh < 8 && yh < 8 {
+        th_mov(cb, TH_R2, xh)
+        t16(cb, 0x4180 | (yh << 3) | TH_R2)
+    } else {
+        th_rrr(cb, 0xEB700000, TH_T4, xh, yh)
+    }
+    th_setcc(cb, cond)
+}
+
+fn th_divmod(cb $&mc.CodeBuffer, relocs $&[]mc.Reloc, is_mod bool) {
+    $slow := []int{}
+    th_shi(cb, 2, TH_R2, TH_AL, 31)
+    th_cmp_rr(cb, TH_R2, TH_AH)
+    slow.push(th_b_here(cb))
+    th_shi(cb, 2, TH_R2, TH_BL, 31)
+    th_cmp_rr(cb, TH_R2, TH_BH)
+    slow.push(th_b_here(cb))
+    t16(cb, 0x2800 | (TH_BL << 8))
+    $zero := th_b_here(cb)
+    t32(cb, 0xF1100F00 | (TH_BL << 16) | 1)
+    $neg1 := th_b_here(cb)
+    th_rrr(cb, 0xFB90F0F0, TH_T4, TH_AL, TH_BL)
+    if is_mod {
+        t32(cb, 0xFB000010 | (TH_T4 << 16) | (TH_AL << 12) | (TH_AL << 8) | TH_BL)
+    } else {
+        th_mov(cb, TH_AL, TH_T4)
+    }
+    th_shi(cb, 2, TH_AH, TH_AL, 31)
+    done := th_b_here(cb)
+    here := cb.len()
+    th_b_patch(cb, slow[0], TH_NE, here)
+    th_b_patch(cb, slow[1], TH_NE, here)
+    th_b_patch(cb, zero, TH_EQ, here)
+    th_b_patch(cb, neg1, TH_EQ, here)
+    $name := "sf_div64"
+    if is_mod {
+        name = "sf_mod64"
+    }
+    th_helper(cb, relocs, name, false)
+    th_b_patch(cb, done, -1, cb.len())
+}
+
+fn th_shift(cb $&mc.CodeBuffer, left bool) {
+    t16(cb, 0x2000 | (TH_R2 << 8) | 63)
+    t16(cb, 0x4000 | (TH_R2 << 3) | TH_BL)
+    t16(cb, 0x2000 | (TH_R2 << 8) | 32)
+    t16(cb, 0x1A00 | (TH_R2 << 6) | (TH_BL << 3) | TH_R2)
+    big := th_b_here(cb)
+    if left {
+        t16(cb, 0x4080 | (TH_BL << 3) | TH_AH)
+        th_shi(cb, 1, TH_R3, TH_AL, 1)
+        t16(cb, 0x2000 | (TH_BH << 8) | 31)
+        t16(cb, 0x4040 | (TH_BL << 3) | TH_BH)
+        t16(cb, 0x40C0 | (TH_BH << 3) | TH_R3)
+        t16(cb, 0x4300 | (TH_R3 << 3) | TH_AH)
+        t16(cb, 0x4080 | (TH_BL << 3) | TH_AL)
+    } else {
+        t16(cb, 0x40C0 | (TH_BL << 3) | TH_AL)
+        th_shi(cb, 0, TH_R3, TH_AH, 1)
+        t16(cb, 0x2000 | (TH_BH << 8) | 31)
+        t16(cb, 0x4040 | (TH_BL << 3) | TH_BH)
+        t16(cb, 0x4080 | (TH_BH << 3) | TH_R3)
+        t16(cb, 0x4300 | (TH_R3 << 3) | TH_AL)
+        t16(cb, 0x4100 | (TH_BL << 3) | TH_AH)
+    }
+    done := th_b_here(cb)
+    th_b_patch(cb, big, TH_GE, cb.len())
+    if left {
+        th_mov(cb, TH_AH, TH_AL)
+        t16(cb, 0x4080 | (TH_R2 << 3) | TH_AH)
+        th_movz(cb, TH_AL)
+    } else {
+        th_mov(cb, TH_AL, TH_AH)
+        t16(cb, 0x4100 | (TH_R2 << 3) | TH_AL)
+        th_shi(cb, 2, TH_AH, TH_AH, 31)
+    }
+    th_b_patch(cb, done, -1, cb.len())
+}
+
+fn th_bin(cb $&mc.CodeBuffer, relocs $&[]mc.Reloc, op int) {
+    if op == mir.BIN_ADD {
+        t16(cb, 0x1800 | (TH_BL << 6) | (TH_AL << 3) | TH_AL)
+        t16(cb, 0x4140 | (TH_BH << 3) | TH_AH)
+    } else if op == mir.BIN_SUB {
+        t16(cb, 0x1A00 | (TH_BL << 6) | (TH_AL << 3) | TH_AL)
+        t16(cb, 0x4180 | (TH_BH << 3) | TH_AH)
+    } else if op == mir.BIN_MUL {
+        t32(cb, 0xFBA00000 | (TH_AL << 16) | (TH_T4 << 12) | (TH_T5 << 8) | TH_BL)
+        t32(cb, 0xFB000000 | (TH_AL << 16) | (TH_T5 << 12) | (TH_T5 << 8) | TH_BH)
+        t32(cb, 0xFB000000 | (TH_AH << 16) | (TH_T5 << 12) | (TH_T5 << 8) | TH_BL)
+        th_mov(cb, TH_AL, TH_T4)
+        th_mov(cb, TH_AH, TH_T5)
+    } else if op == mir.BIN_DIV {
+        th_divmod(cb, relocs, false)
+    } else if op == mir.BIN_MOD {
+        th_divmod(cb, relocs, true)
+    } else if op == mir.BIN_AND {
+        t16(cb, 0x4000 | (TH_BL << 3) | TH_AL)
+        t16(cb, 0x4000 | (TH_BH << 3) | TH_AH)
+    } else if op == mir.BIN_OR {
+        t16(cb, 0x4300 | (TH_BL << 3) | TH_AL)
+        t16(cb, 0x4300 | (TH_BH << 3) | TH_AH)
+    } else if op == mir.BIN_XOR {
+        t16(cb, 0x4040 | (TH_BL << 3) | TH_AL)
+        t16(cb, 0x4040 | (TH_BH << 3) | TH_AH)
+    } else if op == mir.BIN_SHL {
+        th_shift(cb, true)
+    } else if op == mir.BIN_SHR {
+        th_shift(cb, false)
+    } else if op == mir.BIN_EQ || op == mir.BIN_NE {
+        t16(cb, 0x4040 | (TH_BL << 3) | TH_AL)
+        t16(cb, 0x4040 | (TH_BH << 3) | TH_AH)
+        t16(cb, 0x4300 | (TH_AH << 3) | TH_AL)
+        if op == mir.BIN_EQ {
+            th_setcc(cb, TH_EQ)
+        } else {
+            th_setcc(cb, TH_NE)
+        }
+    } else if op == mir.BIN_LT {
+        th_cmp64(cb, TH_AL, TH_AH, TH_BL, TH_BH, TH_LT)
+    } else if op == mir.BIN_GE {
+        th_cmp64(cb, TH_AL, TH_AH, TH_BL, TH_BH, TH_GE)
+    } else if op == mir.BIN_GT {
+        th_cmp64(cb, TH_BL, TH_BH, TH_AL, TH_AH, TH_LT)
+    } else if op == mir.BIN_LE {
+        th_cmp64(cb, TH_BL, TH_BH, TH_AL, TH_AH, TH_GE)
+    } else if op == mir.BIN_FADD {
+        th_helper(cb, relocs, "sf_add", false)
+    } else if op == mir.BIN_FSUB {
+        th_helper(cb, relocs, "sf_sub", false)
+    } else if op == mir.BIN_FMUL {
+        th_helper(cb, relocs, "sf_mul", false)
+    } else if op == mir.BIN_FDIV {
+        th_helper(cb, relocs, "sf_div", false)
+    } else if op == mir.BIN_FEQ || op == mir.BIN_FNE {
+        th_helper(cb, relocs, "sf_eq", false)
+        if op == mir.BIN_FNE {
+            t16(cb, 0x2000 | (TH_R2 << 8) | 1)
+            t16(cb, 0x4040 | (TH_R2 << 3) | TH_AL)
+        }
+        th_movz(cb, TH_AH)
+    } else if op == mir.BIN_FLT || op == mir.BIN_FGT {
+        th_helper(cb, relocs, "sf_lt", op == mir.BIN_FGT)
+        th_movz(cb, TH_AH)
+    } else if op == mir.BIN_FLE || op == mir.BIN_FGE {
+        th_helper(cb, relocs, "sf_le", op == mir.BIN_FGE)
+        th_movz(cb, TH_AH)
+    } else {
+        th_trap(cb)
+    }
+}
+
+fn th_arg_lo(i int) int {
+    << 2 * i
+}
+
+fn th_emit_one_asm(cb $&mc.CodeBuffer, s string) bool {
+    if s == "compiler_fence" {
+        // Compiler optimization/scheduling barrier only; emits zero bytes.
+    } else if s == "nop" {
+        t16(cb, 0xBF00)
+    } else if s == "wfi" || s == "hlt" {
+        t16(cb, 0xBF30)
+    } else if s == "wfe" || s == "pause" || s == "yield" {
+        t16(cb, 0xBF10)
+    } else if s == "cli" || s == "cpsid i" {
+        t16(cb, 0xB672)
+    } else if s == "sti" || s == "cpsie i" {
+        t16(cb, 0xB662)
+    } else if s == "dmb sy" || s == "mb" || s == "mfence" || s == "dmb ld" || s == "rmb" || s == "lfence" {
+        t32(cb, 0xF3BF8F5F)
+    } else if s == "dmb st" || s == "wmb" || s == "sfence" {
+        t32(cb, 0xF3BF8F5E)
+    } else if s == "dsb sy" || s == "fence" {
+        t32(cb, 0xF3BF8F4F)
+    } else if s == "isb" {
+        t32(cb, 0xF3BF8F6F)
+    } else if s == "svc 0" || s == "ecall" {
+        t16(cb, 0xDF00)
+    } else if s == "bkpt" || s == "bkpt 0" || s == "ebreak" {
+        t16(cb, 0xBE00)
+    } else if s == "ret" || s == "bx lr" {
+        t16(cb, 0x4770)
+    } else {
+        << false
+    }
+    << true
+}
+
+fn th_emit_asm_insn(cb $&mc.CodeBuffer, raw string) {
+    stmts := asm_split_stmts(&raw)
+    for si in 0:stmts.len {
+        s := stmts[si] + ""
+        if asm_emit_directive(cb, s + "") { -> }
+        th_emit_one_asm(cb, s)
+    }
+}
+
+pub fn thumb_validate_asm(raw string) string {
+    $tmp := mc.code_buffer_new()
+    stmts := asm_split_stmts(&raw)
+    for si in 0:stmts.len {
+        s := stmts[si] + ""
+        if asm_emit_directive($&tmp, s + "") { -> }
+        if !th_emit_one_asm($&tmp, s + "") {
+            << s
+        }
+    }
+    << ""
+}
+
+struct ThLocalBr {
+    pos int
+    target_bb int
+    cond int
+    wide bool
+}
+
+fn th_block_max_bytes(f &mir.MFn, bi int, fr &A64Frame, fwd_next &[]bool) int {
+    $sp_pair := 28
+    $op_max := 28
+    if fr.size <= 1020 {
+        sp_pair = 4
+        op_max = 16
+    } else if fr.size <= 4092 {
+        sp_pair = 8
+        op_max = 16
+    }
+    $sz := op_max + 12
+    $ii := f.blocks[bi].head
+    while ii >= 0 {
+        ins := &f.instrs[ii]
+        k := ins.kind
+        if k == mir.MI_NOP {
+            ii = ins.next
+            ->
+        }
+        $p_max := sp_pair
+        if ins.a >= 0 && ins.a < fwd_next.len && fwd_next[ins.a] {
+            p_max = 4
+        }
+        if k == mir.MI_LOAD_LOCAL {
+            sz += sp_pair + p_max
+        } else if k == mir.MI_STORE_LOCAL {
+            sz += op_max + sp_pair
+        } else if k == mir.MI_ADDR {
+            sz += 14 + p_max
+        } else if k == mir.MI_LOAD_PTR || k == mir.MI_VOLATILE_LOAD {
+            $mem_max := 28
+            if ins.c >= 0 && ins.c <= 4091 { mem_max = 8 }
+            sz += 14 + mem_max + 4 + p_max
+        } else if k == mir.MI_STORE_PTR || k == mir.MI_VOLATILE_STORE {
+            $mem_max := 28
+            if ins.c >= 0 && ins.c <= 4091 { mem_max = 8 }
+            sz += 14 + op_max + mem_max
+        } else if k == mir.MI_COPY {
+            sz += op_max + p_max
+        } else if k == mir.MI_STR_CONST || k == mir.MI_LOAD_FN_ADDR {
+            sz += 14 + p_max
+        } else if k == mir.MI_UN {
+            sz += op_max + 8 + p_max
+        } else if k == mir.MI_BIN {
+            op := ins.b
+            $b_max := 24
+            if op == mir.BIN_DIV || op == mir.BIN_MOD {
+                b_max = 68
+            } else if op == mir.BIN_SHL || op == mir.BIN_SHR {
+                b_max = 40
+            }
+            sz += 2 * op_max + 4 + b_max + p_max
+        } else if k == mir.MI_SELECT {
+            sz += 8 + 3 * op_max + p_max
+        } else if k == mir.MI_CALL || k == mir.MI_CALL_IND {
+            $nargs := 0
+            $a := ins.c
+            while a >= 0 {
+                nargs += 1
+                a = f.margs[a].next
+            }
+            $arg_each := op_max
+            if nargs > 2 {
+                arg_each = op_max + sp_pair
+            }
+            sz += 18 + p_max + nargs * arg_each
+        } else if k == mir.MI_ASM {
+            raw := mir.mfn_sval_ref(f, ins.sym)
+            sz += 16 + raw.len * 4
+        } else {
+            sz += 40
+        }
+        ii = ins.next
+    }
+    << sz
+}
+
+fn th_local_br(cb $&mc.CodeBuffer, lbrs $&[]ThLocalBr, cur_bi int, target_bb int, cond int, bb_off &[]int, bb_pmax &[]int) {
+    if target_bb <= cur_bi && bb_off[target_bb] >= 0 {
+        off := bb_off[target_bb] - (cb.len() + 4)
+        if cond < 0 && off >= -2048 && off <= 2046 {
+            t16(cb, 0xE000 | ((off >> 1) & 0x7ff))
+            <<
+        }
+        if cond >= 0 && off >= -256 && off <= 254 {
+            t16(cb, 0xD000 | (cond << 8) | ((off >> 1) & 0xff))
+            <<
+        }
+        lbrs.push(ThLocalBr{pos: cb.len(), target_bb: target_bb, cond: cond, wide: true})
+        t32(cb, 0)
+        <<
+    }
+    max_dist := (bb_pmax[target_bb] - bb_pmax[cur_bi + 1]) + 16
+    if cond < 0 && max_dist <= 2000 {
+        lbrs.push(ThLocalBr{pos: cb.len(), target_bb: target_bb, cond: -1, wide: false})
+        t16(cb, 0)
+        <<
+    }
+    if cond >= 0 && max_dist <= 240 {
+        lbrs.push(ThLocalBr{pos: cb.len(), target_bb: target_bb, cond: cond, wide: false})
+        t16(cb, 0)
+        <<
+    }
+    lbrs.push(ThLocalBr{pos: cb.len(), target_bb: target_bb, cond: cond, wide: true})
+    t32(cb, 0)
+}
+
+fn th_patch_local_brs(cb $&mc.CodeBuffer, lbrs &[]ThLocalBr, bb_off &[]int) {
+    for i in 0:lbrs.len {
+        target := bb_off[lbrs[i].target_bb]
+        if !lbrs[i].wide {
+            th_b_patch(cb, lbrs[i].pos, lbrs[i].cond, target)
+        } else {
+            off := target - (lbrs[i].pos + 4)
+            if lbrs[i].cond < 0 {
+                mc.thumb_patch32(cb, lbrs[i].pos, mc.thumb_b_word(off, false))
+            } else {
+                s := (off >> 20) & 1
+                hw1 := 0xF000 | (s << 10) | (lbrs[i].cond << 6) | ((off >> 12) & 0x3f)
+                hw2 := 0x8000 | (((off >> 18) & 1) << 13) | (((off >> 19) & 1) << 11) | ((off >> 1) & 0x7ff)
+                mc.thumb_patch32(cb, lbrs[i].pos, (hw1 << 16) | hw2)
+            }
+        }
+    }
+}
+
+pub fn isel_fn_thumb_base(f &mir.MFn, cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.Reloc, lines $&[]int) {
+    if f.align_bytes > 4 && (f.align_bytes & (f.align_bytes - 1)) == 0 {
+        tal_mask := f.align_bytes - 1
+        while (cb.len() & tal_mask) != 0 {
+            t16(cb, 0xBF00)
+        }
+    }
+    if f.is_naked {
+        syms.define_label(f.label, cb.len())
+        if f.src_line > 0 {
+            lines.push(cb.len())
+            lines.push(f.src_line)
+        }
+        for bi in 0:f.blocks.len {
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                if ins.kind == mir.MI_ASM {
+                    if ins.line > 0 {
+                        lines.push(cb.len())
+                        lines.push(ins.line)
+                    }
+                    th_emit_asm_insn(cb, asm_strip_ops(mir.mfn_sval_ref(f, ins.sym)))
+                }
+                ii = ins.next
+            }
+        }
+        <<
+    }
+    $fwd_next := []bool{}
+    $temp_zext32 := []bool{}
+    $local_zext32 := []bool{}
+    $local_addr_taken := []bool{}
+    fr := th_analyze_frame(f, $&fwd_next, $&temp_zext32, $&local_zext32, $&local_addr_taken)
+    syms.define_label(f.label, cb.len())
+    $last_line := f.src_line
+    if last_line > 0 {
+        lines.push(cb.len())
+        lines.push(last_line)
+    }
+    th_add_imm(cb, TH_SP, TH_SP, -16)
+    th_movz(cb, TH_T4)
+    th_st_pair(cb, TH_LR, TH_T4, TH_SP, 8)
+    th_st_pair(cb, TH_FP, TH_T4, TH_SP, 0)
+    th_mov(cb, TH_FP, TH_SP)
+    if fr.size > 0 {
+        th_add_imm(cb, TH_SP, TH_SP, 0 - fr.size)
+    }
+    for i in 0:f.nparams {
+        if fr.local_off[i] >= 0 {
+            if i < 2 {
+                th_st_pair(cb, th_arg_lo(i), th_arg_lo(i) + 1, TH_SP, fr.local_off[i])
+            } else {
+                th_ld_pair(cb, TH_AL, TH_AH, TH_FP, 16 + (i - 2) * 8)
+                th_st_pair(cb, TH_AL, TH_AH, TH_SP, fr.local_off[i])
+            }
+        }
+    }
+    $strs := []StrFix{}
+    $str_aligns := []int{}
+    $lbrs := []ThLocalBr{}
+    $bb_off := []int{}
+    $bb_pmax := []int{}
+    bb_pmax.push(0)
+    $acc_max := 0
+    for bmi in 0:f.blocks.len {
+        bb_off.push(-1)
+        acc_max += th_block_max_bytes(f, bmi, &fr, &fwd_next)
+        bb_pmax.push(acc_max)
+    }
+    bb_off.push(-1)
+    epilogue_bb := f.blocks.len
+    for bi in 0:f.blocks.len {
+        bb_off[bi] = cb.len()
+        blk := ~f.blocks[bi]
+        $hot_t := -1
+        $cache_loc := -1
+        $cache_word := -1
+        $cache_hi_valid := false
+        $fused_cond := -1
+        $ii := blk.head
+        while ii >= 0 {
+            ins := ~f.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_NOP {
+                ii = ins.next
+                ->
+            }
+            if ins.line > 0 && ins.line != last_line {
+                last_line = ins.line
+                lines.push(cb.len())
+                lines.push(last_line)
+            }
+            if k == mir.MI_LOAD_LOCAL {
+                $w := ins.c
+                if w < 0 { w = 0 }
+                need_hi := th_need_hi(&fr, ins.a, &fwd_next, &temp_zext32)
+                if ins.b >= 0 && ins.b < local_addr_taken.len && !local_addr_taken[ins.b] && cache_loc == ins.b && cache_word == w {
+                    if need_hi && !cache_hi_valid {
+                        th_movz(cb, TH_AH)
+                        cache_hi_valid = true
+                    }
+                    th_produce_temp(cb, &fr, ins.a, TH_AL, TH_AH, &fwd_next, $&hot_t, &temp_zext32)
+                } else if w == 0 && ins.b >= 0 && ins.b < local_zext32.len && local_zext32[ins.b] {
+                    th_ldr(cb, TH_AL, TH_SP, fr.local_off[ins.b])
+                    if need_hi { th_movz(cb, TH_AH) }
+                    th_produce_temp(cb, &fr, ins.a, TH_AL, TH_AH, &fwd_next, $&hot_t, &temp_zext32)
+                    if ins.b < local_addr_taken.len && !local_addr_taken[ins.b] {
+                        cache_loc = ins.b
+                        cache_word = 0
+                        cache_hi_valid = need_hi
+                    } else {
+                        cache_loc = -1
+                    }
+                } else {
+                    th_ld_pair(cb, TH_AL, TH_AH, TH_SP, fr.local_off[ins.b] + w * 8)
+                    th_produce_temp(cb, &fr, ins.a, TH_AL, TH_AH, &fwd_next, $&hot_t, &temp_zext32)
+                    if ins.b >= 0 && ins.b < local_addr_taken.len && !local_addr_taken[ins.b] {
+                        cache_loc = ins.b
+                        cache_word = w
+                        cache_hi_valid = true
+                    } else {
+                        cache_loc = -1
+                    }
+                }
+            } else if k == mir.MI_STORE_LOCAL {
+                $w := ins.c
+                if w < 0 { w = 0 }
+                if w == 0 && ins.a >= 0 && ins.a < local_zext32.len && local_zext32[ins.a] {
+                    was_hot := hot_t >= 0 && ins.b == hot_t
+                    th_consume_lo(cb, f, &fr, TH_AL, ins.b, hot_t)
+                    th_str(cb, TH_AL, TH_SP, fr.local_off[ins.a])
+                    cache_loc = ins.a
+                    cache_word = 0
+                    cache_hi_valid = was_hot
+                } else if ins.b <= -2 {
+                    c := f.consts[0 - ins.b - 2]
+                    clo := c & 4294967295
+                    chi := (c >> 32) & 4294967295
+                    if clo == chi {
+                        if clo == 0 { th_movz(cb, TH_AL) } else { th_li(cb, TH_AL, clo) }
+                        th_st_pair(cb, TH_AL, TH_AL, TH_SP, fr.local_off[ins.a] + w * 8)
+                        cache_loc = -1
+                    } else {
+                        if clo == 0 { th_movz(cb, TH_AL) } else { th_li(cb, TH_AL, clo) }
+                        if chi == 0 { th_movz(cb, TH_AH) } else { th_li(cb, TH_AH, chi) }
+                        th_st_pair(cb, TH_AL, TH_AH, TH_SP, fr.local_off[ins.a] + w * 8)
+                        if ins.a >= 0 && ins.a < local_addr_taken.len && !local_addr_taken[ins.a] {
+                            cache_loc = ins.a
+                            cache_word = w
+                            cache_hi_valid = true
+                        } else {
+                            cache_loc = -1
+                        }
+                    }
+                } else {
+                    th_consume_operand(cb, f, &fr, TH_AL, TH_AH, ins.b, hot_t, &temp_zext32)
+                    th_st_pair(cb, TH_AL, TH_AH, TH_SP, fr.local_off[ins.a] + w * 8)
+                    if ins.a >= 0 && ins.a < local_addr_taken.len && !local_addr_taken[ins.a] {
+                        cache_loc = ins.a
+                        cache_word = w
+                        cache_hi_valid = true
+                    } else {
+                        cache_loc = -1
+                    }
+                }
+                hot_t = -1
+            } else if k == mir.MI_ADDR {
+                th_add_imm(cb, TH_AL, TH_SP, fr.local_off[ins.b])
+                if th_need_hi(&fr, ins.a, &fwd_next, &temp_zext32) { th_movz(cb, TH_AH) }
+                th_produce_temp(cb, &fr, ins.a, TH_AL, TH_AH, &fwd_next, $&hot_t, &temp_zext32)
+                cache_loc = -1
+            } else if k == mir.MI_LOAD_PTR || k == mir.MI_VOLATILE_LOAD {
+                th_consume_lo(cb, f, &fr, TH_BL, ins.b, hot_t)
+                w := ins.d
+                if w == 1 || w == 2 || w == 4 {
+                    th_mem(cb, false, w, TH_AL, TH_BL, ins.c)
+                    if th_need_hi(&fr, ins.a, &fwd_next, &temp_zext32) { th_movz(cb, TH_AH) }
+                } else if w == -4 {
+                    th_ldr(cb, TH_AL, TH_BL, ins.c)
+                    th_shi(cb, 2, TH_AH, TH_AL, 31)
+                } else {
+                    th_ld_pair(cb, TH_AL, TH_AH, TH_BL, ins.c)
+                }
+                th_produce_temp(cb, &fr, ins.a, TH_AL, TH_AH, &fwd_next, $&hot_t, &temp_zext32)
+                cache_loc = -1
+            } else if k == mir.MI_STORE_PTR || k == mir.MI_VOLATILE_STORE {
+                th_consume_lo(cb, f, &fr, TH_BL, ins.a, hot_t)
+                w := ins.d
+                if w == 1 || w == 2 {
+                    th_consume_lo(cb, f, &fr, TH_AL, ins.b, hot_t)
+                    th_mem(cb, true, w, TH_AL, TH_BL, ins.c)
+                } else if w == 4 || w == -4 {
+                    th_consume_lo(cb, f, &fr, TH_AL, ins.b, hot_t)
+                    th_str(cb, TH_AL, TH_BL, ins.c)
+                } else {
+                    th_consume_operand(cb, f, &fr, TH_AL, TH_AH, ins.b, hot_t, &temp_zext32)
+                    th_st_pair(cb, TH_AL, TH_AH, TH_BL, ins.c)
+                }
+                hot_t = -1
+                cache_loc = -1
+            } else if k == mir.MI_BIN {
+                op := ins.b
+                dst_z32 := ins.a >= 0 && ins.a < temp_zext32.len && temp_zext32[ins.a]
+                need_hi := th_need_hi(&fr, ins.a, &fwd_next, &temp_zext32)
+                same_k := r32_same_int_bin_kind(op)
+                if ins.c == ins.d && ins.c >= 0 && same_k >= 0 &&
+                   !(th_is_cmp_op(op) && blk.tkind == mir.TKIND_BRANCH && ins.a >= 0 && ins.a == blk.ta &&
+                     ins.a < fwd_next.len && fwd_next[ins.a] && th_next_non_nop(f, ins.next) < 0) {
+                    if same_k == 0 {
+                        th_movz(cb, TH_AL)
+                        if need_hi { th_movz(cb, TH_AH) }
+                    } else if same_k == 1 {
+                        t16(cb, 0x2000 | (TH_AL << 8) | 1)
+                        if need_hi { th_movz(cb, TH_AH) }
+                    } else if !need_hi {
+                        th_consume_lo(cb, f, &fr, TH_AL, ins.c, hot_t)
+                    } else {
+                        th_consume_operand(cb, f, &fr, TH_AL, TH_AH, ins.c, hot_t, &temp_zext32)
+                    }
+                    th_produce_temp(cb, &fr, ins.a, TH_AL, TH_AH, &fwd_next, $&hot_t, &temp_zext32)
+                } else if th_is_cmp_op(op) {
+                    is_br_fuse := blk.tkind == mir.TKIND_BRANCH && ins.a >= 0 && ins.a == blk.ta &&
+                                  ins.a < fwd_next.len && fwd_next[ins.a] && th_next_non_nop(f, ins.next) < 0
+                    $ct_th := -1
+                    if !is_br_fuse && mir.mfn_sval_len(f, ins.sym) == 0 && (ins.c <= -2 || ins.d <= -2) {
+                        if ins.d <= -2 && ins.c >= 0 {
+                            ct_th = r32_const_cmp_tautology(op, f.consts[0 - ins.d - 2], th_val_zext32(f, ins.c, &temp_zext32))
+                        } else if ins.c <= -2 && ins.d >= 0 {
+                            sop_t := r32_bin_swap_const_op(op)
+                            if sop_t >= 0 {
+                                ct_th = r32_const_cmp_tautology(sop_t, f.consts[0 - ins.c - 2], th_val_zext32(f, ins.d, &temp_zext32))
+                            }
+                        }
+                    }
+                    if ct_th >= 0 {
+                        if ct_th == 0 { th_movz(cb, TH_AL) } else { t16(cb, 0x2000 | (TH_AL << 8) | 1) }
+                        if need_hi { th_movz(cb, TH_AH) }
+                        th_produce_temp(cb, &fr, ins.a, TH_AL, TH_AH, &fwd_next, $&hot_t, &temp_zext32)
+                    } else {
+                        cc := th_emit_cmp_flags(cb, f, &fr, op, ins.c, ins.d, hot_t, &temp_zext32)
+                        if is_br_fuse {
+                            fused_cond = cc
+                            hot_t = -1
+                        } else {
+                            $mask := 12
+                            if (cc & 1) != 0 { mask = 4 }
+                            t16(cb, 0xBF00 | (cc << 4) | mask)
+                            t16(cb, 0x2000 | (TH_AL << 8) | 1)
+                            t16(cb, 0x2000 | (TH_AL << 8))
+                            if need_hi { th_movz(cb, TH_AH) }
+                            th_produce_temp(cb, &fr, ins.a, TH_AL, TH_AH, &fwd_next, $&hot_t, &temp_zext32)
+                        }
+                    }
+                } else if ((op == mir.BIN_AND || op == mir.BIN_MUL) && ((ins.d <= -2 && f.consts[0 - ins.d - 2] == 0) || (ins.c <= -2 && f.consts[0 - ins.c - 2] == 0))) ||
+                          (op == mir.BIN_MOD && ins.d <= -2 && (f.consts[0 - ins.d - 2] == 1 || f.consts[0 - ins.d - 2] == -1)) ||
+                          (op == mir.BIN_DIV && ins.d <= -2 && (f.consts[0 - ins.d - 2] > 4294967295 || f.consts[0 - ins.d - 2] < -4294967295) && th_val_zext32(f, ins.c, &temp_zext32)) ||
+                          (op == mir.BIN_SHR && ins.d <= -2 && (f.consts[0 - ins.d - 2] & 63) >= 32 && th_val_zext32(f, ins.c, &temp_zext32)) ||
+                          (op == mir.BIN_AND && ((ins.d <= -2 && (f.consts[0 - ins.d - 2] & 4294967295) == 0 && th_val_zext32(f, ins.c, &temp_zext32)) || (ins.c <= -2 && (f.consts[0 - ins.c - 2] & 4294967295) == 0 && th_val_zext32(f, ins.d, &temp_zext32)))) {
+                    th_movz(cb, TH_AL)
+                    if need_hi { th_movz(cb, TH_AH) }
+                    th_produce_temp(cb, &fr, ins.a, TH_AL, TH_AH, &fwd_next, $&hot_t, &temp_zext32)
+                } else if op == mir.BIN_OR && ((ins.d <= -2 && f.consts[0 - ins.d - 2] == -1) || (ins.c <= -2 && f.consts[0 - ins.c - 2] == -1) || (ins.d <= -2 && (f.consts[0 - ins.d - 2] & 4294967295) == 4294967295 && th_val_zext32(f, ins.c, &temp_zext32)) || (ins.c <= -2 && (f.consts[0 - ins.c - 2] & 4294967295) == 4294967295 && th_val_zext32(f, ins.d, &temp_zext32))) {
+                    $sat_c := -1
+                    if ins.d <= -2 && (f.consts[0 - ins.d - 2] == -1 || ((f.consts[0 - ins.d - 2] & 4294967295) == 4294967295 && th_val_zext32(f, ins.c, &temp_zext32))) {
+                        sat_c = f.consts[0 - ins.d - 2]
+                    } else {
+                        sat_c = f.consts[0 - ins.c - 2]
+                    }
+                    th_li(cb, TH_AL, -1)
+                    if need_hi {
+                        if sat_c == -1 { th_mov(cb, TH_AH, TH_AL) } else { th_li(cb, TH_AH, (sat_c >> 32) & 4294967295) }
+                    }
+                    th_produce_temp(cb, &fr, ins.a, TH_AL, TH_AH, &fwd_next, $&hot_t, &temp_zext32)
+                } else if (op == mir.BIN_DIV && ins.d <= -2 && f.consts[0 - ins.d - 2] == 1) ||
+                          (op == mir.BIN_MOD && ins.d <= -2 && (f.consts[0 - ins.d - 2] > 4294967295 || f.consts[0 - ins.d - 2] < -4294967295) && th_val_zext32(f, ins.c, &temp_zext32)) ||
+                          (op == mir.BIN_AND && ins.d <= -2 && (f.consts[0 - ins.d - 2] & 4294967295) == 4294967295 && th_val_zext32(f, ins.c, &temp_zext32)) ||
+                          (op == mir.BIN_AND && ins.c <= -2 && (f.consts[0 - ins.c - 2] & 4294967295) == 4294967295 && th_val_zext32(f, ins.d, &temp_zext32)) {
+                    $id_v := ins.c
+                    if op == mir.BIN_AND && !(ins.d <= -2 && (f.consts[0 - ins.d - 2] & 4294967295) == 4294967295 && th_val_zext32(f, ins.c, &temp_zext32)) { id_v = ins.d }
+                    if !need_hi {
+                        th_consume_lo(cb, f, &fr, TH_AL, id_v, hot_t)
+                    } else {
+                        th_consume_operand(cb, f, &fr, TH_AL, TH_AH, id_v, hot_t, &temp_zext32)
+                    }
+                    th_produce_temp(cb, &fr, ins.a, TH_AL, TH_AH, &fwd_next, $&hot_t, &temp_zext32)
+                } else if (op == mir.BIN_DIV || op == mir.BIN_MOD) && ins.d <= -2 &&
+                          (th_val_zext32(f, ins.c, &temp_zext32) || mir.mfn_sval_eq(f, ins.sym, "u32")) &&
+                          r32_pow2_shift62(f.consts[0 - ins.d - 2]) >= 1 &&
+                          r32_pow2_shift62(f.consts[0 - ins.d - 2]) <= 31 {
+                    pk := r32_pow2_shift62(f.consts[0 - ins.d - 2])
+                    th_consume_lo(cb, f, &fr, TH_AL, ins.c, hot_t)
+                    if op == mir.BIN_DIV {
+                        th_shi(cb, 1, TH_AL, TH_AL, pk)
+                    } else if pk == 8 {
+                        t16(cb, 0xB2C0 | (TH_AL << 3) | TH_AL)
+                    } else if pk == 16 {
+                        t16(cb, 0xB280 | (TH_AL << 3) | TH_AL)
+                    } else {
+                        t32(cb, 0xF3C00000 | (TH_AL << 16) | (TH_AL << 8) | (pk - 1))
+                    }
+                    if need_hi { th_movz(cb, TH_AH) }
+                    th_produce_temp(cb, &fr, ins.a, TH_AL, TH_AH, &fwd_next, $&hot_t, &temp_zext32)
+                } else if op == mir.BIN_AND && (ins.d <= -2 || ins.c <= -2) &&
+                          (((ins.d <= -2) && ((f.consts[0 - ins.d - 2] >> 32) & 4294967295) == 0) ||
+                           ((ins.c <= -2) && ((f.consts[0 - ins.c - 2] >> 32) & 4294967295) == 0)) {
+                    $var_v := ins.c
+                    $mask_v := ins.d
+                    if !(ins.d <= -2 && ((f.consts[0 - ins.d - 2] >> 32) & 4294967295) == 0) {
+                        var_v = ins.d
+                        mask_v = ins.c
+                    }
+                    mlo := f.consts[0 - mask_v - 2] & 4294967295
+                    if mlo == 0 {
+                        th_movz(cb, TH_AL)
+                    } else {
+                        th_consume_lo(cb, f, &fr, TH_AL, var_v, hot_t)
+                        if mlo == 255 {
+                            t16(cb, 0xB2C0 | (TH_AL << 3) | TH_AL)
+                        } else if mlo == 65535 {
+                            t16(cb, 0xB280 | (TH_AL << 3) | TH_AL)
+                        } else if mlo != 4294967295 {
+                            th_li(cb, TH_BL, mlo)
+                            t16(cb, 0x4000 | (TH_BL << 3) | TH_AL)
+                        }
+                    }
+                    if need_hi { th_movz(cb, TH_AH) }
+                    th_produce_temp(cb, &fr, ins.a, TH_AL, TH_AH, &fwd_next, $&hot_t, &temp_zext32)
+                } else if (op == mir.BIN_OR || op == mir.BIN_XOR) && (ins.d <= -2 || ins.c <= -2) &&
+                          (((ins.d <= -2) && ((f.consts[0 - ins.d - 2] >> 32) & 4294967295) == 0) ||
+                           ((ins.c <= -2) && ((f.consts[0 - ins.c - 2] >> 32) & 4294967295) == 0)) {
+                    $var_v := ins.c
+                    $imm_v := ins.d
+                    if !(ins.d <= -2 && ((f.consts[0 - ins.d - 2] >> 32) & 4294967295) == 0) {
+                        var_v = ins.d
+                        imm_v = ins.c
+                    }
+                    ilo := f.consts[0 - imm_v - 2] & 4294967295
+                    if ilo == 0 {
+                        if dst_z32 && !need_hi {
+                            th_consume_lo(cb, f, &fr, TH_AL, var_v, hot_t)
+                        } else {
+                            th_consume_operand(cb, f, &fr, TH_AL, TH_AH, var_v, hot_t, &temp_zext32)
+                        }
+                    } else if th_val_zext32(f, var_v, &temp_zext32) {
+                        th_consume_lo(cb, f, &fr, TH_AL, var_v, hot_t)
+                        if op == mir.BIN_XOR && ilo == 4294967295 {
+                            t16(cb, 0x43C0 | (TH_AL << 3) | TH_AL)
+                        } else {
+                            th_li(cb, TH_BL, ilo)
+                            if op == mir.BIN_OR {
+                                t16(cb, 0x4300 | (TH_BL << 3) | TH_AL)
+                            } else {
+                                t16(cb, 0x4040 | (TH_BL << 3) | TH_AL)
+                            }
+                        }
+                        if need_hi { th_movz(cb, TH_AH) }
+                    } else {
+                        th_consume_operand(cb, f, &fr, TH_AL, TH_AH, var_v, hot_t, &temp_zext32)
+                        th_li(cb, TH_BL, ilo)
+                        if op == mir.BIN_OR {
+                            t16(cb, 0x4300 | (TH_BL << 3) | TH_AL)
+                        } else {
+                            t16(cb, 0x4040 | (TH_BL << 3) | TH_AL)
+                        }
+                    }
+                    th_produce_temp(cb, &fr, ins.a, TH_AL, TH_AH, &fwd_next, $&hot_t, &temp_zext32)
+                } else if (op == mir.BIN_OR || op == mir.BIN_XOR || op == mir.BIN_ADD) && dst_z32 &&
+                          th_val_zext32(f, ins.c, &temp_zext32) && th_val_zext32(f, ins.d, &temp_zext32) {
+                    if hot_t >= 0 && ins.d == hot_t && ins.c != hot_t {
+                        th_mov(cb, TH_BL, TH_AL)
+                        th_operand_lo(cb, f, &fr, TH_AL, ins.c)
+                    } else {
+                        th_consume_lo(cb, f, &fr, TH_AL, ins.c, hot_t)
+                        th_consume_lo(cb, f, &fr, TH_BL, ins.d, hot_t)
+                    }
+                    if op == mir.BIN_OR {
+                        t16(cb, 0x4300 | (TH_BL << 3) | TH_AL)
+                    } else if op == mir.BIN_XOR {
+                        t16(cb, 0x4040 | (TH_BL << 3) | TH_AL)
+                    } else {
+                        t16(cb, 0x1800 | (TH_BL << 6) | (TH_AL << 3) | TH_AL)
+                    }
+                    if need_hi { th_movz(cb, TH_AH) }
+                    th_produce_temp(cb, &fr, ins.a, TH_AL, TH_AH, &fwd_next, $&hot_t, &temp_zext32)
+                } else if (op == mir.BIN_ADD && (ins.d <= -2 || ins.c <= -2) &&
+                          (((ins.d <= -2) && f.consts[0 - ins.d - 2] >= -255 && f.consts[0 - ins.d - 2] <= 255) ||
+                           ((ins.c <= -2) && f.consts[0 - ins.c - 2] >= -255 && f.consts[0 - ins.c - 2] <= 255))) ||
+                          (op == mir.BIN_SUB && ins.d <= -2 && f.consts[0 - ins.d - 2] >= -255 && f.consts[0 - ins.d - 2] <= 255) {
+                    $var_a := ins.c
+                    $add_c := 0
+                    if op == mir.BIN_SUB {
+                        add_c = 0 - f.consts[0 - ins.d - 2]
+                    } else if ins.d <= -2 && f.consts[0 - ins.d - 2] >= -255 && f.consts[0 - ins.d - 2] <= 255 {
+                        add_c = f.consts[0 - ins.d - 2]
+                    } else {
+                        var_a = ins.d
+                        add_c = f.consts[0 - ins.c - 2]
+                    }
+                    th_consume_operand(cb, f, &fr, TH_AL, TH_AH, var_a, hot_t, &temp_zext32)
+                    if add_c > 0 {
+                        th_movz(cb, TH_BL)
+                        t16(cb, 0x3000 | (TH_AL << 8) | add_c)
+                        t16(cb, 0x4140 | (TH_BL << 3) | TH_AH)
+                    } else if add_c < 0 {
+                        th_movz(cb, TH_BL)
+                        t16(cb, 0x3800 | (TH_AL << 8) | (0 - add_c))
+                        t16(cb, 0x4180 | (TH_BL << 3) | TH_AH)
+                    }
+                    th_produce_temp(cb, &fr, ins.a, TH_AL, TH_AH, &fwd_next, $&hot_t, &temp_zext32)
+                } else if (op == mir.BIN_SHR || op == mir.BIN_SHL) && ins.d <= -2 {
+                    sh := f.consts[0 - ins.d - 2] & 63
+                    lhs_z32 := th_val_zext32(f, ins.c, &temp_zext32)
+                    if op == mir.BIN_SHR && lhs_z32 {
+                        if sh == 0 {
+                            th_consume_lo(cb, f, &fr, TH_AL, ins.c, hot_t)
+                        } else if sh < 32 {
+                            th_consume_lo(cb, f, &fr, TH_AL, ins.c, hot_t)
+                            th_shi(cb, 1, TH_AL, TH_AL, sh)
+                        } else {
+                            th_movz(cb, TH_AL)
+                        }
+                        if need_hi { th_movz(cb, TH_AH) }
+                    } else if op == mir.BIN_SHL {
+                        if sh == 0 {
+                            if dst_z32 && !need_hi {
+                                th_consume_lo(cb, f, &fr, TH_AL, ins.c, hot_t)
+                            } else {
+                                th_consume_operand(cb, f, &fr, TH_AL, TH_AH, ins.c, hot_t, &temp_zext32)
+                            }
+                        } else if sh == 32 {
+                            th_consume_lo(cb, f, &fr, TH_AL, ins.c, hot_t)
+                            th_mov(cb, TH_AH, TH_AL)
+                            th_movz(cb, TH_AL)
+                        } else if sh > 32 {
+                            th_consume_lo(cb, f, &fr, TH_AL, ins.c, hot_t)
+                            th_shi(cb, 0, TH_AH, TH_AL, sh - 32)
+                            th_movz(cb, TH_AL)
+                        } else if dst_z32 {
+                            th_consume_lo(cb, f, &fr, TH_AL, ins.c, hot_t)
+                            th_shi(cb, 0, TH_AL, TH_AL, sh)
+                            if need_hi { th_movz(cb, TH_AH) }
+                        } else if lhs_z32 {
+                            th_consume_lo(cb, f, &fr, TH_AL, ins.c, hot_t)
+                            th_shi(cb, 1, TH_AH, TH_AL, 32 - sh)
+                            th_shi(cb, 0, TH_AL, TH_AL, sh)
+                        } else {
+                            th_consume_operand(cb, f, &fr, TH_AL, TH_AH, ins.c, hot_t, &temp_zext32)
+                            th_shi(cb, 0, TH_AH, TH_AH, sh)
+                            th_shi(cb, 1, TH_R2, TH_AL, 32 - sh)
+                            t16(cb, 0x4300 | (TH_R2 << 3) | TH_AH)
+                            th_shi(cb, 0, TH_AL, TH_AL, sh)
+                        }
+                    } else {
+                        th_consume_operand(cb, f, &fr, TH_AL, TH_AH, ins.c, hot_t, &temp_zext32)
+                        if sh == 32 {
+                            th_mov(cb, TH_AL, TH_AH)
+                            th_shi(cb, 2, TH_AH, TH_AH, 31)
+                        } else if sh > 32 {
+                            th_shi(cb, 2, TH_AL, TH_AH, sh - 32)
+                            th_shi(cb, 2, TH_AH, TH_AH, 31)
+                        } else if sh > 0 {
+                            th_shi(cb, 1, TH_AL, TH_AL, sh)
+                            th_shi(cb, 0, TH_R2, TH_AH, 32 - sh)
+                            t16(cb, 0x4300 | (TH_R2 << 3) | TH_AL)
+                            th_shi(cb, 2, TH_AH, TH_AH, sh)
+                        }
+                    }
+                    th_produce_temp(cb, &fr, ins.a, TH_AL, TH_AH, &fwd_next, $&hot_t, &temp_zext32)
+                } else if op == mir.BIN_MUL && th_val_zext32(f, ins.c, &temp_zext32) && th_val_zext32(f, ins.d, &temp_zext32) {
+                    if hot_t >= 0 && ins.d == hot_t && ins.c != hot_t {
+                        th_mov(cb, TH_BL, TH_AL)
+                        th_operand_lo(cb, f, &fr, TH_AL, ins.c)
+                    } else {
+                        th_consume_lo(cb, f, &fr, TH_AL, ins.c, hot_t)
+                        th_consume_lo(cb, f, &fr, TH_BL, ins.d, hot_t)
+                    }
+                    if dst_z32 {
+                        t16(cb, 0x4340 | (TH_BL << 3) | TH_AL)
+                        if need_hi { th_movz(cb, TH_AH) }
+                    } else {
+                        t32(cb, 0xFBA00000 | (TH_AL << 16) | (TH_T4 << 12) | (TH_AH << 8) | TH_BL)
+                        th_mov(cb, TH_AL, TH_T4)
+                    }
+                    th_produce_temp(cb, &fr, ins.a, TH_AL, TH_AH, &fwd_next, $&hot_t, &temp_zext32)
+                } else {
+                    if hot_t >= 0 && ins.d == hot_t && ins.c != hot_t {
+                        th_mov(cb, TH_BL, TH_AL)
+                        th_mov(cb, TH_BH, TH_AH)
+                        th_operand(cb, f, &fr, TH_AL, TH_AH, ins.c, &temp_zext32)
+                    } else {
+                        th_consume_operand(cb, f, &fr, TH_AL, TH_AH, ins.c, hot_t, &temp_zext32)
+                        th_consume_operand(cb, f, &fr, TH_BL, TH_BH, ins.d, hot_t, &temp_zext32)
+                    }
+                    th_bin(cb, relocs, op)
+                    th_produce_temp(cb, &fr, ins.a, TH_AL, TH_AH, &fwd_next, $&hot_t, &temp_zext32)
+                }
+                cache_loc = -1
+            } else if k == mir.MI_UN {
+                th_consume_operand(cb, f, &fr, TH_R0, TH_R1, ins.c, hot_t, &temp_zext32)
+                if ins.b == mir.UN_I2F {
+                    th_call(cb, relocs, rtabi.RT_SF_FROM_INT)
+                } else if ins.b == mir.UN_F2I {
+                    th_call(cb, relocs, rtabi.RT_SF_TO_INT)
+                } else {
+                    th_trap(cb)
+                }
+                th_produce_temp(cb, &fr, ins.a, TH_R0, TH_R1, &fwd_next, $&hot_t, &temp_zext32)
+                cache_loc = -1
+            } else if k == mir.MI_COPY {
+                if !th_need_hi(&fr, ins.a, &fwd_next, &temp_zext32) {
+                    th_consume_lo(cb, f, &fr, TH_AL, ins.b, hot_t)
+                } else {
+                    th_consume_operand(cb, f, &fr, TH_AL, TH_AH, ins.b, hot_t, &temp_zext32)
+                }
+                th_produce_temp(cb, &fr, ins.a, TH_AL, TH_AH, &fwd_next, $&hot_t, &temp_zext32)
+                cache_loc = -1
+            } else if k == mir.MI_SELECT {
+                need_hi := th_need_hi(&fr, ins.a, &fwd_next, &temp_zext32)
+                if ins.c == ins.d || ins.b <= -2 {
+                    $chosen := ins.c
+                    if ins.b <= -2 && f.consts[0 - ins.b - 2] == 0 {
+                        chosen = ins.d
+                    }
+                    if !need_hi {
+                        th_consume_lo(cb, f, &fr, TH_AL, chosen, hot_t)
+                    } else {
+                        th_consume_operand(cb, f, &fr, TH_AL, TH_AH, chosen, hot_t, &temp_zext32)
+                    }
+                } else {
+                    if th_val_zext32(f, ins.b, &temp_zext32) {
+                        th_consume_lo(cb, f, &fr, TH_AL, ins.b, hot_t)
+                        t16(cb, 0x2800 | (TH_AL << 8))
+                    } else {
+                        th_consume_operand(cb, f, &fr, TH_AL, TH_AH, ins.b, hot_t, &temp_zext32)
+                        t16(cb, 0x4300 | (TH_AH << 3) | TH_AL)
+                    }
+                    $ite_imm := false
+                    $ite_cv := 0
+                    $ite_dv := 0
+                    $ite_mask_k := 0
+                    $ite_mask_inv := false
+                    $ite_smask_lo := 0
+                    $ite_smask_len := 0
+                    $ite_smask_inv := false
+                    $ite_npow2_k := 0
+                    $ite_npow2_inv := false
+                    $ite_twobit_lo := 0
+                    $ite_twobit_d := 0
+                    $ite_twobit_inv := false
+                    $ite_nmask_lo := 0
+                    $ite_nmask_len := 0
+                    $ite_nmask_inv := false
+                    $ite_ntwobit_lo := 0
+                    $ite_ntwobit_d := 0
+                    $ite_ntwobit_inv := false
+                    $ite_ipow2_k := 0
+                    $ite_ipow2_inv := false
+                    $ite_imask_lo := 0
+                    $ite_imask_len := 0
+                    $ite_imask_inv := false
+                    $ite_itwobit_lo := 0
+                    $ite_itwobit_d := 0
+                    $ite_itwobit_inv := false
+                    $ite_smd_lo := 0
+                    $ite_smd_len := 0
+                    $ite_smd_base := 0
+                    $ite_smd_inv := false
+                    $ite_tbd_lo := 0
+                    $ite_tbd_d := 0
+                    $ite_tbd_base := 0
+                    $ite_tbd_inv := false
+                    $ite_pmd_hole := 0
+                    $ite_pmd_len := 0
+                    $ite_pmd_base := 0
+                    $ite_pmd_inv := false
+                    $ite_spmd_lsb := 0
+                    $ite_spmd_hole := 0
+                    $ite_spmd_len := 0
+                    $ite_spmd_base := 0
+                    $ite_spmd_inv := false
+                    $ite_cxp_lo := 0
+                    $ite_cxp_len := 0
+                    $ite_cxp_base := 0
+                    $ite_pxp_lsb := 0
+                    $ite_pxp_hole := 0
+                    $ite_pxp_len := 0
+                    $ite_pxp_base := 0
+                    $ite_cpl_v := -1
+                    $ite_cpl_inv := false
+                    $ite_neg_v := -1
+                    $ite_neg_inv := false
+                    $ite_xor_bit := -1
+                    $ite_xor_base := 0
+                    $ite_add_bit := -1
+                    $ite_add_base := 0
+                    $ite_add_inv := false
+                    $ite_lmd_bits := -1
+                    $ite_lmd_base := 0
+                    $ite_lmd_inv := false
+                    if ins.c <= -2 && ins.d <= -2 {
+                        cv := f.consts[0 - ins.c - 2]
+                        dv := f.consts[0 - ins.d - 2]
+                        if cv >= -256 && cv <= 65535 && dv >= -256 && dv <= 65535 {
+                            ite_imm = true
+                            ite_cv = cv
+                            ite_dv = dv
+                        } else if (cv ^ dv) == -1 && cv >= 256 && cv <= 65535 {
+                            ite_cpl_v = cv
+                            ite_cpl_inv = false
+                        } else if (cv ^ dv) == -1 && dv >= 256 && dv <= 65535 {
+                            ite_cpl_v = dv
+                            ite_cpl_inv = true
+                        } else if cv >= 257 && cv <= 65535 && cv == 0 - dv {
+                            ite_neg_v = cv
+                            ite_neg_inv = false
+                        } else if dv >= 257 && dv <= 65535 && dv == 0 - cv {
+                            ite_neg_v = dv
+                            ite_neg_inv = true
+                        } else if dv == 0 {
+                            mk_t := r32_lowmask_bits62(cv)
+                            smp_t := r32_shifted_mask_pack62(cv)
+                            npk_t := r32_neg_pow2_shift62(cv)
+                            tbp_t := r32_twobit_pack62(cv)
+                            nmp_t := r32_neg_mask_pack62(cv)
+                            ntbp_t := r32_neg_twobit_pack62(cv)
+                            if mk_t >= 9 && mk_t <= 32 { ite_mask_k = mk_t }
+                            else if smp_t >= 0 && ((smp_t >> 8) + (smp_t & 255)) <= 32 { ite_smask_lo = smp_t >> 8  ite_smask_len = smp_t & 255 }
+                            else if npk_t >= 9 { ite_npow2_k = npk_t }
+                            else if tbp_t >= 0 && ((tbp_t >> 8) + (tbp_t & 255)) <= 31 { ite_twobit_lo = tbp_t >> 8  ite_twobit_d = tbp_t & 255 }
+                            else if nmp_t >= 0 && ((nmp_t >> 8) + (nmp_t & 255)) <= 31 { ite_nmask_lo = nmp_t >> 8  ite_nmask_len = nmp_t & 255 }
+                            else if ntbp_t >= 0 && ((ntbp_t >> 8) + (ntbp_t & 255)) <= 30 { ite_ntwobit_lo = ntbp_t >> 8  ite_ntwobit_d = ntbp_t & 255 }
+                        } else if cv == 0 {
+                            mk_t := r32_lowmask_bits62(dv)
+                            smp_t := r32_shifted_mask_pack62(dv)
+                            npk_t := r32_neg_pow2_shift62(dv)
+                            tbp_t := r32_twobit_pack62(dv)
+                            nmp_t := r32_neg_mask_pack62(dv)
+                            ntbp_t := r32_neg_twobit_pack62(dv)
+                            if mk_t >= 9 && mk_t <= 32 { ite_mask_k = mk_t  ite_mask_inv = true }
+                            else if smp_t >= 0 && ((smp_t >> 8) + (smp_t & 255)) <= 32 { ite_smask_lo = smp_t >> 8  ite_smask_len = smp_t & 255  ite_smask_inv = true }
+                            else if npk_t >= 9 { ite_npow2_k = npk_t  ite_npow2_inv = true }
+                            else if tbp_t >= 0 && ((tbp_t >> 8) + (tbp_t & 255)) <= 31 { ite_twobit_lo = tbp_t >> 8  ite_twobit_d = tbp_t & 255  ite_twobit_inv = true }
+                            else if nmp_t >= 0 && ((nmp_t >> 8) + (nmp_t & 255)) <= 31 { ite_nmask_lo = nmp_t >> 8  ite_nmask_len = nmp_t & 255  ite_nmask_inv = true }
+                            else if ntbp_t >= 0 && ((ntbp_t >> 8) + (ntbp_t & 255)) <= 30 { ite_ntwobit_lo = ntbp_t >> 8  ite_ntwobit_d = ntbp_t & 255  ite_ntwobit_inv = true }
+                        } else if dv == -1 && r32_inv_pow2_shift62(cv) >= 1 && r32_inv_pow2_shift62(cv) <= 30 {
+                            ite_ipow2_k = r32_inv_pow2_shift62(cv)
+                        } else if cv == -1 && r32_inv_pow2_shift62(dv) >= 1 && r32_inv_pow2_shift62(dv) <= 30 {
+                            ite_ipow2_k = r32_inv_pow2_shift62(dv)
+                            ite_ipow2_inv = true
+                        } else if dv == -1 && r32_inv_mask_pack62(cv) >= 0 && ((r32_inv_mask_pack62(cv) >> 8) + (r32_inv_mask_pack62(cv) & 255)) <= 31 {
+                            imp_t := r32_inv_mask_pack62(cv)
+                            ite_imask_lo = imp_t >> 8
+                            ite_imask_len = imp_t & 255
+                        } else if cv == -1 && r32_inv_mask_pack62(dv) >= 0 && ((r32_inv_mask_pack62(dv) >> 8) + (r32_inv_mask_pack62(dv) & 255)) <= 31 {
+                            imp_t := r32_inv_mask_pack62(dv)
+                            ite_imask_lo = imp_t >> 8
+                            ite_imask_len = imp_t & 255
+                            ite_imask_inv = true
+                        } else if dv == -1 && r32_inv_twobit_pack62(cv) >= 0 && ((r32_inv_twobit_pack62(cv) >> 8) + (r32_inv_twobit_pack62(cv) & 255)) <= 30 {
+                            itbp_t := r32_inv_twobit_pack62(cv)
+                            ite_itwobit_lo = itbp_t >> 8
+                            ite_itwobit_d = itbp_t & 255
+                        } else if cv == -1 && r32_inv_twobit_pack62(dv) >= 0 && ((r32_inv_twobit_pack62(dv) >> 8) + (r32_inv_twobit_pack62(dv) & 255)) <= 30 {
+                            itbp_t := r32_inv_twobit_pack62(dv)
+                            ite_itwobit_lo = itbp_t >> 8
+                            ite_itwobit_d = itbp_t & 255
+                            ite_itwobit_inv = true
+                        } else if cv >= 0 && cv <= 4294967295 && dv >= 0 && dv <= 4294967295 {
+                            xdk := r32_onebit_diff_shift62(cv, dv)
+                            cxp := r32_contig_xor_pack62(cv, dv)
+                            pxp := r32_punct_xor_pack62(cv, dv)
+                            if xdk >= 0 && xdk <= 31 {
+                                ite_xor_bit = xdk
+                                ite_xor_base = dv
+                            } else if cv > dv {
+                                pdk := r32_pow2_diff_shift62(cv, dv)
+                                lmk := r32_lowmask_diff_bits62(cv, dv)
+                                smd := r32_shifted_mask_diff_pack62(cv, dv)
+                                tbd := r32_twobit_diff_pack62(cv, dv)
+                                pmd := r32_punct_mask_diff_pack62(cv, dv)
+                                spmd := r32_shifted_punct_mask_diff_pack62(cv, dv)
+                                if pdk >= 0 && pdk <= 31 {
+                                    ite_add_bit = pdk
+                                    ite_add_base = dv
+                                    ite_add_inv = false
+                                } else if lmk >= 2 && lmk <= 32 {
+                                    ite_lmd_bits = lmk
+                                    ite_lmd_base = dv
+                                    ite_lmd_inv = false
+                                } else if smd >= 0 && ((smd >> 8) + (smd & 255)) <= 32 {
+                                    ite_smd_lo = smd >> 8
+                                    ite_smd_len = smd & 255
+                                    ite_smd_base = dv
+                                    ite_smd_inv = false
+                                } else if tbd >= 0 && ((tbd >> 8) + (tbd & 255)) <= 31 {
+                                    ite_tbd_lo = tbd >> 8
+                                    ite_tbd_d = tbd & 255
+                                    ite_tbd_base = dv
+                                    ite_tbd_inv = false
+                                } else if pmd >= 0 && (pmd & 255) <= 32 {
+                                    ite_pmd_hole = pmd >> 8
+                                    ite_pmd_len = pmd & 255
+                                    ite_pmd_base = dv
+                                    ite_pmd_inv = false
+                                } else if spmd >= 0 && ((spmd >> 16) + (spmd & 255)) <= 32 {
+                                    ite_spmd_lsb = spmd >> 16
+                                    ite_spmd_hole = (spmd >> 8) & 255
+                                    ite_spmd_len = spmd & 255
+                                    ite_spmd_base = dv
+                                    ite_spmd_inv = false
+                                } else if cxp >= 0 && ((cxp >> 8) + (cxp & 255)) <= 32 {
+                                    ite_cxp_lo = cxp >> 8
+                                    ite_cxp_len = cxp & 255
+                                    ite_cxp_base = dv
+                                } else if pxp >= 0 && ((pxp >> 16) + (pxp & 255)) <= 32 {
+                                    ite_pxp_lsb = pxp >> 16
+                                    ite_pxp_hole = (pxp >> 8) & 255
+                                    ite_pxp_len = pxp & 255
+                                    ite_pxp_base = dv
+                                }
+                            } else if dv > cv {
+                                pdk := r32_pow2_diff_shift62(dv, cv)
+                                lmk := r32_lowmask_diff_bits62(dv, cv)
+                                smd := r32_shifted_mask_diff_pack62(dv, cv)
+                                tbd := r32_twobit_diff_pack62(dv, cv)
+                                pmd := r32_punct_mask_diff_pack62(dv, cv)
+                                spmd := r32_shifted_punct_mask_diff_pack62(dv, cv)
+                                if pdk >= 0 && pdk <= 31 {
+                                    ite_add_bit = pdk
+                                    ite_add_base = cv
+                                    ite_add_inv = true
+                                } else if lmk >= 2 && lmk <= 32 {
+                                    ite_lmd_bits = lmk
+                                    ite_lmd_base = cv
+                                    ite_lmd_inv = true
+                                } else if smd >= 0 && ((smd >> 8) + (smd & 255)) <= 32 {
+                                    ite_smd_lo = smd >> 8
+                                    ite_smd_len = smd & 255
+                                    ite_smd_base = cv
+                                    ite_smd_inv = true
+                                } else if tbd >= 0 && ((tbd >> 8) + (tbd & 255)) <= 31 {
+                                    ite_tbd_lo = tbd >> 8
+                                    ite_tbd_d = tbd & 255
+                                    ite_tbd_base = cv
+                                    ite_tbd_inv = true
+                                } else if pmd >= 0 && (pmd & 255) <= 32 {
+                                    ite_pmd_hole = pmd >> 8
+                                    ite_pmd_len = pmd & 255
+                                    ite_pmd_base = cv
+                                    ite_pmd_inv = true
+                                } else if spmd >= 0 && ((spmd >> 16) + (spmd & 255)) <= 32 {
+                                    ite_spmd_lsb = spmd >> 16
+                                    ite_spmd_hole = (spmd >> 8) & 255
+                                    ite_spmd_len = spmd & 255
+                                    ite_spmd_base = cv
+                                    ite_spmd_inv = true
+                                } else if cxp >= 0 && ((cxp >> 8) + (cxp & 255)) <= 32 {
+                                    ite_cxp_lo = cxp >> 8
+                                    ite_cxp_len = cxp & 255
+                                    ite_cxp_base = dv
+                                } else if pxp >= 0 && ((pxp >> 16) + (pxp & 255)) <= 32 {
+                                    ite_pxp_lsb = pxp >> 16
+                                    ite_pxp_hole = (pxp >> 8) & 255
+                                    ite_pxp_len = pxp & 255
+                                    ite_pxp_base = dv
+                                }
+                            }
+                        }
+                    }
+                    if ite_imm {
+                        t16(cb, 0xBF14)
+                        if ite_cv < 0 { t32(cb, 0xF06F0000 | (TH_AL << 8) | ((0 - 1 - ite_cv) & 255)) }
+                        else if ite_cv <= 255 { t16(cb, 0x2000 | (TH_AL << 8) | ite_cv) }
+                        else { t32(cb, mc.thumb_mov16_word(0xF2400000, TH_AL, ite_cv & 65535)) }
+                        if ite_dv < 0 { t32(cb, 0xF06F0000 | (TH_AL << 8) | ((0 - 1 - ite_dv) & 255)) }
+                        else if ite_dv <= 255 { t16(cb, 0x2000 | (TH_AL << 8) | ite_dv) }
+                        else { t32(cb, mc.thumb_mov16_word(0xF2400000, TH_AL, ite_dv & 65535)) }
+                        if need_hi {
+                            if ite_cv >= 0 && ite_dv >= 0 { th_movz(cb, TH_AH) }
+                            else if ite_cv < 0 && ite_dv < 0 { th_li(cb, TH_AH, -1) }
+                            else { th_shi(cb, 2, TH_AH, TH_AL, 31) }
+                        }
+                    } else if ite_cpl_v >= 256 {
+                        t32(cb, mc.thumb_mov16_word(0xF2400000, TH_AL, ite_cpl_v & 65535))
+                        if ite_cpl_inv { t16(cb, 0xBF18) } else { t16(cb, 0xBF08) }
+                        t16(cb, 0x43C0 | (TH_AL << 3) | TH_AL)
+                        if need_hi { th_shi(cb, 2, TH_AH, TH_AL, 31) }
+                    } else if ite_neg_v >= 257 {
+                        t32(cb, mc.thumb_mov16_word(0xF2400000, TH_AL, ite_neg_v & 65535))
+                        if ite_neg_inv { t16(cb, 0xBF18) } else { t16(cb, 0xBF08) }
+                        t16(cb, 0x4240 | (TH_AL << 3) | TH_AL)
+                        if need_hi { th_shi(cb, 2, TH_AH, TH_AL, 31) }
+                    } else if ite_mask_k >= 9 {
+                        if ite_mask_inv { t16(cb, 0xBF0C) } else { t16(cb, 0xBF14) }
+                        t16(cb, 0x2000 | (TH_AL << 8) | 1)
+                        t16(cb, 0x2000 | (TH_AL << 8))
+                        t16(cb, 0x4240 | (TH_AL << 3) | TH_AL)
+                        if ite_mask_k < 32 { th_shi(cb, 1, TH_AL, TH_AL, 32 - ite_mask_k) }
+                        if need_hi { th_movz(cb, TH_AH) }
+                    } else if ite_smask_len >= 2 {
+                        if ite_smask_inv { t16(cb, 0xBF0C) } else { t16(cb, 0xBF14) }
+                        t16(cb, 0x2000 | (TH_AL << 8) | 1)
+                        t16(cb, 0x2000 | (TH_AL << 8))
+                        t16(cb, 0x4240 | (TH_AL << 3) | TH_AL)
+                        th_shi(cb, 1, TH_AL, TH_AL, 32 - ite_smask_len)
+                        th_shi(cb, 0, TH_AL, TH_AL, ite_smask_lo)
+                        if need_hi { th_movz(cb, TH_AH) }
+                    } else if ite_npow2_k >= 9 {
+                        if ite_npow2_inv { t16(cb, 0xBF0C) } else { t16(cb, 0xBF14) }
+                        t16(cb, 0x2000 | (TH_AL << 8) | 1)
+                        t16(cb, 0x2000 | (TH_AL << 8))
+                        t16(cb, 0x4240 | (TH_AL << 3) | TH_AL)
+                        if ite_npow2_k <= 31 {
+                            if need_hi { th_mov(cb, TH_AH, TH_AL) }
+                            th_shi(cb, 0, TH_AL, TH_AL, ite_npow2_k)
+                        } else {
+                            if need_hi {
+                                if ite_npow2_k > 32 { th_shi(cb, 0, TH_AH, TH_AL, ite_npow2_k - 32) }
+                                else { th_mov(cb, TH_AH, TH_AL) }
+                            }
+                            th_movz(cb, TH_AL)
+                        }
+                    } else if ite_twobit_d >= 2 {
+                        if ite_twobit_inv { t16(cb, 0xBF0C) } else { t16(cb, 0xBF14) }
+                        t16(cb, 0x2000 | (TH_AL << 8) | 1)
+                        t16(cb, 0x2000 | (TH_AL << 8))
+                        if ite_twobit_lo > 0 { th_shi(cb, 0, TH_AL, TH_AL, ite_twobit_lo) }
+                        t32(cb, 0xEA400000 | (TH_AL << 16) | ((ite_twobit_d >> 2) << 12) | (TH_AL << 8) | ((ite_twobit_d & 3) << 6) | TH_AL)
+                        if need_hi { th_movz(cb, TH_AH) }
+                    } else if ite_nmask_len >= 2 {
+                        if ite_nmask_inv { t16(cb, 0xBF0C) } else { t16(cb, 0xBF14) }
+                        t16(cb, 0x2000 | (TH_AL << 8) | 1)
+                        t16(cb, 0x2000 | (TH_AL << 8))
+                        if need_hi { t16(cb, 0x4240 | (TH_AL << 3) | TH_AH) }
+                        if ite_nmask_lo > 0 { th_shi(cb, 0, TH_AL, TH_AL, ite_nmask_lo) }
+                        t32(cb, 0xEBA00000 | (TH_AL << 16) | ((ite_nmask_len >> 2) << 12) | (TH_AL << 8) | ((ite_nmask_len & 3) << 6) | TH_AL)
+                    } else if ite_ntwobit_d >= 2 {
+                        if ite_ntwobit_inv { t16(cb, 0xBF0C) } else { t16(cb, 0xBF14) }
+                        t16(cb, 0x2000 | (TH_AL << 8) | 1)
+                        t16(cb, 0x2000 | (TH_AL << 8))
+                        if need_hi { t16(cb, 0x4240 | (TH_AL << 3) | TH_AH) }
+                        if ite_ntwobit_lo > 0 { th_shi(cb, 0, TH_AL, TH_AL, ite_ntwobit_lo) }
+                        t32(cb, 0xEA400000 | (TH_AL << 16) | ((ite_ntwobit_d >> 2) << 12) | (TH_AL << 8) | ((ite_ntwobit_d & 3) << 6) | TH_AL)
+                        t16(cb, 0x4240 | (TH_AL << 3) | TH_AL)
+                    } else if ite_ipow2_k >= 1 {
+                        if ite_ipow2_inv { t16(cb, 0xBF0C) } else { t16(cb, 0xBF14) }
+                        t16(cb, 0x2000 | (TH_AL << 8) | 1)
+                        t16(cb, 0x2000 | (TH_AL << 8))
+                        th_shi(cb, 0, TH_AL, TH_AL, ite_ipow2_k)
+                        t16(cb, 0x43C0 | (TH_AL << 3) | TH_AL)
+                        if need_hi { th_li_noflags(cb, TH_AH, -1) }
+                    } else if ite_imask_len >= 2 {
+                        if ite_imask_inv { t16(cb, 0xBF0C) } else { t16(cb, 0xBF14) }
+                        t16(cb, 0x2000 | (TH_AL << 8) | 1)
+                        t16(cb, 0x2000 | (TH_AL << 8))
+                        t16(cb, 0x4240 | (TH_AL << 3) | TH_AL)
+                        if ite_imask_len < 32 { th_shi(cb, 1, TH_AL, TH_AL, 32 - ite_imask_len) }
+                        if ite_imask_lo > 0 { th_shi(cb, 0, TH_AL, TH_AL, ite_imask_lo) }
+                        t16(cb, 0x43C0 | (TH_AL << 3) | TH_AL)
+                        if need_hi { th_li_noflags(cb, TH_AH, -1) }
+                    } else if ite_itwobit_d >= 2 {
+                        if ite_itwobit_inv { t16(cb, 0xBF0C) } else { t16(cb, 0xBF14) }
+                        t16(cb, 0x2000 | (TH_AL << 8) | 1)
+                        t16(cb, 0x2000 | (TH_AL << 8))
+                        if ite_itwobit_lo > 0 { th_shi(cb, 0, TH_AL, TH_AL, ite_itwobit_lo) }
+                        t32(cb, 0xEA400000 | (TH_AL << 16) | ((ite_itwobit_d >> 2) << 12) | (TH_AL << 8) | ((ite_itwobit_d & 3) << 6) | TH_AL)
+                        t16(cb, 0x43C0 | (TH_AL << 3) | TH_AL)
+                        if need_hi { th_li_noflags(cb, TH_AH, -1) }
+                    } else if ite_xor_bit >= 0 {
+                        th_li_noflags(cb, TH_AL, ite_xor_base)
+                        t16(cb, 0xBF18)
+                        $enc12 := 1 << ite_xor_bit
+                        if ite_xor_bit >= 8 { enc12 = (39 - ite_xor_bit) << 7 }
+                        t32(cb, 0xF0800000 | (TH_AL << 16) | (TH_AL << 8) | th_imm12(enc12))
+                        if need_hi { th_movz(cb, TH_AH) }
+                    } else if ite_add_bit >= 0 {
+                        th_li_noflags(cb, TH_AL, ite_add_base)
+                        if ite_add_inv { t16(cb, 0xBF08) } else { t16(cb, 0xBF18) }
+                        if ite_add_bit <= 7 {
+                            t16(cb, 0x3000 | (TH_AL << 8) | (1 << ite_add_bit))
+                        } else {
+                            t32(cb, 0xF1000000 | (TH_AL << 16) | (TH_AL << 8) | th_imm12((39 - ite_add_bit) << 7))
+                        }
+                        if need_hi { th_movz(cb, TH_AH) }
+                    } else if ite_lmd_bits >= 2 {
+                        if ite_lmd_bits <= 8 {
+                            th_li_noflags(cb, TH_AL, ite_lmd_base)
+                            if ite_lmd_inv { t16(cb, 0xBF08) } else { t16(cb, 0xBF18) }
+                            t16(cb, 0x3000 | (TH_AL << 8) | ((1 << ite_lmd_bits) - 1))
+                        } else {
+                            if ite_lmd_inv { t16(cb, 0xBF0C) } else { t16(cb, 0xBF14) }
+                            t16(cb, 0x2000 | (TH_BL << 8) | 1)
+                            t16(cb, 0x2000 | (TH_BL << 8))
+                            t16(cb, 0x4240 | (TH_BL << 3) | TH_BL)
+                            if ite_lmd_bits < 32 { th_shi(cb, 1, TH_BL, TH_BL, 32 - ite_lmd_bits) }
+                            th_li(cb, TH_AL, ite_lmd_base)
+                            t16(cb, 0x1800 | (TH_BL << 6) | (TH_AL << 3) | TH_AL)
+                        }
+                        if need_hi { th_movz(cb, TH_AH) }
+                    } else if ite_smd_len >= 2 {
+                        if ite_smd_inv { t16(cb, 0xBF0C) } else { t16(cb, 0xBF14) }
+                        t16(cb, 0x2000 | (TH_BL << 8) | 1)
+                        t16(cb, 0x2000 | (TH_BL << 8))
+                        t16(cb, 0x4240 | (TH_BL << 3) | TH_BL)
+                        th_shi(cb, 1, TH_BL, TH_BL, 32 - ite_smd_len)
+                        th_shi(cb, 0, TH_BL, TH_BL, ite_smd_lo)
+                        th_li(cb, TH_AL, ite_smd_base)
+                        t16(cb, 0x1800 | (TH_BL << 6) | (TH_AL << 3) | TH_AL)
+                        if need_hi { th_movz(cb, TH_AH) }
+                    } else if ite_tbd_d >= 2 {
+                        if ite_tbd_inv { t16(cb, 0xBF0C) } else { t16(cb, 0xBF14) }
+                        t16(cb, 0x2000 | (TH_BL << 8) | 1)
+                        t16(cb, 0x2000 | (TH_BL << 8))
+                        if ite_tbd_lo > 0 { th_shi(cb, 0, TH_BL, TH_BL, ite_tbd_lo) }
+                        t32(cb, 0xEA400000 | (TH_BL << 16) | ((ite_tbd_d >> 2) << 12) | (TH_BL << 8) | ((ite_tbd_d & 3) << 6) | TH_BL)
+                        th_li(cb, TH_AL, ite_tbd_base)
+                        t16(cb, 0x1800 | (TH_BL << 6) | (TH_AL << 3) | TH_AL)
+                        if need_hi { th_movz(cb, TH_AH) }
+                    } else if ite_pmd_len >= 4 {
+                        if ite_pmd_inv { t16(cb, 0xBF0C) } else { t16(cb, 0xBF14) }
+                        t16(cb, 0x2000 | (TH_BL << 8) | 1)
+                        t16(cb, 0x2000 | (TH_BL << 8))
+                        th_shi(cb, 0, TH_AL, TH_BL, ite_pmd_hole)
+                        t16(cb, 0x4240 | (TH_BL << 3) | TH_BL)
+                        if ite_pmd_len < 32 { th_shi(cb, 1, TH_BL, TH_BL, 32 - ite_pmd_len) }
+                        t16(cb, 0x4040 | (TH_AL << 3) | TH_BL)
+                        th_li(cb, TH_AL, ite_pmd_base)
+                        t16(cb, 0x1800 | (TH_BL << 6) | (TH_AL << 3) | TH_AL)
+                        if need_hi { th_movz(cb, TH_AH) }
+                    } else if ite_spmd_len >= 4 {
+                        if ite_spmd_inv { t16(cb, 0xBF0C) } else { t16(cb, 0xBF14) }
+                        t16(cb, 0x2000 | (TH_BL << 8) | 1)
+                        t16(cb, 0x2000 | (TH_BL << 8))
+                        th_shi(cb, 0, TH_AL, TH_BL, ite_spmd_hole)
+                        t16(cb, 0x4240 | (TH_BL << 3) | TH_BL)
+                        if ite_spmd_len < 32 { th_shi(cb, 1, TH_BL, TH_BL, 32 - ite_spmd_len) }
+                        t16(cb, 0x4040 | (TH_AL << 3) | TH_BL)
+                        if ite_spmd_lsb > 0 { th_shi(cb, 0, TH_BL, TH_BL, ite_spmd_lsb) }
+                        th_li(cb, TH_AL, ite_spmd_base)
+                        t16(cb, 0x1800 | (TH_BL << 6) | (TH_AL << 3) | TH_AL)
+                        if need_hi { th_movz(cb, TH_AH) }
+                    } else if ite_cxp_len >= 2 {
+                        t16(cb, 0xBF14)
+                        t16(cb, 0x2000 | (TH_BL << 8) | 1)
+                        t16(cb, 0x2000 | (TH_BL << 8))
+                        t16(cb, 0x4240 | (TH_BL << 3) | TH_BL)
+                        if ite_cxp_len < 32 { th_shi(cb, 1, TH_BL, TH_BL, 32 - ite_cxp_len) }
+                        if ite_cxp_lo > 0 { th_shi(cb, 0, TH_BL, TH_BL, ite_cxp_lo) }
+                        th_li(cb, TH_AL, ite_cxp_base)
+                        t16(cb, 0x4040 | (TH_BL << 3) | TH_AL)
+                        if need_hi { th_movz(cb, TH_AH) }
+                    } else if ite_pxp_len >= 4 {
+                        t16(cb, 0xBF14)
+                        t16(cb, 0x2000 | (TH_BL << 8) | 1)
+                        t16(cb, 0x2000 | (TH_BL << 8))
+                        th_shi(cb, 0, TH_AL, TH_BL, ite_pxp_hole)
+                        t16(cb, 0x4240 | (TH_BL << 3) | TH_BL)
+                        if ite_pxp_len < 32 { th_shi(cb, 1, TH_BL, TH_BL, 32 - ite_pxp_len) }
+                        t16(cb, 0x4040 | (TH_AL << 3) | TH_BL)
+                        if ite_pxp_lsb > 0 { th_shi(cb, 0, TH_BL, TH_BL, ite_pxp_lsb) }
+                        th_li(cb, TH_AL, ite_pxp_base)
+                        t16(cb, 0x4040 | (TH_BL << 3) | TH_AL)
+                        if need_hi { th_movz(cb, TH_AH) }
+                    } else {
+                        sel_false := th_b_here(cb)
+                        if need_hi {
+                            th_operand(cb, f, &fr, TH_AL, TH_AH, ins.c, &temp_zext32)
+                        } else {
+                            th_operand_lo(cb, f, &fr, TH_AL, ins.c)
+                        }
+                        sel_done := th_b_here(cb)
+                        th_b_patch(cb, sel_false, TH_EQ, cb.len())
+                        if need_hi {
+                            th_operand(cb, f, &fr, TH_AL, TH_AH, ins.d, &temp_zext32)
+                        } else {
+                            th_operand_lo(cb, f, &fr, TH_AL, ins.d)
+                        }
+                        th_b_patch(cb, sel_done, -1, cb.len())
+                    }
+                }
+                th_produce_temp(cb, &fr, ins.a, TH_AL, TH_AH, &fwd_next, $&hot_t, &temp_zext32)
+                cache_loc = -1
+            } else if k == mir.MI_CALL || k == mir.MI_CALL_IND {
+                $a := ins.c
+                $i := 0
+                while a >= 0 {
+                    if i < 2 {
+                        th_consume_operand(cb, f, &fr, th_arg_lo(i), th_arg_lo(i) + 1, f.margs[a].v, hot_t, &temp_zext32)
+                    } else if i == 2 {
+                        th_consume_operand(cb, f, &fr, TH_AL, TH_AH, f.margs[a].v, hot_t, &temp_zext32)
+                        th_st_pair(cb, TH_AL, TH_AH, TH_SP, 0)
+                    } else {
+                        th_operand(cb, f, &fr, TH_AL, TH_AH, f.margs[a].v, &temp_zext32)
+                        th_st_pair(cb, TH_AL, TH_AH, TH_SP, (i - 2) * 8)
+                    }
+                    i += 1
+                    a = f.margs[a].next
+                }
+                if k == mir.MI_CALL_IND {
+                    if i <= 2 {
+                        th_consume_lo(cb, f, &fr, TH_T4, ins.b, hot_t)
+                    } else {
+                        th_operand_lo(cb, f, &fr, TH_T4, ins.b)
+                    }
+                    th_blx(cb, TH_T4)
+                } else {
+                    th_call(cb, relocs, mir.mfn_sval(f, ins.sym))
+                }
+                th_produce_temp(cb, &fr, ins.a, TH_R0, TH_R1, &fwd_next, $&hot_t, &temp_zext32)
+                cache_loc = -1
+            } else if k == mir.MI_STR_CONST {
+                strs.push(StrFix{adr_off: cb.len(), bytes: mir.mfn_sval(f, ins.sym)})
+                str_aligns.push(ins.d)
+                t32(cb, mc.thumb_mov16_word(0xF2400000, TH_AL, 0))
+                t32(cb, mc.thumb_mov16_word(0xF2C00000, TH_AL, 0))
+                t16(cb, 0x4478 | TH_AL)
+                th_movz(cb, TH_AH)
+                th_produce_temp(cb, &fr, ins.a, TH_AL, TH_AH, &fwd_next, $&hot_t, &temp_zext32)
+                cache_loc = -1
+            } else if k == mir.MI_LOAD_FN_ADDR {
+                $fn_addend := 1
+                if ins.d == 1 { fn_addend = 0 }
+                th_adr(cb, relocs, TH_AL, mir.mfn_sval(f, ins.sym), fn_addend)
+                th_movz(cb, TH_AH)
+                th_produce_temp(cb, &fr, ins.a, TH_AL, TH_AH, &fwd_next, $&hot_t, &temp_zext32)
+                cache_loc = -1
+            } else if k == mir.MI_ASM {
+                th_emit_asm_insn(cb, asm_strip_ops(mir.mfn_sval_ref(f, ins.sym)))
+                hot_t = -1
+                cache_loc = -1
+            } else {
+                th_trap(cb)
+                hot_t = -1
+                cache_loc = -1
+            }
+            ii = ins.next
+        }
+        if blk.tkind == mir.TKIND_RETURN {
+            th_consume_operand(cb, f, &fr, TH_R0, TH_R1, blk.ta, hot_t, &temp_zext32)
+            if bi != f.blocks.len - 1 {
+                th_local_br(cb, $&lbrs, bi, epilogue_bb, -1, &bb_off, &bb_pmax)
+            }
+        } else if blk.tkind == mir.TKIND_JUMP {
+            if blk.ta != bi + 1 {
+                th_local_br(cb, $&lbrs, bi, blk.ta, -1, &bb_off, &bb_pmax)
+            }
+        } else if blk.tkind == mir.TKIND_BRANCH {
+            $true_cc := TH_NE
+            if fused_cond >= 0 {
+                true_cc = fused_cond
+            } else if th_val_zext32(f, blk.ta, &temp_zext32) {
+                th_consume_lo(cb, f, &fr, TH_AL, blk.ta, hot_t)
+                t16(cb, 0x2800 | (TH_AL << 8))
+            } else {
+                th_consume_operand(cb, f, &fr, TH_AL, TH_AH, blk.ta, hot_t, &temp_zext32)
+                t16(cb, 0x4300 | (TH_AH << 3) | TH_AL)
+            }
+            if blk.tc == bi + 1 {
+                if blk.tb != bi + 1 {
+                    th_local_br(cb, $&lbrs, bi, blk.tb, true_cc, &bb_off, &bb_pmax)
+                }
+            } else if blk.tb == bi + 1 {
+                th_local_br(cb, $&lbrs, bi, blk.tc, true_cc ^ 1, &bb_off, &bb_pmax)
+            } else {
+                th_local_br(cb, $&lbrs, bi, blk.tb, true_cc, &bb_off, &bb_pmax)
+                th_local_br(cb, $&lbrs, bi, blk.tc, -1, &bb_off, &bb_pmax)
+            }
+        } else {
+            th_movz(cb, TH_R0)
+            th_movz(cb, TH_R1)
+            if bi != f.blocks.len - 1 {
+                th_local_br(cb, $&lbrs, bi, epilogue_bb, -1, &bb_off, &bb_pmax)
+            }
+        }
+    }
+    bb_off[epilogue_bb] = cb.len()
+    th_patch_local_brs(cb, &lbrs, &bb_off)
+    if fr.size > 0 {
+        th_mov(cb, TH_SP, TH_FP)
+    }
+    th_ldr(cb, TH_FP, TH_SP, 0)
+    th_ldr(cb, TH_LR, TH_SP, 8)
+    th_add_imm(cb, TH_SP, TH_SP, 16)
+    th_bx_lr(cb)
+    for si in 0:strs.len {
+        $al := 4
+        if si < str_aligns.len && str_aligns[si] == 8 {
+            al = 8
+        }
+        at := strs[si].adr_off
+        pos := cb.intern_cstr(&strs[si].bytes, al, 0, at)
+        r := mc.reloc_new(at, "", mc.RELOC_THUMB_PCREL, 0)
+        mc.apply_reloc(cb, &r, pos)
+    }
+}

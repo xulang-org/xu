@@ -1,0 +1,645 @@
+@maps
+
+core #runtime/core
+#errors
+
+// Read-only specialized lookup maps & sets (C# `FrozenDictionary` / `FrozenSet`
+// counterpart). Construction analyzes the actual key distribution once and picks
+// the cheapest exact lookup strategy:
+//   - String keys: empty -> small linear scan (n <= 8) -> unique-length direct
+//     table -> minimum-probe sliced hash over distinguishing byte window.
+//   - Int keys:    empty -> small linear scan (n <= 8) -> dense O(1) offset
+//     table -> minimum-probe Fibonacci hash table.
+
+pub const FM_EMPTY = 0
+pub const FM_SMALL = 1
+pub const FM_LEN_UNIQUE = 2
+pub const FM_HASH_SLICE = 3
+
+pub const FI_EMPTY = 0
+pub const FI_SMALL = 1
+pub const FI_DENSE = 2
+pub const FI_HASH = 3
+
+const FM_SEED3 = 5871781006564002453 // 0x517cc1b727220a95
+const FI_GOLD = -7046029254386353131
+
+pub struct FrozenStrMap#V {
+    pub keys []string
+    pub vals []V
+    key_lens []int
+    buckets []int
+    mode int
+    min_len int
+    max_len int
+    slice_off int
+    slice_len int
+    seed int
+    mask int
+    max_probe_len int
+}
+
+pub struct FrozenIntMap#V {
+    pub keys []int
+    pub vals []V
+    buckets []int
+    mode int
+    min_k int
+    max_k int
+    seed int
+    mask int
+    shift int
+    max_probe_len int
+}
+
+pub struct FrozenStrSet {
+    pub keys []string
+    key_lens []int
+    buckets []int
+    mode int
+    min_len int
+    max_len int
+    slice_off int
+    slice_len int
+    seed int
+    mask int
+    max_probe_len int
+}
+
+pub struct FrozenIntSet {
+    pub keys []int
+    buckets []int
+    mode int
+    min_k int
+    max_k int
+    seed int
+    mask int
+    shift int
+    max_probe_len int
+}
+
+fn fm_next_pow2(min_cap int) int {
+    $cap := 16
+    while cap < min_cap {
+        cap = cap * 2
+    }
+    << cap
+}
+
+fn fm_hash_slice(seed int, s &string, off int, slen int) int {
+    $h := FNV_OFFSET ^ seed
+    $start := 0
+    $end := s.len
+    if slen >= 0 {
+        start = off
+        end = off + slen
+        if start < 0 { start = 0 }
+        if end > s.len { end = s.len }
+    }
+    $i := start
+    while i < end {
+        h = (h ^ core.str_byte_fast(s, i)) * FNV_PRIME
+        i += 1
+    }
+    h = (h ^ ((h >> 33) & M33)) * C1
+    << (h ^ ((h >> 27) & M37)) & M63
+}
+
+fn fm_hash_int(seed int, k int, shift int) int {
+    $z := (k * seed) ^ seed
+    z = (z ^ ((z >> 30) & M34)) * C1
+    z = (z ^ ((z >> 27) & M37)) * C2
+    << ((z >> shift) ^ (z & M33)) & M63
+}
+
+struct FmStrPlan {
+    mode int
+    min_len int
+    max_len int
+    slice_off int
+    slice_len int
+    seed int
+    mask int
+    max_probe_len int
+}
+
+fn fm_build_str_plan(keys &[]string, key_lens &[]int, out_buckets $&[]int) FmStrPlan {
+    n := keys.len
+    if n == 0 {
+        << FmStrPlan{
+            mode: FM_EMPTY, min_len: 0, max_len: -1,
+            slice_off: 0, slice_len: -1, seed: GOLDEN, mask: 0, max_probe_len: 0
+        }
+    }
+    $min_len := key_lens[0]
+    $max_len := key_lens[0]
+    for i in 1:n {
+        kl := key_lens[i]
+        if kl < min_len { min_len = kl }
+        if kl > max_len { max_len = kl }
+    }
+    if n <= 8 {
+        << FmStrPlan{
+            mode: FM_SMALL, min_len: min_len, max_len: max_len,
+            slice_off: 0, slice_len: -1, seed: GOLDEN, mask: 0, max_probe_len: n
+        }
+    }
+
+    span := max_len - min_len + 1
+    if span > 0 && span <= 64 {
+        $lbuckets := make_ints(span)
+        for i in 0:span { lbuckets[i] = -1 }
+        $all_uniq := true
+        for i in 0:n {
+            idx := key_lens[i] - min_len
+            if lbuckets[idx] >= 0 {
+                all_uniq = false
+                <-
+            }
+            lbuckets[idx] = i
+        }
+        if all_uniq {
+            out_buckets.reserve(span)
+            for i in 0:span { out_buckets.push(lbuckets[i]) }
+            << FmStrPlan{
+                mode: FM_LEN_UNIQUE, min_len: min_len, max_len: max_len,
+                slice_off: 0, slice_len: -1, seed: GOLDEN, mask: 0, max_probe_len: 1
+            }
+        }
+    }
+
+    cap := fm_next_pow2(n * 2)
+    mask := cap - 1
+
+    $cand_offs := [0]
+    $cand_lens := [-1]
+    if min_len >= 1 {
+        cand_offs.push(0)
+        cand_lens.push(1)
+        if min_len > 1 {
+            cand_offs.push(min_len - 1)
+            cand_lens.push(1)
+        }
+    }
+    if min_len >= 2 {
+        cand_offs.push(0)
+        cand_lens.push(2)
+        if min_len > 2 {
+            cand_offs.push(min_len - 2)
+            cand_lens.push(2)
+        }
+    }
+    if min_len >= 4 {
+        cand_offs.push(0)
+        cand_lens.push(4)
+        if min_len > 4 {
+            cand_offs.push(min_len - 4)
+            cand_lens.push(4)
+        }
+    }
+
+    seeds := [GOLDEN, C1, C2, FM_SEED3]
+    $best_off := 0
+    $best_slen := -1
+    $best_seed := GOLDEN
+    $best_probe := n + 1
+    $probe_buckets := make_ints(cap)
+
+    for wi in 0:cand_offs.len {
+        coff := cand_offs[wi]
+        cslen := cand_lens[wi]
+        for si in 0:seeds.len {
+            cseed := seeds[si]
+            for bi in 0:cap { probe_buckets[bi] = -1 }
+            $max_p := 0
+            for i in 0:n {
+                h := fm_hash_slice(cseed, &keys[i], coff, cslen)
+                $slot := h & mask
+                $p := 1
+                while probe_buckets[slot] >= 0 {
+                    slot = (slot + 1) & mask
+                    p += 1
+                    if p >= best_probe { <- }
+                }
+                probe_buckets[slot] = i
+                if p > max_p { max_p = p }
+                if max_p >= best_probe { <- }
+            }
+            better := max_p < best_probe ||
+                (max_p == best_probe && cslen > 0 && (best_slen < 0 || cslen < best_slen))
+            if better {
+                best_probe = max_p
+                best_off = coff
+                best_slen = cslen
+                best_seed = cseed
+                if best_probe == 1 && best_slen == 1 { <- }
+            }
+        }
+        if best_probe == 1 && best_slen == 1 { <- }
+    }
+
+    out_buckets.reserve(cap)
+    for _ in 0:cap { out_buckets.push(-1) }
+    for i in 0:n {
+        h := fm_hash_slice(best_seed, &keys[i], best_off, best_slen)
+        $slot := h & mask
+        while out_buckets[slot] >= 0 {
+            slot = (slot + 1) & mask
+        }
+        out_buckets[slot] = i
+    }
+
+    << FmStrPlan{
+        mode: FM_HASH_SLICE, min_len: min_len, max_len: max_len,
+        slice_off: best_off, slice_len: best_slen, seed: best_seed, mask: mask,
+        max_probe_len: best_probe
+    }
+}
+
+struct FiIntPlan {
+    mode int
+    min_k int
+    max_k int
+    seed int
+    mask int
+    shift int
+    max_probe_len int
+}
+
+fn fi_build_int_plan(keys &[]int, out_buckets $&[]int) FiIntPlan {
+    n := keys.len
+    if n == 0 {
+        << FiIntPlan{
+            mode: FI_EMPTY, min_k: 0, max_k: -1,
+            seed: FI_GOLD, mask: 0, shift: 32, max_probe_len: 0
+        }
+    }
+    $min_k := keys[0]
+    $max_k := keys[0]
+    for i in 1:n {
+        k := keys[i]
+        if k < min_k { min_k = k }
+        if k > max_k { max_k = k }
+    }
+    if n <= 8 {
+        << FiIntPlan{
+            mode: FI_SMALL, min_k: min_k, max_k: max_k,
+            seed: FI_GOLD, mask: 0, shift: 32, max_probe_len: n
+        }
+    }
+
+    // Overflow-safe check on (max_k - min_k) before subtraction.
+    $dense_span := -1
+    if (min_k >= 0 && max_k - min_k < 65536) || (min_k < 0 && max_k < min_k + 65536) {
+        dense_span = max_k - min_k + 1
+    }
+    if dense_span > 0 && (dense_span < 256 || dense_span <= n * 4) && dense_span <= 65536 {
+        out_buckets.reserve(dense_span)
+        for _ in 0:dense_span { out_buckets.push(-1) }
+        for i in 0:n {
+            out_buckets[keys[i] - min_k] = i
+        }
+        << FiIntPlan{
+            mode: FI_DENSE, min_k: min_k, max_k: max_k,
+            seed: FI_GOLD, mask: 0, shift: 32, max_probe_len: 1
+        }
+    }
+
+    cap := fm_next_pow2(n * 2)
+    mask := cap - 1
+    seeds := [FI_GOLD, C1, C2, FM_SEED3]
+    shifts := [24, 32]
+    $best_seed := FI_GOLD
+    $best_shift := 32
+    $best_probe := n + 1
+    $probe_buckets := make_ints(cap)
+
+    for si in 0:seeds.len {
+        cseed := seeds[si]
+        for shi in 0:shifts.len {
+            cshift := shifts[shi]
+            for bi in 0:cap { probe_buckets[bi] = -1 }
+            $max_p := 0
+            for i in 0:n {
+                h := fm_hash_int(cseed, keys[i], cshift)
+                $slot := h & mask
+                $p := 1
+                while probe_buckets[slot] >= 0 {
+                    slot = (slot + 1) & mask
+                    p += 1
+                    if p >= best_probe { <- }
+                }
+                probe_buckets[slot] = i
+                if p > max_p { max_p = p }
+                if max_p >= best_probe { <- }
+            }
+            if max_p < best_probe {
+                best_probe = max_p
+                best_seed = cseed
+                best_shift = cshift
+                if best_probe == 1 { <- }
+            }
+        }
+        if best_probe == 1 { <- }
+    }
+
+    out_buckets.reserve(cap)
+    for _ in 0:cap { out_buckets.push(-1) }
+    for i in 0:n {
+        h := fm_hash_int(best_seed, keys[i], best_shift)
+        $slot := h & mask
+        while out_buckets[slot] >= 0 {
+            slot = (slot + 1) & mask
+        }
+        out_buckets[slot] = i
+    }
+
+    << FiIntPlan{
+        mode: FI_HASH, min_k: min_k, max_k: max_k,
+        seed: best_seed, mask: mask, shift: best_shift, max_probe_len: best_probe
+    }
+}
+
+fn fm_dedup_str_indices(in_keys &[]string) []int {
+    n := in_keys.len
+    $keep := []int{}
+    $i := n - 1
+    while i >= 0 {
+        $seen := false
+        for j in (i + 1):n {
+            if in_keys[j] == in_keys[i] {
+                seen = true
+                <-
+            }
+        }
+        if !seen { keep.push(i) }
+        i -= 1
+    }
+    << keep
+}
+
+fn fi_dedup_int_indices(in_keys &[]int) []int {
+    n := in_keys.len
+    $keep := []int{}
+    $i := n - 1
+    while i >= 0 {
+        $seen := false
+        for j in (i + 1):n {
+            if in_keys[j] == in_keys[i] {
+                seen = true
+                <-
+            }
+        }
+        if !seen { keep.push(i) }
+        i -= 1
+    }
+    << keep
+}
+
+pub fn freeze_str_map#V(in_keys &[]string, in_vals &[]V) FrozenStrMap#V {
+    if in_keys.len != in_vals.len {
+        >> errors.new("maps: freeze_str_map key/value length mismatch")
+    }
+    keep_rev := fm_dedup_str_indices(in_keys)
+    $keys := []string{}
+    $vals := []V{}
+    keys.reserve(keep_rev.len)
+    vals.reserve(keep_rev.len)
+    $ri := keep_rev.len - 1
+    while ri >= 0 {
+        kidx := keep_rev[ri]
+        keys.push(core.str_clone_ref(&in_keys[kidx]))
+        vals.push(in_vals[kidx])
+        ri -= 1
+    }
+
+    $key_lens := make_ints(keys.len)
+    for i in 0:keys.len { key_lens[i] = keys[i].len }
+    $buckets := []int{}
+    plan := fm_build_str_plan(&keys, &key_lens, $&buckets)
+    << FrozenStrMap#V{
+        keys: keys, vals: vals, key_lens: key_lens,
+        buckets: buckets, mode: plan.mode,
+        min_len: plan.min_len, max_len: plan.max_len,
+        slice_off: plan.slice_off, slice_len: plan.slice_len,
+        seed: plan.seed, mask: plan.mask, max_probe_len: plan.max_probe_len
+    }
+}
+
+pub fn freeze_str_int(m &StrInt) FrozenStrMap#int {
+    ks := m.keys()
+    vs := m.values()
+    << freeze_str_map(&ks, &vs) >>>
+}
+
+pub fn freeze_str_str(m &StrStr) FrozenStrMap#string {
+    ks := m.keys()
+    vs := m.values()
+    << freeze_str_map(&ks, &vs) >>>
+}
+
+pub fn (f &FrozenStrMap#V) len() int { << f.keys.len }
+pub fn (f &FrozenStrMap#V) strategy() int { << f.mode }
+pub fn (f &FrozenStrMap#V) max_probe() int { << f.max_probe_len }
+
+fn fm_lookup_str(
+    keys &[]string,
+    key_lens &[]int,
+    buckets &[]int,
+    mode int,
+    min_len int,
+    max_len int,
+    slice_off int,
+    slice_len int,
+    seed int,
+    mask int,
+    key &string
+) int {
+    if mode == FM_EMPTY { << -1 }
+    kl := key.len
+    if kl < min_len || kl > max_len { << -1 }
+    if mode == FM_SMALL {
+        for i in 0:keys.len {
+            if key_lens[i] == kl && keys[i] == *key { << i }
+        }
+        << -1
+    }
+    if mode == FM_LEN_UNIQUE {
+        idx := buckets[kl - min_len]
+        if idx >= 0 && keys[idx] == *key { << idx }
+        << -1
+    }
+    h := fm_hash_slice(seed, key, slice_off, slice_len)
+    $slot := h & mask
+    while true {
+        idx := buckets[slot]
+        if idx < 0 { << -1 }
+        if key_lens[idx] == kl && keys[idx] == *key { << idx }
+        slot = (slot + 1) & mask
+    }
+    << -1
+}
+
+pub fn (f &FrozenStrMap#V) lookup_index(key &string) int {
+    << fm_lookup_str(&f.keys, &f.key_lens, &f.buckets, f.mode, f.min_len, f.max_len, f.slice_off, f.slice_len, f.seed, f.mask, key)
+}
+
+pub fn (f &FrozenStrMap#V) contains(key &string) bool {
+    << f.lookup_index(key) >= 0
+}
+
+pub fn (f &FrozenStrMap#V) get_or(key &string, fallback V) V {
+    idx := f.lookup_index(key)
+    if idx < 0 { << fallback }
+    << f.vals[idx]
+}
+
+pub fn frozen_str_get(key &string, fallback string, f &FrozenStrMap#string) string {
+    idx := f.lookup_index(key)
+    if idx < 0 { << fallback }
+    << core.str_clone_ref(&f.vals[idx])
+}
+
+pub fn freeze_int_map#V(in_keys &[]int, in_vals &[]V) FrozenIntMap#V {
+    if in_keys.len != in_vals.len {
+        >> errors.new("maps: freeze_int_map key/value length mismatch")
+    }
+    keep_rev := fi_dedup_int_indices(in_keys)
+    $keys := []int{}
+    $vals := []V{}
+    keys.reserve(keep_rev.len)
+    vals.reserve(keep_rev.len)
+    $ri := keep_rev.len - 1
+    while ri >= 0 {
+        kidx := keep_rev[ri]
+        keys.push(in_keys[kidx])
+        vals.push(in_vals[kidx])
+        ri -= 1
+    }
+
+    $buckets := []int{}
+    plan := fi_build_int_plan(&keys, $&buckets)
+    << FrozenIntMap#V{
+        keys: keys, vals: vals, buckets: buckets, mode: plan.mode,
+        min_k: plan.min_k, max_k: plan.max_k, seed: plan.seed,
+        mask: plan.mask, shift: plan.shift, max_probe_len: plan.max_probe_len
+    }
+}
+
+pub fn (f &FrozenIntMap#V) len() int { << f.keys.len }
+pub fn (f &FrozenIntMap#V) strategy() int { << f.mode }
+pub fn (f &FrozenIntMap#V) max_probe() int { << f.max_probe_len }
+
+fn fi_lookup_int(
+    keys &[]int,
+    buckets &[]int,
+    mode int,
+    min_k int,
+    max_k int,
+    seed int,
+    mask int,
+    shift int,
+    k int
+) int {
+    if mode == FI_EMPTY { << -1 }
+    if k < min_k || k > max_k { << -1 }
+    if mode == FI_SMALL {
+        for i in 0:keys.len {
+            if keys[i] == k { << i }
+        }
+        << -1
+    }
+    if mode == FI_DENSE {
+        idx := buckets[k - min_k]
+        if idx >= 0 { << idx }
+        << -1
+    }
+    h := fm_hash_int(seed, k, shift)
+    $slot := h & mask
+    while true {
+        idx := buckets[slot]
+        if idx < 0 { << -1 }
+        if keys[idx] == k { << idx }
+        slot = (slot + 1) & mask
+    }
+    << -1
+}
+
+pub fn (f &FrozenIntMap#V) lookup_index(k int) int {
+    << fi_lookup_int(&f.keys, &f.buckets, f.mode, f.min_k, f.max_k, f.seed, f.mask, f.shift, k)
+}
+
+pub fn (f &FrozenIntMap#V) contains(k int) bool {
+    << f.lookup_index(k) >= 0
+}
+
+pub fn (f &FrozenIntMap#V) get_or(k int, fallback V) V {
+    idx := f.lookup_index(k)
+    if idx < 0 { << fallback }
+    << f.vals[idx]
+}
+
+pub fn freeze_str_set(in_keys &[]string) FrozenStrSet {
+    keep_rev := fm_dedup_str_indices(in_keys)
+    $keys := []string{}
+    keys.reserve(keep_rev.len)
+    $ri := keep_rev.len - 1
+    while ri >= 0 {
+        kidx := keep_rev[ri]
+        keys.push(core.str_clone_ref(&in_keys[kidx]))
+        ri -= 1
+    }
+    $key_lens := make_ints(keys.len)
+    for i in 0:keys.len { key_lens[i] = keys[i].len }
+    $buckets := []int{}
+    plan := fm_build_str_plan(&keys, &key_lens, $&buckets)
+    << FrozenStrSet{
+        keys: keys, key_lens: key_lens, buckets: buckets, mode: plan.mode,
+        min_len: plan.min_len, max_len: plan.max_len,
+        slice_off: plan.slice_off, slice_len: plan.slice_len,
+        seed: plan.seed, mask: plan.mask, max_probe_len: plan.max_probe_len
+    }
+}
+
+pub fn (f &FrozenStrSet) len() int { << f.keys.len }
+pub fn (f &FrozenStrSet) strategy() int { << f.mode }
+pub fn (f &FrozenStrSet) max_probe() int { << f.max_probe_len }
+
+pub fn (f &FrozenStrSet) index_of(key &string) int {
+    << fm_lookup_str(&f.keys, &f.key_lens, &f.buckets, f.mode, f.min_len, f.max_len, f.slice_off, f.slice_len, f.seed, f.mask, key)
+}
+
+pub fn (f &FrozenStrSet) contains(key &string) bool {
+    << f.index_of(key) >= 0
+}
+
+pub fn freeze_int_set(in_keys &[]int) FrozenIntSet {
+    keep_rev := fi_dedup_int_indices(in_keys)
+    $keys := []int{}
+    keys.reserve(keep_rev.len)
+    $ri := keep_rev.len - 1
+    while ri >= 0 {
+        kidx := keep_rev[ri]
+        keys.push(in_keys[kidx])
+        ri -= 1
+    }
+    $buckets := []int{}
+    plan := fi_build_int_plan(&keys, $&buckets)
+    << FrozenIntSet{
+        keys: keys, buckets: buckets, mode: plan.mode,
+        min_k: plan.min_k, max_k: plan.max_k, seed: plan.seed,
+        mask: plan.mask, shift: plan.shift, max_probe_len: plan.max_probe_len
+    }
+}
+
+pub fn (f &FrozenIntSet) len() int { << f.keys.len }
+pub fn (f &FrozenIntSet) strategy() int { << f.mode }
+pub fn (f &FrozenIntSet) max_probe() int { << f.max_probe_len }
+
+pub fn (f &FrozenIntSet) index_of(k int) int {
+    << fi_lookup_int(&f.keys, &f.buckets, f.mode, f.min_k, f.max_k, f.seed, f.mask, f.shift, k)
+}
+
+pub fn (f &FrozenIntSet) contains(k int) bool {
+    << f.index_of(k) >= 0
+}

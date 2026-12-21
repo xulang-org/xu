@@ -1,0 +1,2329 @@
+@xu/codegen
+// LoongArch64 (LP64D) Phase-3 instruction selection for typed MIR, Linux.
+//
+// Builds on Phase-2 with:
+//   - Hot scalar local & parameter register promotion (s0..s7 callee-saved, plus
+//     zero-cost t5..t8 caller-saved promotion in call-free leaf functions)
+//   - Call-free single-block temporary register allocation (t5..t8)
+//   - Zero-frame leaf function prologue/epilogue elision
+//   - Single-instruction 26-bit PC-relative `bl` / `b` (`RELOC_LOONG_B26`, +/- 128 MiB)
+//     and 21-bit `beqz` / `bnez` (+/- 4 MiB) zero-compare conditional branches
+//   - Direct 3-operand register ALU selection & `alsl.d` constant-multiply strength reduction
+//   - Scalar-first dual-base (sp / fp) 12-bit signed-offset frame layout (4 KiB window)
+//   - arguments in a0-a7, the rest at [sp + 8*(i-8)] of the caller's outgoing area; scalar result in a0
+//   - s8 ($r31) holds the runtime state block for the whole process
+//   - frame: [fp] saved fp, [fp+8] ra, sp = fp - frame (the arm64 layout)
+
+#xu/rtabi
+#xu/mir
+#xu/mc
+
+const LA_ZERO = 0
+const LA_RA = 1
+const LA_SP = 3
+const LA_A0 = 4
+const LA_A7 = 11
+const LA_T0 = 12
+const LA_T1 = 13
+const LA_T2 = 14
+const LA_T3 = 15
+const LA_T4 = 16
+const LA_T5 = 17
+const LA_T6 = 18
+const LA_T7 = 19
+const LA_T8 = 20
+const LA_FP = 22
+const LA_S0 = 23
+const LA_STATE = 31
+
+// ===== encoders =====
+
+fn la_3r(cb $&mc.CodeBuffer, op int, rd int, rj int, rk int) {
+    e32(cb, op | (rk << 10) | (rj << 5) | rd)
+}
+
+fn la_alsl_d(cb $&mc.CodeBuffer, rd int, rj int, rk int, sa int) {
+    e32(cb, 0x002c0000 | (((sa - 1) & 3) << 15) | (rk << 10) | (rj << 5) | rd)
+}
+
+fn la_ri12(cb $&mc.CodeBuffer, op int, rd int, rj int, imm int) {
+    e32(cb, op | ((imm & 0xfff) << 10) | (rj << 5) | rd)
+}
+
+// beq/bne/blt/bge (op) rj, rd by byte offset from this instruction.
+fn la_br(cb $&mc.CodeBuffer, op int, rj int, rd int, off int) {
+    e32(cb, op | (((off >> 2) & 0xffff) << 10) | (rj << 5) | rd)
+}
+
+fn la64_br16_bits(off int) int {
+    << (((off >> 2) & 0xffff) << 10)
+}
+
+fn la64_br21_bits(off int) int {
+    w := off >> 2
+    << (((w & 0xffff) << 10) | ((w >> 16) & 0x1f))
+}
+
+fn la64_b26_bits(off int) int {
+    w := off >> 2
+    << (((w & 0xffff) << 10) | ((w >> 16) & 0x3ff))
+}
+
+fn la64_b(cb $&mc.CodeBuffer, off int) {
+    e32(cb, 0x50000000 | la64_b26_bits(off))
+}
+
+fn la_jirl(cb $&mc.CodeBuffer, rd int, rj int) {
+    e32(cb, 0x4c000000 | (rj << 5) | rd)
+}
+
+fn la_addi(cb $&mc.CodeBuffer, rd int, rj int, imm int) {
+    la_ri12(cb, 0x02c00000, rd, rj, imm)
+}
+
+fn la_mv(cb $&mc.CodeBuffer, rd int, rj int) {
+    if rd != rj {
+        la_3r(cb, 0x00150000, rd, rj, LA_ZERO)
+    }
+}
+
+fn la_ret(cb $&mc.CodeBuffer) {
+    la_jirl(cb, LA_ZERO, LA_RA)
+}
+
+fn la_trap(cb $&mc.CodeBuffer) {
+    e32(cb, 0x002a0000)
+}
+
+fn la_syscall(cb $&mc.CodeBuffer) {
+    e32(cb, 0x002b0000)
+}
+
+fn la_li(cb $&mc.CodeBuffer, rd int, v int) {
+    if v >= -2048 && v < 2048 {
+        la_addi(cb, rd, LA_ZERO, v)
+        <<
+    }
+    if v >= 2048 && v < 4096 {
+        la_ri12(cb, 0x03800000, rd, LA_ZERO, v) // ori rd, zero, ui12 (4B zero-extended)
+        <<
+    }
+    if v != 0 && (v & 0xfffffffffffff) == 0 {
+        la_ri12(cb, 0x03000000, rd, LA_ZERO, (v >> 52) & 0xfff) // lu52i.d rd, zero, si12 (4B)
+        <<
+    }
+    if (v < -2147483648 || v >= 2147483648) && (v & 0xfff) == 0 {
+        $tz := 12
+        $sv := v >> 12
+        while (sv & 1) == 0 && tz < 52 {
+            sv = sv >> 1
+            tz += 1
+        }
+        if sv >= -2048 && sv < 2048 {
+            la_addi(cb, rd, LA_ZERO, sv)
+            e32(cb, 0x00410000 | (tz << 10) | (rd << 5) | rd) // slli.d rd, rd, tz (8B)
+            <<
+        }
+        if sv >= 2048 && sv < 4096 {
+            la_ri12(cb, 0x03800000, rd, LA_ZERO, sv)
+            e32(cb, 0x00410000 | (tz << 10) | (rd << 5) | rd) // slli.d rd, rd, tz (8B)
+            <<
+        }
+    }
+    if v >= 2147483648 && (v & (v + 1)) == 0 {
+        $msbd := 30
+        $tm := (v >> 31) & 0xffffffff
+        while tm != 0 && msbd < 62 {
+            msbd += 1
+            tm = tm >> 1
+        }
+        la_addi(cb, rd, LA_ZERO, -1)
+        e32(cb, 0x00c00000 | (msbd << 16) | (rd << 5) | rd) // bstrpick.d rd, rd, msbd, 0 (8B)
+        <<
+    }
+    // lu12i.w sign-extends bit 31; ori fills the low 12 bits.
+    e32(cb, 0x14000000 | (((v >> 12) & 0xfffff) << 5) | rd)
+    if (v & 0xfff) != 0 {
+        la_ri12(cb, 0x03800000, rd, rd, v & 0xfff)
+    }
+    if v < -2147483648 || v >= 2147483648 {
+        e32(cb, 0x16000000 | (((v >> 32) & 0xfffff) << 5) | rd)
+        // lu32i.d sign-extends bit 51 into [63:52]; emit lu52i.d only when [63:52] differs.
+        sign51 := (0 - ((v >> 51) & 1)) & 0xfff
+        if ((v >> 52) & 0xfff) != sign51 {
+            la_ri12(cb, 0x03000000, rd, rd, (v >> 52) & 0xfff)
+        }
+    }
+}
+
+fn la_add_imm(cb $&mc.CodeBuffer, rd int, rj int, imm int) {
+    if imm == 0 {
+        la_mv(cb, rd, rj)
+        <<
+    }
+    if imm >= -2048 && imm < 2048 {
+        la_addi(cb, rd, rj, imm)
+        <<
+    }
+    if rd != LA_ZERO && imm >= -4096 && imm < -2048 {
+        la_addi(cb, rd, rj, -2048)
+        la_addi(cb, rd, rd, imm + 2048)
+        <<
+    }
+    if rd != LA_ZERO && imm >= 2048 && imm <= 4094 {
+        la_addi(cb, rd, rj, 2047)
+        la_addi(cb, rd, rd, imm - 2047)
+        <<
+    }
+    if imm >= -2147483648 && imm <= 2147420159 {
+        hi16 := (imm + 2048) >> 16
+        rem16 := imm - (hi16 << 16)
+        if hi16 != 0 && hi16 >= -32768 && hi16 <= 32767 && rem16 >= -2048 && rem16 < 2048 {
+            e32(cb, 0x10000000 | ((hi16 & 0xffff) << 10) | (rj << 5) | rd) // addu16i.d rd, rj, hi16
+            if rem16 != 0 {
+                la_addi(cb, rd, rd, rem16)
+            }
+            <<
+        }
+    }
+    la_li(cb, LA_T4, imm)
+    la_3r(cb, 0x00108000, rd, rj, LA_T4)
+}
+
+// Load/store of width 1, 2, 4 (zero-extended), -4 (sign-extended) or 8
+// bytes at [rj + off].
+fn la_mem(cb $&mc.CodeBuffer, store bool, width int, rd int, rj int, off int) {
+    if (off < -2048 || off >= 2048) && off >= -32768 && off <= 32764 && (off & 3) == 0 {
+        si14 := (off >> 2) & 0x3fff
+        if !store && width == 8 {
+            e32(cb, 0x26000000 | (si14 << 10) | (rj << 5) | rd) // ldptr.d
+            <<
+        }
+        if store && width == 8 {
+            e32(cb, 0x27000000 | (si14 << 10) | (rj << 5) | rd) // stptr.d
+            <<
+        }
+        if !store && width == -4 {
+            e32(cb, 0x24000000 | (si14 << 10) | (rj << 5) | rd) // ldptr.w
+            <<
+        }
+        if store && (width == 4 || width == -4) {
+            e32(cb, 0x25000000 | (si14 << 10) | (rj << 5) | rd) // stptr.w
+            <<
+        }
+    }
+    $base := rj
+    $o := off
+    if off < -2048 || off >= 2048 {
+        if rd != LA_T4 && off >= -2147483648 && off <= 2147481599 {
+            hi20 := (off + 0x800) >> 12
+            lo12 := off - (hi20 << 12)
+            e32(cb, 0x14000000 | ((hi20 & 0xfffff) << 5) | LA_T4) // lu12i.w t4, hi20
+            la_3r(cb, 0x00108000, LA_T4, rj, LA_T4)
+            base = LA_T4
+            o = lo12
+        } else {
+            la_li(cb, LA_T4, off)
+            la_3r(cb, 0x00108000, LA_T4, rj, LA_T4)
+            base = LA_T4
+            o = 0
+        }
+    }
+    $op := 0x28c00000
+    if store {
+        op = 0x29c00000
+        if width == 1 || width == -1 { op = 0x29000000 }
+        else if width == 2 || width == -2 { op = 0x29400000 }
+        else if width == 4 || width == -4 { op = 0x29800000 }
+    } else {
+        if width == 1 { op = 0x2a000000 }
+        else if width == -1 { op = 0x28000000 }
+        else if width == 2 { op = 0x2a400000 }
+        else if width == -2 { op = 0x28400000 }
+        else if width == 4 { op = 0x2a800000 }
+        else if width == -4 { op = 0x28800000 }
+    }
+    la_ri12(cb, op, rd, base, o)
+}
+
+fn la_ld(cb $&mc.CodeBuffer, rd int, rj int, off int) {
+    la_mem(cb, false, 8, rd, rj, off)
+}
+
+fn la_st(cb $&mc.CodeBuffer, rd int, rj int, off int) {
+    la_mem(cb, true, 8, rd, rj, off)
+}
+
+// pcaddu12i rd, 0 ; jirl/addi.d with a pc-relative relocation to label.
+// Kept at 8 bytes for runtime/FFI stubs whose relative branch offsets assume 8B.
+fn la_pcrel_pair(cb $&mc.CodeBuffer, relocs $&[]mc.Reloc, rd int, label string, call bool) {
+    $kind := mc.RELOC_LOONG_PCREL
+    if call {
+        kind = mc.RELOC_LOONG_CALL
+    }
+    relocs.push(mc.reloc_new(cb.len(), label + "", kind, 0))
+    e32(cb, 0x1c000000 | rd)
+    if call {
+        $link := LA_RA
+        if rd != LA_RA {
+            link = LA_ZERO
+        }
+        la_jirl(cb, link, rd)
+    } else {
+        la_addi(cb, rd, rd, 0)
+    }
+}
+
+fn la_call(cb $&mc.CodeBuffer, relocs $&[]mc.Reloc, label string) {
+    la_pcrel_pair(cb, relocs, LA_RA, label, true)
+}
+
+fn la_jump(cb $&mc.CodeBuffer, relocs $&[]mc.Reloc, label string) {
+    la_pcrel_pair(cb, relocs, LA_T3, label, true)
+}
+
+// Single-instruction 26-bit PC-relative bl / b (+/- 128 MiB) for compiled functions.
+fn la_call26(cb $&mc.CodeBuffer, relocs $&[]mc.Reloc, label string) {
+    relocs.push(mc.reloc_new(cb.len(), label + "", mc.RELOC_LOONG_B26, 0))
+    e32(cb, 0x54000000)
+}
+
+fn la_jump26(cb $&mc.CodeBuffer, relocs $&[]mc.Reloc, label string) {
+    relocs.push(mc.reloc_new(cb.len(), label + "", mc.RELOC_LOONG_B26, 0))
+    e32(cb, 0x50000000)
+}
+
+// ===== frame, Phase-3 analysis & instruction selection =====
+// Uses shared Risc64FnPlan, Risc64Cache, and Risc64LocalBr from risc64_common.xu.
+
+// Dual-base (sp / fp) frame load/store/addr helpers: inside body, sp == fp - fr.size.
+fn la64_frame_ld(cb $&mc.CodeBuffer, fr &A64Frame, rd int, off int) {
+    if off < 0 { << }
+    if off >= -2048 && off < 2048 {
+        la_ld(cb, rd, LA_SP, off)
+        <<
+    }
+    fp_off := off - fr.size
+    if fp_off >= -2048 && fp_off < 2048 {
+        la_ld(cb, rd, LA_FP, fp_off)
+        <<
+    }
+    la_ld(cb, rd, LA_SP, off)
+}
+
+fn la64_frame_st(cb $&mc.CodeBuffer, fr &A64Frame, rd int, off int) {
+    if off < 0 { << }
+    if off >= -2048 && off < 2048 {
+        la_st(cb, rd, LA_SP, off)
+        <<
+    }
+    fp_off := off - fr.size
+    if fp_off >= -2048 && fp_off < 2048 {
+        la_st(cb, rd, LA_FP, fp_off)
+        <<
+    }
+    la_st(cb, rd, LA_SP, off)
+}
+
+fn la64_frame_addr(cb $&mc.CodeBuffer, fr &A64Frame, rd int, off int) {
+    if off >= -2048 && off < 2048 {
+        la_add_imm(cb, rd, LA_SP, off)
+        <<
+    }
+    fp_off := off - fr.size
+    if fp_off >= -2048 && fp_off < 2048 {
+        la_add_imm(cb, rd, LA_FP, fp_off)
+        <<
+    }
+    la_add_imm(cb, rd, LA_SP, off)
+}
+
+fn la_operand_ex(cb $&mc.CodeBuffer, f &mir.MFn, fr &A64Frame, temp_reg &[]int, rd int, v int) {
+    if v <= -2 {
+        la_li(cb, rd, f.consts[0 - v - 2])
+        <<
+    }
+    if v >= 0 && v < temp_reg.len && temp_reg[v] >= 0 {
+        la_mv(cb, rd, temp_reg[v])
+        <<
+    }
+    if v >= 0 && v < fr.temp_off.len && fr.temp_off[v] >= 0 {
+        la64_frame_ld(cb, fr, rd, fr.temp_off[v])
+        <<
+    }
+    la_li(cb, rd, 0)
+}
+
+fn la64_analyze_and_frame(f &mir.MFn, opt bool) Risc64FnPlan {
+    << risc64_analyze_and_frame(f, opt, false, LA_A0, LA_T3, LA_T5, LA_S0)
+}
+
+fn la64_val_reg(v int, cache &Risc64Cache, temp_reg &[]int) int {
+    << risc64_val_reg(v, cache, temp_reg)
+}
+
+fn la64_read_reg(cb $&mc.CodeBuffer, f &mir.MFn, fr &A64Frame, temp_reg &[]int, cache &Risc64Cache, rd int, v int) {
+    vr := la64_val_reg(v, cache, temp_reg)
+    if vr >= 0 {
+        la_mv(cb, rd, vr)
+        <<
+    }
+    if v <= -2 && f.consts[0 - v - 2] == 0 {
+        la_addi(cb, rd, LA_ZERO, 0)
+        <<
+    }
+    la_operand_ex(cb, f, fr, temp_reg, rd, v)
+}
+
+fn la64_finish_temp(cb $&mc.CodeBuffer, fr &A64Frame, uses &[]int, skip_store &[]bool, temp_reg &[]int, cache $&Risc64Cache, t int, reg int) {
+    if t >= 0 && t < skip_store.len {
+        if t < temp_reg.len && temp_reg[t] >= 0 {
+            tr := temp_reg[t]
+            la_mv(cb, tr, reg)
+            if uses[t] > 0 {
+                cache.t = t
+                cache.reg = tr
+                <<
+            }
+            cache.t = -1
+            <<
+        }
+        if !skip_store[t] {
+            la64_frame_st(cb, fr, reg, fr.temp_off[t])
+        }
+        if uses[t] > 0 {
+            cache.t = t
+            cache.reg = reg
+            <<
+        }
+    }
+    cache.t = -1
+}
+
+fn la64_has_later_local_load(f &mir.MFn, start_ii int, lid int, w int) bool {
+    << risc64_has_later_local_load(f, start_ii, lid, w, true)
+}
+
+// ===== operations =====
+
+fn la_fbin(cb $&mc.CodeBuffer, op int) {
+    // movgr2fr.d fa0, t0 ; movgr2fr.d fa1, t1
+    e32(cb, 0x0114a800 | (LA_T0 << 5) | 0)
+    e32(cb, 0x0114a800 | (LA_T1 << 5) | 1)
+    if op <= mir.BIN_FDIV {
+        $base := 0x01010000
+        if op == mir.BIN_FSUB { base = 0x01030000 }
+        else if op == mir.BIN_FMUL { base = 0x01050000 }
+        else if op == mir.BIN_FDIV { base = 0x01070000 }
+        la_3r(cb, base, 0, 0, 1)
+        // movfr2gr.d t0, fa0
+        e32(cb, 0x0114b800 | (0 << 5) | LA_T0)
+        <<
+    }
+    // fcmp.cond.d fcc0: ordered conditions are false on NaN; ne is CUNE.
+    $cond := 0x4
+    $fj := 0
+    $fk := 1
+    if op == mir.BIN_FNE { cond = 0x18 }
+    else if op == mir.BIN_FLT { cond = 0x2 }
+    else if op == mir.BIN_FLE { cond = 0x6 }
+    else if op == mir.BIN_FGT {
+        cond = 0x2
+        fj = 1
+        fk = 0
+    } else if op == mir.BIN_FGE {
+        cond = 0x6
+        fj = 1
+        fk = 0
+    }
+    e32(cb, 0x0c200000 | (cond << 15) | (fk << 10) | (fj << 5))
+    // movcf2gr t0, fcc0
+    e32(cb, 0x0114dc00 | LA_T0)
+}
+
+fn la_un(cb $&mc.CodeBuffer, op int) {
+    if op == mir.UN_I2F {
+        // movgr2fr.d fa0, t0 ; ffint.d.l fa0, fa0 ; movfr2gr.d t0, fa0
+        e32(cb, 0x0114a800 | (LA_T0 << 5))
+        e32(cb, 0x011d2800)
+        e32(cb, 0x0114b800 | LA_T0)
+    } else if op == mir.UN_F2I {
+        // ftintrz.l.d saturates; NaN must give 0: t0 &= -(fa0 ordered).
+        e32(cb, 0x0114a800 | (LA_T0 << 5))
+        e32(cb, 0x0c200000 | (0x14 << 15))
+        e32(cb, 0x011aa800 | (0 << 5) | 1)
+        e32(cb, 0x0114b800 | (1 << 5) | LA_T0)
+        e32(cb, 0x0114dc00 | LA_T1)
+        la_3r(cb, 0x00118000, LA_T1, LA_ZERO, LA_T1)
+        la_3r(cb, 0x00148000, LA_T0, LA_T0, LA_T1)
+    } else if op == mir.UN_F32_LOAD {
+        // movgr2fr.w fa0, t0 ; fcvt.d.s fa0, fa0 ; movfr2gr.d t0, fa0
+        e32(cb, 0x0114a400 | (LA_T0 << 5))
+        e32(cb, 0x01192400)
+        e32(cb, 0x0114b800 | LA_T0)
+    } else if op == mir.UN_F32_STORE {
+        // movgr2fr.d fa0, t0 ; fcvt.s.d fa0, fa0 ; movfr2gr.s t0, fa0 ; zero-extend low 32
+        e32(cb, 0x0114a800 | (LA_T0 << 5))
+        e32(cb, 0x01191800)
+        e32(cb, 0x0114b400 | LA_T0)
+        e32(cb, 0x00df0000 | (LA_T0 << 5) | LA_T0)
+    } else {
+        la_trap(cb)
+    }
+}
+
+// x/0 = 0 and x%0 = x; INT_MIN/-1 wraps and x%-1 = 0 (div.d/mod.d leave
+// both cases undefined).
+fn la_divmod(cb $&mc.CodeBuffer, is_mod bool) {
+    la_br(cb, 0x58000000, LA_T1, LA_ZERO, 28)
+    la_addi(cb, LA_T2, LA_ZERO, -1)
+    la_br(cb, 0x58000000, LA_T1, LA_T2, 12)
+    if is_mod {
+        la_3r(cb, 0x00228000, LA_T0, LA_T0, LA_T1)
+    } else {
+        la_3r(cb, 0x00220000, LA_T0, LA_T0, LA_T1)
+    }
+    la_br(cb, 0x58000000, LA_ZERO, LA_ZERO, 16)
+    if is_mod {
+        la_addi(cb, LA_T0, LA_ZERO, 0)
+    } else {
+        la_3r(cb, 0x00118000, LA_T0, LA_ZERO, LA_T0)
+    }
+    la_br(cb, 0x58000000, LA_ZERO, LA_ZERO, 8)
+    if is_mod {
+        la_addi(cb, LA_T0, LA_T0, 0)
+    } else {
+        la_addi(cb, LA_T0, LA_ZERO, 0)
+    }
+}
+
+fn la_bin_rr(cb $&mc.CodeBuffer, op int, rd int, rj int, rk int) {
+    if op >= mir.BIN_FADD && op <= mir.BIN_FGE {
+        la_mv(cb, LA_T0, rj)
+        la_mv(cb, LA_T1, rk)
+        la_fbin(cb, op)
+        la_mv(cb, rd, LA_T0)
+        <<
+    }
+    if op == mir.BIN_DIV || op == mir.BIN_MOD {
+        if rk == LA_T0 && rj != LA_T0 {
+            la_mv(cb, LA_T1, rk)
+            la_mv(cb, LA_T0, rj)
+        } else {
+            la_mv(cb, LA_T0, rj)
+            la_mv(cb, LA_T1, rk)
+        }
+        la_divmod(cb, op == mir.BIN_MOD)
+        la_mv(cb, rd, LA_T0)
+        <<
+    }
+    if op == mir.BIN_ADD { la_3r(cb, 0x00108000, rd, rj, rk) }
+    else if op == mir.BIN_SUB { la_3r(cb, 0x00118000, rd, rj, rk) }
+    else if op == mir.BIN_MUL { la_3r(cb, 0x001d8000, rd, rj, rk) }
+    else if op == mir.BIN_AND { la_3r(cb, 0x00148000, rd, rj, rk) }
+    else if op == mir.BIN_OR { la_3r(cb, 0x00150000, rd, rj, rk) }
+    else if op == mir.BIN_XOR { la_3r(cb, 0x00158000, rd, rj, rk) }
+    else if op == mir.BIN_SHL { la_3r(cb, 0x00188000, rd, rj, rk) }
+    else if op == mir.BIN_SHR { la_3r(cb, 0x00198000, rd, rj, rk) }
+    else if op == mir.BIN_EQ || op == mir.BIN_NE {
+        la_3r(cb, 0x00118000, rd, rj, rk)
+        if op == mir.BIN_EQ {
+            la_ri12(cb, 0x02400000, rd, rd, 1)
+        } else {
+            la_3r(cb, 0x00128000, rd, LA_ZERO, rd)
+        }
+    } else if op == mir.BIN_LT {
+        la_3r(cb, 0x00120000, rd, rj, rk)
+    } else if op == mir.BIN_GT {
+        la_3r(cb, 0x00120000, rd, rk, rj)
+    } else if op == mir.BIN_LE {
+        la_3r(cb, 0x00120000, rd, rk, rj)
+        la_ri12(cb, 0x03c00000, rd, rd, 1)
+    } else if op == mir.BIN_GE {
+        la_3r(cb, 0x00120000, rd, rj, rk)
+        la_ri12(cb, 0x03c00000, rd, rd, 1)
+    } else {
+        la_trap(cb)
+    }
+}
+
+fn la64_alsl_factor_sa(odd int) int {
+    if odd == 3 { << 1 }
+    if odd == 5 { << 2 }
+    if odd == 9 { << 3 }
+    if odd == 17 { << 4 }
+    << 0
+}
+
+fn la64_bin_const_rhs_r(cb $&mc.CodeBuffer, op int, rd int, rj int, c int) {
+    if op >= mir.BIN_FADD && op <= mir.BIN_FGE {
+        la_mv(cb, LA_T0, rj)
+        la_li(cb, LA_T1, c)
+        la_fbin(cb, op)
+        la_mv(cb, rd, LA_T0)
+        <<
+    }
+    if op == mir.BIN_ADD {
+        if c == 0 {
+            la_mv(cb, rd, rj)
+            <<
+        }
+        if c >= -2048 && c < 2048 {
+            la_addi(cb, rd, rj, c)
+            <<
+        }
+    } else if op == mir.BIN_SUB {
+        if c == 0 {
+            la_mv(cb, rd, rj)
+            <<
+        }
+        if c >= -2047 && c <= 2048 {
+            la_addi(cb, rd, rj, 0 - c)
+            <<
+        }
+    } else if op == mir.BIN_AND {
+        if c == -1 {
+            la_mv(cb, rd, rj)
+            <<
+        }
+        if c >= 0 && c < 4096 {
+            la_ri12(cb, 0x03400000, rd, rj, c)
+            <<
+        }
+        if c >= 4096 && (c & (c + 1)) == 0 {
+            $msbd := 11
+            $tmp_m := (c >> 12) & 0xfffffffffffff
+            while tmp_m != 0 && msbd < 62 {
+                msbd += 1
+                tmp_m = tmp_m >> 1
+            }
+            e32(cb, 0x00c00000 | (msbd << 16) | (rj << 5) | rd) // bstrpick.d rd, rj, msbd, 0
+            <<
+        }
+        if c < -1 {
+            neg := 0 - c
+            if neg >= 2 && (neg & (neg - 1)) == 0 {
+                $k := 0
+                $v := neg
+                while v > 1 && k < 62 {
+                    v = v >> 1
+                    k += 1
+                }
+                if k >= 1 && k <= 62 {
+                    la_mv(cb, rd, rj)
+                    e32(cb, 0x00800000 | ((k - 1) << 16) | (LA_ZERO << 5) | rd) // bstrins.d rd, zero, k-1, 0
+                    <<
+                }
+            }
+        }
+    } else if op == mir.BIN_OR {
+        if c == 0 {
+            la_mv(cb, rd, rj)
+            <<
+        }
+        if c >= 0 && c < 4096 {
+            la_ri12(cb, 0x03800000, rd, rj, c)
+            <<
+        }
+    } else if op == mir.BIN_XOR {
+        if c == 0 {
+            la_mv(cb, rd, rj)
+            <<
+        }
+        if c >= 0 && c < 4096 {
+            la_ri12(cb, 0x03c00000, rd, rj, c)
+            <<
+        }
+    } else if op == mir.BIN_SHL {
+        sh := c & 63
+        if sh == 0 {
+            la_mv(cb, rd, rj)
+        } else {
+            e32(cb, 0x00410000 | (sh << 10) | (rj << 5) | rd) // slli.d
+        }
+        <<
+    } else if op == mir.BIN_SHR {
+        sh := c & 63
+        if sh == 0 {
+            la_mv(cb, rd, rj)
+        } else {
+            e32(cb, 0x00490000 | (sh << 10) | (rj << 5) | rd) // srai.d
+        }
+        <<
+    } else if op == mir.BIN_MUL {
+        if c == 1 {
+            la_mv(cb, rd, rj)
+            <<
+        }
+        if c == -1 {
+            la_3r(cb, 0x00118000, rd, LA_ZERO, rj)
+            <<
+        }
+        if c > 1 {
+            $tz := 0
+            $odd := c
+            while (odd & 1) == 0 && tz < 62 {
+                odd = odd >> 1
+                tz += 1
+            }
+            if odd == 1 && tz > 0 && tz < 63 {
+                e32(cb, 0x00410000 | (tz << 10) | (rj << 5) | rd)
+                <<
+            }
+            sa := la64_alsl_factor_sa(odd)
+            if sa > 0 && tz < 63 {
+                la_alsl_d(cb, rd, rj, rj, sa)
+                if tz > 0 {
+                    e32(cb, 0x00410000 | (tz << 10) | (rd << 5) | rd)
+                }
+                <<
+            }
+        }
+    } else if op == mir.BIN_EQ || op == mir.BIN_NE {
+        if c == 0 {
+            if op == mir.BIN_EQ {
+                la_ri12(cb, 0x02400000, rd, rj, 1)
+            } else {
+                la_3r(cb, 0x00128000, rd, LA_ZERO, rj)
+            }
+            <<
+        }
+        if c > 0 && c < 4096 {
+            la_ri12(cb, 0x03c00000, rd, rj, c)
+            if op == mir.BIN_EQ {
+                la_ri12(cb, 0x02400000, rd, rd, 1)
+            } else {
+                la_3r(cb, 0x00128000, rd, LA_ZERO, rd)
+            }
+            <<
+        }
+        if c >= -2047 && c < 0 {
+            la_addi(cb, rd, rj, 0 - c)
+            if op == mir.BIN_EQ {
+                la_ri12(cb, 0x02400000, rd, rd, 1)
+            } else {
+                la_3r(cb, 0x00128000, rd, LA_ZERO, rd)
+            }
+            <<
+        }
+    } else if op == mir.BIN_LT || op == mir.BIN_GE {
+        if c >= -2048 && c < 2048 {
+            la_ri12(cb, 0x02000000, rd, rj, c)
+            if op == mir.BIN_GE {
+                la_ri12(cb, 0x03c00000, rd, rd, 1)
+            }
+            <<
+        }
+    } else if op == mir.BIN_GT || op == mir.BIN_LE {
+        if c == 0 {
+            la_3r(cb, 0x00120000, rd, LA_ZERO, rj)
+            if op == mir.BIN_LE {
+                la_ri12(cb, 0x03c00000, rd, rd, 1)
+            }
+            <<
+        }
+        if c >= -2049 && c < 2047 {
+            la_ri12(cb, 0x02000000, rd, rj, c + 1)
+            if op == mir.BIN_GT {
+                la_ri12(cb, 0x03c00000, rd, rd, 1)
+            }
+            <<
+        }
+    }
+    la_li(cb, LA_T1, c)
+    la_bin_rr(cb, op, rd, rj, LA_T1)
+}
+
+fn la64_block_max_bytes(f &mir.MFn, bi int, fr &A64Frame) int {
+    << risc64_block_max_bytes(f, bi, fr, 28, 24, 28, 40, 16, false)
+}
+
+fn la64_jump_bb(cb $&mc.CodeBuffer, relocs $&[]mc.Reloc, lbrs $&[]Risc64LocalBr, f &mir.MFn, cur_bi int, target_bb int, epilogue_bb int, use_short_jmp bool, bb_off &[]int) {
+    if !use_short_jmp {
+        $lbl := f.label + ".ret"
+        if target_bb != epilogue_bb {
+            lbl = f.label + ".bb" + str(target_bb)
+        }
+        la_jump26(cb, relocs, lbl)
+        <<
+    }
+    if target_bb <= cur_bi && bb_off[target_bb] >= 0 {
+        la64_b(cb, bb_off[target_bb] - cb.len())
+        <<
+    }
+    lbrs.push(Risc64LocalBr{pos: cb.len(), target_bb: target_bb, kind: 1, word: 0x50000000})
+    e32(cb, 0)
+}
+
+fn la64_bcc_bb(cb $&mc.CodeBuffer, relocs $&[]mc.Reloc, lbrs $&[]Risc64LocalBr, f &mir.MFn, br_op int, rj int, rd int, cur_bi int, target_bb int, epilogue_bb int, use_short_jmp bool, bb_off &[]int, bb_pmax &[]int) {
+    // Symmetric 21-bit beqz (0x40000000) / bnez (0x44000000) reaches +/- 4 MiB!
+    if use_short_jmp && (rd == LA_ZERO || rj == LA_ZERO) && (br_op == 0x58000000 || br_op == 0x5c000000) {
+        $zreg := rj
+        if rj == LA_ZERO { zreg = rd }
+        $zop := 0x40000000
+        if br_op == 0x5c000000 { zop = 0x44000000 }
+        if target_bb <= cur_bi && bb_off[target_bb] >= 0 {
+            off := bb_off[target_bb] - cb.len()
+            if off >= -4194304 && off <= 4194300 {
+                e32(cb, zop | la64_br21_bits(off) | (zreg << 5))
+                <<
+            }
+        } else {
+            max_dist21 := (bb_pmax[target_bb] - bb_pmax[cur_bi + 1]) + 48
+            if max_dist21 <= 4000000 {
+                lbrs.push(Risc64LocalBr{pos: cb.len(), target_bb: target_bb, kind: 3, word: zop | (zreg << 5)})
+                e32(cb, 0)
+                <<
+            }
+        }
+    }
+    if use_short_jmp {
+        if target_bb <= cur_bi && bb_off[target_bb] >= 0 {
+            off := bb_off[target_bb] - cb.len()
+            if off >= -131072 && off <= 131068 {
+                la_br(cb, br_op, rj, rd, off)
+                <<
+            }
+        } else {
+            max_dist := (bb_pmax[target_bb] - bb_pmax[cur_bi + 1]) + 48
+            if max_dist <= 120000 {
+                lbrs.push(Risc64LocalBr{pos: cb.len(), target_bb: target_bb, kind: 2, word: br_op | (rj << 5) | rd})
+                e32(cb, 0)
+                <<
+            }
+        }
+    }
+    pos_skip := cb.len()
+    e32(cb, 0)
+    la64_jump_bb(cb, relocs, lbrs, f, cur_bi, target_bb, epilogue_bb, use_short_jmp, bb_off)
+    skip_off := cb.len() - pos_skip
+    cb.patch_u32_le(pos_skip, (br_op ^ 0x04000000) | la64_br16_bits(skip_off) | (rj << 5) | rd)
+}
+
+fn la64_patch_local_brs(cb $&mc.CodeBuffer, lbrs &[]Risc64LocalBr, bb_off &[]int) {
+    for i in 0:lbrs.len {
+        off := bb_off[lbrs[i].target_bb] - lbrs[i].pos
+        k := lbrs[i].kind
+        if k == 1 {
+            cb.patch_u32_le(lbrs[i].pos, lbrs[i].word | la64_b26_bits(off))
+        } else if k == 3 {
+            cb.patch_u32_le(lbrs[i].pos, lbrs[i].word | la64_br21_bits(off))
+        } else {
+            cb.patch_u32_le(lbrs[i].pos, lbrs[i].word | la64_br16_bits(off))
+        }
+    }
+}
+
+fn la64_emit_fused_cmp_br(cb $&mc.CodeBuffer, relocs $&[]mc.Reloc, lbrs $&[]Risc64LocalBr, f &mir.MFn, fr &A64Frame, temp_reg &[]int, cache $&Risc64Cache, op0 int, lhs0 int, rhs0 int, cur_bi int, cond_target int, epilogue_bb int, use_short_jmp bool, bb_off &[]int, bb_pmax &[]int) {
+    $op := op0
+    $lhs := lhs0
+    $rhs := rhs0
+    if lhs <= -2 && rhs > -2 {
+        lhs = rhs0
+        rhs = lhs0
+        op = r32_flip_cmp_op(op0)
+    }
+    $rj := LA_T0
+    $rd := LA_T1
+    vr_l := la64_val_reg(lhs, cache, temp_reg)
+    vr_r := la64_val_reg(rhs, cache, temp_reg)
+    if rhs <= -2 && f.consts[0 - rhs - 2] == 0 {
+        if vr_l >= 0 {
+            rj = vr_l
+        } else {
+            la64_read_reg(cb, f, fr, temp_reg, cache, LA_T0, lhs)
+            rj = LA_T0
+        }
+        rd = LA_ZERO
+    } else if lhs == rhs && lhs >= 0 {
+        if vr_l >= 0 {
+            rj = vr_l
+            rd = vr_l
+        } else {
+            la64_read_reg(cb, f, fr, temp_reg, cache, LA_T0, lhs)
+            rj = LA_T0
+            rd = LA_T0
+        }
+    } else if vr_l >= 0 && vr_r >= 0 {
+        rj = vr_l
+        rd = vr_r
+    } else if vr_r >= 0 {
+        rd = vr_r
+        if vr_r == LA_T0 {
+            la_mv(cb, LA_T1, LA_T0)
+            rd = LA_T1
+        }
+        cache.t = -1
+        la64_read_reg(cb, f, fr, temp_reg, cache, LA_T0, lhs)
+        rj = LA_T0
+    } else if vr_l >= 0 {
+        rj = vr_l
+        if vr_l == LA_T1 {
+            la_mv(cb, LA_T0, LA_T1)
+            rj = LA_T0
+        }
+        cache.t = -1
+        la64_read_reg(cb, f, fr, temp_reg, cache, LA_T1, rhs)
+        rd = LA_T1
+    } else {
+        la64_read_reg(cb, f, fr, temp_reg, cache, LA_T0, lhs)
+        cache.t = -1
+        la64_read_reg(cb, f, fr, temp_reg, cache, LA_T1, rhs)
+        rj = LA_T0
+        rd = LA_T1
+    }
+    cache.t = -1
+
+    $br_op := 0x58000000
+    if op == mir.BIN_EQ {
+        br_op = 0x58000000
+    } else if op == mir.BIN_NE {
+        br_op = 0x5c000000
+    } else if op == mir.BIN_LT {
+        br_op = 0x60000000
+    } else if op == mir.BIN_GE {
+        br_op = 0x64000000
+    } else if op == mir.BIN_GT {
+        br_op = 0x60000000
+        tmp_r := rj
+        rj = rd
+        rd = tmp_r
+    } else {
+        br_op = 0x64000000
+        tmp_r := rj
+        rj = rd
+        rd = tmp_r
+    }
+    la64_bcc_bb(cb, relocs, lbrs, f, br_op, rj, rd, cur_bi, cond_target, epilogue_bb, use_short_jmp, bb_off, bb_pmax)
+}
+
+pub fn isel_fn_la64_base(f &mir.MFn, cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.Reloc, lines $&[]int) {
+    isel_fn_la64(f, cb, syms, relocs, lines, true)
+}
+
+// lines receives (code offset, source line) pairs where the line changes.
+pub fn isel_fn_la64(f &mir.MFn, cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.Reloc, lines $&[]int, opt bool) {
+    if f.align_bytes > 4 && (f.align_bytes & (f.align_bytes - 1)) == 0 {
+        lal_mask := f.align_bytes - 1
+        while (cb.len() & lal_mask) != 0 {
+            e32(cb, 0x03400000) // nop
+        }
+    }
+    plan := la64_analyze_and_frame(f, opt)
+    fr := &plan.fr
+    uses := &plan.uses
+    skip_store := &plan.skip_store
+    local_addr_taken := &plan.local_addr_taken
+    local_reg := &plan.local_reg
+    temp_reg := &plan.temp_reg
+    saved_s := &plan.saved_s
+    saved_s_off := plan.saved_s_off
+    omit_frame := plan.omit_frame
+
+    syms.define_label(f.label, cb.len())
+    $last_line := f.src_line
+    if last_line > 0 {
+        lines.push(cb.len())
+        lines.push(last_line)
+    }
+    if !omit_frame {
+        la_addi(cb, LA_SP, LA_SP, -16)
+        la_st(cb, LA_RA, LA_SP, 8)
+        la_st(cb, LA_FP, LA_SP, 0)
+        la_mv(cb, LA_FP, LA_SP)
+        if fr.size > 0 {
+            la_add_imm(cb, LA_SP, LA_SP, 0 - fr.size)
+        }
+        for si_s in 0:saved_s.len {
+            la64_frame_st(cb, fr, saved_s[si_s], saved_s_off + si_s * 8)
+        }
+    }
+    for i in 0:f.nparams {
+        if i < local_reg.len && local_reg[i] >= 0 {
+            if i < 8 {
+                la_mv(cb, local_reg[i], LA_A0 + i)
+            } else {
+                la_ld(cb, local_reg[i], LA_FP, 16 + (i - 8) * 8)
+            }
+        } else if fr.local_off[i] >= 0 {
+            if i < 8 {
+                la64_frame_st(cb, fr, LA_A0 + i, fr.local_off[i])
+            } else {
+                la_ld(cb, LA_T0, LA_FP, 16 + (i - 8) * 8)
+                la64_frame_st(cb, fr, LA_T0, fr.local_off[i])
+            }
+        }
+    }
+
+    $cache := Risc64Cache{t: -1, reg: LA_T0}
+    $lbrs := []Risc64LocalBr{}
+    use_short_jmp := opt && f.instrs.len < 50000
+
+    $bb_off := []int{}
+    $bb_pmax := []int{}
+    bb_pmax.push(0)
+    $acc_max := 0
+    for bmi in 0:f.blocks.len {
+        bb_off.push(-1)
+        acc_max += la64_block_max_bytes(f, bmi, fr)
+        bb_pmax.push(acc_max)
+    }
+    bb_off.push(-1)
+    epilogue_bb := f.blocks.len
+
+    $strs := []StrFix{}
+    $str_aligns := []int{}
+    for bi in 0:f.blocks.len {
+        cache.t = -1
+        $loc_id := -1
+        $loc_word := -1
+        $loc_reg := LA_T2
+        $fused_cmp := false
+        $fused_op := 0
+        $fused_lhs := 0
+        $fused_rhs := 0
+
+        bb_off[bi] = cb.len()
+        if !use_short_jmp {
+            syms.define_label(f.label + ".bb" + str(bi), cb.len())
+        }
+        blk_ref := &f.blocks[bi]
+        $ii := blk_ref.head
+        while ii >= 0 {
+            ins := ~f.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_NOP {
+                ii = ins.next
+                ->
+            }
+            if ins.line > 0 && ins.line != last_line {
+                last_line = ins.line
+                lines.push(cb.len())
+                lines.push(last_line)
+            }
+            if k == mir.MI_LOAD_LOCAL {
+                $w := ins.c
+                if w < 0 { w = 0 }
+                if ins.b >= 0 && ins.b < local_reg.len && local_reg[ins.b] >= 0 && w == 0 {
+                    la64_finish_temp(cb, fr, uses, skip_store, temp_reg, $&cache, ins.a, local_reg[ins.b])
+                } else if opt && ins.b >= 0 && ins.b < local_addr_taken.len && !local_addr_taken[ins.b] && loc_id == ins.b && loc_word == w {
+                    if loc_reg == LA_ZERO {
+                        if ins.a >= 0 && ins.a < temp_reg.len && temp_reg[ins.a] >= 0 {
+                            tr_z := temp_reg[ins.a]
+                            la_addi(cb, tr_z, LA_ZERO, 0)
+                            if uses[ins.a] > 0 {
+                                cache.t = ins.a
+                                cache.reg = tr_z
+                            } else {
+                                cache.t = -1
+                            }
+                        } else if ins.a >= 0 && ins.a < skip_store.len && skip_store[ins.a] {
+                            la_addi(cb, LA_T0, LA_ZERO, 0)
+                            la64_finish_temp(cb, fr, uses, skip_store, temp_reg, $&cache, ins.a, LA_T0)
+                        } else {
+                            if ins.a >= 0 && ins.a < skip_store.len && !skip_store[ins.a] {
+                                la64_frame_st(cb, fr, LA_ZERO, fr.temp_off[ins.a])
+                            }
+                            if ins.a >= 0 && ins.a < uses.len && uses[ins.a] > 0 {
+                                la_addi(cb, LA_T0, LA_ZERO, 0)
+                                cache.t = ins.a
+                                cache.reg = LA_T0
+                            } else {
+                                cache.t = -1
+                            }
+                        }
+                    } else {
+                        la64_finish_temp(cb, fr, uses, skip_store, temp_reg, $&cache, ins.a, loc_reg)
+                    }
+                } else {
+                    $direct_lreg_ld := -1
+                    $ni_st_ld := -1
+                    if opt && ins.a >= 0 && ins.a < skip_store.len && skip_store[ins.a] && uses[ins.a] == 1 {
+                        ni_cand_ld := r32_next_non_nop(f, ins.next)
+                        if ni_cand_ld >= 0 {
+                            nins_ld := &f.instrs[ni_cand_ld]
+                            $nw_ld := nins_ld.c
+                            if nw_ld < 0 { nw_ld = 0 }
+                            if nins_ld.kind == mir.MI_STORE_LOCAL && nins_ld.b == ins.a && nw_ld == 0 &&
+                               nins_ld.a >= 0 && nins_ld.a < local_reg.len && local_reg[nins_ld.a] >= 0 {
+                                direct_lreg_ld = local_reg[nins_ld.a]
+                                ni_st_ld = ni_cand_ld
+                                if nins_ld.a == loc_id { loc_id = -1 }
+                            }
+                        }
+                    }
+                    $dst_ld := LA_T0
+                    if direct_lreg_ld >= 0 {
+                        dst_ld = direct_lreg_ld
+                    } else if ins.a >= 0 && ins.a < temp_reg.len && temp_reg[ins.a] >= 0 {
+                        dst_ld = temp_reg[ins.a]
+                    }
+                    la64_frame_ld(cb, fr, dst_ld, fr.local_off[ins.b] + w * 8)
+                    if ni_st_ld >= 0 {
+                        st_ins_ld := &f.instrs[ni_st_ld]
+                        if opt && ins.b >= 0 && ins.b < local_addr_taken.len && !local_addr_taken[ins.b] &&
+                           ins.b != st_ins_ld.a && la64_has_later_local_load(f, st_ins_ld.next, ins.b, w) {
+                            la_mv(cb, LA_T2, dst_ld)
+                            loc_id = ins.b
+                            loc_word = w
+                            loc_reg = LA_T2
+                        }
+                        if st_ins_ld.line > 0 && st_ins_ld.line != last_line {
+                            last_line = st_ins_ld.line
+                            lines.push(cb.len())
+                            lines.push(last_line)
+                        }
+                        cache.t = -1
+                        ii = st_ins_ld.next
+                        ->
+                    }
+                    la64_finish_temp(cb, fr, uses, skip_store, temp_reg, $&cache, ins.a, dst_ld)
+                    if opt && ins.b >= 0 && ins.b < local_addr_taken.len && !local_addr_taken[ins.b] &&
+                       la64_has_later_local_load(f, ins.next, ins.b, w) {
+                        la_mv(cb, LA_T2, dst_ld)
+                        loc_id = ins.b
+                        loc_word = w
+                        loc_reg = LA_T2
+                    }
+                }
+            } else if k == mir.MI_STORE_LOCAL {
+                $w := ins.c
+                if w < 0 { w = 0 }
+                if ins.a == loc_id {
+                    loc_id = -1
+                }
+                if ins.a >= 0 && ins.a < local_reg.len && local_reg[ins.a] >= 0 && w == 0 {
+                    dst_lr := local_reg[ins.a]
+                    if ins.b <= -2 && f.consts[0 - ins.b - 2] == 0 {
+                        la_addi(cb, dst_lr, LA_ZERO, 0)
+                    } else {
+                        la64_read_reg(cb, f, fr, temp_reg, &cache, dst_lr, ins.b)
+                    }
+                } else if opt && ins.b <= -2 && f.consts[0 - ins.b - 2] == 0 {
+                    la64_frame_st(cb, fr, LA_ZERO, fr.local_off[ins.a] + w * 8)
+                    if ins.a >= 0 && ins.a < local_addr_taken.len && !local_addr_taken[ins.a] &&
+                       la64_has_later_local_load(f, ins.next, ins.a, w) {
+                        loc_id = ins.a
+                        loc_word = w
+                        loc_reg = LA_ZERO
+                    }
+                } else {
+                    $src_r := la64_val_reg(ins.b, &cache, temp_reg)
+                    if src_r < 0 {
+                        la64_read_reg(cb, f, fr, temp_reg, &cache, LA_T0, ins.b)
+                        src_r = LA_T0
+                    }
+                    la64_frame_st(cb, fr, src_r, fr.local_off[ins.a] + w * 8)
+                    if opt && ins.a >= 0 && ins.a < local_addr_taken.len && !local_addr_taken[ins.a] &&
+                       la64_has_later_local_load(f, ins.next, ins.a, w) {
+                        la_mv(cb, LA_T2, src_r)
+                        loc_id = ins.a
+                        loc_word = w
+                        loc_reg = LA_T2
+                    }
+                }
+                cache.t = -1
+            } else if k == mir.MI_ADDR {
+                $direct_lreg_a := -1
+                $ni_st_a := -1
+                if opt && ins.a >= 0 && ins.a < skip_store.len && skip_store[ins.a] && uses[ins.a] == 1 {
+                    ni_cand_a := r32_next_non_nop(f, ins.next)
+                    if ni_cand_a >= 0 {
+                        nins_a := &f.instrs[ni_cand_a]
+                        $nw_a := nins_a.c
+                        if nw_a < 0 { nw_a = 0 }
+                        if nins_a.kind == mir.MI_STORE_LOCAL && nins_a.b == ins.a && nw_a == 0 &&
+                           nins_a.a >= 0 && nins_a.a < local_reg.len && local_reg[nins_a.a] >= 0 {
+                            direct_lreg_a = local_reg[nins_a.a]
+                            ni_st_a = ni_cand_a
+                            if nins_a.a == loc_id { loc_id = -1 }
+                        }
+                    }
+                }
+                $dst_a := LA_T0
+                if direct_lreg_a >= 0 {
+                    dst_a = direct_lreg_a
+                } else if ins.a >= 0 && ins.a < temp_reg.len && temp_reg[ins.a] >= 0 {
+                    dst_a = temp_reg[ins.a]
+                }
+                la64_frame_addr(cb, fr, dst_a, fr.local_off[ins.b])
+                if ni_st_a >= 0 {
+                    st_ins_a := &f.instrs[ni_st_a]
+                    if st_ins_a.line > 0 && st_ins_a.line != last_line {
+                        last_line = st_ins_a.line
+                        lines.push(cb.len())
+                        lines.push(last_line)
+                    }
+                    cache.t = -1
+                    ii = st_ins_a.next
+                    ->
+                }
+                la64_finish_temp(cb, fr, uses, skip_store, temp_reg, $&cache, ins.a, dst_a)
+            } else if k == mir.MI_LOAD_PTR || k == mir.MI_VOLATILE_LOAD {
+                $ptr_r := la64_val_reg(ins.b, &cache, temp_reg)
+                if ptr_r < 0 {
+                    la64_read_reg(cb, f, fr, temp_reg, &cache, LA_T1, ins.b)
+                    ptr_r = LA_T1
+                }
+                $w := ins.d
+                if w != 1 && w != -1 && w != 2 && w != -2 && w != 4 && w != -4 { w = 8 }
+                $direct_lreg_lp := -1
+                $ni_st_lp := -1
+                if opt && k == mir.MI_LOAD_PTR && ins.a >= 0 && ins.a < skip_store.len && skip_store[ins.a] && uses[ins.a] == 1 {
+                    ni_cand_lp := r32_next_non_nop(f, ins.next)
+                    if ni_cand_lp >= 0 {
+                        nins_lp := &f.instrs[ni_cand_lp]
+                        $nw_lp := nins_lp.c
+                        if nw_lp < 0 { nw_lp = 0 }
+                        if nins_lp.kind == mir.MI_STORE_LOCAL && nins_lp.b == ins.a && nw_lp == 0 &&
+                           nins_lp.a >= 0 && nins_lp.a < local_reg.len && local_reg[nins_lp.a] >= 0 {
+                            direct_lreg_lp = local_reg[nins_lp.a]
+                            ni_st_lp = ni_cand_lp
+                            if nins_lp.a == loc_id { loc_id = -1 }
+                        }
+                    }
+                }
+                $dst_lp := LA_T0
+                if direct_lreg_lp >= 0 {
+                    dst_lp = direct_lreg_lp
+                } else if ins.a >= 0 && ins.a < temp_reg.len && temp_reg[ins.a] >= 0 {
+                    dst_lp = temp_reg[ins.a]
+                }
+                la_mem(cb, false, w, dst_lp, ptr_r, ins.c)
+                if ni_st_lp >= 0 {
+                    st_ins_lp := &f.instrs[ni_st_lp]
+                    if st_ins_lp.line > 0 && st_ins_lp.line != last_line {
+                        last_line = st_ins_lp.line
+                        lines.push(cb.len())
+                        lines.push(last_line)
+                    }
+                    cache.t = -1
+                    ii = st_ins_lp.next
+                    ->
+                }
+                la64_finish_temp(cb, fr, uses, skip_store, temp_reg, $&cache, ins.a, dst_lp)
+            } else if k == mir.MI_STORE_PTR || k == mir.MI_VOLATILE_STORE {
+                $w := ins.d
+                if w != 1 && w != -1 && w != 2 && w != -2 && w != 4 && w != -4 { w = 8 }
+                vr_p := la64_val_reg(ins.a, &cache, temp_reg)
+                vr_v := la64_val_reg(ins.b, &cache, temp_reg)
+                if opt && ins.b <= -2 && f.consts[0 - ins.b - 2] == 0 {
+                    $ptr_r := vr_p
+                    if ptr_r < 0 {
+                        la64_read_reg(cb, f, fr, temp_reg, &cache, LA_T1, ins.a)
+                        ptr_r = LA_T1
+                    }
+                    la_mem(cb, true, w, LA_ZERO, ptr_r, ins.c)
+                } else if vr_p >= 0 && vr_v >= 0 {
+                    la_mem(cb, true, w, vr_v, vr_p, ins.c)
+                } else if vr_v >= 0 {
+                    $val_r := vr_v
+                    if val_r == LA_T1 {
+                        la_mv(cb, LA_T0, LA_T1)
+                        val_r = LA_T0
+                    }
+                    cache.t = -1
+                    la64_read_reg(cb, f, fr, temp_reg, &cache, LA_T1, ins.a)
+                    la_mem(cb, true, w, val_r, LA_T1, ins.c)
+                } else if vr_p >= 0 {
+                    $ptr_r := vr_p
+                    if ptr_r == LA_T0 {
+                        la_mv(cb, LA_T1, LA_T0)
+                        ptr_r = LA_T1
+                    }
+                    cache.t = -1
+                    la64_read_reg(cb, f, fr, temp_reg, &cache, LA_T0, ins.b)
+                    la_mem(cb, true, w, LA_T0, ptr_r, ins.c)
+                } else {
+                    la64_read_reg(cb, f, fr, temp_reg, &cache, LA_T1, ins.a)
+                    cache.t = -1
+                    la64_read_reg(cb, f, fr, temp_reg, &cache, LA_T0, ins.b)
+                    la_mem(cb, true, w, LA_T0, LA_T1, ins.c)
+                }
+                cache.t = -1
+            } else if k == mir.MI_BIN {
+                if opt && r32_is_cmp_op(ins.b) && blk_ref.tkind == mir.TKIND_BRANCH &&
+                   ins.a >= 0 && ins.a == blk_ref.ta && uses[ins.a] == 1 &&
+                   r32_next_non_nop(f, ins.next) < 0 {
+                    fused_cmp = true
+                    fused_op = ins.b
+                    fused_lhs = ins.c
+                    fused_rhs = ins.d
+                } else {
+                    if ins.b == mir.BIN_DIV || ins.b == mir.BIN_MOD {
+                        loc_id = -1
+                    }
+                    $op := ins.b
+                    $lhs := ins.c
+                    $rhs := ins.d
+                    if opt && lhs <= -2 && rhs >= 0 {
+                        sop := r32_bin_swap_const_op(op)
+                        if sop >= 0 {
+                            op = sop
+                            tmp_v := lhs
+                            lhs = rhs
+                            rhs = tmp_v
+                        }
+                    }
+                    // Lookahead: if single-use result immediately stores into a promoted local, target that local_reg directly!
+                    $direct_lreg := -1
+                    $ni_st := -1
+                    if opt && ins.a >= 0 && ins.a < skip_store.len && skip_store[ins.a] && uses[ins.a] == 1 {
+                        ni_cand := r32_next_non_nop(f, ins.next)
+                        if ni_cand >= 0 {
+                            nins := &f.instrs[ni_cand]
+                            $nw := nins.c
+                            if nw < 0 { nw = 0 }
+                            if nins.kind == mir.MI_STORE_LOCAL && nins.b == ins.a && nw == 0 &&
+                               nins.a >= 0 && nins.a < local_reg.len && local_reg[nins.a] >= 0 {
+                                direct_lreg = local_reg[nins.a]
+                                ni_st = ni_cand
+                                if nins.a == loc_id { loc_id = -1 }
+                            }
+                        }
+                    }
+                    $dst_b := LA_T0
+                    if direct_lreg >= 0 {
+                        dst_b = direct_lreg
+                    } else if ins.a >= 0 && ins.a < temp_reg.len && temp_reg[ins.a] >= 0 {
+                        dst_b = temp_reg[ins.a]
+                    }
+                    same_k := r32_same_int_bin_kind(op)
+                    if opt && lhs == rhs && lhs >= 0 && same_k >= 0 {
+                        if same_k == 0 {
+                            la_addi(cb, dst_b, LA_ZERO, 0)
+                        } else if same_k == 1 {
+                            la_addi(cb, dst_b, LA_ZERO, 1)
+                        } else {
+                            la64_read_reg(cb, f, fr, temp_reg, &cache, dst_b, lhs)
+                        }
+                        cache.t = -1
+                    } else if opt && rhs <= -2 {
+                        c := f.consts[0 - rhs - 2]
+                        $ctl := -1
+                        if mir.mfn_sval_len(f, ins.sym) == 0 {
+                            ctl = r32_const_cmp_tautology(op, c, false)
+                        }
+                        $akl := r32_const_bin_absorb_kind(op, c, true)
+                        if akl < 0 && mir.mfn_sval_eq(f, ins.sym, "u32") && (c & 4294967295) == 4294967295 {
+                            if op == mir.BIN_OR { akl = 5 }
+                            else if op == mir.BIN_XOR { akl = 6 }
+                        }
+                        if ctl == 0 || akl == 0 {
+                            la_addi(cb, dst_b, LA_ZERO, 0)
+                            cache.t = -1
+                        } else if ctl == 1 {
+                            la_addi(cb, dst_b, LA_ZERO, 1)
+                            cache.t = -1
+                        } else if akl == 1 {
+                            la_addi(cb, dst_b, LA_ZERO, -1)
+                            cache.t = -1
+                        } else if akl == 5 {
+                            la_li(cb, dst_b, 4294967295)
+                            cache.t = -1
+                        } else if akl == 2 {
+                            la64_read_reg(cb, f, fr, temp_reg, &cache, dst_b, lhs)
+                            cache.t = -1
+                        } else {
+                            $rj := la64_val_reg(lhs, &cache, temp_reg)
+                            if rj < 0 {
+                                la64_read_reg(cb, f, fr, temp_reg, &cache, LA_T0, lhs)
+                                rj = LA_T0
+                            }
+                            cache.t = -1
+                            is_u32_la := mir.mfn_sval_eq(f, ins.sym, "u32")
+                            is_u64_la := mir.mfn_sval_eq(f, ins.sym, "u")
+                            $div_c_la := c
+                            if is_u32_la { div_c_la = c & 4294967295 }
+                            pk_la := r32_pow2_shift62(div_c_la)
+                            if akl == 3 {
+                                la_3r(cb, 0x00140000, dst_b, rj, LA_ZERO)
+                            } else if akl == 6 {
+                                la_3r(cb, 0x00140000, dst_b, rj, LA_ZERO)
+                                e32(cb, 0x00df0000 | (dst_b << 5) | dst_b)
+                            } else if (op == mir.BIN_DIV || op == mir.BIN_MOD) && ((is_u32_la && pk_la >= 1 && pk_la <= 31) || (is_u64_la && pk_la >= 1 && pk_la <= 62)) {
+                                if op == mir.BIN_DIV {
+                                    if is_u32_la {
+                                        e32(cb, 0x00c00000 | (31 << 16) | (pk_la << 10) | (rj << 5) | dst_b)
+                                    } else {
+                                        e32(cb, 0x00450000 | (pk_la << 10) | (rj << 5) | dst_b)
+                                    }
+                                } else if pk_la <= 12 {
+                                    la_ri12(cb, 0x03400000, dst_b, rj, (1 << pk_la) - 1)
+                                } else {
+                                    e32(cb, 0x00c00000 | ((pk_la - 1) << 16) | (rj << 5) | dst_b)
+                                }
+                            } else {
+                                la64_bin_const_rhs_r(cb, op, dst_b, rj, c)
+                            }
+                        }
+                    } else if opt && op == mir.BIN_SUB && lhs <= -2 && f.consts[0 - lhs - 2] == 0 && rhs >= 0 {
+                        $rk_neg := la64_val_reg(rhs, &cache, temp_reg)
+                        if rk_neg < 0 {
+                            la64_read_reg(cb, f, fr, temp_reg, &cache, LA_T0, rhs)
+                            rk_neg = LA_T0
+                        }
+                        cache.t = -1
+                        la_3r(cb, 0x00118000, dst_b, LA_ZERO, rk_neg)
+                    } else {
+                        $rj := la64_val_reg(lhs, &cache, temp_reg)
+                        $rk := la64_val_reg(rhs, &cache, temp_reg)
+                        if lhs == rhs && lhs >= 0 {
+                            if rj < 0 {
+                                la64_read_reg(cb, f, fr, temp_reg, &cache, LA_T0, lhs)
+                                rj = LA_T0
+                            }
+                            rk = rj
+                        } else if rj >= 0 && rk >= 0 {
+                            // both already in registers!
+                        } else if rk >= 0 {
+                            if rk == LA_T0 {
+                                la_mv(cb, LA_T1, LA_T0)
+                                rk = LA_T1
+                            }
+                            cache.t = -1
+                            la64_read_reg(cb, f, fr, temp_reg, &cache, LA_T0, lhs)
+                            rj = LA_T0
+                        } else if rj >= 0 {
+                            if rj == LA_T1 {
+                                la_mv(cb, LA_T0, LA_T1)
+                                rj = LA_T0
+                            }
+                            cache.t = -1
+                            la64_read_reg(cb, f, fr, temp_reg, &cache, LA_T1, rhs)
+                            rk = LA_T1
+                        } else {
+                            la64_read_reg(cb, f, fr, temp_reg, &cache, LA_T0, lhs)
+                            cache.t = -1
+                            la64_read_reg(cb, f, fr, temp_reg, &cache, LA_T1, rhs)
+                            rj = LA_T0
+                            rk = LA_T1
+                        }
+                        cache.t = -1
+                        la_bin_rr(cb, op, dst_b, rj, rk)
+                    }
+                    if ni_st >= 0 {
+                        st_ins := &f.instrs[ni_st]
+                        if st_ins.line > 0 && st_ins.line != last_line {
+                            last_line = st_ins.line
+                            lines.push(cb.len())
+                            lines.push(last_line)
+                        }
+                        cache.t = -1
+                        ii = st_ins.next
+                        ->
+                    }
+                    la64_finish_temp(cb, fr, uses, skip_store, temp_reg, $&cache, ins.a, dst_b)
+                }
+            } else if k == mir.MI_UN {
+                la64_read_reg(cb, f, fr, temp_reg, &cache, LA_T0, ins.c)
+                cache.t = -1
+                la_un(cb, ins.b)
+                la64_finish_temp(cb, fr, uses, skip_store, temp_reg, $&cache, ins.a, LA_T0)
+            } else if k == mir.MI_COPY {
+                $direct_lreg_cp := -1
+                $ni_st_cp := -1
+                if opt && ins.a >= 0 && ins.a < skip_store.len && skip_store[ins.a] && uses[ins.a] == 1 {
+                    ni_cand_cp := r32_next_non_nop(f, ins.next)
+                    if ni_cand_cp >= 0 {
+                        nins_cp := &f.instrs[ni_cand_cp]
+                        $nw_cp := nins_cp.c
+                        if nw_cp < 0 { nw_cp = 0 }
+                        if nins_cp.kind == mir.MI_STORE_LOCAL && nins_cp.b == ins.a && nw_cp == 0 &&
+                           nins_cp.a >= 0 && nins_cp.a < local_reg.len && local_reg[nins_cp.a] >= 0 {
+                            direct_lreg_cp = local_reg[nins_cp.a]
+                            ni_st_cp = ni_cand_cp
+                            if nins_cp.a == loc_id { loc_id = -1 }
+                        }
+                    }
+                }
+                if direct_lreg_cp >= 0 {
+                    if ins.b <= -2 && f.consts[0 - ins.b - 2] == 0 {
+                        la_addi(cb, direct_lreg_cp, LA_ZERO, 0)
+                    } else {
+                        la64_read_reg(cb, f, fr, temp_reg, &cache, direct_lreg_cp, ins.b)
+                    }
+                    st_ins_cp := &f.instrs[ni_st_cp]
+                    if st_ins_cp.line > 0 && st_ins_cp.line != last_line {
+                        last_line = st_ins_cp.line
+                        lines.push(cb.len())
+                        lines.push(last_line)
+                    }
+                    cache.t = -1
+                    ii = st_ins_cp.next
+                    ->
+                }
+                $vr_cp := la64_val_reg(ins.b, &cache, temp_reg)
+                if vr_cp >= 0 {
+                    la64_finish_temp(cb, fr, uses, skip_store, temp_reg, $&cache, ins.a, vr_cp)
+                } else {
+                    $dst_cp := LA_T0
+                    if ins.a >= 0 && ins.a < temp_reg.len && temp_reg[ins.a] >= 0 {
+                        dst_cp = temp_reg[ins.a]
+                    }
+                    la64_read_reg(cb, f, fr, temp_reg, &cache, dst_cp, ins.b)
+                    la64_finish_temp(cb, fr, uses, skip_store, temp_reg, $&cache, ins.a, dst_cp)
+                }
+            } else if k == mir.MI_SELECT {
+                loc_id = -1
+                if opt && (ins.c == ins.d || ins.b <= -2) {
+                    $chosen := ins.c
+                    if ins.b <= -2 && f.consts[0 - ins.b - 2] == 0 {
+                        chosen = ins.d
+                    }
+                    $dst_cp := LA_T0
+                    if ins.a >= 0 && ins.a < temp_reg.len && temp_reg[ins.a] >= 0 {
+                        dst_cp = temp_reg[ins.a]
+                    }
+                    la64_read_reg(cb, f, fr, temp_reg, &cache, dst_cp, chosen)
+                    la64_finish_temp(cb, fr, uses, skip_store, temp_reg, $&cache, ins.a, dst_cp)
+                } else {
+                    $cond_sel := la64_val_reg(ins.b, &cache, temp_reg)
+                    if cond_sel < 0 {
+                        la64_read_reg(cb, f, fr, temp_reg, &cache, LA_T0, ins.b)
+                        cond_sel = LA_T0
+                    }
+                    cache.t = -1
+                    $direct_lreg_sel := -1
+                    $ni_st_sel := -1
+                    if opt && ins.a >= 0 && ins.a < skip_store.len && skip_store[ins.a] && uses[ins.a] == 1 {
+                        ni_cand_sel := r32_next_non_nop(f, ins.next)
+                        if ni_cand_sel >= 0 {
+                            nins_sel := &f.instrs[ni_cand_sel]
+                            $nw_sel := nins_sel.c
+                            if nw_sel < 0 { nw_sel = 0 }
+                            if nins_sel.kind == mir.MI_STORE_LOCAL && nins_sel.b == ins.a && nw_sel == 0 &&
+                               nins_sel.a >= 0 && nins_sel.a < local_reg.len && local_reg[nins_sel.a] >= 0 {
+                                direct_lreg_sel = local_reg[nins_sel.a]
+                                ni_st_sel = ni_cand_sel
+                            }
+                        }
+                    }
+                    $dst_sel := LA_T0
+                    if direct_lreg_sel >= 0 {
+                        dst_sel = direct_lreg_sel
+                    } else if ins.a >= 0 && ins.a < temp_reg.len && temp_reg[ins.a] >= 0 &&
+                       ins.c != ins.a && ins.d != ins.a {
+                        dst_sel = temp_reg[ins.a]
+                    }
+                    $bool_sel := 0
+                    $sel_sh := 0
+                    $sel_aux := 0
+                    $sel_base := 0
+                    if opt && ins.c <= -2 && ins.d <= -2 {
+                        cv := f.consts[0 - ins.c - 2]
+                        dv := f.consts[0 - ins.d - 2]
+                        if cv == 1 && dv == 0 { bool_sel = 1 }
+                        else if cv == 0 && dv == 1 { bool_sel = 2 }
+                        else if cv == -1 && dv == 0 { bool_sel = 3 }
+                        else if cv == 0 && dv == -1 { bool_sel = 4 }
+                        else if dv == 0 {
+                            pk := r32_pow2_shift62(cv)
+                            mk := r32_lowmask_bits62(cv)
+                            smp := r32_shifted_mask_pack62(cv)
+                            npk := r32_neg_pow2_shift62(cv)
+                            tbp := r32_twobit_pack62(cv)
+                            nmp := r32_neg_mask_pack62(cv)
+                            ntbp := r32_neg_twobit_pack62(cv)
+                            if pk >= 1 { bool_sel = 5  sel_sh = pk }
+                            else if mk >= 2 { bool_sel = 7  sel_sh = mk }
+                            else if smp >= 0 { bool_sel = 25  sel_sh = smp & 255  sel_base = smp >> 8 }
+                            else if npk >= 1 { bool_sel = 27  sel_sh = npk }
+                            else if tbp >= 0 { bool_sel = 29  sel_sh = tbp & 255  sel_base = tbp >> 8 }
+                            else if nmp >= 0 { bool_sel = 31  sel_sh = nmp & 255  sel_base = nmp >> 8 }
+                            else if ntbp >= 0 { bool_sel = 33  sel_sh = ntbp & 255  sel_base = ntbp >> 8 }
+                        } else if cv == 0 {
+                            pk := r32_pow2_shift62(dv)
+                            mk := r32_lowmask_bits62(dv)
+                            smp := r32_shifted_mask_pack62(dv)
+                            npk := r32_neg_pow2_shift62(dv)
+                            tbp := r32_twobit_pack62(dv)
+                            nmp := r32_neg_mask_pack62(dv)
+                            ntbp := r32_neg_twobit_pack62(dv)
+                            if pk >= 1 { bool_sel = 6  sel_sh = pk }
+                            else if mk >= 2 { bool_sel = 8  sel_sh = mk }
+                            else if smp >= 0 { bool_sel = 26  sel_sh = smp & 255  sel_base = smp >> 8 }
+                            else if npk >= 1 { bool_sel = 28  sel_sh = npk }
+                            else if tbp >= 0 { bool_sel = 30  sel_sh = tbp & 255  sel_base = tbp >> 8 }
+                            else if nmp >= 0 { bool_sel = 32  sel_sh = nmp & 255  sel_base = nmp >> 8 }
+                            else if ntbp >= 0 { bool_sel = 34  sel_sh = ntbp & 255  sel_base = ntbp >> 8 }
+                        } else if dv == -1 && r32_inv_pow2_shift62(cv) >= 1 {
+                            bool_sel = 35
+                            sel_sh = r32_inv_pow2_shift62(cv)
+                        } else if cv == -1 && r32_inv_pow2_shift62(dv) >= 1 {
+                            bool_sel = 36
+                            sel_sh = r32_inv_pow2_shift62(dv)
+                        } else if dv == -1 && r32_inv_mask_pack62(cv) >= 0 {
+                            imp := r32_inv_mask_pack62(cv)
+                            bool_sel = 37
+                            sel_sh = imp & 255
+                            sel_base = imp >> 8
+                        } else if cv == -1 && r32_inv_mask_pack62(dv) >= 0 {
+                            imp := r32_inv_mask_pack62(dv)
+                            bool_sel = 38
+                            sel_sh = imp & 255
+                            sel_base = imp >> 8
+                        } else if dv == -1 && r32_inv_twobit_pack62(cv) >= 0 {
+                            itbp := r32_inv_twobit_pack62(cv)
+                            bool_sel = 39
+                            sel_sh = itbp & 255
+                            sel_base = itbp >> 8
+                        } else if cv == -1 && r32_inv_twobit_pack62(dv) >= 0 {
+                            itbp := r32_inv_twobit_pack62(dv)
+                            bool_sel = 40
+                            sel_sh = itbp & 255
+                            sel_base = itbp >> 8
+                        } else {
+                            if (cv ^ dv) == -1 && dv >= 0 && dv < 4096 {
+                                bool_sel = 15
+                                sel_base = dv
+                            } else if (cv ^ dv) == -1 && cv >= 0 && cv < 4096 {
+                                bool_sel = 16
+                                sel_base = cv
+                            } else if dv > 0 && dv < 4096 && r32_opp_sign_shift30(cv, dv) >= 1 {
+                                bool_sel = 17
+                                sel_sh = r32_opp_sign_shift30(cv, dv)
+                                sel_base = dv
+                            } else if cv > 0 && cv < 4096 && r32_opp_sign_shift30(dv, cv) >= 1 {
+                                bool_sel = 18
+                                sel_sh = r32_opp_sign_shift30(dv, cv)
+                                sel_base = cv
+                            } else if dv >= 0 && dv < 4096 {
+                                dk := r32_onebit_diff_shift62(cv, dv)
+                                if dk >= 0 { bool_sel = 9  sel_sh = dk  sel_base = dv }
+                            } else if cv >= 0 && cv < 4096 {
+                                dk := r32_onebit_diff_shift62(cv, dv)
+                                if dk >= 0 { bool_sel = 10  sel_sh = dk  sel_base = cv }
+                            }
+                            if bool_sel == 0 && cv > dv && dv >= -2048 && dv < 2048 {
+                                pdk := r32_pow2_diff_shift62(cv, dv)
+                                lmk := r32_lowmask_diff_bits62(cv, dv)
+                                if pdk >= 0 { bool_sel = 11  sel_sh = pdk  sel_base = dv }
+                                else if lmk >= 2 { bool_sel = 13  sel_sh = lmk  sel_base = dv }
+                            } else if bool_sel == 0 && dv > cv && cv >= -2048 && cv < 2048 {
+                                pdk := r32_pow2_diff_shift62(dv, cv)
+                                lmk := r32_lowmask_diff_bits62(dv, cv)
+                                if pdk >= 0 { bool_sel = 12  sel_sh = pdk  sel_base = cv }
+                                else if lmk >= 2 { bool_sel = 14  sel_sh = lmk  sel_base = cv }
+                            }
+                            if bool_sel == 0 {
+                                dk64 := r32_onebit_diff_shift62(cv, dv)
+                                cxp64 := r32_contig_xor_pack62(cv, dv)
+                                pxp64 := r32_punct_xor_pack62(cv, dv)
+                                if dk64 >= 0 {
+                                    bool_sel = 19
+                                    sel_sh = dk64
+                                    sel_base = dv
+                                } else if cv > dv {
+                                    pdk64 := r32_pow2_diff_shift62(cv, dv)
+                                    lmk64 := r32_lowmask_diff_bits62(cv, dv)
+                                    smd64 := r32_shifted_mask_diff_pack62(cv, dv)
+                                    tbd64 := r32_twobit_diff_pack62(cv, dv)
+                                    pmd64 := r32_punct_mask_diff_pack62(cv, dv)
+                                    spmd64 := r32_shifted_punct_mask_diff_pack62(cv, dv)
+                                    if pdk64 >= 0 { bool_sel = 21  sel_sh = pdk64  sel_base = dv }
+                                    else if lmk64 >= 2 { bool_sel = 23  sel_sh = lmk64  sel_base = dv }
+                                    else if smd64 >= 0 { bool_sel = 41  sel_sh = smd64 & 255  sel_aux = smd64 >> 8  sel_base = dv }
+                                    else if tbd64 >= 0 { bool_sel = 43  sel_sh = tbd64 & 255  sel_aux = tbd64 >> 8  sel_base = dv }
+                                    else if pmd64 >= 0 { bool_sel = 47  sel_sh = pmd64 & 255  sel_aux = pmd64 >> 8  sel_base = dv }
+                                    else if spmd64 >= 0 { bool_sel = 49  sel_sh = spmd64 & 255  sel_aux = spmd64 >> 8  sel_base = dv }
+                                    else if cxp64 >= 0 { bool_sel = 45  sel_sh = cxp64 & 255  sel_aux = cxp64 >> 8  sel_base = dv }
+                                    else if pxp64 >= 0 { bool_sel = 51  sel_sh = pxp64 & 255  sel_aux = pxp64 >> 8  sel_base = dv }
+                                } else if dv > cv {
+                                    pdk64 := r32_pow2_diff_shift62(dv, cv)
+                                    lmk64 := r32_lowmask_diff_bits62(dv, cv)
+                                    smd64 := r32_shifted_mask_diff_pack62(dv, cv)
+                                    tbd64 := r32_twobit_diff_pack62(dv, cv)
+                                    pmd64 := r32_punct_mask_diff_pack62(dv, cv)
+                                    spmd64 := r32_shifted_punct_mask_diff_pack62(dv, cv)
+                                    if pdk64 >= 0 { bool_sel = 22  sel_sh = pdk64  sel_base = cv }
+                                    else if lmk64 >= 2 { bool_sel = 24  sel_sh = lmk64  sel_base = cv }
+                                    else if smd64 >= 0 { bool_sel = 42  sel_sh = smd64 & 255  sel_aux = smd64 >> 8  sel_base = cv }
+                                    else if tbd64 >= 0 { bool_sel = 44  sel_sh = tbd64 & 255  sel_aux = tbd64 >> 8  sel_base = cv }
+                                    else if pmd64 >= 0 { bool_sel = 48  sel_sh = pmd64 & 255  sel_aux = pmd64 >> 8  sel_base = cv }
+                                    else if spmd64 >= 0 { bool_sel = 50  sel_sh = spmd64 & 255  sel_aux = spmd64 >> 8  sel_base = cv }
+                                    else if cxp64 >= 0 { bool_sel = 45  sel_sh = cxp64 & 255  sel_aux = cxp64 >> 8  sel_base = dv }
+                                    else if pxp64 >= 0 { bool_sel = 51  sel_sh = pxp64 & 255  sel_aux = pxp64 >> 8  sel_base = dv }
+                                }
+                            }
+                        }
+                    }
+                    if bool_sel != 0 {
+                        if (bool_sel & 1) != 0 {
+                            la_3r(cb, 0x00128000, dst_sel, LA_ZERO, cond_sel)
+                        } else {
+                            la_ri12(cb, 0x02400000, dst_sel, cond_sel, 1)
+                        }
+                        if bool_sel == 3 || bool_sel == 4 {
+                            la_3r(cb, 0x00118000, dst_sel, LA_ZERO, dst_sel)
+                        } else if bool_sel == 7 || bool_sel == 8 {
+                            la_3r(cb, 0x00118000, dst_sel, LA_ZERO, dst_sel)
+                            e32(cb, 0x00c00000 | ((sel_sh - 1) << 16) | (dst_sel << 5) | dst_sel)
+                        } else if bool_sel == 9 || bool_sel == 10 {
+                            if sel_sh > 0 {
+                                e32(cb, 0x00410000 | (sel_sh << 10) | (dst_sel << 5) | dst_sel)
+                            }
+                            la_ri12(cb, 0x03c00000, dst_sel, dst_sel, sel_base)
+                        } else if bool_sel == 11 || bool_sel == 12 {
+                            if sel_sh > 0 {
+                                e32(cb, 0x00410000 | (sel_sh << 10) | (dst_sel << 5) | dst_sel)
+                            }
+                            la_addi(cb, dst_sel, dst_sel, sel_base)
+                        } else if bool_sel == 13 || bool_sel == 14 {
+                            la_3r(cb, 0x00118000, dst_sel, LA_ZERO, dst_sel)
+                            e32(cb, 0x00c00000 | ((sel_sh - 1) << 16) | (dst_sel << 5) | dst_sel)
+                            la_addi(cb, dst_sel, dst_sel, sel_base)
+                        } else if bool_sel == 15 || bool_sel == 16 {
+                            la_3r(cb, 0x00118000, dst_sel, LA_ZERO, dst_sel)
+                            la_ri12(cb, 0x03c00000, dst_sel, dst_sel, sel_base)
+                        } else if bool_sel == 17 || bool_sel == 18 {
+                            e32(cb, 0x00410000 | (sel_sh << 10) | (dst_sel << 5) | dst_sel)
+                            la_3r(cb, 0x00118000, dst_sel, LA_ZERO, dst_sel)
+                            la_ri12(cb, 0x03c00000, dst_sel, dst_sel, sel_base)
+                        } else if bool_sel == 19 || bool_sel == 21 || bool_sel == 22 {
+                            if sel_sh > 0 {
+                                e32(cb, 0x00410000 | (sel_sh << 10) | (dst_sel << 5) | dst_sel)
+                            }
+                            $tr_sel := LA_T1
+                            if dst_sel == LA_T1 { tr_sel = LA_T0 }
+                            la_li(cb, tr_sel, sel_base)
+                            if bool_sel == 19 {
+                                la_3r(cb, 0x00158000, dst_sel, dst_sel, tr_sel)
+                            } else {
+                                la_3r(cb, 0x00108000, dst_sel, dst_sel, tr_sel)
+                            }
+                        } else if bool_sel == 23 || bool_sel == 24 {
+                            la_3r(cb, 0x00118000, dst_sel, LA_ZERO, dst_sel)
+                            e32(cb, 0x00c00000 | ((sel_sh - 1) << 16) | (dst_sel << 5) | dst_sel)
+                            $tr_sel := LA_T1
+                            if dst_sel == LA_T1 { tr_sel = LA_T0 }
+                            la_li(cb, tr_sel, sel_base)
+                            la_3r(cb, 0x00108000, dst_sel, dst_sel, tr_sel)
+                        } else if bool_sel == 25 || bool_sel == 26 {
+                            la_3r(cb, 0x00118000, dst_sel, LA_ZERO, dst_sel)
+                            e32(cb, 0x00450000 | ((64 - sel_sh) << 10) | (dst_sel << 5) | dst_sel)
+                            e32(cb, 0x00410000 | (sel_base << 10) | (dst_sel << 5) | dst_sel)
+                        } else if bool_sel == 27 || bool_sel == 28 {
+                            la_3r(cb, 0x00118000, dst_sel, LA_ZERO, dst_sel)
+                            e32(cb, 0x00410000 | (sel_sh << 10) | (dst_sel << 5) | dst_sel)
+                        } else if (bool_sel >= 29 && bool_sel <= 34) || bool_sel == 39 || bool_sel == 40 {
+                            if sel_base > 0 {
+                                e32(cb, 0x00410000 | (sel_base << 10) | (dst_sel << 5) | dst_sel)
+                            }
+                            $tr_sel := LA_T1
+                            if dst_sel == LA_T1 { tr_sel = LA_T0 }
+                            e32(cb, 0x00410000 | (sel_sh << 10) | (dst_sel << 5) | tr_sel)
+                            if bool_sel == 31 || bool_sel == 32 {
+                                la_3r(cb, 0x00118000, dst_sel, dst_sel, tr_sel)
+                            } else {
+                                la_3r(cb, 0x00108000, dst_sel, dst_sel, tr_sel)
+                                if bool_sel == 33 || bool_sel == 34 {
+                                    la_3r(cb, 0x00118000, dst_sel, LA_ZERO, dst_sel)
+                                } else if bool_sel == 39 || bool_sel == 40 {
+                                    la_3r(cb, 0x00140000, dst_sel, dst_sel, LA_ZERO)
+                                }
+                            }
+                        } else if bool_sel == 35 || bool_sel == 36 {
+                            e32(cb, 0x00410000 | (sel_sh << 10) | (dst_sel << 5) | dst_sel)
+                            la_3r(cb, 0x00140000, dst_sel, dst_sel, LA_ZERO)
+                        } else if bool_sel == 37 || bool_sel == 38 {
+                            la_3r(cb, 0x00118000, dst_sel, LA_ZERO, dst_sel)
+                            e32(cb, 0x00450000 | ((64 - sel_sh) << 10) | (dst_sel << 5) | dst_sel)
+                            if sel_base > 0 {
+                                e32(cb, 0x00410000 | (sel_base << 10) | (dst_sel << 5) | dst_sel)
+                            }
+                            la_3r(cb, 0x00140000, dst_sel, dst_sel, LA_ZERO)
+                        } else if bool_sel == 41 || bool_sel == 42 {
+                            la_3r(cb, 0x00118000, dst_sel, LA_ZERO, dst_sel)
+                            e32(cb, 0x00450000 | ((64 - sel_sh) << 10) | (dst_sel << 5) | dst_sel)
+                            e32(cb, 0x00410000 | (sel_aux << 10) | (dst_sel << 5) | dst_sel)
+                            if sel_base >= -2048 && sel_base < 2048 {
+                                la_addi(cb, dst_sel, dst_sel, sel_base)
+                            } else {
+                                $tr_sel := LA_T1
+                                if dst_sel == LA_T1 { tr_sel = LA_T0 }
+                                la_li(cb, tr_sel, sel_base)
+                                la_3r(cb, 0x00108000, dst_sel, dst_sel, tr_sel)
+                            }
+                        } else if bool_sel == 43 || bool_sel == 44 {
+                            if sel_aux > 0 {
+                                e32(cb, 0x00410000 | (sel_aux << 10) | (dst_sel << 5) | dst_sel)
+                            }
+                            $tr_sel := LA_T1
+                            if dst_sel == LA_T1 { tr_sel = LA_T0 }
+                            e32(cb, 0x00410000 | (sel_sh << 10) | (dst_sel << 5) | tr_sel)
+                            la_3r(cb, 0x00108000, dst_sel, dst_sel, tr_sel)
+                            if sel_base >= -2048 && sel_base < 2048 {
+                                la_addi(cb, dst_sel, dst_sel, sel_base)
+                            } else {
+                                la_li(cb, tr_sel, sel_base)
+                                la_3r(cb, 0x00108000, dst_sel, dst_sel, tr_sel)
+                            }
+                        } else if bool_sel == 45 {
+                            la_3r(cb, 0x00118000, dst_sel, LA_ZERO, dst_sel)
+                            e32(cb, 0x00450000 | ((64 - sel_sh) << 10) | (dst_sel << 5) | dst_sel)
+                            if sel_aux > 0 {
+                                e32(cb, 0x00410000 | (sel_aux << 10) | (dst_sel << 5) | dst_sel)
+                            }
+                            if sel_base >= 0 && sel_base < 4096 {
+                                la_ri12(cb, 0x03c00000, dst_sel, dst_sel, sel_base)
+                            } else {
+                                $tr_sel := LA_T1
+                                if dst_sel == LA_T1 { tr_sel = LA_T0 }
+                                la_li(cb, tr_sel, sel_base)
+                                la_3r(cb, 0x00158000, dst_sel, dst_sel, tr_sel)
+                            }
+                        } else if bool_sel == 47 || bool_sel == 48 {
+                            $tr_sel := LA_T1
+                            if dst_sel == LA_T1 { tr_sel = LA_T0 }
+                            e32(cb, 0x00410000 | (sel_aux << 10) | (dst_sel << 5) | tr_sel)
+                            la_3r(cb, 0x00118000, dst_sel, LA_ZERO, dst_sel)
+                            e32(cb, 0x00450000 | ((64 - sel_sh) << 10) | (dst_sel << 5) | dst_sel)
+                            la_3r(cb, 0x00158000, dst_sel, dst_sel, tr_sel)
+                            if sel_base >= -2048 && sel_base < 2048 {
+                                la_addi(cb, dst_sel, dst_sel, sel_base)
+                            } else {
+                                la_li(cb, tr_sel, sel_base)
+                                la_3r(cb, 0x00108000, dst_sel, dst_sel, tr_sel)
+                            }
+                        } else if bool_sel == 49 || bool_sel == 50 || bool_sel == 51 {
+                            hole64 := sel_aux & 255
+                            lsb64 := sel_aux >> 8
+                            $tr_sel := LA_T1
+                            if dst_sel == LA_T1 { tr_sel = LA_T0 }
+                            e32(cb, 0x00410000 | (hole64 << 10) | (dst_sel << 5) | tr_sel)
+                            la_3r(cb, 0x00118000, dst_sel, LA_ZERO, dst_sel)
+                            e32(cb, 0x00450000 | ((64 - sel_sh) << 10) | (dst_sel << 5) | dst_sel)
+                            la_3r(cb, 0x00158000, dst_sel, dst_sel, tr_sel)
+                            if lsb64 > 0 {
+                                e32(cb, 0x00410000 | (lsb64 << 10) | (dst_sel << 5) | dst_sel)
+                            }
+                            if bool_sel == 51 {
+                                if sel_base >= 0 && sel_base < 4096 {
+                                    la_ri12(cb, 0x03c00000, dst_sel, dst_sel, sel_base)
+                                } else {
+                                    la_li(cb, tr_sel, sel_base)
+                                    la_3r(cb, 0x00158000, dst_sel, dst_sel, tr_sel)
+                                }
+                            } else if sel_base != 0 {
+                                if sel_base >= -2048 && sel_base < 2048 {
+                                    la_addi(cb, dst_sel, dst_sel, sel_base)
+                                } else {
+                                    la_li(cb, tr_sel, sel_base)
+                                    la_3r(cb, 0x00108000, dst_sel, dst_sel, tr_sel)
+                                }
+                            }
+                        } else if bool_sel >= 5 {
+                            e32(cb, 0x00410000 | (sel_sh << 10) | (dst_sel << 5) | dst_sel)
+                        }
+                    } else {
+                        pos_bz := cb.len()
+                        e32(cb, 0)
+                        la_operand_ex(cb, f, fr, temp_reg, dst_sel, ins.c)
+                        pos_j := cb.len()
+                        e32(cb, 0)
+                        cb.patch_u32_le(pos_bz, 0x40000000 | la64_br21_bits(cb.len() - pos_bz) | (cond_sel << 5))
+                        la_operand_ex(cb, f, fr, temp_reg, dst_sel, ins.d)
+                        cb.patch_u32_le(pos_j, 0x50000000 | la64_b26_bits(cb.len() - pos_j))
+                    }
+                    if ni_st_sel >= 0 {
+                        st_ins_sel := &f.instrs[ni_st_sel]
+                        if st_ins_sel.line > 0 && st_ins_sel.line != last_line {
+                            last_line = st_ins_sel.line
+                            lines.push(cb.len())
+                            lines.push(last_line)
+                        }
+                        cache.t = -1
+                        ii = st_ins_sel.next
+                        ->
+                    }
+                    la64_finish_temp(cb, fr, uses, skip_store, temp_reg, $&cache, ins.a, dst_sel)
+                }
+            } else if k == mir.MI_CALL || k == mir.MI_CALL_IND {
+                loc_id = -1
+                $a := ins.c
+                $i := 0
+                while a >= 0 {
+                    if i < 8 {
+                        areg := LA_A0 + i
+                        la64_read_reg(cb, f, fr, temp_reg, &cache, areg, f.margs[a].v)
+                        if areg == cache.reg { cache.t = -1 }
+                    } else {
+                        la64_read_reg(cb, f, fr, temp_reg, &cache, LA_T0, f.margs[a].v)
+                        la_st(cb, LA_T0, LA_SP, (i - 8) * 8)
+                        if cache.reg == LA_T0 { cache.t = -1 }
+                    }
+                    i += 1
+                    a = f.margs[a].next
+                }
+                if k == mir.MI_CALL_IND {
+                    la64_read_reg(cb, f, fr, temp_reg, &cache, LA_T3, ins.b)
+                    cache.t = -1
+                    la_jirl(cb, LA_RA, LA_T3)
+                } else {
+                    cache.t = -1
+                    la_call26(cb, relocs, mir.mfn_sval(f, ins.sym))
+                }
+                la64_finish_temp(cb, fr, uses, skip_store, temp_reg, $&cache, ins.a, LA_A0)
+            } else if k == mir.MI_STR_CONST {
+                $direct_lreg_sc := -1
+                $ni_st_sc := -1
+                if opt && ins.a >= 0 && ins.a < skip_store.len && skip_store[ins.a] && uses[ins.a] == 1 {
+                    ni_cand_sc := r32_next_non_nop(f, ins.next)
+                    if ni_cand_sc >= 0 {
+                        nins_sc := &f.instrs[ni_cand_sc]
+                        $nw_sc := nins_sc.c
+                        if nw_sc < 0 { nw_sc = 0 }
+                        if nins_sc.kind == mir.MI_STORE_LOCAL && nins_sc.b == ins.a && nw_sc == 0 &&
+                           nins_sc.a >= 0 && nins_sc.a < local_reg.len && local_reg[nins_sc.a] >= 0 {
+                            direct_lreg_sc = local_reg[nins_sc.a]
+                            ni_st_sc = ni_cand_sc
+                            if nins_sc.a == loc_id { loc_id = -1 }
+                        }
+                    }
+                }
+                $dst_sc := LA_T0
+                if direct_lreg_sc >= 0 {
+                    dst_sc = direct_lreg_sc
+                } else if ins.a >= 0 && ins.a < temp_reg.len && temp_reg[ins.a] >= 0 {
+                    dst_sc = temp_reg[ins.a]
+                }
+                strs.push(StrFix{adr_off: cb.len(), bytes: mir.mfn_sval(f, ins.sym)})
+                str_aligns.push(ins.d)
+                e32(cb, 0x1c000000 | dst_sc)
+                la_addi(cb, dst_sc, dst_sc, 0)
+                if ni_st_sc >= 0 {
+                    st_ins_sc := &f.instrs[ni_st_sc]
+                    if st_ins_sc.line > 0 && st_ins_sc.line != last_line {
+                        last_line = st_ins_sc.line
+                        lines.push(cb.len())
+                        lines.push(last_line)
+                    }
+                    cache.t = -1
+                    ii = st_ins_sc.next
+                    ->
+                }
+                la64_finish_temp(cb, fr, uses, skip_store, temp_reg, $&cache, ins.a, dst_sc)
+            } else if k == mir.MI_LOAD_FN_ADDR {
+                $direct_lreg_fa := -1
+                $ni_st_fa := -1
+                if opt && ins.a >= 0 && ins.a < skip_store.len && skip_store[ins.a] && uses[ins.a] == 1 {
+                    ni_cand_fa := r32_next_non_nop(f, ins.next)
+                    if ni_cand_fa >= 0 {
+                        nins_fa := &f.instrs[ni_cand_fa]
+                        $nw_fa := nins_fa.c
+                        if nw_fa < 0 { nw_fa = 0 }
+                        if nins_fa.kind == mir.MI_STORE_LOCAL && nins_fa.b == ins.a && nw_fa == 0 &&
+                           nins_fa.a >= 0 && nins_fa.a < local_reg.len && local_reg[nins_fa.a] >= 0 {
+                            direct_lreg_fa = local_reg[nins_fa.a]
+                            ni_st_fa = ni_cand_fa
+                            if nins_fa.a == loc_id { loc_id = -1 }
+                        }
+                    }
+                }
+                $dst_fa := LA_T0
+                if direct_lreg_fa >= 0 {
+                    dst_fa = direct_lreg_fa
+                } else if ins.a >= 0 && ins.a < temp_reg.len && temp_reg[ins.a] >= 0 {
+                    dst_fa = temp_reg[ins.a]
+                }
+                la_pcrel_pair(cb, relocs, dst_fa, mir.mfn_sval(f, ins.sym), false)
+                if ni_st_fa >= 0 {
+                    st_ins_fa := &f.instrs[ni_st_fa]
+                    if st_ins_fa.line > 0 && st_ins_fa.line != last_line {
+                        last_line = st_ins_fa.line
+                        lines.push(cb.len())
+                        lines.push(last_line)
+                    }
+                    cache.t = -1
+                    ii = st_ins_fa.next
+                    ->
+                }
+                la64_finish_temp(cb, fr, uses, skip_store, temp_reg, $&cache, ins.a, dst_fa)
+            } else {
+                la_trap(cb)
+            }
+            ii = ins.next
+        }
+        blk := ~f.blocks[bi]
+        if blk.tkind == mir.TKIND_RETURN {
+            la64_read_reg(cb, f, fr, temp_reg, &cache, LA_A0, blk.ta)
+            if omit_frame {
+                la_ret(cb)
+            } else if !use_short_jmp || bi != f.blocks.len - 1 {
+                la64_jump_bb(cb, relocs, $&lbrs, f, bi, epilogue_bb, epilogue_bb, use_short_jmp, &bb_off)
+            }
+        } else if blk.tkind == mir.TKIND_JUMP {
+            if blk.ta != bi + 1 {
+                la64_jump_bb(cb, relocs, $&lbrs, f, bi, blk.ta, epilogue_bb, use_short_jmp, &bb_off)
+            }
+        } else if blk.tkind == mir.TKIND_BRANCH {
+            if fused_cmp {
+                if blk.tb == bi + 1 && blk.tc == bi + 1 {
+                    cache.t = -1
+                } else if blk.tc == bi + 1 {
+                    la64_emit_fused_cmp_br(cb, relocs, $&lbrs, f, fr, temp_reg, $&cache, fused_op, fused_lhs, fused_rhs, bi, blk.tb, epilogue_bb, use_short_jmp, &bb_off, &bb_pmax)
+                } else if blk.tb == bi + 1 {
+                    la64_emit_fused_cmp_br(cb, relocs, $&lbrs, f, fr, temp_reg, $&cache, r32_negate_cmp_op(fused_op), fused_lhs, fused_rhs, bi, blk.tc, epilogue_bb, use_short_jmp, &bb_off, &bb_pmax)
+                } else {
+                    la64_emit_fused_cmp_br(cb, relocs, $&lbrs, f, fr, temp_reg, $&cache, fused_op, fused_lhs, fused_rhs, bi, blk.tb, epilogue_bb, use_short_jmp, &bb_off, &bb_pmax)
+                    la64_jump_bb(cb, relocs, $&lbrs, f, bi, blk.tc, epilogue_bb, use_short_jmp, &bb_off)
+                }
+            } else if opt && blk.ta <= -2 {
+                c := f.consts[0 - blk.ta - 2]
+                $target_b := blk.tc
+                if c != 0 { target_b = blk.tb }
+                if target_b != bi + 1 {
+                    la64_jump_bb(cb, relocs, $&lbrs, f, bi, target_b, epilogue_bb, use_short_jmp, &bb_off)
+                }
+            } else {
+                $cond_r := la64_val_reg(blk.ta, &cache, temp_reg)
+                if cond_r < 0 {
+                    la64_read_reg(cb, f, fr, temp_reg, &cache, LA_T0, blk.ta)
+                    cond_r = LA_T0
+                }
+                cache.t = -1
+                if blk.tb == bi + 1 && blk.tc == bi + 1 {
+                    // fallthrough
+                } else if blk.tc == bi + 1 {
+                    la64_bcc_bb(cb, relocs, $&lbrs, f, 0x5c000000, cond_r, LA_ZERO, bi, blk.tb, epilogue_bb, use_short_jmp, &bb_off, &bb_pmax)
+                } else if blk.tb == bi + 1 {
+                    la64_bcc_bb(cb, relocs, $&lbrs, f, 0x58000000, cond_r, LA_ZERO, bi, blk.tc, epilogue_bb, use_short_jmp, &bb_off, &bb_pmax)
+                } else {
+                    la64_bcc_bb(cb, relocs, $&lbrs, f, 0x5c000000, cond_r, LA_ZERO, bi, blk.tb, epilogue_bb, use_short_jmp, &bb_off, &bb_pmax)
+                    la64_jump_bb(cb, relocs, $&lbrs, f, bi, blk.tc, epilogue_bb, use_short_jmp, &bb_off)
+                }
+            }
+        } else {
+            la_li(cb, LA_A0, 0)
+            if omit_frame {
+                la_ret(cb)
+            } else if !use_short_jmp || bi != f.blocks.len - 1 {
+                la64_jump_bb(cb, relocs, $&lbrs, f, bi, epilogue_bb, epilogue_bb, use_short_jmp, &bb_off)
+            }
+        }
+    }
+    bb_off[epilogue_bb] = cb.len()
+    if !use_short_jmp {
+        syms.define_label(f.label + ".ret", cb.len())
+    }
+    la64_patch_local_brs(cb, &lbrs, &bb_off)
+    if !omit_frame {
+        for si_s in 0:saved_s.len {
+            la64_frame_ld(cb, fr, saved_s[si_s], saved_s_off + si_s * 8)
+        }
+        if fr.size > 0 {
+            la_mv(cb, LA_SP, LA_FP)
+        }
+        la_ld(cb, LA_FP, LA_SP, 0)
+        la_ld(cb, LA_RA, LA_SP, 8)
+        la_addi(cb, LA_SP, LA_SP, 16)
+        la_ret(cb)
+    }
+    for si in 0:strs.len {
+        $al := 4
+        if si < str_aligns.len && str_aligns[si] == 8 {
+            al = 8
+        }
+        at := strs[si].adr_off
+        pos := cb.intern_cstr(&strs[si].bytes, al, 0, at)
+        r := mc.reloc_new(at, "", mc.RELOC_LOONG_PCREL, 0)
+        mc.apply_reloc(cb, &r, pos)
+    }
+}
+
+// Task record slots (runtime/core chan.xu, named after arm64): 0..7 are
+// s0-s7, 72 the state register s8, then fp at 80, ra at 88, sp at 96.
+fn la_task_reg(i int) int {
+    if i == 9 { << LA_STATE }
+    << LA_S0 + i
+}
+
+fn emit_la64_task_stubs(cb $&mc.CodeBuffer, syms $&mc.SymbolTable) {
+    syms.define_label("__xu_task_switch", cb.len())
+    for i in 0:10 {
+        if i != 8 {
+            la_st(cb, la_task_reg(i), LA_A0, i * 8)
+        }
+    }
+    la_st(cb, LA_FP, LA_A0, 80)
+    la_st(cb, LA_RA, LA_A0, 88)
+    la_st(cb, LA_SP, LA_A0, 96)
+    for i in 0:10 {
+        if i != 8 {
+            la_ld(cb, la_task_reg(i), LA_A0 + 1, i * 8)
+        }
+    }
+    la_ld(cb, LA_FP, LA_A0 + 1, 80)
+    la_ld(cb, LA_RA, LA_A0 + 1, 88)
+    la_ld(cb, LA_SP, LA_A0 + 1, 96)
+    la_ret(cb)
+    // __xu_task_entry: s0 = task, s1 = function, s2 = 16 argument words,
+    // s3 = exit function (never returns).
+    syms.define_label("__xu_task_entry", cb.len())
+    la_addi(cb, LA_SP, LA_SP, -64)
+    for i in 0:8 {
+        la_ld(cb, LA_T0, la_task_reg(2), 64 + i * 8)
+        la_st(cb, LA_T0, LA_SP, i * 8)
+    }
+    for i in 0:8 {
+        la_ld(cb, LA_A0 + i, la_task_reg(2), i * 8)
+    }
+    la_jirl(cb, LA_RA, la_task_reg(1))
+    la_addi(cb, LA_SP, LA_SP, 64)
+    la_mv(cb, LA_A0, la_task_reg(0))
+    la_jirl(cb, LA_RA, la_task_reg(3))
+    la_trap(cb)
+
+    // Runtime 64-bit seq-cst atomics (a0=ptr, a1=val/exp/delta, a2=desired; cas returns 1/0 bool).
+    syms.define_label("__xu_atomic_load_i64", cb.len())
+    e32(cb, 0x38720000) // dbar 0
+    la_ld(cb, LA_A0, LA_A0, 0)
+    e32(cb, 0x38720000) // dbar 0
+    la_ret(cb)
+
+    syms.define_label("__xu_atomic_store_i64", cb.len())
+    la_3r(cb, 0x38698000, LA_ZERO, LA_A0, LA_A0 + 1) // amswap_db.d zero, a1, a0
+    la_ret(cb)
+
+    syms.define_label("__xu_atomic_add_i64", cb.len())
+    la_3r(cb, 0x386a8000, LA_T0, LA_A0, LA_A0 + 1) // amadd_db.d t0, a1, a0 (rd!=rj,rk)
+    la_mv(cb, LA_A0, LA_T0)
+    la_ret(cb)
+
+    syms.define_label("__xu_atomic_cas_i64", cb.len())
+    e32(cb, 0x38720000) // dbar 0
+    e32(cb, 0x22000000 | (LA_A0 << 5) | LA_T0) // loop: ll.d t0, a0, 0
+    la_br(cb, 0x5c000000, LA_T0, LA_A0 + 1, 28) // bne t0, a1, fail (+28)
+    la_mv(cb, LA_T1, LA_A0 + 2)
+    e32(cb, 0x23000000 | (LA_A0 << 5) | LA_T1) // sc.d t1, a0, 0
+    la_br(cb, 0x58000000, LA_T1, LA_ZERO, -16) // beq t1, zero, loop (-16)
+    e32(cb, 0x38720000) // dbar 0
+    la_addi(cb, LA_A0, LA_ZERO, 1)
+    la_ret(cb)
+    e32(cb, 0x38720000) // fail: dbar 0
+    la_addi(cb, LA_A0, LA_ZERO, 0)
+    la_ret(cb)
+}
+
+// Process entry, raw system call and runtime-state accessor (Linux).
+pub fn emit_la64_runtime_stubs(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.Reloc, main_label string) {
+    emit_la64_runtime_stubs_object(cb, syms, relocs, main_label, false, false)
+}
+
+fn la_fld(cb $&mc.CodeBuffer, fd int, rj int, off int) {
+    la_ri12(cb, 0x2b800000, fd, rj, off)
+}
+
+fn la_fst(cb $&mc.CodeBuffer, fd int, rj int, off int) {
+    la_ri12(cb, 0x2bc00000, fd, rj, off)
+}
+
+pub fn emit_la64_ffi_slots(cb $&mc.CodeBuffer, syms $&mc.SymbolTable) {
+    while cb.len() % 8 != 0 { e32(cb, 0x03400000) } // nop
+    syms.define_label(FFI_GOT_LABEL, cb.len())
+    syms.define_label(FFI_STATE_LABEL, cb.len() + 24)
+    for i in 0:8 { e32(cb, 0) }
+}
+
+fn emit_la64_ffi_calls(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.Reloc) {
+    // -8: call a1 with call block a2 (a0..a7, fa0..fa7, stack args).
+    la_li(cb, LA_T0, -8)
+    la_br(cb, 0x5c000000, LA_A0, LA_T0, 12)
+    la_jump(cb, relocs, "__xu_ffi_not8")
+    la_addi(cb, LA_SP, LA_SP, -32)
+    la_st(cb, LA_RA, LA_SP, 24)
+    la_st(cb, LA_FP, LA_SP, 16)
+    la_st(cb, LA_S0, LA_SP, 8)
+    la_st(cb, LA_S0 + 1, LA_SP, 0)
+    la_mv(cb, LA_FP, LA_SP)
+    la_pcrel_pair(cb, relocs, LA_T0, FFI_STATE_LABEL, false)
+    la_st(cb, LA_STATE, LA_T0, 0)
+    la_mv(cb, LA_S0, LA_A0 + 2) // s0 = blk
+    la_mv(cb, LA_S0 + 1, LA_A0 + 1) // s1 = fp
+    la_ld(cb, LA_T0, LA_S0, 128) // nstack
+    la_3r(cb, 0x00118000, LA_SP, LA_SP, LA_T0) // sub.d sp, sp, t0
+    la_ld(cb, LA_T1, LA_S0, 136) // stk src
+    la_mv(cb, LA_T2, LA_SP) // dst
+    la_br(cb, 0x58000000, LA_T0, LA_ZERO, 28) // beq t0, zero, done
+    la_ld(cb, LA_T3, LA_T1, 0)
+    la_st(cb, LA_T3, LA_T2, 0)
+    la_addi(cb, LA_T1, LA_T1, 8)
+    la_addi(cb, LA_T2, LA_T2, 8)
+    la_addi(cb, LA_T0, LA_T0, -8)
+    la_br(cb, 0x58000000, LA_ZERO, LA_ZERO, -24)
+    for i in 0:8 { la_fld(cb, i, LA_S0, 64 + i * 8) }
+    for i in 0:8 { la_ld(cb, LA_A0 + i, LA_S0, i * 8) }
+    la_jirl(cb, LA_RA, LA_S0 + 1)
+    la_st(cb, LA_A0, LA_S0, 152)
+    la_st(cb, LA_A0 + 1, LA_S0, 160)
+    la_fst(cb, 0, LA_S0, 168)
+    la_fst(cb, 1, LA_S0, 176)
+    la_mv(cb, LA_SP, LA_FP)
+    la_ld(cb, LA_S0 + 1, LA_SP, 0)
+    la_ld(cb, LA_S0, LA_SP, 8)
+    la_ld(cb, LA_FP, LA_SP, 16)
+    la_ld(cb, LA_RA, LA_SP, 24)
+    la_addi(cb, LA_SP, LA_SP, 32)
+    la_ret(cb)
+    syms.define_label("__xu_ffi_not8", cb.len())
+    // -9: address of loader slots (FFI_GOT_LABEL).
+    la_li(cb, LA_T0, -9)
+    la_br(cb, 0x5c000000, LA_A0, LA_T0, 24)
+    la_pcrel_pair(cb, relocs, LA_T0, FFI_STATE_LABEL, false)
+    la_st(cb, LA_STATE, LA_T0, 0)
+    la_pcrel_pair(cb, relocs, LA_A0, FFI_GOT_LABEL, false)
+    la_ret(cb)
+}
+
+fn emit_la64_ffi_thunk_one(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.Reloc, label string, adapter string, is_clos bool) {
+    // Frame 384B: [0..207]=call block (incl. FB_CLOSURE=200), [208..295]=ra+fp+s0..s8, [296..359]=fs0..fs7 (f24..f31).
+    while cb.len() % 16 != 0 { e32(cb, 0x03400000) }
+    syms.define_label(label + "", cb.len())
+    la_addi(cb, LA_SP, LA_SP, -384)
+    la_st(cb, LA_RA, LA_SP, 208)
+    la_st(cb, LA_FP, LA_SP, 216)
+    for i in 0:9 { la_st(cb, LA_S0 + i, LA_SP, 224 + i * 8) }
+    for i in 0:8 { la_fst(cb, 24 + i, LA_SP, 296 + i * 8) }
+    for i in 0:8 { la_st(cb, LA_A0 + i, LA_SP, i * 8) }
+    for i in 0:8 { la_fst(cb, i, LA_SP, 64 + i * 8) }
+    la_addi(cb, LA_T1, LA_SP, 384)
+    la_st(cb, LA_T1, LA_SP, 136)
+    la_pcrel_pair(cb, relocs, LA_STATE, FFI_STATE_LABEL, false)
+    la_ld(cb, LA_STATE, LA_STATE, 0)
+    if is_clos {
+        la_li(cb, LA_T1, 24)
+        la_3r(cb, 0x001d8000, LA_T0, LA_T0, LA_T1) // mul.d t0, t0, t1
+        la_li(cb, LA_T1, rtabi.FFI_CLOS_SLOTS_OFFSET)
+        la_3r(cb, 0x00108000, LA_T2, LA_STATE, LA_T1) // add.d t2, state, t1
+        la_3r(cb, 0x00108000, LA_T2, LA_T2, LA_T0) // add.d t2, t2, t0
+        la_addi(cb, LA_T1, LA_T2, 8)
+        la_st(cb, LA_T1, LA_SP, 200)
+        la_ld(cb, LA_T0, LA_T2, 0)
+        la_mv(cb, LA_A0, LA_SP)
+        la_jirl(cb, LA_RA, LA_T0)
+    } else {
+        la_mv(cb, LA_A0, LA_SP)
+        la_call(cb, relocs, adapter + "")
+    }
+    la_ld(cb, LA_A0, LA_SP, 152)
+    la_ld(cb, LA_A0 + 1, LA_SP, 160)
+    la_fld(cb, 0, LA_SP, 168)
+    la_fld(cb, 1, LA_SP, 176)
+    for i in 0:8 { la_fld(cb, 24 + i, LA_SP, 296 + i * 8) }
+    la_ld(cb, LA_RA, LA_SP, 208)
+    la_ld(cb, LA_FP, LA_SP, 216)
+    for i in 0:9 { la_ld(cb, LA_S0 + i, LA_SP, 224 + i * 8) }
+    la_addi(cb, LA_SP, LA_SP, 384)
+    la_ret(cb)
+}
+
+pub fn emit_la64_ffi_thunks(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.Reloc, thunks &[]string, adapters &[]string, emit_clos bool) {
+    for t in 0:thunks.len {
+        emit_la64_ffi_thunk_one(cb, syms, relocs, thunks[t] + "", adapters[t] + "", false)
+    }
+    if emit_clos {
+        emit_la64_ffi_thunk_one(cb, syms, relocs, "__xu_ffi_clos_dispatch", "", true)
+        while cb.len() % 16 != 0 { e32(cb, 0x03400000) }
+        syms.define_label("__xu_ffi_clos_stubs", cb.len())
+        for k in 0:64 {
+            la_li(cb, LA_T0, k)
+            la_jump(cb, relocs, "__xu_ffi_clos_dispatch")
+            e32(cb, 0x03400000)
+            e32(cb, 0x03400000)
+        }
+    }
+}
+
+pub fn emit_la64_runtime_stubs_object(cb $&mc.CodeBuffer, syms $&mc.SymbolTable, relocs $&[]mc.Reloc, main_label string, emit_object bool, uses_ffi bool) {
+    syms.define_label("__xu_start", cb.len())
+    if emit_object {
+        syms.define_label("xu_app_start", cb.len())
+        la_mv(cb, LA_S0, LA_A0)
+        la_mv(cb, LA_S0 + 1, LA_A0 + 1)
+        la_mv(cb, LA_S0 + 2, LA_A0 + 2)
+    } else {
+        la_ld(cb, LA_S0, LA_SP, 0)
+        la_addi(cb, LA_S0 + 1, LA_SP, 8)
+        // envp = argv + 8 * (argc + 1)
+        e32(cb, 0x00410000 | (3 << 10) | (LA_S0 << 5) | (LA_S0 + 2))
+        la_3r(cb, 0x00108000, LA_S0 + 2, LA_S0 + 2, LA_S0 + 1)
+        la_addi(cb, LA_S0 + 2, LA_S0 + 2, 8)
+    }
+    la_li(cb, LA_A0, 0)
+    la_li(cb, LA_A0 + 1, 65536)
+    la_li(cb, LA_A0 + 2, 3)
+    la_li(cb, LA_A0 + 3, 34)
+    la_li(cb, LA_A0 + 4, -1)
+    la_li(cb, LA_A0 + 5, 0)
+    la_li(cb, LA_A7, 222)
+    la_syscall(cb)
+    la_mv(cb, LA_STATE, LA_A0)
+    la_st(cb, LA_S0, LA_STATE, 0)
+    la_st(cb, LA_S0 + 1, LA_STATE, 8)
+    la_st(cb, LA_S0 + 2, LA_STATE, 32)
+    la_li(cb, LA_FP, 0)
+    la_call(cb, relocs, main_label)
+    la_li(cb, LA_A7, 94)
+    la_syscall(cb)
+    // __xu_syscall(nr, a, b, c, d, e, f): the rv64_base.xu protocol.
+    syms.define_label("__xu_syscall", cb.len())
+    if uses_ffi {
+        emit_la64_ffi_calls(cb, syms, relocs)
+    }
+    la_li(cb, LA_T0, -5)
+    la_br(cb, 0x5c000000, LA_A0, LA_T0, 52)
+    la_li(cb, LA_T1, 8)
+    la_br(cb, 0x60000000, LA_A0 + 2, LA_T1, 20)
+    la_st(cb, LA_ZERO, LA_A0 + 1, 0)
+    la_addi(cb, LA_A0 + 1, LA_A0 + 1, 8)
+    la_addi(cb, LA_A0 + 2, LA_A0 + 2, -8)
+    la_br(cb, 0x58000000, LA_ZERO, LA_ZERO, -16)
+    la_br(cb, 0x58000000, LA_A0 + 2, LA_ZERO, 20)
+    la_mem(cb, true, 1, LA_ZERO, LA_A0 + 1, 0)
+    la_addi(cb, LA_A0 + 1, LA_A0 + 1, 1)
+    la_addi(cb, LA_A0 + 2, LA_A0 + 2, -1)
+    la_br(cb, 0x58000000, LA_ZERO, LA_ZERO, -16)
+    la_ret(cb)
+    la_li(cb, LA_T0, -4)
+    la_br(cb, 0x5c000000, LA_A0, LA_T0, 68)
+    la_li(cb, LA_T1, 8)
+    la_br(cb, 0x60000000, LA_A0 + 3, LA_T1, 28)
+    la_ld(cb, LA_T2, LA_A0 + 2, 0)
+    la_st(cb, LA_T2, LA_A0 + 1, 0)
+    la_addi(cb, LA_A0 + 1, LA_A0 + 1, 8)
+    la_addi(cb, LA_A0 + 2, LA_A0 + 2, 8)
+    la_addi(cb, LA_A0 + 3, LA_A0 + 3, -8)
+    la_br(cb, 0x58000000, LA_ZERO, LA_ZERO, -24)
+    la_br(cb, 0x58000000, LA_A0 + 3, LA_ZERO, 28)
+    la_mem(cb, false, 1, LA_T2, LA_A0 + 2, 0)
+    la_mem(cb, true, 1, LA_T2, LA_A0 + 1, 0)
+    la_addi(cb, LA_A0 + 1, LA_A0 + 1, 1)
+    la_addi(cb, LA_A0 + 2, LA_A0 + 2, 1)
+    la_addi(cb, LA_A0 + 3, LA_A0 + 3, -1)
+    la_br(cb, 0x58000000, LA_ZERO, LA_ZERO, -24)
+    la_ret(cb)
+    la_li(cb, LA_T0, -2)
+    la_br(cb, 0x5c000000, LA_A0, LA_T0, 12)
+    la_mv(cb, LA_A0, LA_FP)
+    la_ret(cb)
+    la_li(cb, LA_T0, -3)
+    la_br(cb, 0x5c000000, LA_A0, LA_T0, 16)
+    la_pcrel_pair(cb, relocs, LA_A0, "__xu_start", false)
+    la_ret(cb)
+    la_li(cb, LA_T0, -1)
+    la_br(cb, 0x5c000000, LA_A0, LA_T0, 20)
+    la_mv(cb, LA_A0, LA_A0 + 1)
+    la_mv(cb, LA_A0 + 1, LA_A0 + 2)
+    la_jump(cb, relocs, "__xu_task_switch")
+    la_mv(cb, LA_A7, LA_A0)
+    for i in 0:6 {
+        la_mv(cb, LA_A0 + i, LA_A0 + i + 1)
+    }
+    la_syscall(cb)
+    la_ret(cb)
+    syms.define_label("__xu_globals", cb.len())
+    la_mv(cb, LA_A0, LA_STATE)
+    la_ret(cb)
+    emit_la64_task_stubs(cb, syms)
+}

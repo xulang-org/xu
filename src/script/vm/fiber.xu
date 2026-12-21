@@ -1,0 +1,928 @@
+@script/vm
+
+bc #script/bytecode
+#errors
+#math
+
+pub const STEP_COMPLETED = 0
+pub const STEP_HOST_CALL = 1
+pub const STEP_YIELD_FRAME = 2
+pub const STEP_YIELD_SECONDS = 3
+pub const STEP_YIELD_SIGNAL = 4
+
+pub struct StepOutcome {
+    pub status int
+    pub value f64
+    pub host_fn int
+    pub host_arg_count int
+    pub host_args []f64
+    pub callsite int
+    pub wait_signal int
+    pub remaining_budget int
+}
+
+// Pure register-value outcome with zero heap slice allocation on CALL_HOST.
+pub struct FastStepOutcome {
+    pub status int
+    pub value f64
+    pub host_fn int
+    pub host_arg_count int
+    pub callsite int
+    pub wait_signal int
+    pub remaining_budget int
+}
+
+pub struct Fiber {
+    fn_index int
+    fn_kind int
+    pc int
+    epoch int
+    verified_clean bool
+    regs []f64
+    stamps []int
+    stamp int
+    pending_state []f64
+    dirty_fields []bool
+    pending_vecs [][]f64
+    dirty_vecs []bool
+    pending_signals []SignalEvent
+    host_args []f64
+    last_host_fn int
+    last_host_argc int
+    last_callsite int
+    host_calls_used int
+    result_dst int
+    waiting_result bool
+    sync_state_on_resume bool
+    budget int
+    result_limit f64
+    finished bool
+}
+
+pub fn empty_step_outcome() StepOutcome {
+    << StepOutcome{
+        status: STEP_COMPLETED,
+        value: 0.0,
+        host_fn: 0,
+        host_arg_count: 0,
+        host_args: []f64{},
+        callsite: 0,
+        wait_signal: 0,
+        remaining_budget: 0
+    }
+}
+
+pub fn empty_fast_step_outcome() FastStepOutcome {
+    << FastStepOutcome{
+        status: STEP_COMPLETED,
+        value: 0.0,
+        host_fn: 0,
+        host_arg_count: 0,
+        callsite: 0,
+        wait_signal: 0,
+        remaining_budget: 0
+    }
+}
+
+fn (instance &Instance) start_fiber_entry(index int, arg_a f64, arg_b f64, budget int, result_limit f64) Fiber {
+    validate_entry_args(instance.epoch, arg_a, arg_b, budget, result_limit) >>>
+    if instance.fuel_configured && instance.program.required_memory_bytes() > instance.fuel_quota.mem_bytes {
+        >> errors.new("XuScript: memory fuel quota exceeded")
+    }
+    function := instance.program.function(index) >>>
+    reg_n := instance.program.register_count()
+    $regs := init_scratch_regs(reg_n)
+    $stamps := init_scratch_stamps(reg_n)
+    stamp := 1
+    regs[0] = arg_a
+    stamps[0] = stamp
+    if function.kind == bc.PRIMARY_FUNCTION {
+        regs[1] = arg_b
+        stamps[1] = stamp
+    }
+    $pstate := []f64{}
+    $dfields := []bool{}
+    pstate.reserve(instance.values.len)
+    dfields.reserve(instance.values.len)
+    for v in instance.values {
+        pstate.push(v)
+        dfields.push(false)
+    }
+    $pvecs := [][]f64{}
+    $dvecs := []bool{}
+    pvecs.reserve(instance.vectors.len)
+    dvecs.reserve(instance.vectors.len)
+    for _ in 0:instance.vectors.len {
+        pvecs.push([]f64{})
+        dvecs.push(false)
+    }
+    $eff_budget := budget
+    if instance.fuel_configured && instance.fuel_quota.cpu_fuel < eff_budget {
+        eff_budget = instance.fuel_quota.cpu_fuel
+    }
+    << Fiber{
+        fn_index: index,
+        fn_kind: function.kind,
+        pc: function.entry,
+        epoch: instance.epoch,
+        verified_clean: instance.program.is_verified_clean(index),
+        regs: regs,
+        stamps: stamps,
+        stamp: stamp,
+        pending_state: pstate,
+        dirty_fields: dfields,
+        pending_vecs: pvecs,
+        dirty_vecs: dvecs,
+        pending_signals: []SignalEvent{},
+        host_args: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        last_host_fn: 0,
+        last_host_argc: 0,
+        last_callsite: 0,
+        host_calls_used: 0,
+        result_dst: 0,
+        waiting_result: false,
+        sync_state_on_resume: function.kind == bc.COROUTINE_FUNCTION,
+        budget: eff_budget,
+        result_limit: result_limit,
+        finished: false
+    }
+}
+
+fn (instance $&Instance) prepare_sync_fiber(index int, arg_a f64, arg_b f64, budget int, result_limit f64) int {
+    validate_entry_args(instance.epoch, arg_a, arg_b, budget, result_limit) >>>
+    instance.last_trap_code = TRAP_NONE
+    instance.last_trap_pc = -1
+    if instance.tracing {
+        bb_cnt := instance.program.fn_plan(index).bb_starts.len
+        instance.last_trace = ExecTrace{
+            fn_index: index,
+            retired_insts: 0,
+            safepoints: 0,
+            backedges: 0,
+            host_calls: 0,
+            signals_emitted: 0,
+            tier_executed: 0,
+            bb_hits: init_zero_ints(bb_cnt),
+            trap_code: TRAP_NONE,
+            trap_pc: -1,
+            trap_line: 0,
+            trap_col: 0,
+            trap_msg: ""
+        }
+    }
+    if instance.fuel_configured && instance.program.required_memory_bytes() > instance.fuel_quota.mem_bytes {
+        msg := "XuScript: memory fuel quota exceeded"
+        instance.record_trap(TRAP_FUEL_MEM, 0, &msg)
+        >> errors.new(msg)
+    }
+    if instance.sync_fibers.len == 0 {
+        first := instance.start_fiber_entry(index, arg_a, arg_b, budget, result_limit) >>>
+        instance.sync_fibers.push(first)
+        << 0
+    }
+    function := instance.program.function(index) >>>
+    reg_n := instance.program.register_count()
+    state_len := instance.values.len
+    vec_n := instance.vectors.len
+    clean := instance.program.is_verified_clean(index)
+    fb := $&instance.sync_fibers[0]
+    while fb.regs.len < reg_n {
+        fb.regs.push(0.0)
+        fb.stamps.push(0)
+    }
+    while fb.pending_state.len < state_len {
+        fb.pending_state.push(0.0)
+        fb.dirty_fields.push(false)
+    }
+    while fb.pending_vecs.len < vec_n {
+        fb.pending_vecs.push([]f64{})
+        fb.dirty_vecs.push(false)
+    }
+    $stamp := fb.stamp
+    if !clean {
+        if fb.stamp >= 2000000000 {
+            for i in 0:fb.stamps.len { fb.stamps[i] = 0 }
+            fb.stamp = 0
+        }
+        fb.stamp = fb.stamp + 1
+        stamp = fb.stamp
+        fb.stamps[0] = stamp
+        if function.kind == bc.PRIMARY_FUNCTION {
+            fb.stamps[1] = stamp
+        }
+    }
+    fb.regs[0] = arg_a
+    if function.kind == bc.PRIMARY_FUNCTION {
+        fb.regs[1] = arg_b
+    }
+    for i in 0:state_len {
+        fb.pending_state[i] = instance.values[i]
+        fb.dirty_fields[i] = false
+    }
+    for v in 0:vec_n {
+        fb.dirty_vecs[v] = false
+    }
+    if fb.pending_signals.len > 0 {
+        fb.pending_signals = []SignalEvent{}
+    }
+    $eff_budget := budget
+    if instance.fuel_configured && instance.fuel_quota.cpu_fuel < eff_budget {
+        eff_budget = instance.fuel_quota.cpu_fuel
+    }
+    fb.fn_index = index
+    fb.fn_kind = function.kind
+    fb.pc = function.entry
+    fb.epoch = instance.epoch
+    fb.verified_clean = clean
+    fb.last_host_fn = 0
+    fb.last_host_argc = 0
+    fb.last_callsite = 0
+    fb.host_calls_used = 0
+    fb.result_dst = 0
+    fb.waiting_result = false
+    fb.sync_state_on_resume = false
+    fb.budget = eff_budget
+    fb.result_limit = result_limit
+    fb.finished = false
+    << 0
+}
+
+pub fn (instance $&Instance) begin_sync_main(arg_a f64, arg_b f64, budget int, result_limit f64) int {
+    if instance.epoch < 1 { >> errors.new("XuScript: uninitialized VM instance") }
+    index := instance.program.primary_index()
+    if index < 0 { >> errors.new("XuScript: module has no primary callback") }
+    << instance.prepare_sync_fiber(index, arg_a, arg_b, budget, result_limit) >>>
+}
+
+pub fn (instance $&Instance) begin_sync_handler(id int, value f64, budget int, result_limit f64) int {
+    if instance.epoch < 1 { >> errors.new("XuScript: uninitialized VM instance") }
+    index := instance.program.handler_index(id)
+    if index < 0 { >> errors.new("XuScript: unknown signal handler ID") }
+    << instance.prepare_sync_fiber(index, value, 0.0, budget, result_limit) >>>
+}
+
+pub fn (instance $&Instance) resume_sync_fast() FastStepOutcome {
+    if instance.sync_fibers.len == 0 {
+        >> errors.new("XuScript: no active sync fiber")
+    }
+    << step_fiber_core_fast(
+        &instance.program,
+        $&instance.values,
+        $&instance.vectors,
+        $&instance.vec_cow_shared,
+        $&instance.signals,
+        instance.epoch,
+        $&instance.calls,
+        $&instance.rng_state,
+        instance.sandbox_enabled,
+        &instance.sandbox_policy,
+        instance.fuel_configured,
+        &instance.fuel_quota,
+        instance.tape_mode,
+        &instance.host_tape,
+        $&instance.tape_cursor,
+        instance.tracing,
+        $&instance.last_trace,
+        $&instance.last_trap_code,
+        $&instance.last_trap_pc,
+        $&instance.sync_fibers[0]
+    ) >>>
+}
+
+pub fn (instance $&Instance) resume_fiber_fast(fiber $&Fiber) FastStepOutcome {
+    << step_fiber_core_fast(
+        &instance.program,
+        $&instance.values,
+        $&instance.vectors,
+        $&instance.vec_cow_shared,
+        $&instance.signals,
+        instance.epoch,
+        $&instance.calls,
+        $&instance.rng_state,
+        instance.sandbox_enabled,
+        &instance.sandbox_policy,
+        instance.fuel_configured,
+        &instance.fuel_quota,
+        instance.tape_mode,
+        &instance.host_tape,
+        $&instance.tape_cursor,
+        instance.tracing,
+        $&instance.last_trace,
+        $&instance.last_trap_code,
+        $&instance.last_trap_pc,
+        fiber
+    ) >>>
+}
+
+pub fn (instance &Instance) sync_host_arg(slot int) f64 {
+    if instance.sync_fibers.len == 0 || slot < 0 || slot >= bc.MAX_HOST_ARGS {
+        >> errors.new("XuScript: invalid sync host argument slot")
+    }
+    << instance.sync_fibers[0].host_args[slot]
+}
+
+pub fn (fiber &Fiber) host_arg(slot int) f64 {
+    if slot < 0 || slot >= bc.MAX_HOST_ARGS {
+        >> errors.new("XuScript: invalid fiber host argument slot")
+    }
+    << fiber.host_args[slot]
+}
+
+fn fast_to_step_outcome(fast FastStepOutcome, host_args &[]f64) StepOutcome {
+    $args_out := []f64{}
+    if fast.status == STEP_HOST_CALL && fast.host_arg_count > 0 {
+        args_out.reserve(fast.host_arg_count)
+        for k in 0:fast.host_arg_count { args_out.push(host_args[k]) }
+    }
+    << StepOutcome{
+        status: fast.status,
+        value: fast.value,
+        host_fn: fast.host_fn,
+        host_arg_count: fast.host_arg_count,
+        host_args: args_out,
+        callsite: fast.callsite,
+        wait_signal: fast.wait_signal,
+        remaining_budget: fast.remaining_budget
+    }
+}
+
+pub fn (instance $&Instance) resume_sync_fiber() StepOutcome {
+    fast := instance.resume_sync_fast() >>>
+    << fast_to_step_outcome(fast, &instance.sync_fibers[0].host_args)
+}
+
+pub fn (instance $&Instance) provide_sync_host_result(value f64) int {
+    if instance.sync_fibers.len == 0 {
+        >> errors.new("XuScript: no active sync fiber")
+    }
+    fb := $&instance.sync_fibers[0]
+    if instance.tape_mode == TAPE_RECORD && fb.waiting_result && !fb.finished {
+        instance.host_tape.push(HostTapeEntry{
+            callsite: fb.last_callsite,
+            fn_id: fb.last_host_fn,
+            argc: fb.last_host_argc,
+            arg0: fb.host_args[0],
+            result: value
+        })
+    }
+    << fb.provide_host_result(value) >>>
+}
+
+pub fn (instance &Instance) start_main_fiber(arg_a f64, arg_b f64, budget int, result_limit f64) Fiber {
+    if instance.epoch < 1 { >> errors.new("XuScript: uninitialized VM instance") }
+    index := instance.program.primary_index()
+    if index < 0 { >> errors.new("XuScript: module has no primary callback") }
+    << instance.start_fiber_entry(index, arg_a, arg_b, budget, result_limit) >>>
+}
+
+pub fn (instance &Instance) start_handler_fiber(id int, value f64, budget int, result_limit f64) Fiber {
+    if instance.epoch < 1 { >> errors.new("XuScript: uninitialized VM instance") }
+    index := instance.program.handler_index(id)
+    if index < 0 { >> errors.new("XuScript: unknown signal handler ID") }
+    << instance.start_fiber_entry(index, value, 0.0, budget, result_limit) >>>
+}
+
+pub fn (instance &Instance) start_coroutine_fiber(id int, arg f64, budget int, result_limit f64) Fiber {
+    if instance.epoch < 1 { >> errors.new("XuScript: uninitialized VM instance") }
+    index := instance.program.coroutine_index(id)
+    if index < 0 { >> errors.new("XuScript: unknown coroutine callback ID") }
+    << instance.start_fiber_entry(index, arg, 0.0, budget, result_limit) >>>
+}
+
+pub fn (fiber &Fiber) is_finished() bool { << fiber.finished }
+pub fn (fiber &Fiber) is_waiting_result() bool { << fiber.waiting_result }
+pub fn (fiber &Fiber) fiber_epoch() int { << fiber.epoch }
+
+pub fn (fiber $&Fiber) reset_budget(budget int) int {
+    if budget < 1 || budget > MAX_BUDGET {
+        >> errors.new("XuScript: invalid fiber budget")
+    }
+    fiber.budget = budget
+    << 0
+}
+
+pub fn (fiber $&Fiber) provide_host_result(value f64) int {
+    if fiber.finished || !fiber.waiting_result {
+        >> errors.new("XuScript: fiber is not waiting for host call result")
+    }
+    if !bc.valid_scalar(value) {
+        >> errors.new("XuScript: host call returned non-finite or out-of-range scalar")
+    }
+    fiber.regs[fiber.result_dst] = value
+    if !fiber.verified_clean {
+        fiber.stamps[fiber.result_dst] = fiber.stamp
+    }
+    fiber.waiting_result = false
+    << 0
+}
+
+pub fn (instance $&Instance) record_fiber_host_result(fiber $&Fiber, value f64) int {
+    if instance.tape_mode == TAPE_RECORD && fiber.waiting_result && !fiber.finished {
+        instance.host_tape.push(HostTapeEntry{
+            callsite: fiber.last_callsite,
+            fn_id: fiber.last_host_fn,
+            argc: fiber.last_host_argc,
+            arg0: fiber.host_args[0],
+            result: value
+        })
+    }
+    << fiber.provide_host_result(value) >>>
+}
+
+pub fn (fiber $&Fiber) provide_signal_result(value f64) int {
+    if fiber.finished || !fiber.waiting_result {
+        >> errors.new("XuScript: fiber is not waiting for signal payload")
+    }
+    if !bc.valid_scalar(value) {
+        >> errors.new("XuScript: signal payload is non-finite or out-of-range")
+    }
+    fiber.regs[fiber.result_dst] = value
+    if !fiber.verified_clean {
+        fiber.stamps[fiber.result_dst] = fiber.stamp
+    }
+    fiber.waiting_result = false
+    << 0
+}
+
+fn commit_fiber_state_raw(
+    values $&[]f64,
+    vectors $&[][]f64,
+    vec_cow $&[]bool,
+    signals $&[]SignalEvent,
+    fiber $&Fiber
+) int {
+    state_len := values.len
+    if fiber.pending_state.len < state_len || fiber.dirty_fields.len < state_len {
+        >> errors.new("XuScript: fiber state size mismatch")
+    }
+    if signals.len + fiber.pending_signals.len > MAX_PENDING_SIGNALS {
+        >> errors.new("XuScript: signal outbox limit exceeded")
+    }
+    for i in 0:state_len {
+        if fiber.dirty_fields[i] {
+            values[i] = fiber.pending_state[i]
+            fiber.dirty_fields[i] = false
+        }
+    }
+    vec_len := vectors.len
+    for v in 0:vec_len {
+        if v < fiber.dirty_vecs.len && fiber.dirty_vecs[v] {
+            if vec_cow[v] {
+                vectors[v] = clone_f64_slice(&fiber.pending_vecs[v])
+                vec_cow[v] = false
+            } else {
+                for k in 0:vectors[v].len {
+                    vectors[v][k] = fiber.pending_vecs[v][k]
+                }
+            }
+            fiber.dirty_vecs[v] = false
+        }
+    }
+    if fiber.pending_signals.len > 0 {
+        for ev in fiber.pending_signals {
+            signals.push(ev)
+        }
+        fiber.pending_signals = []SignalEvent{}
+    }
+    << 0
+}
+
+fn commit_yield_state_raw(
+    values $&[]f64,
+    vectors $&[][]f64,
+    vec_cow $&[]bool,
+    signals $&[]SignalEvent,
+    calls $&int,
+    fiber $&Fiber
+) int {
+    had_sigs := fiber.pending_signals.len > 0
+    commit_fiber_state_raw(values, vectors, vec_cow, signals, fiber) >>>
+    if had_sigs && *calls < 9223372036854775806 {
+        *calls = *calls + 1
+    }
+    fiber.sync_state_on_resume = true
+    << 0
+}
+
+fn read_fiber_reg(fiber &Fiber, reg int, program &bc.Module, pc int) f64 {
+    if fiber.verified_clean { << fiber.regs[reg] }
+    << read_stamped_pc(&fiber.regs, &fiber.stamps, fiber.stamp, reg, program, pc) >>>
+}
+
+fn step_fiber_core_fast(
+    program &bc.Module,
+    values $&[]f64,
+    vectors $&[][]f64,
+    vec_cow $&[]bool,
+    signals $&[]SignalEvent,
+    epoch int,
+    calls $&int,
+    rng_state $&int,
+    sandbox_enabled bool,
+    sandbox_policy &bc.CapabilityPolicy,
+    fuel_configured bool,
+    fuel_quota &FuelQuota,
+    tape_mode int,
+    host_tape &[]HostTapeEntry,
+    tape_cursor $&int,
+    tracing bool,
+    trace $&ExecTrace,
+    trap_code $&int,
+    trap_pc $&int,
+    fiber $&Fiber
+) FastStepOutcome {
+    if epoch < 1 { >> errors.new("XuScript: uninitialized VM instance") }
+    if fiber.epoch != epoch {
+        >> errors.new("XuScript: fiber invalidated by module reload")
+    }
+    if fiber.finished {
+        >> errors.new("XuScript: cannot resume finished fiber")
+    }
+    if fiber.waiting_result {
+        >> errors.new("XuScript: fiber still waiting for host or signal result")
+    }
+
+    function := program.function(fiber.fn_index) >>>
+    state_len := values.len
+    vec_len := vectors.len
+    if fiber.sync_state_on_resume {
+        while fiber.pending_state.len < state_len { fiber.pending_state.push(0.0) }
+        while fiber.dirty_fields.len < state_len { fiber.dirty_fields.push(false) }
+        while fiber.pending_vecs.len < vec_len { fiber.pending_vecs.push([]f64{}) }
+        while fiber.dirty_vecs.len < vec_len { fiber.dirty_vecs.push(false) }
+        for i in 0:state_len {
+            if !fiber.dirty_fields[i] {
+                fiber.pending_state[i] = values[i]
+            }
+        }
+    }
+    fiber.sync_state_on_resume = false
+
+    $sig_limit := MAX_SIGNALS_PER_CALL
+    $host_limit := 100000
+    if fuel_configured {
+        if fuel_quota.signal_emits < sig_limit { sig_limit = fuel_quota.signal_emits }
+        host_limit = fuel_quota.host_calls
+    }
+
+    packed := program.packed_code_slice()
+    consts := program.constants_slice()
+    pc_to_bb := program.pc_to_bb_slice()
+    plan := program.fn_plan(fiber.fn_index)
+    fn_entry := function.entry
+    fn_end := function.end
+
+    while true {
+        if fiber.pc < fn_entry || fiber.pc >= fn_end {
+            >> errors.new("XuScript: callback escaped function range")
+        }
+        bb := pc_to_bb[fiber.pc]
+        b_end := plan.bb_ends[bb]
+        rem_in_bb := b_end - fiber.pc
+
+        if tracing {
+            while trace.bb_hits.len < plan.bb_starts.len { trace.bb_hits.push(0) }
+            trace.fn_index = fiber.fn_index
+            trace.safepoints += 1
+            trace.bb_hits[bb] += 1
+        }
+
+        // Safepoint Batched Budget Polling across basic blocks and resume points!
+        $run_slow := fiber.budget < rem_in_bb
+        if !run_slow {
+            fiber.budget -= rem_in_bb
+            if tracing { trace.retired_insts += rem_in_bb }
+        }
+
+        $jumped := false
+        while fiber.pc < b_end && !jumped {
+            cur_pc := fiber.pc
+            w := packed[cur_pc]
+            if run_slow {
+                if fiber.budget <= 0 {
+                    msg := failure_pc(program, cur_pc, "instruction budget exhausted")
+                    record_trap_fields(program, tracing, trace, trap_code, trap_pc, TRAP_FUEL_CPU, cur_pc, &msg)
+                    >> errors.new(msg)
+                }
+                fiber.budget -= 1
+                if tracing { trace.retired_insts += 1 }
+            }
+            fiber.pc = cur_pc + 1
+            op := bc.inst_op(w)
+
+            if op == bc.CONSTANT {
+                dst := bc.inst_dst(w)
+                fiber.regs[dst] = consts[bc.inst_a(w)]
+                if !fiber.verified_clean { fiber.stamps[dst] = fiber.stamp }
+                ->
+            }
+            if op == bc.LOAD_FIELD {
+                dst := bc.inst_dst(w)
+                fiber.regs[dst] = fiber.pending_state[bc.inst_a(w)]
+                if !fiber.verified_clean { fiber.stamps[dst] = fiber.stamp }
+                ->
+            }
+            if op == bc.STORE_FIELD {
+                if sandbox_enabled && sandbox_policy.max_effect < bc.EFFECT_STATE {
+                    msg := failure_pc(program, cur_pc, "state mutation forbidden by sandbox policy")
+                    record_trap_fields(program, tracing, trace, trap_code, trap_pc, TRAP_CAPABILITY, cur_pc, &msg)
+                    >> errors.new(msg)
+                }
+                val := read_fiber_reg(fiber, bc.inst_a(w), program, cur_pc) >>>
+                dst := bc.inst_dst(w)
+                fiber.pending_state[dst] = val
+                fiber.dirty_fields[dst] = true
+                ->
+            }
+            if op == bc.JUMP {
+                target_pc := bc.inst_dst(w)
+                if tracing && target_pc <= cur_pc { trace.backedges += 1 }
+                fiber.pc = target_pc
+                jumped = true
+                ->
+            }
+            if op == bc.BRANCH_FALSE {
+                cond := read_fiber_reg(fiber, bc.inst_a(w), program, cur_pc) >>>
+                if cond == 0.0 {
+                    target_pc := bc.inst_dst(w)
+                    if tracing && target_pc <= cur_pc { trace.backedges += 1 }
+                    fiber.pc = target_pc
+                    jumped = true
+                }
+                ->
+            }
+            if op == bc.RETURN {
+                result := read_fiber_reg(fiber, bc.inst_a(w), program, cur_pc) >>>
+                if !bc.valid_scalar(result) || math.abs(result) > fiber.result_limit {
+                    msg := failure_pc(program, cur_pc, "callback result outside host bound")
+                    record_trap_fields(program, tracing, trace, trap_code, trap_pc, TRAP_HOST_BOUND, cur_pc, &msg)
+                    >> errors.new(msg)
+                }
+                if *calls >= 9223372036854775806 {
+                    >> errors.new("XuScript: callback counter exhausted")
+                }
+                commit_fiber_state_raw(values, vectors, vec_cow, signals, fiber) >>>
+                *calls = *calls + 1
+                fiber.finished = true
+                << FastStepOutcome{
+                    status: STEP_COMPLETED,
+                    value: result,
+                    host_fn: 0,
+                    host_arg_count: 0,
+                    callsite: 0,
+                    wait_signal: 0,
+                    remaining_budget: fiber.budget
+                }
+            }
+            if op == bc.EMIT_SIGNAL {
+                if sandbox_enabled && !sandbox_policy.allow_signals {
+                    msg := failure_pc(program, cur_pc, "emit_signal forbidden by sandbox policy")
+                    record_trap_fields(program, tracing, trace, trap_code, trap_pc, TRAP_CAPABILITY, cur_pc, &msg)
+                    >> errors.new(msg)
+                }
+                if fiber.pending_signals.len >= sig_limit ||
+                    signals.len + fiber.pending_signals.len >= MAX_PENDING_SIGNALS {
+                    msg := failure_pc(program, cur_pc, "signal outbox limit exceeded")
+                    record_trap_fields(program, tracing, trace, trap_code, trap_pc, TRAP_FUEL_SIGNAL, cur_pc, &msg)
+                    >> errors.new(msg)
+                }
+                val := read_fiber_reg(fiber, bc.inst_a(w), program, cur_pc) >>>
+                sig := program.signal(bc.inst_dst(w)) >>>
+                fiber.pending_signals.push(SignalEvent{id: sig.id, value: val, epoch: epoch, call: *calls + 1})
+                if tracing { trace.signals_emitted += 1 }
+                ->
+            }
+            if op == bc.VEC_STORE {
+                if sandbox_enabled && sandbox_policy.max_effect < bc.EFFECT_STATE {
+                    msg := failure_pc(program, cur_pc, "vector mutation forbidden by sandbox policy")
+                    record_trap_fields(program, tracing, trace, trap_code, trap_pc, TRAP_CAPABILITY, cur_pc, &msg)
+                    >> errors.new(msg)
+                }
+                v_idx := bc.inst_dst(w)
+                idx_f := read_fiber_reg(fiber, bc.inst_a(w), program, cur_pc) >>>
+                val := read_fiber_reg(fiber, bc.inst_b(w), program, cur_pc) >>>
+                ensure_scratch_vec_cow(vectors, $&fiber.pending_vecs, $&fiber.dirty_vecs, v_idx)
+                idx := check_vec_index(idx_f, fiber.pending_vecs[v_idx].len, program, cur_pc) >>> (err) {
+                    msg := err.msg()
+                    record_trap_fields(program, tracing, trace, trap_code, trap_pc, TRAP_VECTOR_BOUNDS, cur_pc, &msg)
+                    >> err
+                }
+                fiber.pending_vecs[v_idx][idx] = val
+                ->
+            }
+            if op == bc.VEC_FILL {
+                if sandbox_enabled && sandbox_policy.max_effect < bc.EFFECT_STATE {
+                    msg := failure_pc(program, cur_pc, "vector mutation forbidden by sandbox policy")
+                    record_trap_fields(program, tracing, trace, trap_code, trap_pc, TRAP_CAPABILITY, cur_pc, &msg)
+                    >> errors.new(msg)
+                }
+                v_idx := bc.inst_dst(w)
+                val := read_fiber_reg(fiber, bc.inst_a(w), program, cur_pc) >>>
+                ensure_scratch_vec_cow(vectors, $&fiber.pending_vecs, $&fiber.dirty_vecs, v_idx)
+                for k in 0:fiber.pending_vecs[v_idx].len { fiber.pending_vecs[v_idx][k] = val }
+                ->
+            }
+            if op == bc.VEC_COPY {
+                if sandbox_enabled && sandbox_policy.max_effect < bc.EFFECT_STATE {
+                    msg := failure_pc(program, cur_pc, "vector mutation forbidden by sandbox policy")
+                    record_trap_fields(program, tracing, trace, trap_code, trap_pc, TRAP_CAPABILITY, cur_pc, &msg)
+                    >> errors.new(msg)
+                }
+                v_dst := bc.inst_dst(w)
+                v_src := bc.inst_a(w)
+                ensure_scratch_vec_cow(vectors, $&fiber.pending_vecs, $&fiber.dirty_vecs, v_dst)
+                if fiber.dirty_vecs[v_src] {
+                    for k in 0:fiber.pending_vecs[v_dst].len {
+                        fiber.pending_vecs[v_dst][k] = fiber.pending_vecs[v_src][k]
+                    }
+                } else {
+                    for k in 0:fiber.pending_vecs[v_dst].len {
+                        fiber.pending_vecs[v_dst][k] = vectors[v_src][k]
+                    }
+                }
+                ->
+            }
+            if op == bc.HOST_ARG {
+                val := read_fiber_reg(fiber, bc.inst_a(w), program, cur_pc) >>>
+                fiber.host_args[bc.inst_dst(w)] = val
+                ->
+            }
+            if op == bc.CALL_HOST {
+                fn_id := bc.inst_a(w)
+                argc := bc.inst_b(w)
+                cs_id := bc.inst_aux(w)
+                fiber.host_calls_used += 1
+                if fiber.host_calls_used > host_limit {
+                    msg := failure_pc(program, cur_pc, "host call fuel quota exceeded")
+                    record_trap_fields(program, tracing, trace, trap_code, trap_pc, TRAP_FUEL_HOST, cur_pc, &msg)
+                    >> errors.new(msg)
+                }
+                if tape_mode == TAPE_REPLAY {
+                    tcur := *tape_cursor
+                    if tcur >= host_tape.len {
+                        msg := failure_pc(program, cur_pc, "replay host tape exhausted")
+                        record_trap_fields(program, tracing, trace, trap_code, trap_pc, TRAP_REPLAY_DIVERGED, cur_pc, &msg)
+                        >> errors.new(msg)
+                    }
+                    te := &host_tape[tcur]
+                    if te.fn_id != fn_id || te.argc != argc || (argc > 0 && math.abs(te.arg0 - fiber.host_args[0]) > 1e-12) {
+                        msg := failure_pc(program, cur_pc, "replay host call diverged from recorded tape")
+                        record_trap_fields(program, tracing, trace, trap_code, trap_pc, TRAP_REPLAY_DIVERGED, cur_pc, &msg)
+                        >> errors.new(msg)
+                    }
+                    if !bc.valid_scalar(te.result) {
+                        msg := failure_pc(program, cur_pc, "invalid scalar in replay tape")
+                        record_trap_fields(program, tracing, trace, trap_code, trap_pc, TRAP_SCALAR_RANGE, cur_pc, &msg)
+                        >> errors.new(msg)
+                    }
+                    dst := bc.inst_dst(w)
+                    fiber.regs[dst] = te.result
+                    if !fiber.verified_clean { fiber.stamps[dst] = fiber.stamp }
+                    *tape_cursor = tcur + 1
+                    if tracing { trace.host_calls += 1 }
+                    ->
+                }
+                if sandbox_enabled && !bc.host_policy_allows(sandbox_policy, fn_id) {
+                    msg := failure_pc(program, cur_pc, "host_call ID " + str(fn_id) + " denied by capability sandbox")
+                    record_trap_fields(program, tracing, trace, trap_code, trap_pc, TRAP_CAPABILITY, cur_pc, &msg)
+                    >> errors.new(msg)
+                }
+                if tracing { trace.host_calls += 1 }
+                fiber.result_dst = bc.inst_dst(w)
+                fiber.last_host_fn = fn_id
+                fiber.last_host_argc = argc
+                fiber.last_callsite = cs_id
+                fiber.waiting_result = true
+                fiber.sync_state_on_resume = true
+                << FastStepOutcome{
+                    status: STEP_HOST_CALL,
+                    value: 0.0,
+                    host_fn: fn_id,
+                    host_arg_count: argc,
+                    callsite: cs_id,
+                    wait_signal: 0,
+                    remaining_budget: fiber.budget
+                }
+            }
+            if op == bc.YIELD_FRAME {
+                if sandbox_enabled && !sandbox_policy.allow_yield {
+                    msg := failure_pc(program, cur_pc, "yield forbidden by sandbox policy")
+                    record_trap_fields(program, tracing, trace, trap_code, trap_pc, TRAP_CAPABILITY, cur_pc, &msg)
+                    >> errors.new(msg)
+                }
+                commit_yield_state_raw(values, vectors, vec_cow, signals, calls, fiber) >>>
+                << FastStepOutcome{
+                    status: STEP_YIELD_FRAME,
+                    value: 0.0,
+                    host_fn: 0,
+                    host_arg_count: 0,
+                    callsite: 0,
+                    wait_signal: 0,
+                    remaining_budget: fiber.budget
+                }
+            }
+            if op == bc.YIELD_SECONDS {
+                if sandbox_enabled && !sandbox_policy.allow_yield {
+                    msg := failure_pc(program, cur_pc, "yield forbidden by sandbox policy")
+                    record_trap_fields(program, tracing, trace, trap_code, trap_pc, TRAP_CAPABILITY, cur_pc, &msg)
+                    >> errors.new(msg)
+                }
+                dur := read_fiber_reg(fiber, bc.inst_a(w), program, cur_pc) >>>
+                if !bc.valid_scalar(dur) || dur < 0.0 {
+                    >> errors.new(failure_pc(program, cur_pc, "yield_seconds expects non-negative duration"))
+                }
+                commit_yield_state_raw(values, vectors, vec_cow, signals, calls, fiber) >>>
+                << FastStepOutcome{
+                    status: STEP_YIELD_SECONDS,
+                    value: dur,
+                    host_fn: 0,
+                    host_arg_count: 0,
+                    callsite: 0,
+                    wait_signal: 0,
+                    remaining_budget: fiber.budget
+                }
+            }
+            if op == bc.YIELD_SIGNAL {
+                if sandbox_enabled && !sandbox_policy.allow_yield {
+                    msg := failure_pc(program, cur_pc, "yield forbidden by sandbox policy")
+                    record_trap_fields(program, tracing, trace, trap_code, trap_pc, TRAP_CAPABILITY, cur_pc, &msg)
+                    >> errors.new(msg)
+                }
+                sv := read_fiber_reg(fiber, bc.inst_a(w), program, cur_pc) >>>
+                if !bc.valid_scalar(sv) || sv < 1.0 || sv > 2147483647.0 {
+                    >> errors.new(failure_pc(program, cur_pc, "yield_signal expects positive signal ID"))
+                }
+                sig_id := int(math.round(sv))
+                commit_yield_state_raw(values, vectors, vec_cow, signals, calls, fiber) >>>
+                fiber.result_dst = bc.inst_dst(w)
+                fiber.waiting_result = true
+                << FastStepOutcome{
+                    status: STEP_YIELD_SIGNAL,
+                    value: 0.0,
+                    host_fn: 0,
+                    host_arg_count: 0,
+                    callsite: 0,
+                    wait_signal: sig_id,
+                    remaining_budget: fiber.budget
+                }
+            }
+
+            $value := 0.0
+            if fiber.verified_clean {
+                if op == bc.MOVE {
+                    value = fiber.regs[bc.inst_a(w)]
+                } else if op >= bc.ADD && op <= bc.DIVIDE {
+                    value = eval_fused_alu(
+                        op,
+                        fiber.regs[bc.inst_a(w)],
+                        fiber.regs[bc.inst_b(w)],
+                        program,
+                        cur_pc,
+                        tracing,
+                        trace,
+                        trap_code,
+                        trap_pc
+                    ) >>>
+                } else if op >= bc.EQUAL && op <= bc.GREATER_EQUAL {
+                    if eval_fused_cmp(op, fiber.regs[bc.inst_a(w)], fiber.regs[bc.inst_b(w)]) { value = 1.0 }
+                } else {
+                    value = eval_clean_value_op(
+                        program,
+                        w,
+                        cur_pc,
+                        &fiber.regs,
+                        &fiber.pending_state,
+                        vectors,
+                        &fiber.pending_vecs,
+                        &fiber.dirty_vecs,
+                        rng_state
+                    ) >>>
+                }
+                fiber.regs[bc.inst_dst(w)] = value
+            } else {
+                value = eval_stamped_value_op(
+                    program,
+                    w,
+                    cur_pc,
+                    &fiber.regs,
+                    &fiber.stamps,
+                    fiber.stamp,
+                    &fiber.pending_state,
+                    vectors,
+                    &fiber.pending_vecs,
+                    &fiber.dirty_vecs,
+                    rng_state
+                ) >>>
+                dst := bc.inst_dst(w)
+                fiber.regs[dst] = value
+                fiber.stamps[dst] = fiber.stamp
+            }
+        }
+    }
+    >> errors.new("XuScript: callback did not return")
+}
+
+pub fn (instance $&Instance) resume_fiber(fiber $&Fiber) StepOutcome {
+    fast := instance.resume_fiber_fast(fiber) >>>
+    << fast_to_step_outcome(fast, &fiber.host_args)
+}

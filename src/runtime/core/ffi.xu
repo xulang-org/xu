@@ -1,0 +1,1986 @@
+@runtime/core
+// C FFI runtime: symbol resolution and the C call.
+//
+// A C call goes through a call block that compiler-generated code fills
+// from its ABI classification (codegen emits the matching register loader
+// as pseudo system call -8; -9 returns the loader slots):
+//   words 0..7    integer argument registers (arm64 x0-x7; x64 SysV rdi,
+//                 rsi, rdx, rcx, r8, r9; Win64 rcx, rdx, r8, r9)
+//   words 8..15   floating argument registers (d0-d7 / xmm0-xmm7; Win64
+//                 xmm0-xmm3)
+//   word 16       bytes of stack arguments (a multiple of 16)
+//   word 17       address of the stack argument words
+//   word 18       arm64 x8 (indirect result); x64 al (vector registers used)
+//   words 19, 20  integer results (x0, x1 / rax, rdx)
+//   words 21..24  floating results (d0-d3 / xmm0, xmm1)
+// Symbols are resolved with the platform loader (dlopen/dlsym imported by
+// the executable on Unix; LoadLibraryA/GetProcAddress on Windows) on first
+// use and cached per extern.
+const FFI_BLOCK_WORDS = 25
+// G_FFI_CACHE (13), G_FFI_CAP (14), and G_FFI_USED (15) are declared in core.xu.
+const FFI_LIB_CACHE_CAP = 128
+// W^X static C-ABI closure callback slots inside rt_globals().
+const FFI_CLOS_CAP = 64
+const FFI_CLOS_STRIDE = 16
+const FFI_CLOS_SLOTS_OFF = 3072
+pub fn ffi_call(fp int, block int) {
+    rt_syscall(-8, fp, block, 0, 0, 0, 0)
+}
+// Calls fp(a, b) with two integer arguments; returns the integer result.
+fn ffi_call2(fp int, a int, b int) int {
+    $blk_arr := [25]int{
+        a, b, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0
+    }
+    blk := rt_addr($&blk_arr)
+    ffi_call(fp, blk)
+    << blk_arr[19]
+}
+fn ffi_fatal(msg string) {
+    write_fd(2, str_ptr(&msg), msg.len)
+    exit_process(1)
+}
+
+// Loader entry points: dlopen, dlsym, dlerror (Unix executables that use
+// the FFI import them; 0 in a static executable).
+fn ffi_loader(i int) int {
+    got := rt_syscall(-9, 0, 0, 0, 0, 0, 0)
+    if got <= 4096 { << 0 }
+    << rt_load(got + i * 8, 8)
+}
+
+fn ffi_cstr_len(p int) int {
+    $n := 0
+    while rt_load(p + n, 1) != 0 { n += 1 }
+    << n
+}
+
+fn ffi_cstr_text(p int) string {
+    if p == 0 { << "" }
+    n := ffi_cstr_len(p)
+    if n == 0 { << "" }
+    $s := ""
+    bytes_new(rt_addr($&s), p, n)
+    << s
+}
+
+fn ffi_lib_cache_find(name &string) int {
+    tab := gword(G_FFI_LIBS)
+    cnt := gword(G_FFI_LIBS_CNT)
+    if tab == 0 || cnt <= 0 { << -1 }
+    nlen := name.len
+    np := str_ptr(name)
+    for i in 0:cnt {
+        ent := tab + i * 24
+        if rt_load(ent + 8, 8) == nlen {
+            cp := rt_load(ent, 8)
+            if cp != 0 && mem_eq(cp, np, nlen) {
+                << rt_load(ent + 16, 8)
+            }
+        }
+    }
+    << -1
+}
+
+fn ffi_open_lib(name string) int {
+    mt := rt_mt_active()
+    if mt { spin_lock(G_FFI_LOCK) }
+    cached := ffi_lib_cache_find(&name)
+    if mt { spin_unlock(G_FFI_LOCK) }
+    if cached != -1 {
+        << cached
+    }
+    c := host_cstr(str_ptr_desc(&name))
+    $h := 0
+    if host_win() {
+        h = win_call(W_LOAD_LIBRARY, c, 0, 0, 0, 0, 0)
+    } else {
+        dlopen := ffi_loader(0)
+        if dlopen == 0 {
+            free(c)
+            ffi_fatal("xu: C libraries need a dynamically linked executable\n")
+        }
+        // RTLD_NOW | RTLD_GLOBAL (Linux 0x102, macOS 0x0a)
+        $flags := 258
+        if xu_target_os() == OS_MACOS { flags = 10 }
+        h = ffi_call2(dlopen, c, flags)
+    }
+    if h == 0 {
+        free(c)
+        << 0
+    }
+    if mt { spin_lock(G_FFI_LOCK) }
+    again := ffi_lib_cache_find(&name)
+    if again != -1 {
+        if mt { spin_unlock(G_FFI_LOCK) }
+        free(c)
+        << again
+    }
+    $tab := gword(G_FFI_LIBS)
+    if tab == 0 {
+        tab = alloc(FFI_LIB_CACHE_CAP * 24)
+        set_gword(G_FFI_LIBS, tab)
+    }
+    cnt := gword(G_FFI_LIBS_CNT)
+    if cnt < FFI_LIB_CACHE_CAP {
+        ent := tab + cnt * 24
+        rt_store(ent, 8, c)
+        rt_store(ent + 8, 8, name.len)
+        rt_store(ent + 16, 8, h)
+        set_gword(G_FFI_LIBS_CNT, cnt + 1)
+    } else {
+        free(c)
+    }
+    if mt { spin_unlock(G_FFI_LOCK) }
+    << h
+}
+
+fn str_ptr_desc(s &string) int {
+    << rt_addr(s)
+}
+
+fn ffi_has_dot(name &string) bool {
+    for i in 0:name.len {
+        if name[i] == 46 || name[i] == 47 || name[i] == 92 { << true }
+    }
+    << false
+}
+
+// Library spellings tried for a link name: as written when it has a dot or
+// a path; otherwise the platform's conventional file names.
+fn ffi_lib_candidates(name &string) []string {
+    $out := []string{}
+    if ffi_has_dot(name) {
+        out.push(*name + "")
+        << out
+    }
+    os := xu_target_os()
+    if host_win() {
+        if *name == "c" || *name == "m" {
+            out.push("ucrtbase.dll")
+            out.push("msvcrt.dll")
+        }
+        out.push(*name + ".dll")
+        out.push("lib" + *name + ".dll")
+    } else if os == OS_MACOS {
+        out.push("lib" + *name + ".dylib")
+        out.push("/usr/lib/lib" + *name + ".dylib")
+        out.push("/opt/homebrew/lib/lib" + *name + ".dylib")
+        out.push("/usr/local/lib/lib" + *name + ".dylib")
+        out.push("/System/Library/Frameworks/" + *name + ".framework/" + *name)
+        out.push("/Library/Frameworks/" + *name + ".framework/" + *name)
+    } else {
+        out.push("lib" + *name + ".so")
+        digits := "0123456789"
+        for v in 0:10 { out.push("lib" + *name + ".so." + digits[v:v + 1]) }
+    }
+    << out
+}
+
+fn ffi_dlsym(h int, sym int) int {
+    if host_win() {
+        << win_call(W_GET_PROC_ADDRESS, h, sym, 0, 0, 0, 0)
+    }
+    dlsym := ffi_loader(1)
+    if dlsym == 0 { ffi_fatal("xu: C symbols need a dynamically linked executable\n") }
+    << ffi_call2(dlsym, h, sym)
+}
+
+// Address of C symbol sym (NUL-terminated), searched in libs (comma
+// separated link names, possibly empty), cached in slot idx.
+pub fn ffi_sym(idx int, sym int, libs int) int {
+    if idx < 0 {
+        ffi_fatal("xu: invalid FFI symbol index\n")
+    }
+    mt := rt_mt_active()
+    if mt {
+        cap := atomic_load(c_ptr(rt_globals() + G_FFI_CAP * 8))
+        if idx < cap {
+            cache := atomic_load(c_ptr(rt_globals() + G_FFI_CACHE * 8))
+            if cache != 0 {
+                f := atomic_load(c_ptr(cache + idx * 8))
+                if f != 0 { << f }
+            }
+        }
+        spin_lock(G_FFI_LOCK)
+    }
+    $cache := gword(G_FFI_CACHE)
+    if cache != 0 && idx < gword(G_FFI_CAP) {
+        f := rt_load(cache + idx * 8, 8)
+        if f != 0 {
+            if mt { spin_unlock(G_FFI_LOCK) }
+            << f
+        }
+    }
+    if mt { spin_unlock(G_FFI_LOCK) }
+    $f := 0
+    lib_text := ffi_cstr_text(libs)
+    $start := 0
+    $tried := ""
+    for i in 0:lib_text.len + 1 {
+        if f == 0 && (i == lib_text.len || lib_text[i] == 44) {
+            if i > start {
+                name := lib_text[start:i]
+                cands := ffi_lib_candidates(&name)
+                $any_lib := false
+                for ci in 0:cands.len {
+                    if f == 0 {
+                        h := ffi_open_lib(cands[ci] + "")
+                        if h != 0 {
+                            any_lib = true
+                            f = ffi_dlsym(h, sym)
+                        }
+                    }
+                }
+                if !any_lib { tried.push_str(" " + name + "(not found)") }
+            }
+            start = i + 1
+        }
+    }
+    if f == 0 && lib_text.len == 0 {
+        $deflt := 0
+        if xu_target_os() == OS_MACOS { deflt = -2 }
+        if host_win() {
+            // No global namespace: the C runtimes, then the core system DLLs.
+            dlls := ["ucrtbase.dll", "msvcrt.dll", "kernel32.dll", "user32.dll"]
+            for di in 0:dlls.len {
+                if f == 0 {
+                    h := ffi_open_lib(dlls[di] + "")
+                    if h != 0 { f = ffi_dlsym(h, sym) }
+                }
+            }
+        } else {
+            f = ffi_dlsym(deflt, sym)
+        }
+    }
+    if f == 0 {
+        ffi_fatal("xu: cannot resolve C symbol " + ffi_cstr_text(sym) + tried + "\n")
+    }
+    if mt { spin_lock(G_FFI_LOCK) }
+    cache = gword(G_FFI_CACHE)
+    old_cap := gword(G_FFI_CAP)
+    if cache == 0 || idx >= old_cap {
+        if idx > (9223372036854775807 - 1) / 8 {
+            if mt { spin_unlock(G_FFI_LOCK) }
+            ffi_fatal("xu: FFI symbol index overflow\n")
+        }
+        $cap := 64
+        while cap <= idx {
+            if cap > 4611686018427387903 / 8 {
+                cap = idx + 1
+                <-
+            }
+            cap = cap * 2
+        }
+        grown := alloc(cap * 8)
+        mem_zero(grown, cap * 8)
+        if cache != 0 {
+            mem_copy(grown, cache, old_cap * 8)
+            if !mt {
+                free(cache)
+            }
+        }
+        // Publish cache pointer before cap so lock-free readers seeing idx < cap read grown.
+        atomic_store(c_ptr(rt_globals() + G_FFI_CACHE * 8), grown)
+        atomic_store(c_ptr(rt_globals() + G_FFI_CAP * 8), cap)
+        cache = grown
+    }
+    atomic_store(c_ptr(cache + idx * 8), f)
+    atomic_store(c_ptr(rt_globals() + G_FFI_USED * 8), 1)
+    if mt { spin_unlock(G_FFI_LOCK) }
+    << f
+}
+
+// Flush C stdio at process exit (Xu exits with the raw system call).
+pub fn ffi_flush() {
+    if gword(G_FFI_USED) == 0 { << }
+    set_gword(G_FFI_USED, 0)
+    name := "fflush"
+    c := host_cstr(rt_addr(&name))
+    if host_win() {
+        // Either C runtime may hold the buffers.
+        dlls := ["ucrtbase.dll", "msvcrt.dll"]
+        for di in 0:dlls.len {
+            h := ffi_open_lib(dlls[di] + "")
+            if h != 0 {
+                f := ffi_dlsym(h, c)
+                if f != 0 { ffi_call2(f, 0, 0) }
+            }
+        }
+    } else {
+        $deflt := 0
+        if xu_target_os() == OS_MACOS { deflt = -2 }
+        f := ffi_dlsym(deflt, c)
+        if f != 0 { ffi_call2(f, 0, 0) }
+    }
+    free(c)
+}
+
+// NUL-terminated heap copy of the string with descriptor d (freed with free).
+pub fn ffi_cstr(d int) int {
+    << host_cstr(d)
+}
+
+// out (a string descriptor) = copy of the C string p; NULL gives "".
+pub fn ffi_string_from(out int, p int) {
+    $n := 0
+    if p != 0 { n = ffi_cstr_len(p) }
+    bytes_new(out, p, n)
+}
+
+pub fn ffi_closure_alloc(adapter int, code int, env int, stubs_base int) int {
+    rt_syscall(-9, 0, 0, 0, 0, 0, 0)
+    mt := rt_mt_active()
+    if mt { spin_lock(G_FFI_LOCK) }
+    base := rt_globals() + FFI_CLOS_SLOTS_OFF
+    for i in 0:FFI_CLOS_CAP {
+        slot := base + i * 24
+        if rt_load(slot, 8) == 0 {
+            rt_store(slot + 8, 8, code)
+            rt_store(slot + 16, 8, env)
+            atomic_store(c_ptr(slot), adapter)
+            atomic_store(c_ptr(rt_globals() + G_FFI_USED * 8), 1)
+            if mt { spin_unlock(G_FFI_LOCK) }
+            << stubs_base + i * FFI_CLOS_STRIDE
+        }
+    }
+    if mt { spin_unlock(G_FFI_LOCK) }
+    ffi_fatal("xu: C FFI closure callback limit (64) exceeded; free callbacks with ffi.callback_free\n")
+    << 0
+}
+
+pub fn ffi_closure_take_env(p int, stubs_base int) int {
+    if p == 0 || stubs_base == 0 || p < stubs_base { << 0 }
+    delta := p - stubs_base
+    if delta % FFI_CLOS_STRIDE != 0 { << 0 }
+    idx := delta / FFI_CLOS_STRIDE
+    if idx < 0 || idx >= FFI_CLOS_CAP { << 0 }
+    mt := rt_mt_active()
+    if mt { spin_lock(G_FFI_LOCK) }
+    slot := rt_globals() + FFI_CLOS_SLOTS_OFF + idx * 24
+    if rt_load(slot, 8) == 0 {
+        if mt { spin_unlock(G_FFI_LOCK) }
+        << 0
+    }
+    env := rt_load(slot + 16, 8)
+    atomic_store(c_ptr(slot), 0)
+    rt_store(slot + 8, 8, 0)
+    rt_store(slot + 16, 8, 0)
+    if mt { spin_unlock(G_FFI_LOCK) }
+    << env
+}
+
+fn p24_sm4_load_be32(p int) int {
+    << (rt_load(p, 1) << 24) | (rt_load(p + 1, 1) << 16) | (rt_load(p + 2, 1) << 8) | rt_load(p + 3, 1)
+}
+
+fn p24_sm4_store_be32(p int, v int) {
+    rt_store(p, 1, (v >> 24) & 255)
+    rt_store(p + 1, 1, (v >> 16) & 255)
+    rt_store(p + 2, 1, (v >> 8) & 255)
+    rt_store(p + 3, 1, v & 255)
+}
+
+fn p24_sm4_t(tp int, x int) int {
+    v0 := rt_load(tp + (((x >> 24) & 255) << 3), 8)
+    t1 := rt_load(tp + (((x >> 16) & 255) << 3), 8)
+    v1 := ((t1 >> 8) | (t1 << 24)) & 4294967295
+    t2 := rt_load(tp + (((x >> 8) & 255) << 3), 8)
+    v2 := ((t2 >> 16) | (t2 << 16)) & 4294967295
+    t3 := rt_load(tp + ((x & 255) << 3), 8)
+    v3 := ((t3 >> 24) | (t3 << 8)) & 4294967295
+    << v0 ^ v1 ^ v2 ^ v3
+}
+
+fn p24_sm4_rounds32_enc(tp int, rkp int, x0_in int, x1_in int, x2_in int, x3_in int, out4 $&[4]int) {
+    $x0 := x0_in
+    $x1 := x1_in
+    $x2 := x2_in
+    $x3 := x3_in
+    $i := 0
+    while i < 256 {
+        x0 = x0 ^ p24_sm4_t(tp, x1 ^ x2 ^ x3 ^ rt_load(rkp + i, 8))
+        x1 = x1 ^ p24_sm4_t(tp, x2 ^ x3 ^ x0 ^ rt_load(rkp + i + 8, 8))
+        x2 = x2 ^ p24_sm4_t(tp, x3 ^ x0 ^ x1 ^ rt_load(rkp + i + 16, 8))
+        x3 = x3 ^ p24_sm4_t(tp, x0 ^ x1 ^ x2 ^ rt_load(rkp + i + 24, 8))
+        i += 32
+    }
+    op := rt_addr(out4)
+    rt_store(op, 8, x3)
+    rt_store(op + 8, 8, x2)
+    rt_store(op + 16, 8, x1)
+    rt_store(op + 24, 8, x0)
+}
+
+fn p24_sm4_rounds32_dec(tp int, rkp int, x0_in int, x1_in int, x2_in int, x3_in int, out4 $&[4]int) {
+    $x0 := x0_in
+    $x1 := x1_in
+    $x2 := x2_in
+    $x3 := x3_in
+    $i := 248
+    while i >= 0 {
+        x0 = x0 ^ p24_sm4_t(tp, x1 ^ x2 ^ x3 ^ rt_load(rkp + i, 8))
+        x1 = x1 ^ p24_sm4_t(tp, x2 ^ x3 ^ x0 ^ rt_load(rkp + i - 8, 8))
+        x2 = x2 ^ p24_sm4_t(tp, x3 ^ x0 ^ x1 ^ rt_load(rkp + i - 16, 8))
+        x3 = x3 ^ p24_sm4_t(tp, x0 ^ x1 ^ x2 ^ rt_load(rkp + i - 24, 8))
+        i -= 32
+    }
+    op := rt_addr(out4)
+    rt_store(op, 8, x3)
+    rt_store(op + 8, 8, x2)
+    rt_store(op + 16, 8, x1)
+    rt_store(op + 24, 8, x0)
+}
+
+pub fn p24_sm4_crypt_str_raw(rk &[]int, t0 &[256]int, src &string, inv int) string {
+    $out := make_string_unzeroed(16)
+    sp := str_ptr(src)
+    dp := str_ptr(&out)
+    rkp := desc_ptr(rt_addr(rk))
+    tp := rt_addr(t0)
+    x0 := p24_sm4_load_be32(sp)
+    x1 := p24_sm4_load_be32(sp + 4)
+    x2 := p24_sm4_load_be32(sp + 8)
+    x3 := p24_sm4_load_be32(sp + 12)
+    $w := [4]int{}
+    if inv == 0 {
+        p24_sm4_rounds32_enc(tp, rkp, x0, x1, x2, x3, $&w)
+    } else {
+        p24_sm4_rounds32_dec(tp, rkp, x0, x1, x2, x3, $&w)
+    }
+    p24_sm4_store_be32(dp, w[0])
+    p24_sm4_store_be32(dp + 4, w[1])
+    p24_sm4_store_be32(dp + 8, w[2])
+    p24_sm4_store_be32(dp + 12, w[3])
+    << out
+}
+
+pub fn p24_sm4_crypt_arr16_raw(rk &[]int, t0 &[256]int, dst $&[16]int, src &[16]int, inv int) {
+    sp := rt_addr(src)
+    dp := rt_addr(dst)
+    rkp := desc_ptr(rt_addr(rk))
+    tp := rt_addr(t0)
+    x0 := ((rt_load(sp, 8) & 255) << 24) | ((rt_load(sp + 8, 8) & 255) << 16) | ((rt_load(sp + 16, 8) & 255) << 8) | (rt_load(sp + 24, 8) & 255)
+    x1 := ((rt_load(sp + 32, 8) & 255) << 24) | ((rt_load(sp + 40, 8) & 255) << 16) | ((rt_load(sp + 48, 8) & 255) << 8) | (rt_load(sp + 56, 8) & 255)
+    x2 := ((rt_load(sp + 64, 8) & 255) << 24) | ((rt_load(sp + 72, 8) & 255) << 16) | ((rt_load(sp + 80, 8) & 255) << 8) | (rt_load(sp + 88, 8) & 255)
+    x3 := ((rt_load(sp + 96, 8) & 255) << 24) | ((rt_load(sp + 104, 8) & 255) << 16) | ((rt_load(sp + 112, 8) & 255) << 8) | (rt_load(sp + 120, 8) & 255)
+    $w := [4]int{}
+    if inv == 0 {
+        p24_sm4_rounds32_enc(tp, rkp, x0, x1, x2, x3, $&w)
+    } else {
+        p24_sm4_rounds32_dec(tp, rkp, x0, x1, x2, x3, $&w)
+    }
+    $k := 0
+    while k < 4 {
+        vk := w[k]
+        bo := k << 5
+        rt_store(dp + bo, 8, (vk >> 24) & 255)
+        rt_store(dp + bo + 8, 8, (vk >> 16) & 255)
+        rt_store(dp + bo + 16, 8, (vk >> 8) & 255)
+        rt_store(dp + bo + 24, 8, vk & 255)
+        k += 1
+    }
+}
+
+pub fn p24_sm4_cbc_enc_raw(rk &[]int, t0 &[256]int, iv &string, src &string) string {
+    n := src.len
+    if n == 0 { << "" }
+    $out := make_string_unzeroed(n)
+    sp := str_ptr(src)
+    dp := str_ptr(&out)
+    ivp := str_ptr(iv)
+    rkp := desc_ptr(rt_addr(rk))
+    tp := rt_addr(t0)
+    $p0 := p24_sm4_load_be32(ivp)
+    $p1 := p24_sm4_load_be32(ivp + 4)
+    $p2 := p24_sm4_load_be32(ivp + 8)
+    $p3 := p24_sm4_load_be32(ivp + 12)
+    $w := [4]int{}
+    $off := 0
+    while off < n {
+        x0 := p24_sm4_load_be32(sp + off) ^ p0
+        x1 := p24_sm4_load_be32(sp + off + 4) ^ p1
+        x2 := p24_sm4_load_be32(sp + off + 8) ^ p2
+        x3 := p24_sm4_load_be32(sp + off + 12) ^ p3
+        p24_sm4_rounds32_enc(tp, rkp, x0, x1, x2, x3, $&w)
+        p0 = w[0]
+        p1 = w[1]
+        p2 = w[2]
+        p3 = w[3]
+        p24_sm4_store_be32(dp + off, p0)
+        p24_sm4_store_be32(dp + off + 4, p1)
+        p24_sm4_store_be32(dp + off + 8, p2)
+        p24_sm4_store_be32(dp + off + 12, p3)
+        off += 16
+    }
+    << out
+}
+
+pub fn p24_sm4_cbc_dec_raw(rk &[]int, t0 &[256]int, iv &string, src &string) string {
+    n := src.len
+    if n == 0 { << "" }
+    $out := make_string_unzeroed(n)
+    sp := str_ptr(src)
+    dp := str_ptr(&out)
+    ivp := str_ptr(iv)
+    rkp := desc_ptr(rt_addr(rk))
+    tp := rt_addr(t0)
+    $p0 := p24_sm4_load_be32(ivp)
+    $p1 := p24_sm4_load_be32(ivp + 4)
+    $p2 := p24_sm4_load_be32(ivp + 8)
+    $p3 := p24_sm4_load_be32(ivp + 12)
+    $w := [4]int{}
+    $off := 0
+    while off < n {
+        c0 := p24_sm4_load_be32(sp + off)
+        c1 := p24_sm4_load_be32(sp + off + 4)
+        c2 := p24_sm4_load_be32(sp + off + 8)
+        c3 := p24_sm4_load_be32(sp + off + 12)
+        p24_sm4_rounds32_dec(tp, rkp, c0, c1, c2, c3, $&w)
+        p24_sm4_store_be32(dp + off, w[0] ^ p0)
+        p24_sm4_store_be32(dp + off + 4, w[1] ^ p1)
+        p24_sm4_store_be32(dp + off + 8, w[2] ^ p2)
+        p24_sm4_store_be32(dp + off + 12, w[3] ^ p3)
+        p0 = c0
+        p1 = c1
+        p2 = c2
+        p3 = c3
+        off += 16
+    }
+    << out
+}
+
+pub fn p24_sm4_ctr_xor_raw(rk &[]int, t0 &[256]int, iv &string, src &string) string {
+    n := src.len
+    if n == 0 { << "" }
+    $out := make_string_unzeroed(n)
+    sp := str_ptr(src)
+    dp := str_ptr(&out)
+    ivp := str_ptr(iv)
+    rkp := desc_ptr(rt_addr(rk))
+    tp := rt_addr(t0)
+    $c0 := p24_sm4_load_be32(ivp)
+    $c1 := p24_sm4_load_be32(ivp + 4)
+    $c2 := p24_sm4_load_be32(ivp + 8)
+    $c3 := p24_sm4_load_be32(ivp + 12)
+    $w := [4]int{}
+    $off := 0
+    while off + 16 <= n {
+        p24_sm4_rounds32_enc(tp, rkp, c0, c1, c2, c3, $&w)
+        p24_sm4_store_be32(dp + off, p24_sm4_load_be32(sp + off) ^ w[0])
+        p24_sm4_store_be32(dp + off + 4, p24_sm4_load_be32(sp + off + 4) ^ w[1])
+        p24_sm4_store_be32(dp + off + 8, p24_sm4_load_be32(sp + off + 8) ^ w[2])
+        p24_sm4_store_be32(dp + off + 12, p24_sm4_load_be32(sp + off + 12) ^ w[3])
+        c3 = (c3 + 1) & 4294967295
+        if c3 == 0 {
+            c2 = (c2 + 1) & 4294967295
+            if c2 == 0 {
+                c1 = (c1 + 1) & 4294967295
+                if c1 == 0 { c0 = (c0 + 1) & 4294967295 }
+            }
+        }
+        off += 16
+    }
+    if off < n {
+        p24_sm4_rounds32_enc(tp, rkp, c0, c1, c2, c3, $&w)
+        $ks := [16]u8{}
+        kp := rt_addr($&ks)
+        p24_sm4_store_be32(kp, w[0])
+        p24_sm4_store_be32(kp + 4, w[1])
+        p24_sm4_store_be32(kp + 8, w[2])
+        p24_sm4_store_be32(kp + 12, w[3])
+        $j := 0
+        while off < n {
+            rt_store(dp + off, 1, rt_load(sp + off, 1) ^ rt_load(kp + j, 1))
+            off += 1
+            j += 1
+        }
+    }
+    << out
+}
+
+pub fn p24_sm4_gcm_ctr_raw(rk &[]int, t0 &[256]int, nonce &string, c_init int, src &string, src_len int, extra_tail int) string {
+    $out := make_string_unzeroed(src_len + extra_tail)
+    dp := str_ptr(&out)
+    if extra_tail > 0 {
+        mem_zero(dp + src_len, extra_tail)
+    }
+    if src_len == 0 { << out }
+    sp := str_ptr(src)
+    np := str_ptr(nonce)
+    rkp := desc_ptr(rt_addr(rk))
+    tp := rt_addr(t0)
+    n0 := p24_sm4_load_be32(np)
+    n1 := p24_sm4_load_be32(np + 4)
+    n2 := p24_sm4_load_be32(np + 8)
+    $cv := c_init & 4294967295
+    $w := [4]int{}
+    $off := 0
+    while off + 16 <= src_len {
+        p24_sm4_rounds32_enc(tp, rkp, n0, n1, n2, cv, $&w)
+        p24_sm4_store_be32(dp + off, p24_sm4_load_be32(sp + off) ^ w[0])
+        p24_sm4_store_be32(dp + off + 4, p24_sm4_load_be32(sp + off + 4) ^ w[1])
+        p24_sm4_store_be32(dp + off + 8, p24_sm4_load_be32(sp + off + 8) ^ w[2])
+        p24_sm4_store_be32(dp + off + 12, p24_sm4_load_be32(sp + off + 12) ^ w[3])
+        off += 16
+        cv = (cv + 1) & 4294967295
+    }
+    if off < src_len {
+        p24_sm4_rounds32_enc(tp, rkp, n0, n1, n2, cv, $&w)
+        $ks := [16]u8{}
+        kp := rt_addr($&ks)
+        p24_sm4_store_be32(kp, w[0])
+        p24_sm4_store_be32(kp + 4, w[1])
+        p24_sm4_store_be32(kp + 8, w[2])
+        p24_sm4_store_be32(kp + 12, w[3])
+        $j := 0
+        while off < src_len {
+            rt_store(dp + off, 1, rt_load(sp + off, 1) ^ rt_load(kp + j, 1))
+            off += 1
+            j += 1
+        }
+    }
+    << out
+}
+
+fn p24_gcm_load64_be_lim(sp int, off int, limit int) int {
+    if off + 8 <= limit {
+        hi := p24_sm4_load_be32(sp + off)
+        lo := p24_sm4_load_be32(sp + off + 4)
+        << (hi << 32) | lo
+    }
+    $v := 0
+    $i := 0
+    while i < 8 {
+        if off + i < limit {
+            v = (v << 8) | rt_load(sp + off + i, 1)
+        } else {
+            v = v << 8
+        }
+        i += 1
+    }
+    << v
+}
+
+fn p24_gcm_mul_step(z_hi $&int, z_lo $&int, mhp int, mlp int, r4p int, b_hi int, b_lo int) {
+    v_hi := (*z_hi) ^ b_hi
+    v_lo := (*z_lo) ^ b_lo
+    $zh := 0
+    $zl := 0
+    m60 := 1152921504606846975
+    $w := v_lo
+    $k := 0
+    while k < 16 {
+        nib_off := (w & 15) << 3
+        rem_off := (zl & 15) << 3
+        zl = ((zl >> 4) & m60) | ((zh & 15) << 60)
+        zh = ((zh >> 4) & m60) ^ rt_load(r4p + rem_off, 8) ^ rt_load(mhp + nib_off, 8)
+        zl = zl ^ rt_load(mlp + nib_off, 8)
+        w = w >> 4
+        k += 1
+    }
+    w = v_hi
+    k = 0
+    while k < 16 {
+        nib_off := (w & 15) << 3
+        rem_off := (zl & 15) << 3
+        zl = ((zl >> 4) & m60) | ((zh & 15) << 60)
+        zh = ((zh >> 4) & m60) ^ rt_load(r4p + rem_off, 8) ^ rt_load(mhp + nib_off, 8)
+        zl = zl ^ rt_load(mlp + nib_off, 8)
+        w = w >> 4
+        k += 1
+    }
+    *z_hi = zh
+    *z_lo = zl
+}
+
+pub fn p24_sm4_gcm_auth_raw(m_hi &[16]int, m_lo &[16]int, r4 &[16]int, aad &string, ct &string, ct_len int) string {
+    mhp := rt_addr(m_hi)
+    mlp := rt_addr(m_lo)
+    r4p := rt_addr(r4)
+    ap := str_ptr(aad)
+    alen := aad.len
+    cp := str_ptr(ct)
+    $zh := 0
+    $zl := 0
+
+    $off := 0
+    while off < alen {
+        b_hi := p24_gcm_load64_be_lim(ap, off, alen)
+        b_lo := p24_gcm_load64_be_lim(ap, off + 8, alen)
+        p24_gcm_mul_step($&zh, $&zl, mhp, mlp, r4p, b_hi, b_lo)
+        off += 16
+    }
+    off = 0
+    while off < ct_len {
+        b_hi := p24_gcm_load64_be_lim(cp, off, ct_len)
+        b_lo := p24_gcm_load64_be_lim(cp, off + 8, ct_len)
+        p24_gcm_mul_step($&zh, $&zl, mhp, mlp, r4p, b_hi, b_lo)
+        off += 16
+    }
+    p24_gcm_mul_step($&zh, $&zl, mhp, mlp, r4p, alen * 8, ct_len * 8)
+
+    $res := make_string_unzeroed(16)
+    rp := str_ptr(&res)
+    p24_sm4_store_be32(rp, (zh >> 32) & 4294967295)
+    p24_sm4_store_be32(rp + 4, zh & 4294967295)
+    p24_sm4_store_be32(rp + 8, (zl >> 32) & 4294967295)
+    p24_sm4_store_be32(rp + 12, zl & 4294967295)
+    << res
+}
+
+fn p24_zuc_addm(a int, b int) int {
+    c := a + b
+    << (c & 2147483647) + ((c >> 31) & 1)
+}
+
+fn p24_zuc_mulp2(x int, k int) int {
+    << ((x << k) | (x >> (31 - k))) & 2147483647
+}
+
+fn p24_zuc_l1(x int) int {
+    << (x ^ ((x << 2) | (x >> 30)) ^ ((x << 10) | (x >> 22)) ^ ((x << 18) | (x >> 14)) ^ ((x << 24) | (x >> 8))) & 4294967295
+}
+
+fn p24_zuc_l2(x int) int {
+    << (x ^ ((x << 8) | (x >> 24)) ^ ((x << 14) | (x >> 18)) ^ ((x << 22) | (x >> 10)) ^ ((x << 30) | (x >> 2))) & 4294967295
+}
+
+fn p24_zuc_step_raw(sp int, h_in int, r1_in int, r2_in int, s0p int, s1p int, r1_out $&int, r2_out $&int, x3_out $&int) int {
+    s_h := rt_load(sp + (h_in << 3), 8)
+    s_15 := rt_load(sp + (((h_in + 15) & 15) << 3), 8)
+    s_14 := rt_load(sp + (((h_in + 14) & 15) << 3), 8)
+    s_13 := rt_load(sp + (((h_in + 13) & 15) << 3), 8)
+    s_11 := rt_load(sp + (((h_in + 11) & 15) << 3), 8)
+    s_10 := rt_load(sp + (((h_in + 10) & 15) << 3), 8)
+    s_9 := rt_load(sp + (((h_in + 9) & 15) << 3), 8)
+    s_7 := rt_load(sp + (((h_in + 7) & 15) << 3), 8)
+    s_5 := rt_load(sp + (((h_in + 5) & 15) << 3), 8)
+    s_4 := rt_load(sp + (((h_in + 4) & 15) << 3), 8)
+    s_2 := rt_load(sp + (((h_in + 2) & 15) << 3), 8)
+
+    x0 := (((s_15 & 2147450880) << 1) | (s_14 & 65535)) & 4294967295
+    x1 := (((s_11 & 65535) << 16) | (s_9 >> 15)) & 4294967295
+    x2 := (((s_7 & 65535) << 16) | (s_5 >> 15)) & 4294967295
+    x3 := (((s_2 & 65535) << 16) | (s_h >> 15)) & 4294967295
+
+    w := ((x0 ^ r1_in) + r2_in) & 4294967295
+    w1 := (r1_in + x1) & 4294967295
+    w2 := (r2_in ^ x2) & 4294967295
+    u := p24_zuc_l1(((w1 << 16) | (w2 >> 16)) & 4294967295)
+    v := p24_zuc_l2(((w2 << 16) | (w1 >> 16)) & 4294967295)
+
+    *r1_out = (rt_load(s0p + ((u >> 24) & 255), 1) << 24) | (rt_load(s1p + ((u >> 16) & 255), 1) << 16) | (rt_load(s0p + ((u >> 8) & 255), 1) << 8) | rt_load(s1p + (u & 255), 1)
+    *r2_out = (rt_load(s0p + ((v >> 24) & 255), 1) << 24) | (rt_load(s1p + ((v >> 16) & 255), 1) << 16) | (rt_load(s0p + ((v >> 8) & 255), 1) << 8) | rt_load(s1p + (v & 255), 1)
+    *x3_out = x3
+
+    $f := p24_zuc_addm(s_h, p24_zuc_mulp2(s_h, 8))
+    f = p24_zuc_addm(f, p24_zuc_mulp2(s_4, 20))
+    f = p24_zuc_addm(f, p24_zuc_mulp2(s_10, 21))
+    f = p24_zuc_addm(f, p24_zuc_mulp2(s_13, 17))
+    f = p24_zuc_addm(f, p24_zuc_mulp2(s_15, 15))
+    rt_store(sp + (h_in << 3), 8, f)
+    << (w ^ x3) & 4294967295
+}
+
+pub fn p24_zuc_init_raw(s16 $&[16]int, head_out $&int, r1_out $&int, r2_out $&int, x0_out $&int, x1_out $&int, x2_out $&int, x3_out $&int, s0 &[256]u8, s1 &[256]u8) {
+    sp := rt_addr(s16)
+    s0p := rt_addr(s0)
+    s1p := rt_addr(s1)
+    $h := 0
+    $r1 := 0
+    $r2 := 0
+    $x0 := 0
+    $x1 := 0
+    $x2 := 0
+    $x3 := 0
+    $step := 0
+    while step < 33 {
+        s_h := rt_load(sp + (h << 3), 8)
+        s_15 := rt_load(sp + (((h + 15) & 15) << 3), 8)
+        s_14 := rt_load(sp + (((h + 14) & 15) << 3), 8)
+        s_13 := rt_load(sp + (((h + 13) & 15) << 3), 8)
+        s_11 := rt_load(sp + (((h + 11) & 15) << 3), 8)
+        s_10 := rt_load(sp + (((h + 10) & 15) << 3), 8)
+        s_9 := rt_load(sp + (((h + 9) & 15) << 3), 8)
+        s_7 := rt_load(sp + (((h + 7) & 15) << 3), 8)
+        s_5 := rt_load(sp + (((h + 5) & 15) << 3), 8)
+        s_4 := rt_load(sp + (((h + 4) & 15) << 3), 8)
+        s_2 := rt_load(sp + (((h + 2) & 15) << 3), 8)
+
+        x0 = (((s_15 & 2147450880) << 1) | (s_14 & 65535)) & 4294967295
+        x1 = (((s_11 & 65535) << 16) | (s_9 >> 15)) & 4294967295
+        x2 = (((s_7 & 65535) << 16) | (s_5 >> 15)) & 4294967295
+        x3 = (((s_2 & 65535) << 16) | (s_h >> 15)) & 4294967295
+
+        w := ((x0 ^ r1) + r2) & 4294967295
+        w1 := (r1 + x1) & 4294967295
+        w2 := (r2 ^ x2) & 4294967295
+        u := p24_zuc_l1(((w1 << 16) | (w2 >> 16)) & 4294967295)
+        v := p24_zuc_l2(((w2 << 16) | (w1 >> 16)) & 4294967295)
+
+        r1 = (rt_load(s0p + ((u >> 24) & 255), 1) << 24) | (rt_load(s1p + ((u >> 16) & 255), 1) << 16) | (rt_load(s0p + ((u >> 8) & 255), 1) << 8) | rt_load(s1p + (u & 255), 1)
+        r2 = (rt_load(s0p + ((v >> 24) & 255), 1) << 24) | (rt_load(s1p + ((v >> 16) & 255), 1) << 16) | (rt_load(s0p + ((v >> 8) & 255), 1) << 8) | rt_load(s1p + (v & 255), 1)
+
+        $f := p24_zuc_addm(s_h, p24_zuc_mulp2(s_h, 8))
+        f = p24_zuc_addm(f, p24_zuc_mulp2(s_4, 20))
+        f = p24_zuc_addm(f, p24_zuc_mulp2(s_10, 21))
+        f = p24_zuc_addm(f, p24_zuc_mulp2(s_13, 17))
+        f = p24_zuc_addm(f, p24_zuc_mulp2(s_15, 15))
+        if step < 32 {
+            f = p24_zuc_addm(f, (w >> 1) & 2147483647)
+        }
+        rt_store(sp + (h << 3), 8, f)
+        h = (h + 1) & 15
+        step += 1
+    }
+    *head_out = h
+    *r1_out = r1
+    *r2_out = r2
+    *x0_out = x0
+    *x1_out = x1
+    *x2_out = x2
+    *x3_out = x3
+}
+
+pub fn p24_zuc_xor_stream_raw(s16 $&[16]int, head $&int, r1 $&int, r2 $&int, x3 $&int, hold $&int, nleft $&int, s0 &[256]u8, s1 &[256]u8, src &string) string {
+    n := src.len
+    if n == 0 { << "" }
+    $out := make_string_unzeroed(n)
+    sp := rt_addr(s16)
+    s0p := rt_addr(s0)
+    s1p := rt_addr(s1)
+    inp := str_ptr(src)
+    dp := str_ptr(&out)
+
+    $h := *head
+    $rv1 := *r1
+    $rv2 := *r2
+    $xv3 := *x3
+    $hd := *hold
+    $nl := *nleft
+    $i := 0
+
+    while i < n && nl > 0 {
+        shift := (nl - 1) << 3
+        rt_store(dp + i, 1, rt_load(inp + i, 1) ^ ((hd >> shift) & 255))
+        nl -= 1
+        i += 1
+    }
+    while i + 4 <= n {
+        z := p24_zuc_step_raw(sp, h, rv1, rv2, s0p, s1p, $&rv1, $&rv2, $&xv3)
+        h = (h + 1) & 15
+        rt_store(dp + i, 1, rt_load(inp + i, 1) ^ ((z >> 24) & 255))
+        rt_store(dp + i + 1, 1, rt_load(inp + i + 1, 1) ^ ((z >> 16) & 255))
+        rt_store(dp + i + 2, 1, rt_load(inp + i + 2, 1) ^ ((z >> 8) & 255))
+        rt_store(dp + i + 3, 1, rt_load(inp + i + 3, 1) ^ (z & 255))
+        i += 4
+    }
+    if i < n {
+        hd = p24_zuc_step_raw(sp, h, rv1, rv2, s0p, s1p, $&rv1, $&rv2, $&xv3)
+        h = (h + 1) & 15
+        nl = 4
+        while i < n {
+            shift := (nl - 1) << 3
+            rt_store(dp + i, 1, rt_load(inp + i, 1) ^ ((hd >> shift) & 255))
+            nl -= 1
+            i += 1
+        }
+    }
+    *head = h
+    *r1 = rv1
+    *r2 = rv2
+    *x3 = xv3
+    *hold = hd
+    *nleft = nl
+    << out
+}
+
+pub fn p24_zuc_eia3_raw(s16 $&[16]int, h0 int, r10 int, r20 int, s0 &[256]u8, s1 &[256]u8, src &string, bit_len int) string {
+    sp := rt_addr(s16)
+    s0p := rt_addr(s0)
+    s1p := rt_addr(s1)
+    inp := str_ptr(src)
+    $h := h0
+    $rv1 := r10
+    $rv2 := r20
+    $xv3 := 0
+
+    $w0 := p24_zuc_step_raw(sp, h, rv1, rv2, s0p, s1p, $&rv1, $&rv2, $&xv3)
+    h = (h + 1) & 15
+    $w1 := p24_zuc_step_raw(sp, h, rv1, rv2, s0p, s1p, $&rv1, $&rv2, $&xv3)
+    h = (h + 1) & 15
+
+    $t := 0
+    full_words := bit_len >> 5
+    rem_bits := bit_len & 31
+    $wi := 0
+    while wi < full_words {
+        bo := wi << 2
+        mword := (rt_load(inp + bo, 1) << 24) | (rt_load(inp + bo + 1, 1) << 16) | (rt_load(inp + bo + 2, 1) << 8) | rt_load(inp + bo + 3, 1)
+        if mword != 0 {
+            if ((mword >> 31) & 1) != 0 {
+                t = t ^ w0
+            }
+            $rem_m := (mword << 1) & 4294967295
+            $off := 1
+            while rem_m != 0 {
+                if ((rem_m >> 31) & 1) != 0 {
+                    kw := ((w0 << off) | (((w1 >> 1) & 2147483647) >> (31 - off))) & 4294967295
+                    t = t ^ kw
+                }
+                rem_m = (rem_m << 1) & 4294967295
+                off += 1
+            }
+        }
+        w0 = w1
+        w1 = p24_zuc_step_raw(sp, h, rv1, rv2, s0p, s1p, $&rv1, $&rv2, $&xv3)
+        h = (h + 1) & 15
+        wi += 1
+    }
+    base_byte := full_words << 2
+    $off := 0
+    while off < rem_bits {
+        bi := base_byte + (off >> 3)
+        if ((rt_load(inp + bi, 1) >> (7 - (off & 7))) & 1) != 0 {
+            $kw := w0
+            if off > 0 {
+                kw = ((w0 << off) | (((w1 >> 1) & 2147483647) >> (31 - off))) & 4294967295
+            }
+            t = t ^ kw
+        }
+        off += 1
+    }
+    $last := w1
+    if rem_bits == 0 {
+        t = t ^ w0
+    } else {
+        t = t ^ (((w0 << rem_bits) | (((w1 >> 1) & 2147483647) >> (31 - rem_bits))) & 4294967295)
+        last = p24_zuc_step_raw(sp, h, rv1, rv2, s0p, s1p, $&rv1, $&rv2, $&xv3)
+    }
+    mac := (t ^ last) & 4294967295
+    $out := make_string_unzeroed(4)
+    dp := str_ptr(&out)
+    rt_store(dp, 1, (mac >> 24) & 255)
+    rt_store(dp + 1, 1, (mac >> 16) & 255)
+    rt_store(dp + 2, 1, (mac >> 8) & 255)
+    rt_store(dp + 3, 1, mac & 255)
+    << out
+}
+
+fn p25_mldsa_solinas30(t int) int {
+    $r := (t & 8388607) + (t >> 23) * 8191
+    if r >= 8380417 { r -= 8380417 }
+    << r
+}
+
+fn p25_mldsa_mul_q(a int, b int) int {
+    if (1 << 31) > 0 {
+        x := a * b
+        q := (((x >> 20) * 8396807) + (((x & 1048575) * 8396807) >> 20)) >> 26
+        $r := x - q * 8380417
+        if r >= 8380417 { r -= 8380417 }
+        << r
+    }
+    $acc := p25_mldsa_solinas30(a * ((b >> 18) & 63))
+    acc = p25_mldsa_solinas30((acc << 6) + a * ((b >> 12) & 63))
+    acc = p25_mldsa_solinas30((acc << 6) + a * ((b >> 6) & 63))
+    << p25_mldsa_solinas30((acc << 6) + a * (b & 63))
+}
+
+pub fn p25_mldsa_poly_clone_raw(a &[]int) []int {
+    buf := alloc_unzeroed(2048)
+    mem_copy(buf, desc_ptr(rt_addr(a)), 2048)
+    $out := []int{}
+    set_desc(rt_addr($&out), buf, 256, 256)
+    << out
+}
+
+pub fn p25_mldsa_add_into_raw(dst $&[]int, b &[]int) {
+    dp := desc_ptr(rt_addr(dst))
+    bp := desc_ptr(rt_addr(b))
+    $i := 0
+    while i < 2048 {
+        $s := rt_load(dp + i, 8) + rt_load(bp + i, 8)
+        if s >= 8380417 { s -= 8380417 }
+        rt_store(dp + i, 8, s)
+        i += 8
+    }
+}
+
+pub fn p25_mldsa_sub_into_raw(dst $&[]int, b &[]int) {
+    dp := desc_ptr(rt_addr(dst))
+    bp := desc_ptr(rt_addr(b))
+    $i := 0
+    while i < 2048 {
+        $d := rt_load(dp + i, 8) - rt_load(bp + i, 8)
+        if d < 0 { d += 8380417 }
+        rt_store(dp + i, 8, d)
+        i += 8
+    }
+}
+
+pub fn p25_mldsa_poly_add_raw(a &[]int, b &[]int) []int {
+    buf := alloc_unzeroed(2048)
+    ap := desc_ptr(rt_addr(a))
+    bp := desc_ptr(rt_addr(b))
+    $i := 0
+    while i < 2048 {
+        $s := rt_load(ap + i, 8) + rt_load(bp + i, 8)
+        if s >= 8380417 { s -= 8380417 }
+        rt_store(buf + i, 8, s)
+        i += 8
+    }
+    $out := []int{}
+    set_desc(rt_addr($&out), buf, 256, 256)
+    << out
+}
+
+pub fn p25_mldsa_poly_sub_raw(a &[]int, b &[]int) []int {
+    buf := alloc_unzeroed(2048)
+    ap := desc_ptr(rt_addr(a))
+    bp := desc_ptr(rt_addr(b))
+    $i := 0
+    while i < 2048 {
+        $d := rt_load(ap + i, 8) - rt_load(bp + i, 8)
+        if d < 0 { d += 8380417 }
+        rt_store(buf + i, 8, d)
+        i += 8
+    }
+    $out := []int{}
+    set_desc(rt_addr($&out), buf, 256, 256)
+    << out
+}
+
+pub fn p25_mldsa_ntt_raw(w $&[]int, zetas &[256]int) {
+    wp := desc_ptr(rt_addr(w))
+    zp := rt_addr(zetas)
+    $m := 0
+    $len := 128
+    while len >= 1 {
+        step_b := len << 3
+        span_b := len << 4
+        $start_b := 0
+        while start_b < 2048 {
+            m += 1
+            z := rt_load(zp + (m << 3), 8)
+            $jb := start_b
+            end_b := start_b + step_b
+            while jb < end_b {
+                wj := rt_load(wp + jb, 8)
+                t := p25_mldsa_mul_q(z, rt_load(wp + jb + step_b, 8))
+                $d := wj - t
+                if d < 0 { d += 8380417 }
+                rt_store(wp + jb + step_b, 8, d)
+                $s := wj + t
+                if s >= 8380417 { s -= 8380417 }
+                rt_store(wp + jb, 8, s)
+                jb += 8
+            }
+            start_b += span_b
+        }
+        len = len >> 1
+    }
+}
+
+pub fn p25_mldsa_inv_ntt_raw(w $&[]int, zetas &[256]int) {
+    wp := desc_ptr(rt_addr(w))
+    zp := rt_addr(zetas)
+    $m := 256
+    $len := 1
+    while len < 256 {
+        step_b := len << 3
+        span_b := len << 4
+        $start_b := 0
+        while start_b < 2048 {
+            m -= 1
+            $z := 8380417 - rt_load(zp + (m << 3), 8)
+            if z == 8380417 { z = 0 }
+            $jb := start_b
+            end_b := start_b + step_b
+            while jb < end_b {
+                t := rt_load(wp + jb, 8)
+                wjl := rt_load(wp + jb + step_b, 8)
+                $s := t + wjl
+                if s >= 8380417 { s -= 8380417 }
+                rt_store(wp + jb, 8, s)
+                $diff := t - wjl
+                if diff < 0 { diff += 8380417 }
+                rt_store(wp + jb + step_b, 8, p25_mldsa_mul_q(z, diff))
+                jb += 8
+            }
+            start_b += span_b
+        }
+        len = len << 1
+    }
+    $ib := 0
+    while ib < 2048 {
+        rt_store(wp + ib, 8, p25_mldsa_mul_q(rt_load(wp + ib, 8), 8347681))
+        ib += 8
+    }
+}
+
+pub fn p25_mldsa_poly_mul_ntt_raw(a &[]int, b &[]int) []int {
+    buf := alloc_unzeroed(2048)
+    ap := desc_ptr(rt_addr(a))
+    bp := desc_ptr(rt_addr(b))
+    $i := 0
+    while i < 2048 {
+        rt_store(buf + i, 8, p25_mldsa_mul_q(rt_load(ap + i, 8), rt_load(bp + i, 8)))
+        i += 8
+    }
+    $out := []int{}
+    set_desc(rt_addr($&out), buf, 256, 256)
+    << out
+}
+
+pub fn p25_mldsa_mac_ntt_raw(acc $&[]int, a &[]int, b &[]int) {
+    cp := desc_ptr(rt_addr(acc))
+    ap := desc_ptr(rt_addr(a))
+    bp := desc_ptr(rt_addr(b))
+    $i := 0
+    while i < 2048 {
+        p := p25_mldsa_mul_q(rt_load(ap + i, 8), rt_load(bp + i, 8))
+        $s := rt_load(cp + i, 8) + p
+        if s >= 8380417 { s -= 8380417 }
+        rt_store(cp + i, 8, s)
+        i += 8
+    }
+}
+
+pub fn p25_mldsa_sub_mul_ntt_raw(acc $&[]int, a &[]int, b &[]int) {
+    cp := desc_ptr(rt_addr(acc))
+    ap := desc_ptr(rt_addr(a))
+    bp := desc_ptr(rt_addr(b))
+    $i := 0
+    while i < 2048 {
+        p := p25_mldsa_mul_q(rt_load(ap + i, 8), rt_load(bp + i, 8))
+        $d := rt_load(cp + i, 8) - p
+        if d < 0 { d += 8380417 }
+        rt_store(cp + i, 8, d)
+        i += 8
+    }
+}
+
+pub fn p25_mldsa_bit_pack_raw(w &[]int, bits int) string {
+    out_len := 32 * bits
+    $out := make_string_unzeroed(out_len)
+    dp := str_ptr(&out)
+    wp := desc_ptr(rt_addr(w))
+    mask := (1 << bits) - 1
+    $acc := 0
+    $nb := 0
+    $op := 0
+    $i := 0
+    while i < 2048 {
+        v := rt_load(wp + i, 8) & mask
+        acc = acc | (v << nb)
+        nb += bits
+        while nb >= 8 {
+            rt_store(dp + op, 1, acc & 255)
+            op += 1
+            acc = acc >> 8
+            nb -= 8
+        }
+        i += 8
+    }
+    << out
+}
+
+pub fn p25_mldsa_bit_unpack_raw(src &string, off int, bits int) []int {
+    buf := alloc_unzeroed(2048)
+    sp := str_ptr(src) + off
+    mask := (1 << bits) - 1
+    $acc := 0
+    $nb := 0
+    $ip := 0
+    $i := 0
+    while i < 2048 {
+        while nb < bits {
+            acc = acc | (rt_load(sp + ip, 1) << nb)
+            ip += 1
+            nb += 8
+        }
+        rt_store(buf + i, 8, acc & mask)
+        acc = acc >> bits
+        nb -= bits
+        i += 8
+    }
+    $out := []int{}
+    set_desc(rt_addr($&out), buf, 256, 256)
+    << out
+}
+
+pub fn p25_ring_empty_strings_raw(n int) []string {
+    $out := []string{}
+    if n <= 0 { << out }
+    if n > (9223372036854775807 - 16399) / 24 { fatal_no_memory() }
+    buf := alloc(n * 24)
+    set_desc(rt_addr($&out), buf, n, n)
+    << out
+}
+
+pub fn p25_ring_build_links_raw(n int, nn $&[]int, np $&[]int) {
+    if n <= 0 { << }
+    if n > (9223372036854775807 - 16399) / 8 { fatal_no_memory() }
+    dn := rt_addr(nn)
+    dp := rt_addr(np)
+    old_n := desc_ptr(dn)
+    if old_n != 0 && rt_load(dn + 16, 8) > 0 { free_owned(old_n) }
+    old_p := desc_ptr(dp)
+    if old_p != 0 && rt_load(dp + 16, 8) > 0 { free_owned(old_p) }
+
+    bytes := n << 3
+    bn := alloc_unzeroed(bytes)
+    bp := alloc_unzeroed(bytes)
+    if n == 1 {
+        rt_store(bn, 8, 0)
+        rt_store(bp, 8, 0)
+    } else {
+        rt_store(bn, 8, 1)
+        rt_store(bp, 8, n - 1)
+        $i := 1
+        last := n - 1
+        while i < last {
+            off := i << 3
+            rt_store(bn + off, 8, i + 1)
+            rt_store(bp + off, 8, i - 1)
+            i += 1
+        }
+        last_off := last << 3
+        rt_store(bn + last_off, 8, 0)
+        rt_store(bp + last_off, 8, last - 1)
+    }
+    set_desc(dn, bn, n, n)
+    set_desc(dp, bp, n, n)
+}
+
+pub fn p25_ring_cycle_len_raw(next &[]int, cur int) int {
+    nlen := next.len
+    if cur < 0 || cur >= nlen { << 0 }
+    np := desc_ptr(rt_addr(next))
+    $cnt := 1
+    $e := rt_load(np + (cur << 3), 8)
+    while e != cur {
+        cnt += 1
+        e = rt_load(np + (e << 3), 8)
+    }
+    << cnt
+}
+
+pub fn p25_ring_move_raw(next &[]int, prev &[]int, cur int, e int, n int) int {
+    nlen := next.len
+    if cur < 0 || e < 0 || e >= nlen { << -1 }
+    if n == 0 { << e }
+    np := desc_ptr(rt_addr(next))
+    pp := desc_ptr(rt_addr(prev))
+    if n > 0 && n <= 64 {
+        $p := e
+        $i := 0
+        while i < n {
+            p = rt_load(np + (p << 3), 8)
+            i += 1
+        }
+        << p
+    }
+    if n < 0 && n >= -64 && prev.len == nlen {
+        $p := e
+        $i := 0
+        steps_b := 0 - n
+        while i < steps_b {
+            p = rt_load(pp + (p << 3), 8)
+            i += 1
+        }
+        << p
+    }
+    ln := p25_ring_cycle_len_raw(next, cur)
+    if ln <= 0 { << -1 }
+    $steps := n % ln
+    if steps < 0 { steps += ln }
+    $p := e
+    if steps <= (ln >> 1) {
+        $i := 0
+        while i < steps {
+            p = rt_load(np + (p << 3), 8)
+            i += 1
+        }
+    } else {
+        back := ln - steps
+        $i := 0
+        while i < back {
+            p = rt_load(pp + (p << 3), 8)
+            i += 1
+        }
+    }
+    << p
+}
+
+pub fn p25_view_eq_raw(s &string, soff int, t &string, toff int, n int) bool {
+    if n <= 0 { << true }
+    pa := str_ptr(s) + soff
+    pb := str_ptr(t) + toff
+    if pa == pb { << true }
+    << mem_eq(pa, pb, n)
+}
+
+pub fn p25_view_cmp_raw(s &string, soff int, vlen int, t &string, toff int, wlen int) int {
+    $n := vlen
+    if wlen < n { n = wlen }
+    pa := str_ptr(s) + soff
+    pb := str_ptr(t) + toff
+    if pa != pb && n > 0 {
+        $i := 0
+        if xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64 {
+            while i + 8 <= n && rt_load(pa + i, 8) == rt_load(pb + i, 8) {
+                i += 8
+            }
+        }
+        while i < n {
+            a := rt_load(pa + i, 1)
+            b := rt_load(pb + i, 1)
+            if a != b {
+                if a < b { << -1 }
+                << 1
+            }
+            i += 1
+        }
+    }
+    if vlen < wlen { << -1 }
+    if vlen > wlen { << 1 }
+    << 0
+}
+
+pub fn p25_view_find_byte_raw(s &string, off int, n int, c int) int {
+    if c < 0 || c > 255 || n <= 0 { << -1 }
+    << find_byte_simd(str_ptr(s) + off, n, c)
+}
+
+pub fn p25_view_last_byte_raw(s &string, off int, n int, c int) int {
+    if c < 0 || c > 255 || n <= 0 { << -1 }
+    p := str_ptr(s) + off
+    want := c & 255
+    $i := n
+    if i >= 8 && (xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64) {
+        pat := want * BYTE_LANES
+        while i >= 8 {
+            lanes := byte_match_lanes(rt_load(p + i - 8, 8), pat)
+            if lanes != 0 {
+                $k := 0
+                $m := lanes
+                if (m >> 32) != 0 {
+                    k += 4
+                    m = m >> 32
+                }
+                if (m >> 16) != 0 {
+                    k += 2
+                    m = m >> 16
+                }
+                if (m >> 8) != 0 {
+                    k += 1
+                }
+                << i - 8 + k
+            }
+            i -= 8
+        }
+    }
+    while i > 0 {
+        i -= 1
+        if rt_load(p + i, 1) == want { << i }
+    }
+    << -1
+}
+
+pub fn p25_view_count_byte_raw(s &string, off int, n int, b int) int {
+    if n <= 0 { << 0 }
+    << count_byte_simd(str_ptr(s) + off, n, b & 255)
+}
+
+pub fn p25_view_index_simd_raw(s &string, sub &string, base int, n int, ro int, rb int, go int, gb int, fallback_cand $&int) int {
+    m := sub.len
+    sp := str_ptr(s)
+    subp := str_ptr(sub)
+    limit := base + n - m
+    $pos := base
+    $fails := 0
+    $work := 0
+    while pos <= limit {
+        rem := (limit + ro + 1) - (pos + ro)
+        rel := find_byte_simd(sp + pos + ro, rem, rb)
+        if rel < 0 { << -1 }
+        cand := pos + rel
+        if rt_load(sp + cand + go, 1) == gb {
+            if mem_eq(sp + cand, subp, m) {
+                << cand - base
+            }
+            work += (m >> 2) + 4
+            fails += 1
+            if fails >= 16 || work > ((cand - base) >> 1) + 64 {
+                *fallback_cand = cand
+                << -2
+            }
+        }
+        pos = cand + 1
+    }
+    << -1
+}
+
+pub fn p25_slices_index_int_raw(xs &[]int, v int) int {
+    n := xs.len
+    xp := desc_ptr(rt_addr(xs))
+    $i := 0
+    while i + 4 <= n {
+        bo := i << 3
+        if rt_load(xp + bo, 8) == v { << i }
+        if rt_load(xp + bo + 8, 8) == v { << i + 1 }
+        if rt_load(xp + bo + 16, 8) == v { << i + 2 }
+        if rt_load(xp + bo + 24, 8) == v { << i + 3 }
+        i += 4
+    }
+    while i < n {
+        if rt_load(xp + (i << 3), 8) == v { << i }
+        i += 1
+    }
+    << -1
+}
+
+pub fn p25_slices_last_index_int_raw(xs &[]int, v int) int {
+    $i := xs.len - 1
+    xp := desc_ptr(rt_addr(xs))
+    while i >= 0 {
+        if rt_load(xp + (i << 3), 8) == v { << i }
+        i -= 1
+    }
+    << -1
+}
+
+pub fn p25_slices_sum_int_raw(xs &[]int) int {
+    n := xs.len
+    xp := desc_ptr(rt_addr(xs))
+    $s0 := 0
+    $s1 := 0
+    $s2 := 0
+    $s3 := 0
+    $i := 0
+    while i + 4 <= n {
+        bo := i << 3
+        s0 += rt_load(xp + bo, 8)
+        s1 += rt_load(xp + bo + 8, 8)
+        s2 += rt_load(xp + bo + 16, 8)
+        s3 += rt_load(xp + bo + 24, 8)
+        i += 4
+    }
+    $sum := (s0 + s1) + (s2 + s3)
+    while i < n {
+        sum += rt_load(xp + (i << 3), 8)
+        i += 1
+    }
+    << sum
+}
+
+pub fn p25_slices_equal_ints_raw(a &[]int, b &[]int) bool {
+    n := a.len
+    if n != b.len { << false }
+    if n == 0 { << true }
+    pa := desc_ptr(rt_addr(a))
+    pb := desc_ptr(rt_addr(b))
+    if pa == pb { << true }
+    << mem_eq(pa, pb, n << 3)
+}
+
+fn p25_reverse_words8_raw(ap int, n int) {
+    $i := 0
+    $j := n - 1
+    while i < j {
+        io := i << 3
+        jo := j << 3
+        vi := rt_load(ap + io, 8)
+        rt_store(ap + io, 8, rt_load(ap + jo, 8))
+        rt_store(ap + jo, 8, vi)
+        i += 1
+        j -= 1
+    }
+}
+
+pub fn p25_slices_reverse_ints_raw(a $&[]int) {
+    p25_reverse_words8_raw(desc_ptr(rt_addr(a)), a.len)
+}
+
+pub fn p25_slices_reverse_f64s_raw(a $&[]f64) {
+    p25_reverse_words8_raw(desc_ptr(rt_addr(a)), a.len)
+}
+
+pub fn p25_slices_reverse_strs_raw(a $&[]string) {
+    n := a.len
+    ap := desc_ptr(rt_addr(a))
+    $i := 0
+    $j := n - 1
+    while i < j {
+        si := ap + i * 24
+        sj := ap + j * 24
+        w0 := rt_load(si, 8)
+        w1 := rt_load(si + 8, 8)
+        w2 := rt_load(si + 16, 8)
+        rt_store(si, 8, rt_load(sj, 8))
+        rt_store(si + 8, 8, rt_load(sj + 8, 8))
+        rt_store(si + 16, 8, rt_load(sj + 16, 8))
+        rt_store(sj, 8, w0)
+        rt_store(sj + 8, 8, w1)
+        rt_store(sj + 16, 8, w2)
+        i += 1
+        j -= 1
+    }
+}
+
+pub fn p25_slices_clone_ints_raw(xs &[]int) []int {
+    n := xs.len
+    $out := []int{}
+    if n == 0 { << out }
+    bytes := n << 3
+    buf := alloc_unzeroed(bytes)
+    mem_copy(buf, desc_ptr(rt_addr(xs)), bytes)
+    set_desc(rt_addr($&out), buf, n, n)
+    << out
+}
+
+pub fn p25_slices_clone_f64s_raw(xs &[]f64) []f64 {
+    n := xs.len
+    $out := []f64{}
+    if n == 0 { << out }
+    bytes := n << 3
+    buf := alloc_unzeroed(bytes)
+    mem_copy(buf, desc_ptr(rt_addr(xs)), bytes)
+    set_desc(rt_addr($&out), buf, n, n)
+    << out
+}
+
+pub fn p25_slices_compare_ints_raw(a &[]int, b &[]int) int {
+    al := a.len
+    bl := b.len
+    $n := al
+    if bl < n { n = bl }
+    pa := desc_ptr(rt_addr(a))
+    pb := desc_ptr(rt_addr(b))
+    $i := 0
+    lim := n << 3
+    while i < lim {
+        va := rt_load(pa + i, 8)
+        vb := rt_load(pb + i, 8)
+        if va != vb {
+            if va < vb { << -1 }
+            << 1
+        }
+        i += 8
+    }
+    if al < bl { << -1 }
+    if al > bl { << 1 }
+    << 0
+}
+
+pub fn p25_slices_compact_ints_raw(xs &[]int) []int {
+    n := xs.len
+    $out := []int{}
+    if n == 0 { << out }
+    xp := desc_ptr(rt_addr(xs))
+    buf := alloc_unzeroed(n << 3)
+    $prev := rt_load(xp, 8)
+    rt_store(buf, 8, prev)
+    $w := 1
+    $i := 1
+    while i < n {
+        cur := rt_load(xp + (i << 3), 8)
+        if cur != prev {
+            rt_store(buf + (w << 3), 8, cur)
+            w += 1
+            prev = cur
+        }
+        i += 1
+    }
+    set_desc(rt_addr($&out), buf, w, n)
+    << out
+}
+
+pub fn p25_slices_insert_int_raw(xs &[]int, i int, v int) []int {
+    n := xs.len
+    $p := i
+    if p < 0 { p = 0 }
+    if p > n { p = n }
+    xp := desc_ptr(rt_addr(xs))
+    buf := alloc_unzeroed((n + 1) << 3)
+    if p > 0 { mem_copy(buf, xp, p << 3) }
+    rt_store(buf + (p << 3), 8, v)
+    if p < n { mem_copy(buf + ((p + 1) << 3), xp + (p << 3), (n - p) << 3) }
+    $out := []int{}
+    set_desc(rt_addr($&out), buf, n + 1, n + 1)
+    << out
+}
+
+pub fn p25_slices_insert_f64_raw(xs &[]f64, i int, v f64) []f64 {
+    n := xs.len
+    $p := i
+    if p < 0 { p = 0 }
+    if p > n { p = n }
+    xp := desc_ptr(rt_addr(xs))
+    buf := alloc_unzeroed((n + 1) << 3)
+    if p > 0 { mem_copy(buf, xp, p << 3) }
+    rt_store(buf + (p << 3), 8, float64_bits(v))
+    if p < n { mem_copy(buf + ((p + 1) << 3), xp + (p << 3), (n - p) << 3) }
+    $out := []f64{}
+    set_desc(rt_addr($&out), buf, n + 1, n + 1)
+    << out
+}
+
+pub fn p25_slices_delete_ints_raw(xs &[]int, i int, j int) []int {
+    n := xs.len
+    $lo := i
+    $hi := j
+    if lo < 0 { lo = 0 }
+    if hi > n { hi = n }
+    if hi < lo { hi = lo }
+    total := lo + (n - hi)
+    $out := []int{}
+    if total == 0 { << out }
+    xp := desc_ptr(rt_addr(xs))
+    buf := alloc_unzeroed(total << 3)
+    if lo > 0 { mem_copy(buf, xp, lo << 3) }
+    if hi < n { mem_copy(buf + (lo << 3), xp + (hi << 3), (n - hi) << 3) }
+    set_desc(rt_addr($&out), buf, total, total)
+    << out
+}
+
+pub fn p25_slices_delete_f64s_raw(xs &[]f64, i int, j int) []f64 {
+    n := xs.len
+    $lo := i
+    $hi := j
+    if lo < 0 { lo = 0 }
+    if hi > n { hi = n }
+    if hi < lo { hi = lo }
+    total := lo + (n - hi)
+    $out := []f64{}
+    if total == 0 { << out }
+    xp := desc_ptr(rt_addr(xs))
+    buf := alloc_unzeroed(total << 3)
+    if lo > 0 { mem_copy(buf, xp, lo << 3) }
+    if hi < n { mem_copy(buf + (lo << 3), xp + (hi << 3), (n - hi) << 3) }
+    set_desc(rt_addr($&out), buf, total, total)
+    << out
+}
+
+pub fn p25_slices_replace_ints_raw(xs &[]int, i int, j int, add &[]int) []int {
+    n := xs.len
+    $lo := i
+    $hi := j
+    if lo < 0 { lo = 0 }
+    if hi > n { hi = n }
+    if hi < lo { hi = lo }
+    alen := add.len
+    total := lo + alen + (n - hi)
+    $out := []int{}
+    if total == 0 { << out }
+    xp := desc_ptr(rt_addr(xs))
+    buf := alloc_unzeroed(total << 3)
+    if lo > 0 { mem_copy(buf, xp, lo << 3) }
+    if alen > 0 { mem_copy(buf + (lo << 3), desc_ptr(rt_addr(add)), alen << 3) }
+    if hi < n { mem_copy(buf + ((lo + alen) << 3), xp + (hi << 3), (n - hi) << 3) }
+    set_desc(rt_addr($&out), buf, total, total)
+    << out
+}
+
+pub fn p25_slices_replace_f64s_raw(xs &[]f64, i int, j int, add &[]f64) []f64 {
+    n := xs.len
+    $lo := i
+    $hi := j
+    if lo < 0 { lo = 0 }
+    if hi > n { hi = n }
+    if hi < lo { hi = lo }
+    alen := add.len
+    total := lo + alen + (n - hi)
+    $out := []f64{}
+    if total == 0 { << out }
+    xp := desc_ptr(rt_addr(xs))
+    buf := alloc_unzeroed(total << 3)
+    if lo > 0 { mem_copy(buf, xp, lo << 3) }
+    if alen > 0 { mem_copy(buf + (lo << 3), desc_ptr(rt_addr(add)), alen << 3) }
+    if hi < n { mem_copy(buf + ((lo + alen) << 3), xp + (hi << 3), (n - hi) << 3) }
+    set_desc(rt_addr($&out), buf, total, total)
+    << out
+}
+
+pub fn p25_slices_concat_ints_raw(a &[]int, b &[]int) []int {
+    al := a.len
+    bl := b.len
+    total := al + bl
+    $out := []int{}
+    if total == 0 { << out }
+    buf := alloc_unzeroed(total << 3)
+    if al > 0 { mem_copy(buf, desc_ptr(rt_addr(a)), al << 3) }
+    if bl > 0 { mem_copy(buf + (al << 3), desc_ptr(rt_addr(b)), bl << 3) }
+    set_desc(rt_addr($&out), buf, total, total)
+    << out
+}
+
+pub fn p25_slices_concat_f64s_raw(a &[]f64, b &[]f64) []f64 {
+    al := a.len
+    bl := b.len
+    total := al + bl
+    $out := []f64{}
+    if total == 0 { << out }
+    buf := alloc_unzeroed(total << 3)
+    if al > 0 { mem_copy(buf, desc_ptr(rt_addr(a)), al << 3) }
+    if bl > 0 { mem_copy(buf + (al << 3), desc_ptr(rt_addr(b)), bl << 3) }
+    set_desc(rt_addr($&out), buf, total, total)
+    << out
+}
+
+pub fn p25_slices_repeat_ints_raw(xs &[]int, n int) []int {
+    m := xs.len
+    if n <= 0 || m <= 0 { << []int{} }
+    if m > ((9223372036854775807 - 16399) / 8) / n { fatal_no_memory() }
+    total := m * n
+    buf := alloc_unzeroed(total << 3)
+    mem_copy(buf, desc_ptr(rt_addr(xs)), m << 3)
+    $copied := m
+    while (copied << 1) <= total {
+        mem_copy(buf + (copied << 3), buf, copied << 3)
+        copied = copied << 1
+    }
+    if copied < total {
+        mem_copy(buf + (copied << 3), buf, (total - copied) << 3)
+    }
+    $out := []int{}
+    set_desc(rt_addr($&out), buf, total, total)
+    << out
+}
+
+pub fn p25_slices_repeat_f64s_raw(xs &[]f64, n int) []f64 {
+    m := xs.len
+    if n <= 0 || m <= 0 { << []f64{} }
+    if m > ((9223372036854775807 - 16399) / 8) / n { fatal_no_memory() }
+    total := m * n
+    buf := alloc_unzeroed(total << 3)
+    mem_copy(buf, desc_ptr(rt_addr(xs)), m << 3)
+    $copied := m
+    while (copied << 1) <= total {
+        mem_copy(buf + (copied << 3), buf, copied << 3)
+        copied = copied << 1
+    }
+    if copied < total {
+        mem_copy(buf + (copied << 3), buf, (total - copied) << 3)
+    }
+    $out := []f64{}
+    set_desc(rt_addr($&out), buf, total, total)
+    << out
+}
+
+pub fn p25_slices_min_int_raw(xs &[]int) int {
+    xp := desc_ptr(rt_addr(xs))
+    lim := xs.len << 3
+    $m := rt_load(xp, 8)
+    $i := 8
+    while i < lim {
+        v := rt_load(xp + i, 8)
+        if v < m { m = v }
+        i += 8
+    }
+    << m
+}
+
+pub fn p25_slices_max_int_raw(xs &[]int) int {
+    xp := desc_ptr(rt_addr(xs))
+    lim := xs.len << 3
+    $m := rt_load(xp, 8)
+    $i := 8
+    while i < lim {
+        v := rt_load(xp + i, 8)
+        if v > m { m = v }
+        i += 8
+    }
+    << m
+}
+
+pub fn p25_slices_is_sorted_ints_raw(xs &[]int) bool {
+    n := xs.len
+    if n < 2 { << true }
+    xp := desc_ptr(rt_addr(xs))
+    $prev := rt_load(xp, 8)
+    $i := 8
+    lim := n << 3
+    while i < lim {
+        cur := rt_load(xp + i, 8)
+        if cur < prev { << false }
+        prev = cur
+        i += 8
+    }
+    << true
+}
+
+pub fn p25_slices_index_u8_raw(xs &[]u8, v int) int {
+    n := xs.len
+    if n <= 0 { << -1 }
+    << find_byte_simd(desc_ptr(rt_addr(xs)), n, v & 255)
+}
+
+pub fn p25_slices_equal_u8_raw(a &[]u8, b &[]u8) bool {
+    n := a.len
+    if n != b.len { << false }
+    if n == 0 { << true }
+    pa := desc_ptr(rt_addr(a))
+    pb := desc_ptr(rt_addr(b))
+    if pa == pb { << true }
+    << mem_eq(pa, pb, n)
+}
+
+pub fn p25_slices_clone_u8_raw(xs &[]u8) []u8 {
+    n := xs.len
+    $out := []u8{}
+    if n == 0 { << out }
+    buf := alloc_unzeroed(n)
+    mem_copy(buf, desc_ptr(rt_addr(xs)), n)
+    set_desc(rt_addr($&out), buf, n, n)
+    << out
+}
+
+pub fn p25_slices_reverse_u8_raw(a $&[]u8) {
+    n := a.len
+    ap := desc_ptr(rt_addr(a))
+    $i := 0
+    $j := n - 1
+    while i < j {
+        vi := rt_load(ap + i, 1)
+        rt_store(ap + i, 1, rt_load(ap + j, 1))
+        rt_store(ap + j, 1, vi)
+        i += 1
+        j -= 1
+    }
+}
+
+// ===== Phase 27 general runtime helpers =====
+
+fn p27_pairmap_bucket_ptr(a int, b int, cap int, is_pow2 bool) int {
+    if cap <= 0 { << 0 }
+    $h := ((a * 1000003) ^ b) & 2147483647
+    h = ((h ^ (h >> 16)) * 73244475) & 2147483647
+    h = ((h ^ (h >> 16)) * 73244475) & 2147483647
+    res := h ^ (h >> 16)
+    if is_pow2 { << res & (cap - 1) }
+    << res % cap
+}
+
+pub fn p27_pairmap_get_raw(k1 &[]int, k2 &[]int, vals &[]int, used &[]int, cap int, a int, b int) int {
+    if cap <= 0 { << -1 }
+    is_pow2 := (cap & (cap - 1)) == 0
+    mask := cap - 1
+    $i := p27_pairmap_bucket_ptr(a, b, cap, is_pow2)
+    start := i
+    up := desc_ptr(rt_addr(used))
+    k1p := desc_ptr(rt_addr(k1))
+    k2p := desc_ptr(rt_addr(k2))
+    vp := desc_ptr(rt_addr(vals))
+    while true {
+        u := rt_load(up + i * 8, 8)
+        if u == 0 { << -1 }
+        if u == 1 && rt_load(k1p + i * 8, 8) == a && rt_load(k2p + i * 8, 8) == b { << rt_load(vp + i * 8, 8) }
+        if is_pow2 { i = (i + 1) & mask } else { i = (i + 1) % cap }
+        if i == start { << -1 }
+    }
+    << -1
+}
+
+pub fn p27_pairmap_put_raw(k1 $&[]int, k2 $&[]int, vals $&[]int, used $&[]int, n_p $&int, cap int, a int, b int, v int) {
+    if cap <= 0 { << }
+    is_pow2 := (cap & (cap - 1)) == 0
+    mask := cap - 1
+    $i := p27_pairmap_bucket_ptr(a, b, cap, is_pow2)
+    start := i
+    up := desc_ptr(rt_addr(used))
+    k1p := desc_ptr(rt_addr(k1))
+    k2p := desc_ptr(rt_addr(k2))
+    vp := desc_ptr(rt_addr(vals))
+    while true {
+        u := rt_load(up + i * 8, 8)
+        if u == 0 {
+            rt_store(k1p + i * 8, 8, a)
+            rt_store(k2p + i * 8, 8, b)
+            rt_store(vp + i * 8, 8, v)
+            rt_store(up + i * 8, 8, 1)
+            *n_p = *n_p + 1
+            <<
+        }
+        if u == 1 && rt_load(k1p + i * 8, 8) == a && rt_load(k2p + i * 8, 8) == b {
+            rt_store(vp + i * 8, 8, v)
+            <<
+        }
+        if is_pow2 { i = (i + 1) & mask } else { i = (i + 1) % cap }
+        if i == start { << }
+    }
+}
+
+pub fn p27_pairmap_grow_raw(k1 $&[]int, k2 $&[]int, vals $&[]int, used $&[]int, n_p $&int, cap_p $&int) {
+    old_cap := *cap_p
+    if old_cap > (9223372036854775807 - 16399) / 16 { fatal_no_memory() }
+    $ncap := old_cap * 2
+    if ncap < 16 { ncap = 16 }
+    nk1 := alloc(ncap * 8)
+    nk2 := alloc(ncap * 8)
+    nvb := alloc(ncap * 8)
+    nub := alloc(ncap * 8)
+    k1d := rt_addr(k1)
+    k2d := rt_addr(k2)
+    vd := rt_addr(vals)
+    ud := rt_addr(used)
+    ok1 := desc_ptr(k1d)
+    ok2 := desc_ptr(k2d)
+    ovb := desc_ptr(vd)
+    oub := desc_ptr(ud)
+    is_pow2 := (ncap & (ncap - 1)) == 0
+    mask := ncap - 1
+    $nn := 0
+    for i in 0:old_cap {
+        if rt_load(oub + i * 8, 8) == 1 {
+            a := rt_load(ok1 + i * 8, 8)
+            b := rt_load(ok2 + i * 8, 8)
+            $j := p27_pairmap_bucket_ptr(a, b, ncap, is_pow2)
+            start := j
+            while true {
+                if rt_load(nub + j * 8, 8) == 0 {
+                    rt_store(nk1 + j * 8, 8, a)
+                    rt_store(nk2 + j * 8, 8, b)
+                    rt_store(nvb + j * 8, 8, rt_load(ovb + i * 8, 8))
+                    rt_store(nub + j * 8, 8, 1)
+                    nn += 1
+                    <-
+                }
+                if is_pow2 { j = (j + 1) & mask } else { j = (j + 1) % ncap }
+                if j == start { <- }
+            }
+        }
+    }
+    if rt_load(k1d + 16, 8) > 0 { free_owned(ok1) }
+    if rt_load(k2d + 16, 8) > 0 { free_owned(ok2) }
+    if rt_load(vd + 16, 8) > 0 { free_owned(ovb) }
+    if rt_load(ud + 16, 8) > 0 { free_owned(oub) }
+    set_desc(k1d, nk1, ncap, ncap)
+    set_desc(k2d, nk2, ncap, ncap)
+    set_desc(vd, nvb, ncap, ncap)
+    set_desc(ud, nub, ncap, ncap)
+    *cap_p = ncap
+    *n_p = nn
+}
+// Phase 28 runtime helpers
+fn p28_xun_utf8_step_ptr(p int, n int, i int, b int) int {
+    if b >= 194 && b < 224 && i + 1 < n && (rt_load(p + i + 1, 1) & 192) == 128 { << 2 }
+    if b >= 224 && b < 240 && i + 2 < n {
+        b1 := rt_load(p + i + 1, 1)
+        b2 := rt_load(p + i + 2, 1)
+        r3 := ((b & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+        if (b1 & 192) == 128 && (b2 & 192) == 128 && r3 >= 2048 && (r3 < 55296 || r3 > 57343) { << 3 }
+    }
+    if b >= 240 && b < 245 && i + 3 < n {
+        b1 := rt_load(p + i + 1, 1)
+        b2 := rt_load(p + i + 2, 1)
+        b3 := rt_load(p + i + 3, 1)
+        r4 := ((b & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)
+        if (b1 & 192) == 128 && (b2 & 192) == 128 && (b3 & 192) == 128 && r4 >= 65536 && r4 <= 1114111 { << 4 }
+    }
+    << 0
+}

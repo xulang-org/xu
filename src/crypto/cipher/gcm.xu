@@ -1,0 +1,465 @@
+@crypto/cipher
+
+
+#errors
+#crypto/aes
+#crypto/subtle
+core #runtime/core
+
+// AES-GCM (SP 800-38D) with 96-bit nonce and 128-bit tag.
+// seal_gcm returns ciphertext || tag; open_gcm verifies then returns plaintext.
+// XU-CT-CLASS: variable-time
+// XU-CT-USE: fixed-shape-only
+// Tag equality uses crypto/subtle's contracted compare.
+// Hardware path dispatches to 4-block pipelined AES-CTR (AES-NI / ARMv8 AESE+AESMC)
+// and carry-less PMULL / PCLMULQDQ GHASH with zero intermediate heap allocations;
+// software fallback uses a branchless 4-bit Shoup table on stack registers.
+
+const MAX_GCM_PLAINTEXT_LEN = 68719476704
+
+pub const GCM_R4_TABLE [16]int = [
+        0x0000 << 48, 0x1c20 << 48, 0x3840 << 48, 0x2460 << 48,
+        0x7080 << 48, 0x6ca0 << 48, 0x48c0 << 48, 0x54e0 << 48,
+        0xe100 << 48, 0xfd20 << 48, 0xd940 << 48, 0xc560 << 48,
+        0x9180 << 48, 0x8da0 << 48, 0xa9c0 << 48, 0xb5e0 << 48
+]
+
+struct GHashState {
+    hi int
+    lo int
+}
+
+pub struct GcmKey {
+    cip aes.Cipher
+    m_hi [16]int
+    m_lo [16]int
+    h_blk [2]int
+    hw_ghash bool
+}
+
+pub fn gcm_load64_be_limit(s &string, off int, limit int) int {
+    << core.gcm_load_be64_ptr_limit(core.str_raw_ptr(s), off, limit)
+}
+
+pub fn ghash_build_table(h_hi int, h_lo int, m_hi $&[16]int, m_lo $&[16]int) {
+    m63 := 9223372036854775807
+    poly := 225 << 56
+    m_hi[8] = h_hi
+    m_lo[8] = h_lo
+    $step := 4
+    while step >= 1 {
+        prev := step * 2
+        p_hi := m_hi[prev]
+        p_lo := m_lo[prev]
+        lsb := p_lo & 1
+        n_lo := ((p_lo >> 1) & m63) | ((p_hi & 1) << 63)
+        n_hi := ((p_hi >> 1) & m63) ^ ((0 - lsb) & poly)
+        m_hi[step] = n_hi
+        m_lo[step] = n_lo
+        step = step >> 1
+    }
+    $sz := 2
+    while sz <= 8 {
+        for j in 1:sz {
+            m_hi[sz + j] = m_hi[sz] ^ m_hi[j]
+            m_lo[sz + j] = m_lo[sz] ^ m_lo[j]
+        }
+        sz = sz * 2
+    }
+}
+
+fn ghash_update_block(st $&GHashState, m_hi &[16]int, m_lo &[16]int, r4 &[16]int, b_hi int, b_lo int) {
+    v_hi := st.hi ^ b_hi
+    v_lo := st.lo ^ b_lo
+    $z_hi := 0
+    $z_lo := 0
+    m60 := 1152921504606846975
+    $w := v_lo
+    for _ in 0:16 {
+        nib := w & 15
+        rem := z_lo & 15
+        z_lo = ((z_lo >> 4) & m60) | ((z_hi & 15) << 60)
+        z_hi = ((z_hi >> 4) & m60) ^ r4[rem]
+        z_hi = z_hi ^ m_hi[nib]
+        z_lo = z_lo ^ m_lo[nib]
+        w = w >> 4
+    }
+    w = v_hi
+    for _ in 0:16 {
+        nib := w & 15
+        rem := z_lo & 15
+        z_lo = ((z_lo >> 4) & m60) | ((z_hi & 15) << 60)
+        z_hi = ((z_hi >> 4) & m60) ^ r4[rem]
+        z_hi = z_hi ^ m_hi[nib]
+        z_lo = z_lo ^ m_lo[nib]
+        w = w >> 4
+    }
+    st.hi = z_hi
+    st.lo = z_lo
+}
+
+fn gcm_ghash_shoup_ptr(st2 $&[2]int, m_hi &[16]int, m_lo &[16]int, aad_ptr int, alen int, ct_ptr int, clen int) {
+    $st := GHashState{hi: 0, lo: 0}
+    $off := 0
+    while off < alen {
+        b_hi := core.gcm_load_be64_ptr_limit(aad_ptr, off, alen)
+        b_lo := core.gcm_load_be64_ptr_limit(aad_ptr, off + 8, alen)
+        ghash_update_block($&st, m_hi, m_lo, &GCM_R4_TABLE, b_hi, b_lo)
+        off += 16
+    }
+    off = 0
+    while off < clen {
+        b_hi := core.gcm_load_be64_ptr_limit(ct_ptr, off, clen)
+        b_lo := core.gcm_load_be64_ptr_limit(ct_ptr, off + 8, clen)
+        ghash_update_block($&st, m_hi, m_lo, &GCM_R4_TABLE, b_hi, b_lo)
+        off += 16
+    }
+    ghash_update_block($&st, m_hi, m_lo, &GCM_R4_TABLE, alen << 3, clen << 3)
+    core.gcm_pack_be64x2(st2, st.hi, st.lo)
+}
+
+fn gcm_ghash_into_arr2(st2 $&[2]int, h_blk &[2]int, use_hw bool, m_hi &[16]int, m_lo &[16]int, aad_ptr int, alen int, ct_ptr int, clen int) {
+    if use_hw {
+        st2[0] = 0
+        st2[1] = 0
+        full_a := alen >> 4
+        if full_a > 0 {
+            if !aes.ghash_hw_blocks_raw(st2, h_blk, aad_ptr, full_a) {
+                gcm_ghash_shoup_ptr(st2, m_hi, m_lo, aad_ptr, alen, ct_ptr, clen)
+                <<
+            }
+        }
+        rem_a := alen & 15
+        if rem_a > 0 {
+            $pad_a := [2]int{0, 0}
+            core.gcm_copy_pad16($&pad_a, aad_ptr + (full_a << 4), rem_a)
+            if !aes.ghash_hw_blocks_raw(st2, h_blk, core.arr2_raw_ptr(&pad_a), 1) {
+                gcm_ghash_shoup_ptr(st2, m_hi, m_lo, aad_ptr, alen, ct_ptr, clen)
+                <<
+            }
+        }
+        full_c := clen >> 4
+        if full_c > 0 {
+            if !aes.ghash_hw_blocks_raw(st2, h_blk, ct_ptr, full_c) {
+                gcm_ghash_shoup_ptr(st2, m_hi, m_lo, aad_ptr, alen, ct_ptr, clen)
+                <<
+            }
+        }
+        rem_c := clen & 15
+        if rem_c > 0 {
+            $pad_c := [2]int{0, 0}
+            core.gcm_copy_pad16($&pad_c, ct_ptr + (full_c << 4), rem_c)
+            if !aes.ghash_hw_blocks_raw(st2, h_blk, core.arr2_raw_ptr(&pad_c), 1) {
+                gcm_ghash_shoup_ptr(st2, m_hi, m_lo, aad_ptr, alen, ct_ptr, clen)
+                <<
+            }
+        }
+        $len_blk := [2]int{0, 0}
+        core.gcm_pack_be64x2($&len_blk, alen << 3, clen << 3)
+        if !aes.ghash_hw_blocks_raw(st2, h_blk, core.arr2_raw_ptr(&len_blk), 1) {
+            gcm_ghash_shoup_ptr(st2, m_hi, m_lo, aad_ptr, alen, ct_ptr, clen)
+        }
+        <<
+    }
+    if core.xuos_ghash_can_hw() {
+        core.xuos_ghash_pclmul_into_arr2(st2, h_blk, aad_ptr, alen, ct_ptr, clen)
+        <<
+    }
+    gcm_ghash_shoup_ptr(st2, m_hi, m_lo, aad_ptr, alen, ct_ptr, clen)
+}
+
+fn gcm_ctr_crypt_ptr(c &aes.Cipher, nonce &string, c_init int, dst_ptr int, src_ptr int, nbytes int) {
+    if nbytes <= 0 {
+        <<
+    }
+    $iv_ctr := [2]int{0, 0}
+    core.gcm_pack_j0_be($&iv_ctr, nonce, c_init)
+    if c.ctr_xor_hw_raw($&iv_ctr, dst_ptr, src_ptr, nbytes) {
+        <<
+    }
+    $ks := [2]int{0, 0}
+    $off := 0
+    $c_val := c_init & 4294967295
+    while off + 16 <= nbytes {
+        core.gcm_set_ctr32_be($&iv_ctr, c_val)
+        c.encrypt_arr2_fast($&ks, &iv_ctr)
+        core.gcm_xor_arr2_stream_ptr(dst_ptr + off, src_ptr + off, &ks, 16)
+        off += 16
+        c_val = (c_val + 1) & 4294967295
+    }
+    if off < nbytes {
+        core.gcm_set_ctr32_be($&iv_ctr, c_val)
+        c.encrypt_arr2_fast($&ks, &iv_ctr)
+        core.gcm_xor_arr2_stream_ptr(dst_ptr + off, src_ptr + off, &ks, nbytes - off)
+    }
+}
+
+fn gcm_eq16(a &string, b &string) bool {
+    << subtle.constant_time_compare(a, b) == 1
+}
+
+fn gcm_throw_param_err(rc int, is_open bool) int {
+    if rc == -1 {
+        >> errors.new("crypto/aes: invalid key size")
+    }
+    if rc == -2 {
+        >> errors.new("crypto/cipher: GCM nonce must be 12 bytes")
+    }
+    if rc == -5 {
+        >> errors.new("crypto/cipher: GCM message too short")
+    }
+    if rc == -3 {
+        if is_open {
+            >> errors.new("crypto/cipher: GCM ciphertext too large")
+        }
+        >> errors.new("crypto/cipher: GCM plaintext too large")
+    }
+    >> errors.new("crypto/cipher: GCM AAD too large")
+}
+
+pub fn empty_gcm() GcmKey {
+    z := make_string(16)
+    cip := aes.new_cipher(&z) >>> (err) {
+        << GcmKey{
+            cip: aes.Cipher{nr: 0, rk: []int{}, sbox: []int{}, inv: []int{}, te: []int{}, td: []int{}, erk: []int{}, drk: []int{}, hw_accel: false, rk_bytes: "", drk_bytes: ""},
+            m_hi: [16]int{},
+            m_lo: [16]int{},
+            h_blk: [2]int{0, 0},
+            hw_ghash: false
+        }
+    }
+    << GcmKey{
+        cip: cip,
+        m_hi: [16]int{},
+        m_lo: [16]int{},
+        h_blk: [2]int{0, 0},
+        hw_ghash: false
+    }
+}
+
+pub fn new_gcm(c aes.Cipher) GcmKey {
+    zero := [2]int{0, 0}
+    $h_blk := [2]int{0, 0}
+    c.encrypt_arr2_fast($&h_blk, &zero)
+    h_hi := core.gcm_load_be64_arr2(&h_blk, 0)
+    h_lo := core.gcm_load_be64_arr2(&h_blk, 1)
+    $m_hi := [16]int{}
+    $m_lo := [16]int{}
+    ghash_build_table(h_hi, h_lo, $&m_hi, $&m_lo)
+    << GcmKey{
+        cip: c,
+        m_hi: m_hi,
+        m_lo: m_lo,
+        h_blk: h_blk,
+        hw_ghash: aes.ghash_hw_supported()
+    }
+}
+
+// Zero-allocation in-place buffer reuse AES-GCM seal: writes ciphertext || 16B tag into `dst` and returns sealed byte length.
+pub fn (g &GcmKey) seal_into(dst $&string, nonce &string, plaintext &string, aad &string) int {
+    if nonce.len != 12 {
+        >> errors.new("crypto/cipher: GCM nonce must be 12 bytes")
+    }
+    pt_len := plaintext.len
+    if pt_len < 0 || pt_len > MAX_GCM_PLAINTEXT_LEN {
+        >> errors.new("crypto/cipher: GCM plaintext too large")
+    }
+    out_len := pt_len + 16
+    dst_ptr := core.string_set_exact_unzeroed(dst, out_len)
+    if pt_len > 0 {
+        gcm_ctr_crypt_ptr(&g.cip, nonce, 2, dst_ptr, core.str_raw_ptr(plaintext), pt_len)
+    }
+    $ghash_blk := [2]int{0, 0}
+    gcm_ghash_into_arr2($&ghash_blk, &g.h_blk, g.hw_ghash, &g.m_hi, &g.m_lo, core.str_raw_ptr(aad), aad.len, dst_ptr, pt_len)
+    $j0_blk := [2]int{0, 0}
+    core.gcm_pack_j0_be($&j0_blk, nonce, 1)
+    $ej_blk := [2]int{0, 0}
+    g.cip.encrypt_arr2_fast($&ej_blk, &j0_blk)
+    core.gcm_xor16_arr2_to_ptr(dst_ptr + pt_len, &ej_blk, &ghash_blk)
+    << out_len
+}
+
+pub fn (g &GcmKey) seal(nonce &string, plaintext &string, aad &string) string {
+    $out := ""
+    _ := g.seal_into($&out, nonce, plaintext, aad) >>>
+    << out
+}
+
+// Zero-allocation in-place buffer reuse AES-GCM open: authenticates 16B tag before writing plaintext into `dst`.
+pub fn (g &GcmKey) open_into(dst $&string, nonce &string, sealed &string, aad &string) int {
+    if nonce.len != 12 {
+        _ := core.string_set_exact_unzeroed(dst, 0)
+        >> errors.new("crypto/cipher: GCM nonce must be 12 bytes")
+    }
+    if sealed.len < 16 {
+        _ := core.string_set_exact_unzeroed(dst, 0)
+        >> errors.new("crypto/cipher: GCM message too short")
+    }
+    ct_len := sealed.len - 16
+    if ct_len > MAX_GCM_PLAINTEXT_LEN {
+        _ := core.string_set_exact_unzeroed(dst, 0)
+        >> errors.new("crypto/cipher: GCM ciphertext too large")
+    }
+    ct_ptr := core.str_raw_ptr(sealed)
+    $ghash_blk := [2]int{0, 0}
+    gcm_ghash_into_arr2($&ghash_blk, &g.h_blk, g.hw_ghash, &g.m_hi, &g.m_lo, core.str_raw_ptr(aad), aad.len, ct_ptr, ct_len)
+    $j0_blk := [2]int{0, 0}
+    core.gcm_pack_j0_be($&j0_blk, nonce, 1)
+    $ej_blk := [2]int{0, 0}
+    g.cip.encrypt_arr2_fast($&ej_blk, &j0_blk)
+    $want_blk := [2]int{0, 0}
+    core.gcm_xor16_arr2_to_ptr(core.arr2_rw_ptr($&want_blk), &ej_blk, &ghash_blk)
+    got_view := core.str_range_view_ro_str(sealed, ct_len, 16)
+    want_view := core.arr2_view_ro_str(&want_blk)
+    if !gcm_eq16(&got_view, &want_view) {
+        _ := core.string_set_exact_unzeroed(dst, 0)
+        >> errors.new("crypto/cipher: GCM authentication failed")
+    }
+    dst_ptr := core.string_set_exact_unzeroed(dst, ct_len)
+    if ct_len > 0 {
+        gcm_ctr_crypt_ptr(&g.cip, nonce, 2, dst_ptr, ct_ptr, ct_len)
+    }
+    << ct_len
+}
+
+pub fn (g &GcmKey) open(nonce &string, sealed &string, aad &string) string {
+    $out := ""
+    _ := g.open_into($&out, nonce, sealed, aad) >>>
+    << out
+}
+
+// High-assurance AES-GCM seal gated by `@pcc` XUPCC001 SP 800-38D parameter & 32-bit counter non-wrap contracts.
+pub fn (g &GcmKey) seal_verified_into(dst $&string, nonce &string, plaintext &string, aad &string) int {
+    rc := verify_gcm_params_contract(g.cip.key_size(), nonce.len, plaintext.len, aad.len)
+    if rc < 0 {
+        _ := core.string_set_exact_unzeroed(dst, 0)
+        _ := gcm_throw_param_err(rc, false) >>>
+    }
+    if verify_gcm_counter_no_wrap_contract(2, plaintext.len) < 0 {
+        _ := core.string_set_exact_unzeroed(dst, 0)
+        >> errors.new("crypto/cipher: GCM 32-bit counter wrap")
+    }
+    n_out := g.seal_into(dst, nonce, plaintext, aad) >>>
+    << n_out
+}
+
+pub fn (g &GcmKey) seal_verified(nonce &string, plaintext &string, aad &string) string {
+    $out := ""
+    _ := g.seal_verified_into($&out, nonce, plaintext, aad) >>>
+    << out
+}
+
+// High-assurance AES-GCM open gated by `@pcc` XUPCC001 SP 800-38D parameter, counter non-wrap, and branchless tag contracts.
+pub fn (g &GcmKey) open_verified_into(dst $&string, nonce &string, sealed &string, aad &string) int {
+    ct_len := verify_gcm_open_contract(g.cip.key_size(), nonce.len, sealed.len, aad.len)
+    if ct_len < 0 {
+        _ := core.string_set_exact_unzeroed(dst, 0)
+        _ := gcm_throw_param_err(ct_len, true) >>>
+    }
+    if verify_gcm_counter_no_wrap_contract(2, ct_len) < 0 {
+        _ := core.string_set_exact_unzeroed(dst, 0)
+        >> errors.new("crypto/cipher: GCM 32-bit counter wrap")
+    }
+    ct_ptr := core.str_raw_ptr(sealed)
+    $ghash_blk := [2]int{0, 0}
+    gcm_ghash_into_arr2($&ghash_blk, &g.h_blk, g.hw_ghash, &g.m_hi, &g.m_lo, core.str_raw_ptr(aad), aad.len, ct_ptr, ct_len)
+    $j0_blk := [2]int{0, 0}
+    core.gcm_pack_j0_be($&j0_blk, nonce, 1)
+    $ej_blk := [2]int{0, 0}
+    g.cip.encrypt_arr2_fast($&ej_blk, &j0_blk)
+    $want_blk := [2]int{0, 0}
+    core.gcm_xor16_arr2_to_ptr(core.arr2_rw_ptr($&want_blk), &ej_blk, &ghash_blk)
+    got_str := core.str_range_view_ro_str(sealed, ct_len, 16)
+    want_str := core.arr2_view_ro_str(&want_blk)
+    got_u8 := core.str_range_view_ro_u8(sealed, ct_len, 16)
+    want_u8 := core.arr2_view_ro_u8(&want_blk)
+    if !gcm_eq16(&got_str, &want_str) || verify_gcm_tag_ct_contract(&got_u8, &want_u8) != 1 {
+        _ := core.string_set_exact_unzeroed(dst, 0)
+        >> errors.new("crypto/cipher: GCM authentication failed")
+    }
+    dst_ptr := core.string_set_exact_unzeroed(dst, ct_len)
+    if ct_len > 0 {
+        gcm_ctr_crypt_ptr(&g.cip, nonce, 2, dst_ptr, ct_ptr, ct_len)
+    }
+    << ct_len
+}
+
+pub fn (g &GcmKey) open_verified(nonce &string, sealed &string, aad &string) string {
+    $out := ""
+    _ := g.open_verified_into($&out, nonce, sealed, aad) >>>
+    << out
+}
+
+pub fn seal_gcm(c &aes.Cipher, nonce &string, plaintext &string, aad &string) string {
+    if nonce.len != 12 {
+        >> errors.new("crypto/cipher: GCM nonce must be 12 bytes")
+    }
+    pt_len := plaintext.len
+    if pt_len < 0 || pt_len > MAX_GCM_PLAINTEXT_LEN {
+        >> errors.new("crypto/cipher: GCM plaintext too large")
+    }
+    zero := [2]int{0, 0}
+    $h_blk := [2]int{0, 0}
+    c.encrypt_arr2_fast($&h_blk, &zero)
+    use_hw := aes.ghash_hw_supported()
+    $m_hi := [16]int{}
+    $m_lo := [16]int{}
+    if !use_hw && !core.xuos_ghash_can_hw() {
+        ghash_build_table(core.gcm_load_be64_arr2(&h_blk, 0), core.gcm_load_be64_arr2(&h_blk, 1), $&m_hi, $&m_lo)
+    }
+    $out := ""
+    dst_ptr := core.string_set_exact_unzeroed($&out, pt_len + 16)
+    if pt_len > 0 {
+        gcm_ctr_crypt_ptr(c, nonce, 2, dst_ptr, core.str_raw_ptr(plaintext), pt_len)
+    }
+    $ghash_blk := [2]int{0, 0}
+    gcm_ghash_into_arr2($&ghash_blk, &h_blk, use_hw, &m_hi, &m_lo, core.str_raw_ptr(aad), aad.len, dst_ptr, pt_len)
+    $j0_blk := [2]int{0, 0}
+    core.gcm_pack_j0_be($&j0_blk, nonce, 1)
+    $ej_blk := [2]int{0, 0}
+    c.encrypt_arr2_fast($&ej_blk, &j0_blk)
+    core.gcm_xor16_arr2_to_ptr(dst_ptr + pt_len, &ej_blk, &ghash_blk)
+    << out
+}
+
+pub fn open_gcm(c &aes.Cipher, nonce &string, sealed &string, aad &string) string {
+    if nonce.len != 12 {
+        >> errors.new("crypto/cipher: GCM nonce must be 12 bytes")
+    }
+    if sealed.len < 16 {
+        >> errors.new("crypto/cipher: GCM message too short")
+    }
+    ct_len := sealed.len - 16
+    if ct_len > MAX_GCM_PLAINTEXT_LEN {
+        >> errors.new("crypto/cipher: GCM ciphertext too large")
+    }
+    zero := [2]int{0, 0}
+    $h_blk := [2]int{0, 0}
+    c.encrypt_arr2_fast($&h_blk, &zero)
+    use_hw := aes.ghash_hw_supported()
+    $m_hi := [16]int{}
+    $m_lo := [16]int{}
+    if !use_hw && !core.xuos_ghash_can_hw() {
+        ghash_build_table(core.gcm_load_be64_arr2(&h_blk, 0), core.gcm_load_be64_arr2(&h_blk, 1), $&m_hi, $&m_lo)
+    }
+    ct_ptr := core.str_raw_ptr(sealed)
+    $ghash_blk := [2]int{0, 0}
+    gcm_ghash_into_arr2($&ghash_blk, &h_blk, use_hw, &m_hi, &m_lo, core.str_raw_ptr(aad), aad.len, ct_ptr, ct_len)
+    $j0_blk := [2]int{0, 0}
+    core.gcm_pack_j0_be($&j0_blk, nonce, 1)
+    $ej_blk := [2]int{0, 0}
+    c.encrypt_arr2_fast($&ej_blk, &j0_blk)
+    $want_blk := [2]int{0, 0}
+    core.gcm_xor16_arr2_to_ptr(core.arr2_rw_ptr($&want_blk), &ej_blk, &ghash_blk)
+    got_view := core.str_range_view_ro_str(sealed, ct_len, 16)
+    want_view := core.arr2_view_ro_str(&want_blk)
+    if !gcm_eq16(&got_view, &want_view) {
+        >> errors.new("crypto/cipher: GCM authentication failed")
+    }
+    $out := ""
+    dst_ptr := core.string_set_exact_unzeroed($&out, ct_len)
+    if ct_len > 0 {
+        gcm_ctr_crypt_ptr(c, nonce, 2, dst_ptr, ct_ptr, ct_len)
+    }
+    << out
+}

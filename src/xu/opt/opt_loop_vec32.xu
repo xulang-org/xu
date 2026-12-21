@@ -1,0 +1,1916 @@
+@xu/opt
+
+#xu/mir
+
+// Predicated 4x32-bit SIMD Loop Auto-Vectorizer (VPlan-style, VF = 4).
+//
+// Targets counted unit-step upward inner loops matched by `unroll_match_loop`
+// + `unroll_find_fwd_red` with narrow element memory accesses (u8/i8/u16/i16/u32/i32)
+// and 32-bit bounded integer arithmetic, bitwise ops, shifts, wide constant
+// multiply-shifts ((x * M) >> sh for Barrett/division), and predicated `MI_SELECT`
+// conditionals. Keeps loop-invariant splats outside the loop and checks full-span
+// runtime pointer disjointness plus optional guarded u15 invariant bounds in guard `g`.
+
+struct Lv32Plan {
+    ok bool
+    seq_ii []int
+    seq_role []int // 0=normal, 1=skip, 2=fwd_load
+    seq_idx []int
+    ptr_stride []int // 0=unused, 1/2/4=byte stride per element
+    // Per seq_ii metadata (same length as seq_ii):
+    fused_skip []bool
+    wmul_mode []int // 0=none, 1=smulh+sshr, 2=umulh+ushr, 3=(x*hi+umulh)>>ushr
+    wmul_x []int
+    wmul_m []int
+    wmul_sh []int
+    sel_mode []int // 0=full, 1=t=f+d, 2=t=f-d, 3=f=t+d, 4=f=t-d
+    sel_base []int
+    sel_delta []int
+    // Invariants & splats:
+    inv_locals []int
+    inv_temps []int
+    inv_consts []int
+    guard_u15_temps []int
+    // Optional single 4xi32 BIN_ADD reduction (store-free loops):
+    has_red bool
+    red_loc int
+    red_term_t int
+    red_cond_t int
+    red_swap_sel bool
+    red_max_trips int
+    red_nonneg_fast bool
+    // Alias pairs between (store_fi_i, any_fi_j) with fi_i != fi_j:
+    al_fi1 []int
+    al_off1 []int
+    al_st1 []int
+    al_fi2 []int
+    al_off2 []int
+    al_st2 []int
+}
+
+fn lv32_bad_plan() Lv32Plan {
+    << Lv32Plan{
+        ok: false,
+        seq_ii: []int{},
+        seq_role: []int{},
+        seq_idx: []int{},
+        ptr_stride: []int{},
+        fused_skip: []bool{},
+        wmul_mode: []int{},
+        wmul_x: []int{},
+        wmul_m: []int{},
+        wmul_sh: []int{},
+        sel_mode: []int{},
+        sel_base: []int{},
+        sel_delta: []int{},
+        inv_locals: []int{},
+        inv_temps: []int{},
+        inv_consts: []int{},
+        guard_u15_temps: []int{},
+        has_red: false,
+        red_loc: -1,
+        red_term_t: -1,
+        red_cond_t: -1,
+        red_swap_sel: false,
+        red_max_trips: 0,
+        red_nonneg_fast: false,
+        al_fi1: []int{},
+        al_off1: []int{},
+        al_st1: []int{},
+        al_fi2: []int{},
+        al_off2: []int{},
+        al_st2: []int{}
+    }
+}
+
+fn lv32_i32_min() int {
+    << -2147483648
+}
+
+fn lv32_i32_max() int {
+    << 2147483647
+}
+
+fn lv32_u32_max() int {
+    << 4294967295
+}
+
+fn lv32_i64_max() int {
+    << 9223372036854775807
+}
+
+fn lv32_i64_min() int {
+    << -9223372036854775807 - 1
+}
+
+fn lv32_fits_i32(lo int, hi int) bool {
+    << lo >= lv32_i32_min() && hi <= lv32_i32_max() && lo <= hi
+}
+
+fn lv32_width_stride(d int) int {
+    if d == 1 || d == -1 { << 1 }
+    if d == 2 || d == -2 { << 2 }
+    if d == 4 || d == -4 { << 4 }
+    << 0
+}
+
+fn lv32_width_bounds(d int, out_lo $&int, out_hi $&int) bool {
+    if d == 1 {
+        *out_lo = 0
+        *out_hi = 255
+        << true
+    }
+    if d == -1 {
+        *out_lo = -128
+        *out_hi = 127
+        << true
+    }
+    if d == 2 {
+        *out_lo = 0
+        *out_hi = 65535
+        << true
+    }
+    if d == -2 {
+        *out_lo = -32768
+        *out_hi = 32767
+        << true
+    }
+    if d == 4 {
+        *out_lo = 0
+        *out_hi = lv32_u32_max()
+        << true
+    }
+    if d == -4 {
+        *out_lo = lv32_i32_min()
+        *out_hi = lv32_i32_max()
+        << true
+    }
+    << false
+}
+
+fn lv32_safe_add(a int, b int, out $&int) bool {
+    imax := lv32_i64_max()
+    imin := lv32_i64_min()
+    if b > 0 && a > imax - b { << false }
+    if b < 0 && a < imin - b { << false }
+    *out = a + b
+    << true
+}
+
+fn lv32_safe_sub(a int, b int, out $&int) bool {
+    imin := lv32_i64_min()
+    if b == imin { << false }
+    << lv32_safe_add(a, 0 - b, out)
+}
+
+fn lv32_safe_mul(a int, b int, out $&int) bool {
+    if a == 0 || b == 0 {
+        *out = 0
+        << true
+    }
+    imax := lv32_i64_max()
+    imin := lv32_i64_min()
+    if (a == imin && b == -1) || (b == imin && a == -1) { << false }
+    $aa := a
+    if aa < 0 {
+        if aa == imin { << false }
+        aa = 0 - aa
+    }
+    $bb := b
+    if bb < 0 {
+        if bb == imin { << false }
+        bb = 0 - bb
+    }
+    if bb <= 0 { << false }
+    if aa > imax / bb { << false }
+    *out = a * b
+    << true
+}
+
+fn lv32_mul_range(alo int, ahi int, blo int, bhi int, out_lo $&int, out_hi $&int) bool {
+    $c0 := 0
+    $c1 := 0
+    $c2 := 0
+    $c3 := 0
+    if !lv32_safe_mul(alo, blo, $&c0) || !lv32_safe_mul(alo, bhi, $&c1) ||
+       !lv32_safe_mul(ahi, blo, $&c2) || !lv32_safe_mul(ahi, bhi, $&c3) {
+        << false
+    }
+    $lo := c0
+    $hi := c0
+    if c1 < lo { lo = c1 }
+    if c2 < lo { lo = c2 }
+    if c3 < lo { lo = c3 }
+    if c1 > hi { hi = c1 }
+    if c2 > hi { hi = c2 }
+    if c3 > hi { hi = c3 }
+    *out_lo = lo
+    *out_hi = hi
+    << true
+}
+
+fn lv32_add_u32(arr $&[]int, val int) int {
+    // Store signed 32-bit bit pattern normalized in 64-bit signed range [I32_MIN, I32_MAX] or uint32.
+    for i in 0:arr.len {
+        if arr[i] == val { << i }
+    }
+    arr.push(val)
+    << arr.len - 1
+}
+
+fn lv32_inv_range(f &mir.MFn, lp &mir.LoopInfo, def_cnt &[]int, def_blk &[]int, def_ii &[]int, v int, guard_u15_temps $&[]int, allow_guard bool, out_lo $&int, out_hi $&int) bool {
+    $cv := 0
+    if opt_peeled_const_val(f, def_cnt, def_ii, v, $&cv) {
+        *out_lo = cv
+        *out_hi = cv
+        << lv32_fits_i32(cv, cv)
+    }
+    for gi in 0:guard_u15_temps.len {
+        if guard_u15_temps[gi] == v {
+            *out_lo = 0
+            *out_hi = 32767
+            << true
+        }
+    }
+    if !(v >= 0 && v < def_cnt.len && def_cnt[v] == 1 && !in_loop(lp, def_blk[v]) && def_ii[v] >= 0) {
+        << false
+    }
+    $cur := v
+    for _ in 0:4 {
+        if cur < 0 || cur >= def_cnt.len || def_cnt[cur] != 1 || def_ii[cur] < 0 { <- }
+        cii := def_ii[cur]
+        cins := &f.instrs[cii]
+        if cins.kind == mir.MI_COPY {
+            if cins.b <= -2 {
+                kv := lp_cval(f, cins.b)
+                *out_lo = kv
+                *out_hi = kv
+                << lv32_fits_i32(kv, kv)
+            }
+            cur = cins.b
+            ->
+        }
+        if cins.kind == mir.MI_LOAD_PTR {
+            if allow_guard && cins.d == 2 {
+                if guard_u15_temps.len < 2 {
+                    guard_u15_temps.push(v)
+                    *out_lo = 0
+                    *out_hi = 32767
+                    << true
+                }
+            }
+            << lv32_width_bounds(cins.d, out_lo, out_hi)
+        }
+        if cins.kind == mir.MI_BIN && cins.b == mir.BIN_AND {
+            $m := 0
+            if opt_peeled_const_val(f, def_cnt, def_ii, cins.d, $&m) && m >= 0 && m <= lv32_i32_max() {
+                *out_lo = 0
+                *out_hi = m
+                << true
+            }
+            if opt_peeled_const_val(f, def_cnt, def_ii, cins.c, $&m) && m >= 0 && m <= lv32_i32_max() {
+                *out_lo = 0
+                *out_hi = m
+                << true
+            }
+        }
+        <-
+    }
+    << false
+}
+
+fn lv32_check_val(
+    f &mir.MFn, lp &mir.LoopInfo, def_cnt &[]int, def_blk &[]int, def_ii &[]int, nt0 int,
+    t_in_seq &[]bool, t_role &[]int, t_lo &[]int, t_hi &[]int, t_is_mask &[]bool,
+    fwd_used $&[]bool, fwd_stride &[]int, inv_temps $&[]int, inv_consts $&[]int,
+    guard_u15_temps $&[]int, allow_guard bool, need_i32 bool, v int,
+    out_lo $&int, out_hi $&int, out_mask $&bool
+) bool {
+    $cv := 0
+    if opt_peeled_const_val(f, def_cnt, def_ii, v, $&cv) {
+        if !lv32_fits_i32(cv, cv) { << false }
+        lv32_add_u32(inv_consts, cv)
+        *out_lo = cv
+        *out_hi = cv
+        *out_mask = false
+        << true
+    }
+    if v < 0 || v >= nt0 { << false }
+    if t_in_seq[v] {
+        r := t_role[v]
+        if r == 2 { << false } // pointer IV used as arithmetic value not supported in lv32
+        if t_is_mask[v] && need_i32 { << false }
+        *out_lo = t_lo[v]
+        *out_hi = t_hi[v]
+        *out_mask = t_is_mask[v]
+        if need_i32 && !lv32_fits_i32(*out_lo, *out_hi) { << false }
+        << true
+    }
+    if def_cnt[v] == 1 && !in_loop(lp, def_blk[v]) {
+        if !lv32_inv_range(f, lp, def_cnt, def_blk, def_ii, v, guard_u15_temps, allow_guard, out_lo, out_hi) {
+            << false
+        }
+        if !lv32_fits_i32(*out_lo, *out_hi) { << false }
+        lv32_add_u32(inv_temps, v)
+        *out_mask = false
+        << true
+    }
+    << false
+}
+
+fn lv32_is_icmp(op int) bool {
+    << op == mir.BIN_EQ || op == mir.BIN_NE || op == mir.BIN_LT || op == mir.BIN_LE || op == mir.BIN_GT || op == mir.BIN_GE
+}
+
+fn lv32_v32_cmp_op(op int) int {
+    if op == mir.BIN_EQ { << mir.BIN_V32_EQ }
+    if op == mir.BIN_NE { << mir.BIN_V32_NE }
+    if op == mir.BIN_LT { << mir.BIN_V32_LT }
+    if op == mir.BIN_LE { << mir.BIN_V32_LE }
+    if op == mir.BIN_GT { << mir.BIN_V32_GT }
+    << mir.BIN_V32_GE
+}
+
+fn lv32_match_loop(f &mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, addr_taken &[]bool, def_cnt &[]int, def_blk &[]int, def_ii &[]int, use_cnt &[]int, fwds &[]UnrollFwd, reds &[]UnrollRed) Lv32Plan {
+    if !spec.ok || spec.is_down || spec.is_ne || spec.neg_sub { << lv32_bad_plan() }
+    if !(spec.step.kind == 0 && lp_is_const(f, spec.step.v1) && lp_cval(f, spec.step.v1) == 1) {
+        << lv32_bad_plan()
+    }
+    if reds.len > 1 || fwds.len < 2 || fwds.len > 5 { << lv32_bad_plan() }
+    if reds.len == 1 && reds[0].op != mir.BIN_ADD { << lv32_bad_plan() }
+
+    h := spec.h
+    body := spec.body
+    nt0 := f.temps.len
+
+    $seq_ii := []int{}
+    $seq_role := []int{}
+    $seq_idx := []int{}
+    lp_collect_vec_seq(f, spec, fwds, reds, 2, $&seq_ii, $&seq_role, $&seq_idx)
+    if seq_ii.len == 0 || seq_ii.len > 48 { << lv32_bad_plan() }
+
+    $ptr_stride := []int{}
+    $fwd_used := []bool{}
+    for fi in 0:fwds.len {
+        df := &fwds[fi]
+        $st := 0
+        if fi > 0 && !df.neg_sub && df.delta.kind == 0 && lp_is_const(f, df.delta.v1) {
+            dval := lp_cval(f, df.delta.v1)
+            if dval == 1 || dval == 2 || dval == 4 { st = dval }
+        }
+        ptr_stride.push(st)
+        fwd_used.push(false)
+    }
+
+    $seq_pos := []int{}
+    for _ in 0:f.instrs.len { seq_pos.push(-1) }
+    $fused_skip := []bool{}
+    $wmul_mode := []int{}
+    $wmul_x := []int{}
+    $wmul_m := []int{}
+    $wmul_sh := []int{}
+    $wmul_base := []int{}
+    $sel_mode := []int{}
+    $sel_base := []int{}
+    $sel_delta := []int{}
+    for si in 0:seq_ii.len {
+        ii := seq_ii[si]
+        if ii >= 0 && ii < seq_pos.len && seq_role[si] == 0 {
+            seq_pos[ii] = si
+        }
+        fused_skip.push(false)
+        wmul_mode.push(0)
+        wmul_x.push(-1)
+        wmul_m.push(0)
+        wmul_sh.push(0)
+        wmul_base.push(-1)
+        sel_mode.push(0)
+        sel_base.push(-1)
+        sel_delta.push(-1)
+    }
+
+    // Pre-scan 1: match wide multiply-shift (pm = x * M; q = pm >> sh) with sh in 32..62.
+    for si in 0:seq_ii.len {
+        if seq_role[si] != 0 { -> }
+        s_ii := seq_ii[si]
+        ins := &f.instrs[s_ii]
+        if ins.kind != mir.MI_BIN || ins.b != mir.BIN_SHR || mir.mfn_sval_eq(f, ins.sym, "u32") { -> }
+        $sh := 0
+        if !opt_peeled_const_val(f, def_cnt, def_ii, ins.d, $&sh) || sh < 32 || sh > 62 { -> }
+        pm := ins.c
+        if pm < 0 || pm >= nt0 || pm >= def_cnt.len || pm >= use_cnt.len { -> }
+        if def_cnt[pm] != 1 || use_cnt[pm] != 1 || def_ii[pm] < 0 { -> }
+        mii := def_ii[pm]
+        ms := seq_pos[mii]
+        if ms < 0 || ms >= si { -> }
+        mins := &f.instrs[mii]
+        if mins.kind != mir.MI_BIN || mins.b != mir.BIN_MUL { -> }
+        $mx := -1
+        $mv := 0
+        if opt_peeled_const_val(f, def_cnt, def_ii, mins.d, $&mv) && mv > 0 {
+            mx = mins.c
+        } else if opt_peeled_const_val(f, def_cnt, def_ii, mins.c, $&mv) && mv > 0 {
+            mx = mins.d
+        } else {
+            ->
+        }
+        fused_skip[ms] = true
+        wmul_mode[si] = 1
+        wmul_x[si] = mx
+        wmul_m[si] = mv
+        wmul_sh[si] = sh
+    }
+
+    // Pre-scan 2: match MI_SELECT conditional add/sub delta absorption.
+    for si in 0:seq_ii.len {
+        if seq_role[si] != 0 { -> }
+        s_ii := seq_ii[si]
+        ins := &f.instrs[s_ii]
+        if ins.kind != mir.MI_SELECT { -> }
+        t_v := ins.c
+        f_v := ins.d
+        $matched := false
+        if t_v >= 0 && t_v < nt0 && t_v < def_cnt.len && t_v < use_cnt.len &&
+           def_cnt[t_v] == 1 && use_cnt[t_v] == 1 && def_ii[t_v] >= 0 {
+            dii := def_ii[t_v]
+            ds := seq_pos[dii]
+            if ds >= 0 && ds < si && !fused_skip[ds] {
+                dins := &f.instrs[dii]
+                if dins.kind == mir.MI_BIN && dins.b == mir.BIN_ADD {
+                    if dins.c == f_v {
+                        fused_skip[ds] = true
+                        sel_mode[si] = 1
+                        sel_base[si] = f_v
+                        sel_delta[si] = dins.d
+                        matched = true
+                    } else if dins.d == f_v {
+                        fused_skip[ds] = true
+                        sel_mode[si] = 1
+                        sel_base[si] = f_v
+                        sel_delta[si] = dins.c
+                        matched = true
+                    }
+                } else if dins.kind == mir.MI_BIN && dins.b == mir.BIN_SUB && dins.c == f_v {
+                    fused_skip[ds] = true
+                    sel_mode[si] = 2
+                    sel_base[si] = f_v
+                    sel_delta[si] = dins.d
+                    matched = true
+                }
+            }
+        }
+        if !matched && f_v >= 0 && f_v < nt0 && f_v < def_cnt.len && f_v < use_cnt.len &&
+           def_cnt[f_v] == 1 && use_cnt[f_v] == 1 && def_ii[f_v] >= 0 {
+            dii := def_ii[f_v]
+            ds := seq_pos[dii]
+            if ds >= 0 && ds < si && !fused_skip[ds] {
+                dins := &f.instrs[dii]
+                if dins.kind == mir.MI_BIN && dins.b == mir.BIN_ADD {
+                    if dins.c == t_v {
+                        fused_skip[ds] = true
+                        sel_mode[si] = 3
+                        sel_base[si] = t_v
+                        sel_delta[si] = dins.d
+                    } else if dins.d == t_v {
+                        fused_skip[ds] = true
+                        sel_mode[si] = 3
+                        sel_base[si] = t_v
+                        sel_delta[si] = dins.c
+                    }
+                } else if dins.kind == mir.MI_BIN && dins.b == mir.BIN_SUB && dins.c == t_v {
+                    fused_skip[ds] = true
+                    sel_mode[si] = 4
+                    sel_base[si] = t_v
+                    sel_delta[si] = dins.d
+                }
+            }
+        }
+    }
+
+    // Track per-temp provenance, interval bounds, and per-sequence validation.
+    $t_in_seq := []bool{}
+    $t_role := []int{}
+    $t_ridx := []int{}
+    $t_lo := []int{}
+    $t_hi := []int{}
+    $t_is_mask := []bool{}
+    $t_wmul_si := []int{}
+    for _ in 0:nt0 {
+        t_in_seq.push(false)
+        t_role.push(-1)
+        t_ridx.push(-1)
+        t_lo.push(0)
+        t_hi.push(-1)
+        t_is_mask.push(false)
+        t_wmul_si.push(-1)
+    }
+
+    $inv_locals := []int{}
+    $inv_temps := []int{}
+    $inv_consts := []int{}
+    $guard_u15_temps := []int{}
+
+    $acc_fi := []int{}
+    $acc_off := []int{}
+    $acc_stride := []int{}
+    $acc_is_store := []bool{}
+    $n_stores := 0
+    $red_checked := false
+    $red_lo := 0
+    $red_hi := -1
+
+    for si in 0:seq_ii.len {
+        ii := seq_ii[si]
+        role := seq_role[si]
+        ins := &f.instrs[ii]
+        if role == 1 {
+            if reds.len == 1 {
+                if reds[0].sel_ii < 0 && ii == reds[0].add_ii {
+                    $rmk := false
+                    if !lv32_check_val(f, lp, def_cnt, def_blk, def_ii, nt0, &t_in_seq, &t_role, &t_lo, &t_hi, &t_is_mask, $&fwd_used, &ptr_stride, $&inv_temps, $&inv_consts, $&guard_u15_temps, true, true, reds[0].term_t, $&red_lo, $&red_hi, $&rmk) {
+                        << lv32_bad_plan()
+                    }
+                    red_checked = true
+                } else if reds[0].sel_ii >= 0 && ii == reds[0].sel_ii {
+                    $clo0 := 0
+                    $chi0 := -1
+                    $cmk0 := false
+                    $tlo0 := 0
+                    $thi0 := -1
+                    $tmk0 := false
+                    if !lv32_check_val(f, lp, def_cnt, def_blk, def_ii, nt0, &t_in_seq, &t_role, &t_lo, &t_hi, &t_is_mask, $&fwd_used, &ptr_stride, $&inv_temps, $&inv_consts, $&guard_u15_temps, false, false, reds[0].cond_t, $&clo0, $&chi0, $&cmk0) ||
+                       !cmk0 ||
+                       !lv32_check_val(f, lp, def_cnt, def_blk, def_ii, nt0, &t_in_seq, &t_role, &t_lo, &t_hi, &t_is_mask, $&fwd_used, &ptr_stride, $&inv_temps, $&inv_consts, $&guard_u15_temps, true, true, reds[0].term_t, $&tlo0, $&thi0, $&tmk0) {
+                        << lv32_bad_plan()
+                    }
+                    red_lo = tlo0
+                    if red_lo > 0 { red_lo = 0 }
+                    red_hi = thi0
+                    if red_hi < 0 { red_hi = 0 }
+                    red_checked = true
+                }
+            }
+            ->
+        }
+        if role == 2 {
+            fi := seq_idx[si]
+            if fi > 0 && ptr_stride[fi] == 0 { << lv32_bad_plan() }
+            if ins.a >= 0 && ins.a < nt0 {
+                t_in_seq[ins.a] = true
+                t_role[ins.a] = 2
+                t_ridx[ins.a] = fi
+            }
+            ->
+        }
+        k := ins.kind
+        if k == mir.MI_NOP { -> }
+        if fused_skip[si] { -> }
+        if k == mir.MI_LOAD_LOCAL {
+            if ins.c <= 0 && ins.b >= 0 && ins.b < addr_taken.len && !addr_taken[ins.b] &&
+               loop_stores_local(f, lp, ins.b) == 0 && ins.a >= 0 && ins.a < nt0 && inv_locals.len < 2 {
+                lv_add_unique($&inv_locals, ins.b)
+                t_in_seq[ins.a] = true
+                t_role[ins.a] = 0
+                t_ridx[ins.a] = si
+                t_lo[ins.a] = -32768
+                t_hi[ins.a] = 32767
+                t_is_mask[ins.a] = false
+                ->
+            }
+            << lv32_bad_plan()
+        }
+        if k == mir.MI_COPY {
+            $lo := 0
+            $hi := -1
+            $mk := false
+            if !lv32_check_val(f, lp, def_cnt, def_blk, def_ii, nt0, &t_in_seq, &t_role, &t_lo, &t_hi, &t_is_mask, $&fwd_used, &ptr_stride, $&inv_temps, $&inv_consts, $&guard_u15_temps, false, false, ins.b, $&lo, $&hi, $&mk) {
+                << lv32_bad_plan()
+            }
+            if ins.a >= 0 && ins.a < nt0 {
+                t_in_seq[ins.a] = true
+                t_role[ins.a] = 0
+                t_ridx[ins.a] = si
+                t_lo[ins.a] = lo
+                t_hi[ins.a] = hi
+                t_is_mask[ins.a] = mk
+            }
+            ->
+        }
+        if k == mir.MI_LOAD_PTR {
+            stride := lv32_width_stride(ins.d)
+            if stride == 0 || ins.b < 0 || ins.b >= nt0 || !t_in_seq[ins.b] || t_role[ins.b] != 2 {
+                << lv32_bad_plan()
+            }
+            fi := t_ridx[ins.b]
+            if ptr_stride[fi] != stride { << lv32_bad_plan() }
+            if !((ins.c >= -256 && ins.c <= 240) || (ins.c >= 0 && ins.c <= 16380 && (ins.c & (stride * 4 - 1)) == 0)) { << lv32_bad_plan() }
+            $lo := 0
+            $hi := -1
+            if !lv32_width_bounds(ins.d, $&lo, $&hi) { << lv32_bad_plan() }
+            fwd_used[fi] = true
+            acc_fi.push(fi)
+            acc_off.push(ins.c)
+            acc_stride.push(stride)
+            acc_is_store.push(false)
+            if ins.a >= 0 && ins.a < nt0 {
+                t_in_seq[ins.a] = true
+                t_role[ins.a] = 0
+                t_ridx[ins.a] = si
+                t_lo[ins.a] = lo
+                t_hi[ins.a] = hi
+            }
+            ->
+        }
+        if k == mir.MI_STORE_PTR {
+            stride := lv32_width_stride(ins.d)
+            if stride == 0 || ins.a < 0 || ins.a >= nt0 || !t_in_seq[ins.a] || t_role[ins.a] != 2 {
+                << lv32_bad_plan()
+            }
+            fi := t_ridx[ins.a]
+            if ptr_stride[fi] != stride { << lv32_bad_plan() }
+            if !((ins.c >= -256 && ins.c <= 240) || (ins.c >= 0 && ins.c <= 16380 && (ins.c & (stride * 4 - 1)) == 0)) { << lv32_bad_plan() }
+            $vlo := 0
+            $vhi := -1
+            $vmk := false
+            if !lv32_check_val(f, lp, def_cnt, def_blk, def_ii, nt0, &t_in_seq, &t_role, &t_lo, &t_hi, &t_is_mask, $&fwd_used, &ptr_stride, $&inv_temps, $&inv_consts, $&guard_u15_temps, true, true, ins.b, $&vlo, $&vhi, $&vmk) {
+                << lv32_bad_plan()
+            }
+            fwd_used[fi] = true
+            acc_fi.push(fi)
+            acc_off.push(ins.c)
+            acc_stride.push(stride)
+            acc_is_store.push(true)
+            n_stores += 1
+            ->
+        }
+        if k == mir.MI_SELECT {
+            sm := sel_mode[si]
+            $clo := 0
+            $chi := -1
+            $cmk := false
+            if !lv32_check_val(f, lp, def_cnt, def_blk, def_ii, nt0, &t_in_seq, &t_role, &t_lo, &t_hi, &t_is_mask, $&fwd_used, &ptr_stride, $&inv_temps, $&inv_consts, $&guard_u15_temps, false, false, ins.b, $&clo, $&chi, $&cmk) {
+                << lv32_bad_plan()
+            }
+            if !cmk { << lv32_bad_plan() }
+            $rlo := 0
+            $rhi := -1
+            if sm == 0 {
+                $tlo := 0
+                $thi := -1
+                $tmk := false
+                $flo := 0
+                $fhi := -1
+                $fmk := false
+                if !lv32_check_val(f, lp, def_cnt, def_blk, def_ii, nt0, &t_in_seq, &t_role, &t_lo, &t_hi, &t_is_mask, $&fwd_used, &ptr_stride, $&inv_temps, $&inv_consts, $&guard_u15_temps, true, true, ins.c, $&tlo, $&thi, $&tmk) ||
+                   !lv32_check_val(f, lp, def_cnt, def_blk, def_ii, nt0, &t_in_seq, &t_role, &t_lo, &t_hi, &t_is_mask, $&fwd_used, &ptr_stride, $&inv_temps, $&inv_consts, $&guard_u15_temps, true, true, ins.d, $&flo, $&fhi, $&fmk) {
+                    << lv32_bad_plan()
+                }
+                rlo = tlo
+                if flo < rlo { rlo = flo }
+                rhi = thi
+                if fhi > rhi { rhi = fhi }
+            } else {
+                $blo := 0
+                $bhi := -1
+                $bmk := false
+                $dlo := 0
+                $dhi := -1
+                $dmk := false
+                if !lv32_check_val(f, lp, def_cnt, def_blk, def_ii, nt0, &t_in_seq, &t_role, &t_lo, &t_hi, &t_is_mask, $&fwd_used, &ptr_stride, $&inv_temps, $&inv_consts, $&guard_u15_temps, true, true, sel_base[si], $&blo, $&bhi, $&bmk) ||
+                   !lv32_check_val(f, lp, def_cnt, def_blk, def_ii, nt0, &t_in_seq, &t_role, &t_lo, &t_hi, &t_is_mask, $&fwd_used, &ptr_stride, $&inv_temps, $&inv_consts, $&guard_u15_temps, true, true, sel_delta[si], $&dlo, $&dhi, $&dmk) {
+                    << lv32_bad_plan()
+                }
+                $alt_lo := 0
+                $alt_hi := 0
+                if sm == 1 || sm == 3 {
+                    if !lv32_safe_add(blo, dlo, $&alt_lo) || !lv32_safe_add(bhi, dhi, $&alt_hi) { << lv32_bad_plan() }
+                } else {
+                    if !lv32_safe_sub(blo, dhi, $&alt_lo) || !lv32_safe_sub(bhi, dlo, $&alt_hi) { << lv32_bad_plan() }
+                }
+                if !lv32_fits_i32(alt_lo, alt_hi) { << lv32_bad_plan() }
+                rlo = blo
+                if alt_lo < rlo { rlo = alt_lo }
+                rhi = bhi
+                if alt_hi > rhi { rhi = alt_hi }
+                // Refine wrap-around select bounds:
+                //   base < 0 ? base + C : base  -> [max(0, alt_lo), max(C - 1, bhi)]
+                //   base >= C ? base - C : base -> [min(0, blo), max(C - 1, alt_hi)]
+                if dlo == dhi && dlo > 0 && ins.b >= 0 && ins.b < def_cnt.len && def_cnt[ins.b] == 1 && def_ii[ins.b] >= 0 {
+                    c_i := def_ii[ins.b]
+                    cins := &f.instrs[c_i]
+                    if cins.kind == mir.MI_BIN && !mir.mfn_sval_eq(f, cins.sym, "u") && !mir.mfn_sval_eq(f, cins.sym, "u32") {
+                        cv_chk := 0
+                        sb := sel_base[si]
+                        $k_chk := 0
+                        if sm == 1 &&
+                           ((cins.b == mir.BIN_LT && cins.c == sb && opt_peeled_const_val(f, def_cnt, def_ii, cins.d, $&k_chk) && k_chk == 0) ||
+                            (cins.b == mir.BIN_GT && cins.d == sb && opt_peeled_const_val(f, def_cnt, def_ii, cins.c, $&k_chk) && k_chk == 0)) {
+                            $lo_true := alt_lo
+                            if lo_true < 0 && blo > 0 { lo_true = blo }
+                            $lo_false := 0
+                            if blo > 0 { lo_false = blo }
+                            $nlo := lo_true
+                            if lo_false < nlo { nlo = lo_false }
+                            $nhi := dlo - 1
+                            if bhi > nhi { nhi = bhi }
+                            if nlo > rlo { rlo = nlo }
+                            if nhi < rhi { rhi = nhi }
+                        } else if sm == 2 &&
+                                  ((cins.b == mir.BIN_GE && cins.c == sb && opt_peeled_const_val(f, def_cnt, def_ii, cins.d, $&k_chk) && k_chk == dlo) ||
+                                   (cins.b == mir.BIN_LE && cins.d == sb && opt_peeled_const_val(f, def_cnt, def_ii, cins.c, $&k_chk) && k_chk == dlo)) {
+                            $nlo := 0
+                            if blo < 0 { nlo = blo }
+                            $nhi := dlo - 1
+                            if alt_hi > nhi { nhi = alt_hi }
+                            if nlo > rlo { rlo = nlo }
+                            if nhi < rhi { rhi = nhi }
+                        }
+                    }
+                }
+            }
+            if ins.a >= 0 && ins.a < nt0 {
+                t_in_seq[ins.a] = true
+                t_role[ins.a] = 0
+                t_ridx[ins.a] = si
+                t_lo[ins.a] = rlo
+                t_hi[ins.a] = rhi
+            }
+            ->
+        }
+        if k == mir.MI_BIN {
+            if wmul_mode[si] != 0 {
+                mx := wmul_x[si]
+                mv := wmul_m[si]
+                sh := wmul_sh[si]
+                $xlo := 0
+                $xhi := -1
+                $xmk := false
+                if !lv32_check_val(f, lp, def_cnt, def_blk, def_ii, nt0, &t_in_seq, &t_role, &t_lo, &t_hi, &t_is_mask, $&fwd_used, &ptr_stride, $&inv_temps, $&inv_consts, $&guard_u15_temps, true, true, mx, $&xlo, $&xhi, $&xmk) {
+                    << lv32_bad_plan()
+                }
+                $plo := 0
+                $phi := 0
+                if !lv32_mul_range(xlo, xhi, mv, mv, $&plo, $&phi) { << lv32_bad_plan() }
+                $wm := 0
+                if mv <= lv32_i32_max() && lv32_fits_i32(xlo, xhi) && (!mir.mfn_sval_eq(f, ins.sym, "u") || xlo >= 0) {
+                    wm = 1 // smulh + sshr (sh - 32)
+                    lv32_add_u32($&inv_consts, mv)
+                } else if mv <= lv32_u32_max() && xlo >= 0 {
+                    wm = 2 // umulh + ushr (sh - 32)
+                    lv32_add_u32($&inv_consts, mv)
+                } else if mv > lv32_u32_max() && (mv >> 32) <= 3 && xlo >= 0 && xhi <= 65535 {
+                    wm = 3 // (x * m_hi + umulh(x, m_lo)) >> (sh - 32)
+                    m_hi := mv >> 32
+                    m_lo := mv & lv32_u32_max()
+                    if m_hi > 1 { lv32_add_u32($&inv_consts, m_hi) }
+                    lv32_add_u32($&inv_consts, m_lo)
+                } else {
+                    << lv32_bad_plan()
+                }
+                wmul_mode[si] = wm
+                qlo := plo >> sh
+                qhi := phi >> sh
+                if !lv32_fits_i32(qlo, qhi) { << lv32_bad_plan() }
+                if ins.a >= 0 && ins.a < nt0 {
+                    t_in_seq[ins.a] = true
+                    t_role[ins.a] = 0
+                    t_ridx[ins.a] = si
+                    t_lo[ins.a] = qlo
+                    t_hi[ins.a] = qhi
+                    t_wmul_si[ins.a] = si
+                }
+                ->
+            }
+            op := ins.b
+            if lv32_is_icmp(op) {
+                $clo := 0
+                $chi := -1
+                $cmk := false
+                $dlo := 0
+                $dhi := -1
+                $dmk := false
+                if !lv32_check_val(f, lp, def_cnt, def_blk, def_ii, nt0, &t_in_seq, &t_role, &t_lo, &t_hi, &t_is_mask, $&fwd_used, &ptr_stride, $&inv_temps, $&inv_consts, $&guard_u15_temps, true, true, ins.c, $&clo, $&chi, $&cmk) ||
+                   !lv32_check_val(f, lp, def_cnt, def_blk, def_ii, nt0, &t_in_seq, &t_role, &t_lo, &t_hi, &t_is_mask, $&fwd_used, &ptr_stride, $&inv_temps, $&inv_consts, $&guard_u15_temps, true, true, ins.d, $&dlo, $&dhi, $&dmk) {
+                    << lv32_bad_plan()
+                }
+                if op != mir.BIN_EQ && op != mir.BIN_NE &&
+                   (mir.mfn_sval_eq(f, ins.sym, "u") || mir.mfn_sval_eq(f, ins.sym, "u32")) &&
+                   (clo < 0 || dlo < 0) {
+                    << lv32_bad_plan()
+                }
+                if ins.a >= 0 && ins.a < nt0 {
+                    t_in_seq[ins.a] = true
+                    t_role[ins.a] = 0
+                    t_ridx[ins.a] = si
+                    t_is_mask[ins.a] = true
+                    t_lo[ins.a] = 0
+                    t_hi[ins.a] = 1
+                }
+                ->
+            }
+            if op == mir.BIN_SHL || op == mir.BIN_SHR {
+                $sh := 0
+                if !opt_peeled_const_val(f, def_cnt, def_ii, ins.d, $&sh) || sh < 0 || sh >= 32 {
+                    << lv32_bad_plan()
+                }
+                $clo := 0
+                $chi := -1
+                $cmk := false
+                if !lv32_check_val(f, lp, def_cnt, def_blk, def_ii, nt0, &t_in_seq, &t_role, &t_lo, &t_hi, &t_is_mask, $&fwd_used, &ptr_stride, $&inv_temps, $&inv_consts, $&guard_u15_temps, true, true, ins.c, $&clo, $&chi, $&cmk) {
+                    << lv32_bad_plan()
+                }
+                $rlo := clo
+                $rhi := chi
+                if op == mir.BIN_SHL {
+                    mul_k := 1 << sh
+                    if !lv32_mul_range(clo, chi, mul_k, mul_k, $&rlo, $&rhi) { << lv32_bad_plan() }
+                    if !lv32_fits_i32(rlo, rhi) { << lv32_bad_plan() }
+                } else {
+                    if (mir.mfn_sval_eq(f, ins.sym, "u") || mir.mfn_sval_eq(f, ins.sym, "u32")) && clo < 0 {
+                        << lv32_bad_plan()
+                    }
+                    rlo = clo >> sh
+                    rhi = chi >> sh
+                }
+                if mir.mfn_sval_eq(f, ins.sym, "u32") && rlo < 0 {
+                    << lv32_bad_plan()
+                }
+                if ins.a >= 0 && ins.a < nt0 {
+                    t_in_seq[ins.a] = true
+                    t_role[ins.a] = 0
+                    t_ridx[ins.a] = si
+                    t_lo[ins.a] = rlo
+                    t_hi[ins.a] = rhi
+                }
+                ->
+            }
+            if op != mir.BIN_ADD && op != mir.BIN_SUB && op != mir.BIN_MUL &&
+               op != mir.BIN_AND && op != mir.BIN_OR && op != mir.BIN_XOR {
+                << lv32_bad_plan()
+            }
+            $clo := 0
+            $chi := -1
+            $cmk := false
+            $dlo := 0
+            $dhi := -1
+            $dmk := false
+            is_bit := op == mir.BIN_AND || op == mir.BIN_OR || op == mir.BIN_XOR
+            if !lv32_check_val(f, lp, def_cnt, def_blk, def_ii, nt0, &t_in_seq, &t_role, &t_lo, &t_hi, &t_is_mask, $&fwd_used, &ptr_stride, $&inv_temps, $&inv_consts, $&guard_u15_temps, true, !is_bit, ins.c, $&clo, $&chi, $&cmk) ||
+               !lv32_check_val(f, lp, def_cnt, def_blk, def_ii, nt0, &t_in_seq, &t_role, &t_lo, &t_hi, &t_is_mask, $&fwd_used, &ptr_stride, $&inv_temps, $&inv_consts, $&guard_u15_temps, true, !is_bit, ins.d, $&dlo, $&dhi, $&dmk) {
+                << lv32_bad_plan()
+            }
+            if is_bit && (cmk != dmk) { << lv32_bad_plan() }
+            if cmk {
+                if ins.a >= 0 && ins.a < nt0 {
+                    t_in_seq[ins.a] = true
+                    t_role[ins.a] = 0
+                    t_ridx[ins.a] = si
+                    t_is_mask[ins.a] = true
+                    t_lo[ins.a] = 0
+                    t_hi[ins.a] = 1
+                }
+                ->
+            }
+            if is_bit && (!lv32_fits_i32(clo, chi) || !lv32_fits_i32(dlo, dhi)) { << lv32_bad_plan() }
+            $rlo := 0
+            $rhi := 0
+            if op == mir.BIN_ADD {
+                if !lv32_safe_add(clo, dlo, $&rlo) || !lv32_safe_add(chi, dhi, $&rhi) { << lv32_bad_plan() }
+                if !lv32_fits_i32(rlo, rhi) { << lv32_bad_plan() }
+            } else if op == mir.BIN_SUB {
+                if !lv32_safe_sub(clo, dhi, $&rlo) || !lv32_safe_sub(chi, dlo, $&rhi) { << lv32_bad_plan() }
+                // Barrett / magic modulo tightening: sub(x, mul(wmul(x, M, sh), D)).
+                if ins.d >= 0 && ins.d < nt0 && t_in_seq[ins.d] && ins.d < def_cnt.len && def_cnt[ins.d] == 1 && def_ii[ins.d] >= 0 {
+                    dii := def_ii[ins.d]
+                    dins := &f.instrs[dii]
+                    if dins.kind == mir.MI_BIN && dins.b == mir.BIN_MUL {
+                        $dv := 0
+                        $qt := -1
+                        if opt_peeled_const_val(f, def_cnt, def_ii, dins.d, $&dv) && dv > 0 { qt = dins.c }
+                        else if opt_peeled_const_val(f, def_cnt, def_ii, dins.c, $&dv) && dv > 0 { qt = dins.d }
+                        if qt >= 0 && qt < nt0 && t_wmul_si[qt] >= 0 {
+                            wsi := t_wmul_si[qt]
+                            if wmul_x[wsi] == ins.c && (clo >= 0 || wmul_mode[wsi] == 1) {
+                                mv := wmul_m[wsi]
+                                sh := wmul_sh[wsi]
+                                $md := 0
+                                if lv32_safe_mul(mv, dv, $&md) && sh >= 32 && sh <= 62 {
+                                    pow2 := 1 << sh
+                                    if md >= pow2 {
+                                        err := md - pow2
+                                        $blo := 0
+                                        $lo_ok := true
+                                        if chi > 0 {
+                                            $xerr := 0
+                                            if lv32_safe_mul(chi, err, $&xerr) {
+                                                blo = 0 - ((xerr >> sh) + 1)
+                                            } else {
+                                                lo_ok = false
+                                            }
+                                        }
+                                        $bhi := dv
+                                        $hi_ok := true
+                                        if clo < 0 {
+                                            if clo == lv32_i64_min() {
+                                                hi_ok = false
+                                            } else {
+                                                $nerr := 0
+                                                if lv32_safe_mul(0 - clo, err, $&nerr) {
+                                                    if !lv32_safe_add(dv, (nerr >> sh) + 1, $&bhi) {
+                                                        hi_ok = false
+                                                    }
+                                                } else {
+                                                    hi_ok = false
+                                                }
+                                            }
+                                        }
+                                        if lo_ok && hi_ok {
+                                            if blo > rlo { rlo = blo }
+                                            if bhi < rhi { rhi = bhi }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !lv32_fits_i32(rlo, rhi) { << lv32_bad_plan() }
+            } else if op == mir.BIN_MUL {
+                if !lv32_mul_range(clo, chi, dlo, dhi, $&rlo, $&rhi) { << lv32_bad_plan() }
+                if !lv32_fits_i32(rlo, rhi) { << lv32_bad_plan() }
+            } else if op == mir.BIN_AND {
+                if clo >= 0 && dlo >= 0 {
+                    rlo = 0
+                    rhi = chi
+                    if dhi < rhi { rhi = dhi }
+                } else {
+                    rlo = lv32_i32_min()
+                    rhi = lv32_i32_max()
+                }
+            } else {
+                // OR / XOR non-negative tight bound up to next power of 2 - 1.
+                if clo >= 0 && dlo >= 0 && chi <= 65535 && dhi <= 65535 {
+                    rlo = 0
+                    rhi = 65535
+                } else if clo >= 0 && dlo >= 0 {
+                    rlo = 0
+                    rhi = lv32_i32_max()
+                } else {
+                    rlo = lv32_i32_min()
+                    rhi = lv32_i32_max()
+                }
+            }
+            if mir.mfn_sval_eq(f, ins.sym, "u32") && rlo < 0 {
+                << lv32_bad_plan()
+            }
+            if ins.a >= 0 && ins.a < nt0 {
+                t_in_seq[ins.a] = true
+                t_role[ins.a] = 0
+                t_ridx[ins.a] = si
+                t_lo[ins.a] = rlo
+                t_hi[ins.a] = rhi
+            }
+            ->
+        }
+        << lv32_bad_plan()
+    }
+
+    $has_red := reds.len == 1
+    $red_loc := -1
+    $red_term_t := -1
+    $red_cond_t := -1
+    $red_swap_sel := false
+    $red_max_trips := 0
+    $red_nonneg_fast := false
+    if has_red {
+        if n_stores != 0 || !red_checked { << lv32_bad_plan() }
+        $max_vi := 268435455
+        if red_hi > 0 {
+            uhi := lv32_i32_max() / red_hi
+            if uhi < max_vi { max_vi = uhi }
+        }
+        if red_lo < 0 {
+            nlo := 0 - red_lo
+            if nlo > 0 {
+                ulo := 2147483648 / nlo
+                if ulo < max_vi { max_vi = ulo }
+            }
+        }
+        if max_vi < 4 { << lv32_bad_plan() }
+        red_max_trips = max_vi * 4 + 3
+        if spec.hi.kind == 0 && lp_is_const(f, spec.hi.v1) {
+            $chi_v := lp_cval(f, spec.hi.v1)
+            if spec.inclusive { chi_v += 1 }
+            if chi_v < 4 { << lv32_bad_plan() }
+        }
+        if red_lo >= 0 {
+            $fast_vi := 268435455
+            if red_hi > 0 { fast_vi = 1073741823 / red_hi }
+            if max_vi <= fast_vi {
+                red_nonneg_fast = true
+            } else if spec.hi.kind == 0 && lp_is_const(f, spec.hi.v1) {
+                $chi_f := lp_cval(f, spec.hi.v1)
+                if spec.inclusive { chi_f += 1 }
+                if chi_f >= 4 && (chi_f >> 2) <= fast_vi {
+                    red_max_trips = fast_vi * 4 + 3
+                    red_nonneg_fast = true
+                }
+            }
+        }
+        red_loc = reds[0].loc
+        red_term_t = reds[0].term_t
+        if reds[0].sel_ii >= 0 {
+            red_cond_t = reds[0].cond_t
+            red_swap_sel = reds[0].swap_sel
+        }
+    } else {
+        if n_stores < 1 || n_stores > 4 { << lv32_bad_plan() }
+    }
+    for fi in 1:fwds.len {
+        if !fwd_used[fi] { << lv32_bad_plan() }
+    }
+    ptr_stride[0] = 0
+    n_splats := inv_locals.len + inv_temps.len + inv_consts.len
+    if n_splats > 10 || guard_u15_temps.len > 2 { << lv32_bad_plan() }
+
+    // Enforce same-base vector-safe dependence distance (>= 4 * st1) or exact offset, and collect cross-pointer alias pairs.
+    for ai in 0:acc_fi.len {
+        if !acc_is_store[ai] { -> }
+        fi1 := acc_fi[ai]
+        off1 := acc_off[ai]
+        st1 := acc_stride[ai]
+        for aj in 0:acc_fi.len {
+            fi2 := acc_fi[aj]
+            off2 := acc_off[aj]
+            st2 := acc_stride[aj]
+            if fi1 == fi2 {
+                if st1 != st2 || st1 <= 0 { << lv32_bad_plan() }
+                if off1 != off2 {
+                    $adiff := off2 - off1
+                    if adiff < 0 { adiff = 0 - adiff }
+                    if (adiff & (st1 - 1)) != 0 || adiff < 4 * st1 { << lv32_bad_plan() }
+                }
+            }
+        }
+    }
+
+    $fwd_rk := []int{}
+    $fwd_rid := []int{}
+    for _ in 0:fwds.len {
+        fwd_rk.push(0)
+        fwd_rid.push(-1)
+    }
+    if n_stores >= 1 && fwds.len >= 2 {
+        alias_info := opt_build_alias_info(f, def_cnt, def_ii)
+        for fi in 1:fwds.len {
+            $rk := 0
+            $rid := -1
+            opt_alias_fwd_loc_root(f, lp, addr_taken, &alias_info, fwds[fi].loc, $&rk, $&rid)
+            fwd_rk[fi] = rk
+            fwd_rid[fi] = rid
+        }
+    }
+
+    $al_fi1 := []int{}
+    $al_off1 := []int{}
+    $al_st1 := []int{}
+    $al_fi2 := []int{}
+    $al_off2 := []int{}
+    $al_st2 := []int{}
+    for ai in 0:acc_fi.len {
+        if !acc_is_store[ai] { -> }
+        for aj in 0:acc_fi.len {
+            fi1 := acc_fi[ai]
+            off1 := acc_off[ai]
+            st1 := acc_stride[ai]
+            fi2 := acc_fi[aj]
+            off2 := acc_off[aj]
+            st2 := acc_stride[aj]
+            if fi1 == fi2 { -> }
+            if opt_alias_roots_disjoint(f, fwd_rk[fi1], fwd_rid[fi1], fwd_rk[fi2], fwd_rid[fi2]) { -> }
+            $seen := false
+            for pi in 0:al_fi1.len {
+                if (al_fi1[pi] == fi1 && al_off1[pi] == off1 && al_st1[pi] == st1 &&
+                    al_fi2[pi] == fi2 && al_off2[pi] == off2 && al_st2[pi] == st2) ||
+                   (al_fi1[pi] == fi2 && al_off1[pi] == off2 && al_st1[pi] == st2 &&
+                    al_fi2[pi] == fi1 && al_off2[pi] == off1 && al_st2[pi] == st1) {
+                    seen = true
+                    <-
+                }
+            }
+            if !seen {
+                al_fi1.push(fi1)
+                al_off1.push(off1)
+                al_st1.push(st1)
+                al_fi2.push(fi2)
+                al_off2.push(off2)
+                al_st2.push(st2)
+            }
+        }
+    }
+
+    << Lv32Plan{
+        ok: true,
+        seq_ii: ~seq_ii,
+        seq_role: ~seq_role,
+        seq_idx: ~seq_idx,
+        ptr_stride: ~ptr_stride,
+        fused_skip: ~fused_skip,
+        wmul_mode: ~wmul_mode,
+        wmul_x: ~wmul_x,
+        wmul_m: ~wmul_m,
+        wmul_sh: ~wmul_sh,
+        sel_mode: ~sel_mode,
+        sel_base: ~sel_base,
+        sel_delta: ~sel_delta,
+        inv_locals: ~inv_locals,
+        inv_temps: ~inv_temps,
+        inv_consts: ~inv_consts,
+        guard_u15_temps: ~guard_u15_temps,
+        has_red: has_red,
+        red_loc: red_loc,
+        red_term_t: red_term_t,
+        red_cond_t: red_cond_t,
+        red_swap_sel: red_swap_sel,
+        red_max_trips: red_max_trips,
+        red_nonneg_fast: red_nonneg_fast,
+        al_fi1: ~al_fi1,
+        al_off1: ~al_off1,
+        al_st1: ~al_st1,
+        al_fi2: ~al_fi2,
+        al_off2: ~al_off2,
+        al_st2: ~al_st2
+    }
+}
+
+fn lv32_resolve_vec(
+    f &mir.MFn, def_cnt &[]int, def_ii &[]int, v int, nt0 int,
+    vmap &[]int, inv_temps &[]int, splat_temps &[]int, inv_consts &[]int, splat_consts &[]int
+) int {
+    $cv := 0
+    if opt_peeled_const_val(f, def_cnt, def_ii, v, $&cv) {
+        ci := lv_find_in(inv_consts, cv)
+        << splat_consts[ci]
+    }
+    if v >= 0 && v < nt0 {
+        mv := vmap[v]
+        if mv >= 0 { << mv }
+    }
+    ti := lv_find_in(inv_temps, v)
+    << splat_temps[ti]
+}
+
+fn lv32_stride_shift(st int) int {
+    if st == 2 { << 1 }
+    if st == 4 { << 2 }
+    << 0
+}
+
+fn lv32_is_aligned_block_tail(f &mir.MFn, ext_preds &[]int, spec &UnrollSpec, def_cnt &[]int, def_ii &[]int, out_max_trips $&int) bool {
+    if spec.inclusive || ext_preds.len != 1 || (spec.hi.kind != 0 && spec.hi.kind != 1) { << false }
+    eb := ext_preds[0]
+    if eb < 0 || eb >= f.blocks.len { << false }
+    $last_rhs := -1
+    $ii := f.blocks[eb].head
+    while ii >= 0 {
+        ins := &f.instrs[ii]
+        if ins.kind == mir.MI_STORE_LOCAL && ins.a == spec.iv {
+            if ins.c > 0 { << false }
+            last_rhs = ins.b
+        }
+        ii = ins.next
+    }
+    if last_rhs < 0 || last_rhs >= def_cnt.len || def_cnt[last_rhs] != 1 || def_ii[last_rhs] < 0 { << false }
+    _aii := def_ii[last_rhs]
+    ains := &f.instrs[_aii]
+    if ains.kind != mir.MI_BIN || ains.b != mir.BIN_AND { << false }
+    $mask_c := 0
+    $src_t := -1
+    if opt_peeled_const_val(f, def_cnt, def_ii, ains.d, $&mask_c) {
+        src_t = ains.c
+    } else if opt_peeled_const_val(f, def_cnt, def_ii, ains.c, $&mask_c) {
+        src_t = ains.d
+    } else {
+        << false
+    }
+    if mask_c >= -3 || mask_c < -65536 { << false }
+    m := 0 - mask_c
+    if (m & (m - 1)) != 0 { << false }
+    if spec.hi.kind == 0 && src_t == spec.hi.v1 {
+        *out_max_trips = m - 1
+        << true
+    }
+    if spec.hi.kind == 1 && src_t >= 0 && src_t < def_cnt.len && def_cnt[src_t] == 1 && def_ii[src_t] >= 0 {
+        _sii := def_ii[src_t]
+        sins := &f.instrs[_sii]
+        if sins.kind == mir.MI_LOAD_LOCAL && sins.c <= 0 && sins.b == spec.hi.v1 {
+            $cur := sins.next
+            while cur >= 0 {
+                if f.instrs[cur].kind == mir.MI_STORE_LOCAL && f.instrs[cur].a == spec.hi.v1 { << false }
+                cur = f.instrs[cur].next
+            }
+            *out_max_trips = m - 1
+            << true
+        }
+    }
+    << false
+}
+
+
+fn lv32_emit_loop(f $&mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, def_cnt &[]int, def_ii &[]int, fwds &[]UnrollFwd, plan &Lv32Plan, buf_owner &[]int, slice_ub &[]int) bool {
+    h := spec.h
+    line := f.blocks[h].line
+    $ext_preds := []int{}
+    for b in 0:f.blocks.len {
+        if in_loop(lp, b) { -> }
+        tk := f.blocks[b].tkind
+        if (tk == mir.TKIND_JUMP && f.blocks[b].ta == h) || (tk == mir.TKIND_BRANCH && (f.blocks[b].tb == h || f.blocks[b].tc == h)) {
+            ext_preds.push(b)
+        }
+    }
+    if ext_preds.len == 0 { << false }
+    $ctrips := 0
+    has_ctrips := lv32_detect_const_trips(f, spec, def_cnt, def_ii, &ext_preds, $&ctrips)
+    // Skip 4-lane vectorization + 26-insn range guard if all loop entries already
+    // sit on a short-trip (< 32) guard arm (peeling up to 2 single-pred jump preheaders).
+    $in_cnt := []int{}
+    $u_pred := []int{}
+    for _ in 0:f.blocks.len {
+        in_cnt.push(0)
+        u_pred.push(-1)
+    }
+    for pb in 0:f.blocks.len {
+        tk := f.blocks[pb].tkind
+        if tk == mir.TKIND_JUMP && f.blocks[pb].ta >= 0 && f.blocks[pb].ta < f.blocks.len {
+            t := f.blocks[pb].ta
+            in_cnt[t] = in_cnt[t] + 1
+            u_pred[t] = pb
+        } else if tk == mir.TKIND_BRANCH {
+            tb := f.blocks[pb].tb
+            tc := f.blocks[pb].tc
+            if tb >= 0 && tb < f.blocks.len {
+                in_cnt[tb] = in_cnt[tb] + 1
+                u_pred[tb] = pb
+            }
+            if tc >= 0 && tc < f.blocks.len && tc != tb {
+                in_cnt[tc] = in_cnt[tc] + 1
+                u_pred[tc] = pb
+            }
+        }
+    }
+    $all_short_capped := true
+    for ei in 0:ext_preds.len {
+        $ep := ext_preds[ei]
+        $tgt := h
+        for _ in 0:2 {
+            if f.blocks[ep].tkind == mir.TKIND_JUMP && f.blocks[ep].ta == tgt && in_cnt[ep] == 1 && u_pred[ep] >= 0 {
+                tgt = ep
+                ep = u_pred[ep]
+            } else {
+                <-
+            }
+        }
+        if f.blocks[ep].tkind != mir.TKIND_BRANCH || f.blocks[ep].tb != tgt {
+            all_short_capped = false
+            <-
+        }
+        $saw_cap := false
+        $eii := f.blocks[ep].head
+        while eii >= 0 {
+            eins := &f.instrs[eii]
+            if eins.kind == mir.MI_BIN && (eins.b == mir.BIN_LT || eins.b == mir.BIN_LE) && eins.d <= -2 {
+                cv := lp_cval(f, eins.d)
+                if cv > 0 && cv <= 32 { saw_cap = true }
+            }
+            eii = eins.next
+        }
+        if !saw_cap {
+            all_short_capped = false
+            <-
+        }
+    }
+    nt0 := f.temps.len
+    iv_starts_zero := mb_iv_const_zero(f, &ext_preds, spec.iv)
+    static_hi := spec.hi.kind == 0 && lp_is_const(f, spec.hi.v1)
+    $min_v32_trips := 8
+    if plan.has_red {
+        if plan.seq_ii.len <= 14 || (has_ctrips && (ctrips & 3) == 0) {
+            min_v32_trips = 8
+        } else {
+            min_v32_trips = 16
+        }
+    } else if has_ctrips && (ctrips & 3) == 0 && plan.seq_ii.len >= 12 {
+        min_v32_trips = 4
+    } else if !static_hi && plan.seq_ii.len >= 16 {
+        min_v32_trips = 4
+    }
+    if has_ctrips && (ctrips < min_v32_trips || (plan.has_red && ctrips > plan.red_max_trips)) {
+        << false
+    }
+    if all_short_capped && !has_ctrips { << false }
+    if lv32_try_emit_b16_eq_cnt(f, lp, spec, def_cnt, def_ii, fwds, plan, &ext_preds, has_ctrips, ctrips) {
+        << true
+    }
+
+    g := f.blocks.len
+    vinit := g + 1
+    ub := g + 2
+    u_exit := g + 3
+    f.blocks.push(mir.mblock_new())
+    f.blocks.push(mir.mblock_new())
+    f.blocks.push(mir.mblock_new())
+    f.blocks.push(mir.mblock_new())
+    f.blocks[g].line = line
+    f.blocks[vinit].line = line
+    f.blocks[ub].line = line
+    f.blocks[u_exit].line = line
+
+    for ei in 0:ext_preds.len {
+        lp_redirect_exit(f, ext_preds[ei], h, g)
+    }
+
+    // Block g: guard bounds + trips >= min_v32_trips + u15 invariant guards + pointer disjointness -> vinit else h.
+    iv0 := mir.alloc_temp(f)
+    add_instr(f, g, new_instr(mir.MI_LOAD_LOCAL, iv0, spec.iv, 0, 0, line))
+    $h_val := -1
+    if static_hi {
+        h_val = spec.hi.v1
+    } else {
+        h_val = lp_emit_inv(f, g, &spec.hi, line)
+    }
+    $bad := -1
+    $aligned_max_tr := -1
+    is_aligned_tail := !has_ctrips && lv32_is_aligned_block_tail(f, &ext_preds, spec, def_cnt, def_ii, $&aligned_max_tr)
+    bound_bias := mir.alloc_const(f, 4611686018427387904)
+    c_zero_g := mir.alloc_const(f, 0)
+    if !(has_ctrips && static_hi) && !is_aligned_tail {
+        $comb_s := -1
+        if !iv_starts_zero {
+            s_iv := mir.alloc_temp(f)
+            add_instr(f, g, new_instr(mir.MI_BIN, s_iv, mir.BIN_ADD, iv0, bound_bias, line))
+            comb_s = s_iv
+        }
+        if !static_hi && !has_ctrips {
+            s_hi := mir.alloc_temp(f)
+            add_instr(f, g, new_instr(mir.MI_BIN, s_hi, mir.BIN_ADD, h_val, bound_bias, line))
+            if comb_s < 0 {
+                comb_s = s_hi
+            } else {
+                s_or := mir.alloc_temp(f)
+                add_instr(f, g, new_instr(mir.MI_BIN, s_or, mir.BIN_OR, comb_s, s_hi, line))
+                comb_s = s_or
+            }
+        }
+        if comb_s >= 0 {
+            bad = mir.alloc_temp(f)
+            add_instr(f, g, new_instr(mir.MI_BIN, bad, mir.BIN_LT, comb_s, c_zero_g, line))
+        }
+    }
+    $trips := -1
+    if has_ctrips {
+        trips = mir.alloc_const(f, ctrips)
+    } else {
+        trips = mir.alloc_temp(f)
+        add_instr(f, g, new_instr(mir.MI_BIN, trips, mir.BIN_SUB, h_val, iv0, line))
+        if spec.inclusive {
+            tr1 := mir.alloc_temp(f)
+            add_instr(f, g, new_instr(mir.MI_BIN, tr1, mir.BIN_ADD, trips, mir.alloc_const(f, 1), line))
+            trips = tr1
+        }
+        if plan.has_red && !(is_aligned_tail && aligned_max_tr <= plan.red_max_trips) {
+            t_adj := mir.alloc_temp(f)
+            add_instr(f, g, new_instr(mir.MI_BIN, t_adj, mir.BIN_SUB, trips, mir.alloc_const(f, min_v32_trips), line))
+            t_rng := mir.alloc_temp(f)
+            $uins := new_instr(mir.MI_BIN, t_rng, mir.BIN_GT, t_adj, mir.alloc_const(f, plan.red_max_trips - min_v32_trips), line)
+            uins.sym = mir.mfn_intern_sval_str(f, "u")
+            add_instr(f, g, uins)
+            if bad < 0 {
+                bad = t_rng
+            } else {
+                nb := mir.alloc_temp(f)
+                add_instr(f, g, new_instr(mir.MI_BIN, nb, mir.BIN_OR, bad, t_rng, line))
+                bad = nb
+            }
+        } else {
+            t_small := mir.alloc_temp(f)
+            add_instr(f, g, new_instr(mir.MI_BIN, t_small, mir.BIN_LT, trips, mir.alloc_const(f, min_v32_trips), line))
+            if bad < 0 {
+                bad = t_small
+            } else {
+                nb := mir.alloc_temp(f)
+                add_instr(f, g, new_instr(mir.MI_BIN, nb, mir.BIN_OR, bad, t_small, line))
+                bad = nb
+            }
+        }
+    }
+
+    c_zero := mir.alloc_const(f, 0)
+    c_u15 := mir.alloc_const(f, 32767)
+    for gi in 0:plan.guard_u15_temps.len {
+        gt := plan.guard_u15_temps[gi]
+        $known_nonneg := false
+        $proven_u15 := false
+        if gt >= 0 && gt < def_cnt.len && def_cnt[gt] == 1 && def_ii[gt] >= 0 {
+            gii := def_ii[gt]
+            gins := &f.instrs[gii]
+            if gins.kind == mir.MI_LOAD_PTR && (gins.d == 1 || gins.d == 2) {
+                known_nonneg = true
+                if gins.d == 2 && gins.b >= 0 && gins.b < buf_owner.len {
+                    ow := buf_owner[gins.b]
+                    if ow >= 0 && ow < slice_ub.len && slice_ub[ow] >= 0 && slice_ub[ow] <= 32767 {
+                        proven_u15 = true
+                    }
+                }
+            }
+        }
+        if proven_u15 { -> }
+        ggt := mir.alloc_temp(f)
+        add_instr(f, g, new_instr(mir.MI_BIN, ggt, mir.BIN_GT, gt, c_u15, line))
+        $gchk := ggt
+        if !known_nonneg {
+            glt := mir.alloc_temp(f)
+            add_instr(f, g, new_instr(mir.MI_BIN, glt, mir.BIN_LT, gt, c_zero, line))
+            gor := mir.alloc_temp(f)
+            add_instr(f, g, new_instr(mir.MI_BIN, gor, mir.BIN_OR, glt, ggt, line))
+            gchk = gor
+        }
+        if bad < 0 {
+            bad = gchk
+        } else {
+            nb := mir.alloc_temp(f)
+            add_instr(f, g, new_instr(mir.MI_BIN, nb, mir.BIN_OR, bad, gchk, line))
+            bad = nb
+        }
+    }
+    c_i16_lo := mir.alloc_const(f, -32768)
+    for li in 0:plan.inv_locals.len {
+        iloc := plan.inv_locals[li]
+        glv := mir.alloc_temp(f)
+        add_instr(f, g, new_instr(mir.MI_LOAD_LOCAL, glv, iloc, 0, 0, line))
+        glt := mir.alloc_temp(f)
+        add_instr(f, g, new_instr(mir.MI_BIN, glt, mir.BIN_LT, glv, c_i16_lo, line))
+        ggt := mir.alloc_temp(f)
+        add_instr(f, g, new_instr(mir.MI_BIN, ggt, mir.BIN_GT, glv, c_u15, line))
+        gchk := mir.alloc_temp(f)
+        add_instr(f, g, new_instr(mir.MI_BIN, gchk, mir.BIN_OR, glt, ggt, line))
+        if bad < 0 {
+            bad = gchk
+        } else {
+            nb := mir.alloc_temp(f)
+            add_instr(f, g, new_instr(mir.MI_BIN, nb, mir.BIN_OR, bad, gchk, line))
+            bad = nb
+        }
+    }
+
+    if plan.al_fi1.len > 0 {
+        $need_al_pi := []int{}
+        v_elems_const := (ctrips >> 2) << 2
+        for pi in 0:plan.al_fi1.len {
+            fi1 := plan.al_fi1[pi]
+            fi2 := plan.al_fi2[pi]
+            if !(has_ctrips && lv32_static_alias_disjoint(f, def_cnt, def_ii, &ext_preds, fwds[fi1].loc, plan.al_off1[pi], plan.al_st1[pi], fwds[fi2].loc, plan.al_off2[pi], plan.al_st2[pi], v_elems_const)) {
+                need_al_pi.push(pi)
+            }
+        }
+        if need_al_pi.len > 0 {
+            $base_p := []int{}
+            for fi in 0:fwds.len {
+                if plan.ptr_stride[fi] != 0 {
+                    pt := mir.alloc_temp(f)
+                    add_instr(f, g, new_instr(mir.MI_LOAD_LOCAL, pt, fwds[fi].loc, 0, 0, line))
+                    base_p.push(pt)
+                } else {
+                    base_p.push(-1)
+                }
+            }
+            $v_elems_tmp := -1
+            if has_ctrips {
+                v_elems_tmp = mir.alloc_const(f, v_elems_const)
+            } else {
+                v_elems_tmp = mir.alloc_temp(f)
+                v_it_tmp := mir.alloc_temp(f)
+                add_instr(f, g, new_instr(mir.MI_BIN, v_it_tmp, mir.BIN_SHR, trips, mir.alloc_const(f, 2), line))
+                add_instr(f, g, new_instr(mir.MI_BIN, v_elems_tmp, mir.BIN_SHL, v_it_tmp, mir.alloc_const(f, 2), line))
+            }
+            $span_by_sh := [v_elems_tmp, -1, -1]
+            $neg_span_by_sh := [-1, -1, -1]
+            for ni in 0:need_al_pi.len {
+                pi := need_al_pi[ni]
+                fi1 := plan.al_fi1[pi]
+                off1 := plan.al_off1[pi]
+                st1 := plan.al_st1[pi]
+                fi2 := plan.al_fi2[pi]
+                off2 := plan.al_off2[pi]
+                st2 := plan.al_st2[pi]
+                $p1 := base_p[fi1]
+                if off1 != 0 {
+                    p1o := mir.alloc_temp(f)
+                    add_instr(f, g, new_instr(mir.MI_BIN, p1o, mir.BIN_ADD, p1, mir.alloc_const(f, off1), line))
+                    p1 = p1o
+                }
+                $p2 := base_p[fi2]
+                if off2 != 0 {
+                    p2o := mir.alloc_temp(f)
+                    add_instr(f, g, new_instr(mir.MI_BIN, p2o, mir.BIN_ADD, p2, mir.alloc_const(f, off2), line))
+                    p2 = p2o
+                }
+                sh1 := lv32_stride_shift(st1)
+                if span_by_sh[sh1] < 0 {
+                    spt := mir.alloc_temp(f)
+                    add_instr(f, g, new_instr(mir.MI_BIN, spt, mir.BIN_SHL, v_elems_tmp, mir.alloc_const(f, sh1), line))
+                    span_by_sh[sh1] = spt
+                }
+                sp1 := span_by_sh[sh1]
+                sh2 := lv32_stride_shift(st2)
+                if span_by_sh[sh2] < 0 {
+                    spt2 := mir.alloc_temp(f)
+                    add_instr(f, g, new_instr(mir.MI_BIN, spt2, mir.BIN_SHL, v_elems_tmp, mir.alloc_const(f, sh2), line))
+                    span_by_sh[sh2] = spt2
+                }
+                if neg_span_by_sh[sh2] < 0 {
+                    nspt2 := mir.alloc_temp(f)
+                    add_instr(f, g, new_instr(mir.MI_BIN, nspt2, mir.BIN_SUB, c_zero, span_by_sh[sh2], line))
+                    neg_span_by_sh[sh2] = nspt2
+                }
+                neg_sp2 := neg_span_by_sh[sh2]
+                diff := mir.alloc_temp(f)
+                add_instr(f, g, new_instr(mir.MI_BIN, diff, mir.BIN_SUB, p2, p1, line))
+                c1 := mir.alloc_temp(f)
+                add_instr(f, g, new_instr(mir.MI_BIN, c1, mir.BIN_GT, diff, neg_sp2, line))
+                c2 := mir.alloc_temp(f)
+                add_instr(f, g, new_instr(mir.MI_BIN, c2, mir.BIN_LT, diff, sp1, line))
+                ov := mir.alloc_temp(f)
+                add_instr(f, g, new_instr(mir.MI_BIN, ov, mir.BIN_AND, c1, c2, line))
+                if bad < 0 {
+                    bad = ov
+                } else {
+                    nb := mir.alloc_temp(f)
+                    add_instr(f, g, new_instr(mir.MI_BIN, nb, mir.BIN_OR, bad, ov, line))
+                    bad = nb
+                }
+            }
+        }
+    }
+
+    if bad < 0 {
+        f.blocks[g].tkind = mir.TKIND_JUMP
+        f.blocks[g].ta = vinit
+    } else {
+        f.blocks[g].tkind = mir.TKIND_BRANCH
+        f.blocks[g].ta = bad
+        f.blocks[g].tb = h
+        f.blocks[g].tc = vinit
+    }
+
+    // Block vinit: compute v_iters = trips >> 2, v_elems = v_iters << 2, splat 4xi32 invariants.
+    single_v_iter := has_ctrips && (ctrips >> 2) == 1
+    $v_iters := -1
+    $v_elems := -1
+    $cnt_loc := -1
+    if has_ctrips {
+        v_iters = mir.alloc_const(f, ctrips >> 2)
+        v_elems = mir.alloc_const(f, (ctrips >> 2) << 2)
+    } else {
+        v_iters = mir.alloc_temp(f)
+        add_instr(f, vinit, new_instr(mir.MI_BIN, v_iters, mir.BIN_SHR, trips, mir.alloc_const(f, 2), line))
+        v_elems = mir.alloc_temp(f)
+        add_instr(f, vinit, new_instr(mir.MI_BIN, v_elems, mir.BIN_SHL, v_iters, mir.alloc_const(f, 2), line))
+    }
+    if !single_v_iter {
+        cnt_loc = lc_new_local(f, 1, ".vcnt")
+        add_instr(f, vinit, new_instr(mir.MI_STORE_LOCAL, cnt_loc, v_iters, 0, 0, line))
+    }
+
+    $red_vacc := -1
+    if plan.has_red {
+        red_vacc = slp_alloc_vtemp(f)
+        add_instr(f, vinit, new_instr(mir.MI_VPACK128, red_vacc, c_zero, c_zero, 2, line))
+    }
+
+    $splat_locals := []int{}
+    for li in 0:plan.inv_locals.len {
+        lv := mir.alloc_temp(f)
+        add_instr(f, vinit, new_instr(mir.MI_LOAD_LOCAL, lv, plan.inv_locals[li], 0, 0, line))
+        vs := slp_alloc_vtemp(f)
+        add_instr(f, vinit, new_instr(mir.MI_VPACK128, vs, lv, lv, 2, line))
+        splat_locals.push(vs)
+    }
+    $splat_temps := []int{}
+    for ti in 0:plan.inv_temps.len {
+        vt := plan.inv_temps[ti]
+        vs := slp_alloc_vtemp(f)
+        add_instr(f, vinit, new_instr(mir.MI_VPACK128, vs, vt, vt, 2, line))
+        splat_temps.push(vs)
+    }
+    $splat_consts := []int{}
+    for ci in 0:plan.inv_consts.len {
+        mc := mir.alloc_const(f, plan.inv_consts[ci])
+        vs := slp_alloc_vtemp(f)
+        add_instr(f, vinit, new_instr(mir.MI_VPACK128, vs, mc, mc, 2, line))
+        splat_consts.push(vs)
+    }
+    f.blocks[vinit].tkind = mir.TKIND_JUMP
+    f.blocks[vinit].ta = ub
+
+    // Block ub: vectorized 4xi32 predicated loop body.
+    $ptr_cur := []int{}
+    for fi in 0:fwds.len {
+        if plan.ptr_stride[fi] != 0 {
+            pt := mir.alloc_temp(f)
+            add_instr(f, ub, new_instr(mir.MI_LOAD_LOCAL, pt, fwds[fi].loc, 0, 0, line))
+            ptr_cur.push(pt)
+        } else {
+            ptr_cur.push(-1)
+        }
+    }
+
+    $vmap := []int{}
+    for _ in 0:nt0 { vmap.push(-1) }
+    $t_ptr_fi := []int{}
+    for _ in 0:nt0 { t_ptr_fi.push(-1) }
+
+    for si in 0:plan.seq_ii.len {
+        ii := plan.seq_ii[si]
+        role := plan.seq_role[si]
+        ins := ~f.instrs[ii]
+        if role == 1 || plan.fused_skip[si] { -> }
+        if role == 2 {
+            fi := plan.seq_idx[si]
+            if ins.a >= 0 && ins.a < nt0 {
+                t_ptr_fi[ins.a] = fi
+            }
+            ->
+        }
+        k := ins.kind
+        if k == mir.MI_NOP { -> }
+        if k == mir.MI_LOAD_LOCAL {
+            li := lv_find_in(&plan.inv_locals, ins.b)
+            if ins.a >= 0 && ins.a < nt0 {
+                vmap[ins.a] = splat_locals[li]
+            }
+            ->
+        }
+        if k == mir.MI_COPY {
+            if ins.a >= 0 && ins.a < nt0 {
+                vmap[ins.a] = lv32_resolve_vec(f, def_cnt, def_ii, ins.b, nt0, &vmap, &plan.inv_temps, &splat_temps, &plan.inv_consts, &splat_consts)
+            }
+            ->
+        }
+        if k == mir.MI_LOAD_PTR {
+            fi := t_ptr_fi[ins.b]
+            $mode := 0
+            if ins.d == 1 { mode = 1 }
+            else if ins.d == 2 { mode = 2 }
+            else if ins.d == -1 { mode = 3 }
+            else if ins.d == -2 { mode = 4 }
+            tl := slp_alloc_vtemp(f)
+            add_instr(f, ub, new_instr(mir.MI_VLOAD128, tl, ptr_cur[fi], ins.c, mode, ins.line))
+            if ins.a >= 0 && ins.a < nt0 {
+                vmap[ins.a] = tl
+            }
+            ->
+        }
+        if k == mir.MI_STORE_PTR {
+            fi := t_ptr_fi[ins.a]
+            $mode := 0
+            if ins.d == 1 || ins.d == -1 { mode = 1 }
+            else if ins.d == 2 || ins.d == -2 { mode = 2 }
+            vs := lv32_resolve_vec(f, def_cnt, def_ii, ins.b, nt0, &vmap, &plan.inv_temps, &splat_temps, &plan.inv_consts, &splat_consts)
+            add_instr(f, ub, new_instr(mir.MI_VSTORE128, ptr_cur[fi], vs, ins.c, mode, ins.line))
+            ->
+        }
+        if k == mir.MI_SELECT {
+            vm := lv32_resolve_vec(f, def_cnt, def_ii, ins.b, nt0, &vmap, &plan.inv_temps, &splat_temps, &plan.inv_consts, &splat_consts)
+            sm := plan.sel_mode[si]
+            $vres := -1
+            if sm == 0 {
+                vt := lv32_resolve_vec(f, def_cnt, def_ii, ins.c, nt0, &vmap, &plan.inv_temps, &splat_temps, &plan.inv_consts, &splat_consts)
+                vf := lv32_resolve_vec(f, def_cnt, def_ii, ins.d, nt0, &vmap, &plan.inv_temps, &splat_temps, &plan.inv_consts, &splat_consts)
+                p1 := slp_alloc_vtemp(f)
+                add_instr(f, ub, new_instr(mir.MI_VBIN128, p1, mir.BIN_AND, vt, vm, ins.line))
+                p2 := slp_alloc_vtemp(f)
+                add_instr(f, ub, new_instr(mir.MI_VBIN128, p2, mir.BIN_V32_ANDNOT, vf, vm, ins.line))
+                vres = slp_alloc_vtemp(f)
+                add_instr(f, ub, new_instr(mir.MI_VBIN128, vres, mir.BIN_OR, p1, p2, ins.line))
+            } else {
+                vbase := lv32_resolve_vec(f, def_cnt, def_ii, plan.sel_base[si], nt0, &vmap, &plan.inv_temps, &splat_temps, &plan.inv_consts, &splat_consts)
+                vdel := lv32_resolve_vec(f, def_cnt, def_ii, plan.sel_delta[si], nt0, &vmap, &plan.inv_temps, &splat_temps, &plan.inv_consts, &splat_consts)
+                md := slp_alloc_vtemp(f)
+                if sm == 1 || sm == 2 {
+                    add_instr(f, ub, new_instr(mir.MI_VBIN128, md, mir.BIN_AND, vdel, vm, ins.line))
+                } else {
+                    add_instr(f, ub, new_instr(mir.MI_VBIN128, md, mir.BIN_V32_ANDNOT, vdel, vm, ins.line))
+                }
+                vres = slp_alloc_vtemp(f)
+                if sm == 1 || sm == 3 {
+                    add_instr(f, ub, new_instr(mir.MI_VBIN128, vres, mir.BIN_V32_ADD, vbase, md, ins.line))
+                } else {
+                    add_instr(f, ub, new_instr(mir.MI_VBIN128, vres, mir.BIN_V32_SUB, vbase, md, ins.line))
+                }
+            }
+            if ins.a >= 0 && ins.a < nt0 {
+                vmap[ins.a] = vres
+            }
+            ->
+        }
+        if k == mir.MI_BIN {
+            wm := plan.wmul_mode[si]
+            if wm != 0 {
+                vx := lv32_resolve_vec(f, def_cnt, def_ii, plan.wmul_x[si], nt0, &vmap, &plan.inv_temps, &splat_temps, &plan.inv_consts, &splat_consts)
+                mv := plan.wmul_m[si]
+                sh_r := plan.wmul_sh[si] - 32
+                $q_vec := -1
+                if wm == 1 || wm == 2 {
+                    ci := lv_find_in(&plan.inv_consts, mv)
+                    vm := splat_consts[ci]
+                    hi_v := slp_alloc_vtemp(f)
+                    $mop := mir.BIN_V32_SMULH
+                    if wm == 2 { mop = mir.BIN_V32_UMULH }
+                    add_instr(f, ub, new_instr(mir.MI_VBIN128, hi_v, mop, vx, vm, ins.line))
+                    if sh_r == 0 {
+                        q_vec = hi_v
+                    } else {
+                        q_vec = slp_alloc_vtemp(f)
+                        $sop := mir.BIN_V32_SSHR_I
+                        if wm == 2 { sop = mir.BIN_V32_USHR_I }
+                        add_instr(f, ub, new_instr(mir.MI_VBIN128, q_vec, sop, hi_v, mir.alloc_const(f, sh_r), ins.line))
+                    }
+                } else {
+                    m_hi := mv >> 32
+                    m_lo := mv & lv32_u32_max()
+                    vml := splat_consts[lv_find_in(&plan.inv_consts, m_lo)]
+                    u_lo := slp_alloc_vtemp(f)
+                    add_instr(f, ub, new_instr(mir.MI_VBIN128, u_lo, mir.BIN_V32_UMULH, vx, vml, ins.line))
+                    $x_hi := vx
+                    if m_hi > 1 {
+                        vmh := splat_consts[lv_find_in(&plan.inv_consts, m_hi)]
+                        xh := slp_alloc_vtemp(f)
+                        add_instr(f, ub, new_instr(mir.MI_VBIN128, xh, mir.BIN_V32_MUL, vx, vmh, ins.line))
+                        x_hi = xh
+                    }
+                    sum_hi := slp_alloc_vtemp(f)
+                    add_instr(f, ub, new_instr(mir.MI_VBIN128, sum_hi, mir.BIN_V32_ADD, x_hi, u_lo, ins.line))
+                    if sh_r == 0 {
+                        q_vec = sum_hi
+                    } else {
+                        q_vec = slp_alloc_vtemp(f)
+                        add_instr(f, ub, new_instr(mir.MI_VBIN128, q_vec, mir.BIN_V32_USHR_I, sum_hi, mir.alloc_const(f, sh_r), ins.line))
+                    }
+                }
+                if ins.a >= 0 && ins.a < nt0 {
+                    vmap[ins.a] = q_vec
+                }
+                ->
+            }
+            op := ins.b
+            if op == mir.BIN_SHL || op == mir.BIN_SHR {
+                $sh := 0
+                opt_peeled_const_val(f, def_cnt, def_ii, ins.d, $&sh)
+                vc := lv32_resolve_vec(f, def_cnt, def_ii, ins.c, nt0, &vmap, &plan.inv_temps, &splat_temps, &plan.inv_consts, &splat_consts)
+                $tl := vc
+                if sh != 0 {
+                    tl = slp_alloc_vtemp(f)
+                    $sop := mir.BIN_V32_SHL_I
+                    if op == mir.BIN_SHR { sop = mir.BIN_V32_SSHR_I }
+                    add_instr(f, ub, new_instr(mir.MI_VBIN128, tl, sop, vc, mir.alloc_const(f, sh), ins.line))
+                }
+                if ins.a >= 0 && ins.a < nt0 {
+                    vmap[ins.a] = tl
+                }
+                ->
+            }
+            vc := lv32_resolve_vec(f, def_cnt, def_ii, ins.c, nt0, &vmap, &plan.inv_temps, &splat_temps, &plan.inv_consts, &splat_consts)
+            vd := lv32_resolve_vec(f, def_cnt, def_ii, ins.d, nt0, &vmap, &plan.inv_temps, &splat_temps, &plan.inv_consts, &splat_consts)
+            $vop := op
+            if op == mir.BIN_ADD { vop = mir.BIN_V32_ADD }
+            else if op == mir.BIN_SUB { vop = mir.BIN_V32_SUB }
+            else if op == mir.BIN_MUL { vop = mir.BIN_V32_MUL }
+            else if lv32_is_icmp(op) { vop = lv32_v32_cmp_op(op) }
+            tl := slp_alloc_vtemp(f)
+            add_instr(f, ub, new_instr(mir.MI_VBIN128, tl, vop, vc, vd, ins.line))
+            if ins.a >= 0 && ins.a < nt0 {
+                vmap[ins.a] = tl
+            }
+        }
+    }
+
+    if plan.has_red {
+        $vterm := lv32_resolve_vec(f, def_cnt, def_ii, plan.red_term_t, nt0, &vmap, &plan.inv_temps, &splat_temps, &plan.inv_consts, &splat_consts)
+        if plan.red_cond_t >= 0 {
+            vcond := lv32_resolve_vec(f, def_cnt, def_ii, plan.red_cond_t, nt0, &vmap, &plan.inv_temps, &splat_temps, &plan.inv_consts, &splat_consts)
+            vmterm := slp_alloc_vtemp(f)
+            $mop := mir.BIN_AND
+            if plan.red_swap_sel { mop = mir.BIN_V32_ANDNOT }
+            add_instr(f, ub, new_instr(mir.MI_VBIN128, vmterm, mop, vterm, vcond, line))
+            vterm = vmterm
+        }
+        add_instr(f, ub, new_instr(mir.MI_VBIN128, red_vacc, mir.BIN_V32_ADD, red_vacc, vterm, line))
+    }
+
+    // Advance pointer IVs by 4 elements.
+    for fi in 0:fwds.len {
+        st := plan.ptr_stride[fi]
+        if st != 0 {
+            pn := mir.alloc_temp(f)
+            add_instr(f, ub, new_instr(mir.MI_BIN, pn, mir.BIN_ADD, ptr_cur[fi], mir.alloc_const(f, st * 4), line))
+            add_instr(f, ub, new_instr(mir.MI_STORE_LOCAL, fwds[fi].loc, pn, 0, 0, line))
+        }
+    }
+
+    if single_v_iter {
+        f.blocks[ub].tkind = mir.TKIND_JUMP
+        f.blocks[ub].ta = u_exit
+    } else {
+        c0 := mir.alloc_temp(f)
+        add_instr(f, ub, new_instr(mir.MI_LOAD_LOCAL, c0, cnt_loc, 0, 0, line))
+        c1 := mir.alloc_temp(f)
+        add_instr(f, ub, new_instr(mir.MI_BIN, c1, mir.BIN_SUB, c0, mir.alloc_const(f, 1), line))
+        add_instr(f, ub, new_instr(mir.MI_STORE_LOCAL, cnt_loc, c1, 0, 0, line))
+        cont := mir.alloc_temp(f)
+        add_instr(f, ub, new_instr(mir.MI_BIN, cont, mir.BIN_NE, c1, mir.alloc_const(f, 0), line))
+        f.blocks[ub].tkind = mir.TKIND_BRANCH
+        f.blocks[ub].ta = cont
+        f.blocks[ub].tb = ub
+        f.blocks[ub].tc = u_exit
+    }
+
+    // Block u_exit: horizontal reduction + scalar IV writeback, then jump to scalar tail (or direct exit if ctrips % 4 == 0).
+    if plan.has_red {
+        w01 := mir.alloc_temp(f)
+        add_instr(f, u_exit, new_instr(mir.MI_VEXTRACT, w01, red_vacc, -1, 1, line))
+        w23 := mir.alloc_temp(f)
+        add_instr(f, u_exit, new_instr(mir.MI_VEXTRACT, w23, red_vacc, -1, 2, line))
+        hsum := mir.alloc_temp(f)
+        if plan.red_nonneg_fast {
+            wsum := mir.alloc_temp(f)
+            add_instr(f, u_exit, new_instr(mir.MI_BIN, wsum, mir.BIN_ADD, w01, w23, line))
+            lo32 := mir.alloc_temp(f)
+            add_instr(f, u_exit, new_instr(mir.MI_BIN, lo32, mir.BIN_AND, wsum, mir.alloc_const(f, 4294967295), line))
+            hi32 := mir.alloc_temp(f)
+            add_instr(f, u_exit, new_instr(mir.MI_BIN, hi32, mir.BIN_SHR, wsum, mir.alloc_const(f, 32), line))
+            add_instr(f, u_exit, new_instr(mir.MI_BIN, hsum, mir.BIN_ADD, lo32, hi32, line))
+        } else {
+            c32 := mir.alloc_const(f, 32)
+            s0_l := mir.alloc_temp(f)
+            add_instr(f, u_exit, new_instr(mir.MI_BIN, s0_l, mir.BIN_SHL, w01, c32, line))
+            s0 := mir.alloc_temp(f)
+            add_instr(f, u_exit, new_instr(mir.MI_BIN, s0, mir.BIN_SHR, s0_l, c32, line))
+            s1 := mir.alloc_temp(f)
+            add_instr(f, u_exit, new_instr(mir.MI_BIN, s1, mir.BIN_SHR, w01, c32, line))
+            s2_l := mir.alloc_temp(f)
+            add_instr(f, u_exit, new_instr(mir.MI_BIN, s2_l, mir.BIN_SHL, w23, c32, line))
+            s2 := mir.alloc_temp(f)
+            add_instr(f, u_exit, new_instr(mir.MI_BIN, s2, mir.BIN_SHR, s2_l, c32, line))
+            s3 := mir.alloc_temp(f)
+            add_instr(f, u_exit, new_instr(mir.MI_BIN, s3, mir.BIN_SHR, w23, c32, line))
+            s01 := mir.alloc_temp(f)
+            add_instr(f, u_exit, new_instr(mir.MI_BIN, s01, mir.BIN_ADD, s0, s1, line))
+            s23 := mir.alloc_temp(f)
+            add_instr(f, u_exit, new_instr(mir.MI_BIN, s23, mir.BIN_ADD, s2, s3, line))
+            add_instr(f, u_exit, new_instr(mir.MI_BIN, hsum, mir.BIN_ADD, s01, s23, line))
+        }
+        acc0 := mir.alloc_temp(f)
+        add_instr(f, u_exit, new_instr(mir.MI_LOAD_LOCAL, acc0, plan.red_loc, 0, 0, line))
+        acc1 := mir.alloc_temp(f)
+        add_instr(f, u_exit, new_instr(mir.MI_BIN, acc1, mir.BIN_ADD, acc0, hsum, line))
+        add_instr(f, u_exit, new_instr(mir.MI_STORE_LOCAL, plan.red_loc, acc1, 0, 0, line))
+    }
+    if has_ctrips && !spec.inclusive && (ctrips & 3) == 0 {
+        add_instr(f, u_exit, new_instr(mir.MI_STORE_LOCAL, spec.iv, h_val, 0, 0, line))
+        f.blocks[u_exit].tkind = mir.TKIND_JUMP
+        f.blocks[u_exit].ta = spec.exit_b
+        << true
+    }
+    iv_fin := mir.alloc_temp(f)
+    add_instr(f, u_exit, new_instr(mir.MI_BIN, iv_fin, mir.BIN_ADD, iv0, v_elems, line))
+    add_instr(f, u_exit, new_instr(mir.MI_STORE_LOCAL, spec.iv, iv_fin, 0, 0, line))
+
+    $tail_tgt := h
+    if spec.is_one_blk {
+        tail_hdr := f.blocks.len
+        f.blocks.push(mir.mblock_new())
+        f.blocks[tail_hdr].line = line
+        cop := f.instrs[spec.cdef].b
+        th_iv := mir.alloc_temp(f)
+        add_instr(f, tail_hdr, new_instr(mir.MI_LOAD_LOCAL, th_iv, spec.iv, 0, 0, line))
+        th_cmp := mir.alloc_temp(f)
+        if spec.hv_side_is_c {
+            add_instr(f, tail_hdr, new_instr(mir.MI_BIN, th_cmp, cop, h_val, th_iv, line))
+        } else {
+            add_instr(f, tail_hdr, new_instr(mir.MI_BIN, th_cmp, cop, th_iv, h_val, line))
+        }
+        f.blocks[tail_hdr].tkind = mir.TKIND_BRANCH
+        f.blocks[tail_hdr].ta = th_cmp
+        if !spec.flip_cond {
+            f.blocks[tail_hdr].tb = h
+            f.blocks[tail_hdr].tc = spec.exit_b
+        } else {
+            f.blocks[tail_hdr].tb = spec.exit_b
+            f.blocks[tail_hdr].tc = h
+        }
+        tail_tgt = tail_hdr
+    }
+    f.blocks[u_exit].tkind = mir.TKIND_JUMP
+    f.blocks[u_exit].ta = tail_tgt
+    << true
+}

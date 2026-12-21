@@ -1,0 +1,368 @@
+@script/vm
+
+bc #script/bytecode
+#errors
+
+pub const DEFAULT_BUDGET = 4096
+const MAX_BUDGET = 100000
+const MAX_RETIRED_IDS = 4096
+pub const MAX_SIGNALS_PER_CALL = 32
+pub const MAX_PENDING_SIGNALS = 128
+
+// Values are immutable snapshots. No host function runs inside the VM.
+pub struct SignalEvent {
+    pub id int
+    pub value f64
+    pub epoch int
+    pub call int
+}
+
+pub struct Instance {
+    program bc.Module
+    values []f64
+    vectors [][]f64
+    vec_cow_shared []bool
+    retired []int
+    retired_signals []int
+    retired_handlers []int
+    retired_coroutines []int
+    signals []SignalEvent
+    epoch int
+    calls int
+    rng_state int
+    scratch_regs []f64
+    scratch_stamps []int
+    reg_stamp int
+    scratch_state []f64
+    scratch_vecs [][]f64
+    scratch_vec_dirty []bool
+    sync_fibers []Fiber
+    sandbox_enabled bool
+    speculative_fork bool
+    sandbox_policy bc.CapabilityPolicy
+    fuel_configured bool
+    fuel_quota FuelQuota
+    tracing bool
+    last_trace ExecTrace
+    last_trap_code int
+    last_trap_pc int
+    tape_mode int
+    host_tape []HostTapeEntry
+    tape_cursor int
+    host_ics []HostCallIC
+    ic_hits int
+    ic_misses int
+    generations []GenerationEntry
+    fn_calls []int
+    fn_backedges []int
+    total_backedges int
+    tier1_fns []Tier1Fn
+    tier1_call_threshold int
+    tier1_backedge_threshold int
+    tier1_promoted_count int
+    tier1_deopt_count int
+}
+
+fn init_scratch_regs(count int) []f64 {
+    $out := []f64{}
+    out.reserve(count)
+    for _ in 0:count { out.push(0.0) }
+    << out
+}
+
+fn init_scratch_stamps(count int) []int {
+    $out := []int{}
+    out.reserve(count)
+    for _ in 0:count { out.push(0) }
+    << out
+}
+
+fn init_zero_ints(count int) []int {
+    $out := []int{}
+    out.reserve(count)
+    for _ in 0:count { out.push(0) }
+    << out
+}
+
+pub fn instantiate(program bc.Module) Instance {
+    program.check() >>>
+    field_n := program.field_count()
+    $values := []f64{}
+    $s_state := []f64{}
+    values.reserve(field_n)
+    s_state.reserve(field_n)
+    for i in 0:field_n {
+        field := program.field(i) >>>
+        values.push(field.initial)
+        s_state.push(field.initial)
+    }
+    vec_n := program.vector_count()
+    $vecs := [][]f64{}
+    $vec_cow := []bool{}
+    $s_vecs := [][]f64{}
+    $s_vdirty := []bool{}
+    vecs.reserve(vec_n)
+    vec_cow.reserve(vec_n)
+    s_vecs.reserve(vec_n)
+    s_vdirty.reserve(vec_n)
+    for i in 0:vec_n {
+        v := program.vector(i) >>>
+        $buf := []f64{}
+        $sbuf := []f64{}
+        buf.reserve(v.length)
+        sbuf.reserve(v.length)
+        for _ in 0:v.length {
+            buf.push(v.initial)
+            sbuf.push(0.0)
+        }
+        vecs.push(buf)
+        vec_cow.push(false)
+        s_vecs.push(sbuf)
+        s_vdirty.push(false)
+    }
+    reg_n := program.register_count()
+    fn_n := program.function_count()
+    cs_n := program.host_callsite_count()
+    << Instance{
+        program: program,
+        values: values,
+        vectors: vecs,
+        vec_cow_shared: vec_cow,
+        retired: []int{},
+        retired_signals: []int{},
+        retired_handlers: []int{},
+        retired_coroutines: []int{},
+        signals: []SignalEvent{},
+        epoch: 1,
+        calls: 0,
+        rng_state: 1,
+        scratch_regs: init_scratch_regs(reg_n),
+        scratch_stamps: init_scratch_stamps(reg_n),
+        reg_stamp: 0,
+        scratch_state: s_state,
+        scratch_vecs: s_vecs,
+        scratch_vec_dirty: s_vdirty,
+        sync_fibers: []Fiber{},
+        sandbox_enabled: false,
+        speculative_fork: false,
+        sandbox_policy: bc.unrestricted_policy(),
+        fuel_configured: false,
+        fuel_quota: default_fuel(DEFAULT_BUDGET),
+        tracing: false,
+        last_trace: empty_trace(),
+        last_trap_code: TRAP_NONE,
+        last_trap_pc: -1,
+        tape_mode: TAPE_OFF,
+        host_tape: []HostTapeEntry{},
+        tape_cursor: 0,
+        host_ics: init_host_ics(cs_n),
+        ic_hits: 0,
+        ic_misses: 0,
+        generations: []GenerationEntry{},
+        fn_calls: init_zero_ints(fn_n),
+        fn_backedges: init_zero_ints(fn_n),
+        total_backedges: 0,
+        tier1_fns: init_tier1_table(fn_n),
+        tier1_call_threshold: DEFAULT_TIER1_CALLS,
+        tier1_backedge_threshold: DEFAULT_TIER1_BACKEDGES,
+        tier1_promoted_count: 0,
+        tier1_deopt_count: 0
+    }
+}
+
+fn (instance $&Instance) ensure_runtime_buffers() {
+    req_regs := instance.program.register_count()
+    while instance.scratch_regs.len < req_regs {
+        instance.scratch_regs.push(0.0)
+        instance.scratch_stamps.push(0)
+    }
+    while instance.scratch_state.len < instance.values.len {
+        instance.scratch_state.push(0.0)
+    }
+    vec_n := instance.vectors.len
+    while instance.scratch_vecs.len < vec_n {
+        instance.scratch_vecs.push([]f64{})
+        instance.scratch_vec_dirty.push(false)
+    }
+    for i in 0:vec_n {
+        need := instance.vectors[i].len
+        while instance.scratch_vecs[i].len < need {
+            instance.scratch_vecs[i].push(0.0)
+        }
+    }
+}
+
+fn (instance $&Instance) reset_tier_and_ic_state() {
+    fn_n := instance.program.function_count()
+    instance.host_ics = init_host_ics(instance.program.host_callsite_count())
+    instance.fn_calls = init_zero_ints(fn_n)
+    instance.fn_backedges = init_zero_ints(fn_n)
+    instance.tier1_fns = init_tier1_table(fn_n)
+}
+
+pub fn (instance &Instance) epoch() int { << instance.epoch }
+pub fn (instance &Instance) calls() int { << instance.calls }
+pub fn (instance &Instance) fingerprint() string { << instance.program.fingerprint() }
+pub fn (instance &Instance) module_ref() &bc.Module { << &instance.program }
+pub fn (instance &Instance) field_count() int { << instance.values.len }
+pub fn (instance &Instance) vector_count() int { << instance.vectors.len }
+pub fn (instance &Instance) has_vector(id int) bool { << instance.program.vector_index(id) >= 0 }
+pub fn (instance &Instance) vector_id(name string) int { << instance.program.vector_id(name) >>> }
+pub fn (instance &Instance) has_signal(id int) bool { << instance.program.signal_index(id) >= 0 }
+pub fn (instance &Instance) signal_id(name string) int { << instance.program.signal_id(name) >>> }
+pub fn (instance &Instance) has_handler(id int) bool { << instance.program.handler_index(id) >= 0 }
+pub fn (instance &Instance) handler_id(name string) int { << instance.program.handler_id(name) >>> }
+pub fn (instance &Instance) has_coroutine(id int) bool { << instance.program.coroutine_index(id) >= 0 }
+pub fn (instance &Instance) coroutine_id(name string) int { << instance.program.coroutine_id(name) >>> }
+pub fn (instance &Instance) pending_signals() int { << instance.signals.len }
+
+// Draining transfers committed events exactly once. The caller owns delivery.
+pub fn (instance $&Instance) drain_signals() []SignalEvent {
+    if instance.epoch < 1 { >> errors.new("XuScript: uninitialized VM instance") }
+    if instance.signals.len == 0 { << []SignalEvent{} }
+    $out := []SignalEvent{}
+    out.reserve(instance.signals.len)
+    for event in instance.signals { out.push(event) }
+    instance.signals = []SignalEvent{}
+    << out
+}
+
+pub fn (instance &Instance) state(id int) f64 {
+    index := instance.program.field_index(id)
+    if index < 0 { >> errors.new("XuScript: unknown state field ID") }
+    << instance.values[index]
+}
+
+pub fn (instance $&Instance) set_state(id int, value f64) int {
+    index := instance.program.field_index(id)
+    if index < 0 || !bc.valid_scalar(value) { >> errors.new("XuScript: invalid state write") }
+    instance.values[index] = value
+    << 0
+}
+
+pub fn (instance &Instance) vector_len(id int) int {
+    index := instance.program.vector_index(id)
+    if index < 0 { >> errors.new("XuScript: unknown state vector ID") }
+    << instance.vectors[index].len
+}
+
+pub fn (instance &Instance) vector_at(id int, elem_index int) f64 {
+    index := instance.program.vector_index(id)
+    if index < 0 { >> errors.new("XuScript: unknown state vector ID") }
+    if elem_index < 0 || elem_index >= instance.vectors[index].len {
+        >> errors.new("XuScript: vector element index out of range")
+    }
+    << instance.vectors[index][elem_index]
+}
+
+pub fn (instance $&Instance) set_vector_at(id int, elem_index int, value f64) int {
+    index := instance.program.vector_index(id)
+    if index < 0 || !bc.valid_scalar(value) { >> errors.new("XuScript: invalid vector write") }
+    if elem_index < 0 || elem_index >= instance.vectors[index].len {
+        >> errors.new("XuScript: vector element index out of range")
+    }
+    if instance.vec_cow_shared[index] {
+        instance.vectors[index] = clone_f64_slice(&instance.vectors[index])
+        instance.vec_cow_shared[index] = false
+    }
+    instance.vectors[index][elem_index] = value
+    << 0
+}
+
+pub fn (instance &Instance) vector_snapshot(id int) []f64 {
+    index := instance.program.vector_index(id)
+    if index < 0 { >> errors.new("XuScript: unknown state vector ID") }
+    << clone_f64_slice(&instance.vectors[index])
+}
+
+// Synchronous, no callbacks or suspension. Candidate validation has completed
+// before this call; prepare all state/history before replacing the live program.
+pub fn (instance $&Instance) reload(candidate bc.Module) int {
+    if instance.epoch < 1 { >> errors.new("XuScript: uninitialized VM instance") }
+    candidate.check() >>>
+    if instance.sandbox_enabled {
+        candidate.verify_capabilities(&instance.sandbox_policy) >>>
+    }
+    if candidate.name() != instance.program.name() || candidate.class_name() != instance.program.class_name() {
+        >> errors.new("XuScript: candidate module/class identity differs")
+    }
+    if candidate.fingerprint() == instance.program.fingerprint() { << 0 }
+    if instance.epoch >= 2147483647 { >> errors.new("XuScript: module epoch exhausted") }
+    $next := []f64{}
+    $retired := []int{}
+    $retired_signals := []int{}
+    $retired_handlers := []int{}
+    $retired_coroutines := []int{}
+    for id in instance.retired { retired.push(id) }
+    for id in instance.retired_signals { retired_signals.push(id) }
+    for id in instance.retired_handlers { retired_handlers.push(id) }
+    for id in instance.retired_coroutines { retired_coroutines.push(id) }
+    for i in 0:candidate.function_count() {
+        f := candidate.function(i) >>>
+        if f.kind == bc.SIGNAL_FUNCTION {
+            for id in instance.retired_handlers {
+                if id == f.id { >> errors.new("XuScript: retired handler ID cannot be reused") }
+            }
+        } else if f.kind == bc.COROUTINE_FUNCTION {
+            for id in instance.retired_coroutines {
+                if id == f.id { >> errors.new("XuScript: retired coroutine ID cannot be reused") }
+            }
+        }
+    }
+    for i in 0:instance.program.function_count() {
+        f := instance.program.function(i) >>>
+        if f.kind == bc.SIGNAL_FUNCTION && candidate.handler_index(f.id) < 0 { retired_handlers.push(f.id) }
+        if f.kind == bc.COROUTINE_FUNCTION && candidate.coroutine_index(f.id) < 0 { retired_coroutines.push(f.id) }
+    }
+    for i in 0:candidate.signal_count() {
+        signal := candidate.signal(i) >>>
+        for id in instance.retired_signals {
+            if id == signal.id { >> errors.new("XuScript: retired signal ID cannot be reused") }
+        }
+    }
+    for i in 0:instance.program.signal_count() {
+        signal := instance.program.signal(i) >>>
+        if candidate.signal_index(signal.id) < 0 { retired_signals.push(signal.id) }
+    }
+    for i in 0:candidate.field_count() {
+        field := candidate.field(i) >>>
+        for id in instance.retired { if id == field.id { >> errors.new("XuScript: retired field ID cannot be reused") } }
+        old := instance.program.field_index(field.id)
+        if old >= 0 { next.push(instance.values[old]) } else { next.push(field.initial) }
+    }
+    for i in 0:instance.program.field_count() {
+        field := instance.program.field(i) >>>
+        if candidate.field_index(field.id) < 0 { retired.push(field.id) }
+    }
+    if retired.len > MAX_RETIRED_IDS || retired_signals.len > MAX_RETIRED_IDS ||
+        retired_handlers.len > MAX_RETIRED_IDS || retired_coroutines.len > MAX_RETIRED_IDS {
+        >> errors.new("XuScript: field/signal/handler retirement history limit exceeded")
+    }
+    $next_vecs := [][]f64{}
+    $next_cow := []bool{}
+    for i in 0:candidate.vector_count() {
+        v := candidate.vector(i) >>>
+        old_v := instance.program.vector_index(v.id)
+        if old_v >= 0 && instance.vectors[old_v].len == v.length {
+            next_vecs.push(clone_f64_slice(&instance.vectors[old_v]))
+        } else {
+            $fresh := []f64{}
+            fresh.reserve(v.length)
+            for _ in 0:v.length { fresh.push(v.initial) }
+            next_vecs.push(fresh)
+        }
+        next_cow.push(false)
+    }
+    instance.program = candidate
+    instance.values = next
+    instance.vectors = next_vecs
+    instance.vec_cow_shared = next_cow
+    instance.retired = retired
+    instance.retired_signals = retired_signals
+    instance.retired_handlers = retired_handlers
+    instance.retired_coroutines = retired_coroutines
+    instance.epoch = instance.epoch + 1
+    instance.ensure_runtime_buffers()
+    instance.reset_tier_and_ic_state()
+    << 1
+}

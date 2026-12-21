@@ -1,0 +1,301 @@
+@script/vm
+
+bc #script/bytecode
+#errors
+#math
+
+pub const TRAP_NONE = 0
+pub const TRAP_DIVIDE_ZERO = 1
+pub const TRAP_SCALAR_RANGE = 2
+pub const TRAP_HOST_BOUND = 3
+pub const TRAP_UNINITIALIZED = 4
+pub const TRAP_FUEL_CPU = 5
+pub const TRAP_FUEL_MEM = 6
+pub const TRAP_FUEL_HOST = 7
+pub const TRAP_FUEL_SIGNAL = 8
+pub const TRAP_CAPABILITY = 9
+pub const TRAP_VECTOR_BOUNDS = 10
+pub const TRAP_REPLAY_DIVERGED = 11
+
+pub const TAPE_OFF = 0
+pub const TAPE_RECORD = 1
+pub const TAPE_REPLAY = 2
+
+const RNG_MASK60 = 1152921504606846975
+const RNG_STEP = 679891426236268365
+
+pub struct FuelQuota {
+    pub cpu_fuel int
+    pub mem_bytes int
+    pub host_calls int
+    pub signal_emits int
+}
+
+pub struct HostTapeEntry {
+    pub callsite int
+    pub fn_id int
+    pub argc int
+    pub arg0 f64
+    pub result f64
+}
+
+pub struct ExecTrace {
+    pub fn_index int
+    pub retired_insts int
+    pub safepoints int
+    pub backedges int
+    pub host_calls int
+    pub signals_emitted int
+    pub tier_executed int
+    pub bb_hits []int
+    pub trap_code int
+    pub trap_pc int
+    pub trap_line int
+    pub trap_col int
+    pub trap_msg string
+}
+
+pub fn default_fuel(cpu_budget int) FuelQuota {
+    << FuelQuota{
+        cpu_fuel: cpu_budget,
+        mem_bytes: (bc.MAX_REGISTERS + bc.MAX_FIELDS + bc.MAX_TOTAL_VECTOR_ELEMS) * 8,
+        host_calls: 100000,
+        signal_emits: MAX_SIGNALS_PER_CALL
+    }
+}
+
+pub fn strict_fuel(cpu_fuel int, mem_bytes int, host_calls int, signal_emits int) FuelQuota {
+    << FuelQuota{
+        cpu_fuel: cpu_fuel,
+        mem_bytes: mem_bytes,
+        host_calls: host_calls,
+        signal_emits: signal_emits
+    }
+}
+
+pub fn empty_trace() ExecTrace {
+    << ExecTrace{
+        fn_index: -1,
+        retired_insts: 0,
+        safepoints: 0,
+        backedges: 0,
+        host_calls: 0,
+        signals_emitted: 0,
+        tier_executed: 0,
+        bb_hits: []int{},
+        trap_code: TRAP_NONE,
+        trap_pc: -1,
+        trap_line: 0,
+        trap_col: 0,
+        trap_msg: ""
+    }
+}
+
+// Overflow-free 60-bit deterministic PRNG yielding 53-bit IEEE-754 uniform f64 in [0.0, 1.0).
+// Bit-exact across Xu interpreter, Static-Xu AOT, and C99 AOT on all 64-bit targets.
+pub fn next_prng_f64(state $&int) f64 {
+    $x := (*state + RNG_STEP) & RNG_MASK60
+    if x == 0 { x = 1 }
+    *state = x
+    z := (x ^ (x >> 27)) & RNG_MASK60
+    lo := z & 1073741823
+    hi := (z >> 30) & 1073741823
+    m1 := ((lo * 69069 + hi * 1013904223) ^ (hi << 19) ^ lo) & RNG_MASK60
+    z2 := m1 ^ (m1 >> 23)
+    lo2 := z2 & 1073741823
+    hi2 := (z2 >> 30) & 1073741823
+    mix_hi := ((hi2 * 2246822519) & 134217727) << 26
+    m2 := ((lo2 * 2654435761) ^ mix_hi) & RNG_MASK60
+    mant53 := (m2 >> 7) & 9007199254740991
+    << f64(mant53) * (1.0 / 9007199254740992.0)
+}
+
+pub fn check_vec_index(idx_f f64, vec_len int, program &bc.Module, pc int) int {
+    if !bc.valid_scalar(idx_f) {
+        >> errors.new(failure_pc(program, pc, "vector index out of bounds"))
+    }
+    idx := int(math.round(idx_f))
+    if math.abs(idx_f - f64(idx)) > 1e-9 || idx < 0 || idx >= vec_len {
+        >> errors.new(failure_pc(program, pc, "vector index out of bounds"))
+    }
+    << idx
+}
+
+pub fn eval_vec_dot(va &[]f64, vb &[]f64, program &bc.Module, pc int) f64 {
+    $acc := 0.0
+    for i in 0:va.len {
+        prod := va[i] * vb[i]
+        acc += prod
+    }
+    if !bc.valid_scalar(acc) {
+        >> errors.new(failure_pc(program, pc, "non-finite or out-of-range scalar result"))
+    }
+    << acc
+}
+
+pub fn eval_vec_reduce(mode int, v &[]f64, program &bc.Module, pc int) f64 {
+    if v.len == 0 { << 0.0 }
+    $res := 0.0
+    if mode == bc.REDUCE_SUM {
+        for i in 0:v.len { res += v[i] }
+    } else if mode == bc.REDUCE_MIN {
+        res = v[0]
+        for i in 1:v.len { if v[i] < res { res = v[i] } }
+    } else if mode == bc.REDUCE_MAX {
+        res = v[0]
+        for i in 1:v.len { if v[i] > res { res = v[i] } }
+    } else if mode == bc.REDUCE_L2 {
+        $sq := 0.0
+        for i in 0:v.len { sq += v[i] * v[i] }
+        if !(sq >= 0.0) {
+            >> errors.new(failure_pc(program, pc, "non-finite or out-of-range scalar result"))
+        }
+        res = math.sqrt(sq)
+    }
+    if !bc.valid_scalar(res) {
+        >> errors.new(failure_pc(program, pc, "non-finite or out-of-range scalar result"))
+    }
+    << res
+}
+
+fn record_trap_fields(
+    program &bc.Module,
+    tracing bool,
+    trace $&ExecTrace,
+    trap_code $&int,
+    trap_pc $&int,
+    code int,
+    pc int,
+    msg &string
+) {
+    *trap_code = code
+    *trap_pc = pc
+    if tracing {
+        trace.trap_code = code
+        trace.trap_pc = pc
+        trace.trap_line = program.source_line(pc)
+        trace.trap_col = program.source_col(pc)
+        trace.trap_msg = *msg + ""
+    }
+}
+
+fn (instance $&Instance) record_trap(code int, pc int, msg &string) {
+    record_trap_fields(
+        &instance.program,
+        instance.tracing,
+        $&instance.last_trace,
+        $&instance.last_trap_code,
+        $&instance.last_trap_pc,
+        code,
+        pc,
+        msg
+    )
+}
+
+pub fn (instance $&Instance) set_seed(seed int) {
+    instance.rng_state = seed & RNG_MASK60
+}
+
+pub fn (instance &Instance) seed() int {
+    << instance.rng_state
+}
+
+pub fn (instance $&Instance) set_sandbox_policy(policy bc.CapabilityPolicy) int {
+    if instance.epoch < 1 { >> errors.new("XuScript: uninitialized VM instance") }
+    instance.program.verify_capabilities(&policy) >>>
+    instance.sandbox_enabled = true
+    instance.sandbox_policy = policy
+    << 0
+}
+
+pub fn (instance $&Instance) clear_sandbox_policy() {
+    instance.sandbox_enabled = false
+    instance.sandbox_policy = bc.unrestricted_policy()
+}
+
+pub fn (instance &Instance) is_sandboxed() bool {
+    << instance.sandbox_enabled
+}
+
+pub fn (instance $&Instance) set_fuel_quota(quota FuelQuota) int {
+    if quota.cpu_fuel < 1 || quota.cpu_fuel > MAX_BUDGET || quota.mem_bytes < 16 ||
+        quota.host_calls < 0 || quota.signal_emits < 0 {
+        >> errors.new("XuScript: invalid multi-dimensional fuel quota")
+    }
+    instance.fuel_configured = true
+    instance.fuel_quota = quota
+    << 0
+}
+
+pub fn (instance $&Instance) clear_fuel_quota() {
+    instance.fuel_configured = false
+}
+
+pub fn (instance &Instance) last_trap() int {
+    << instance.last_trap_code
+}
+
+pub fn (instance $&Instance) set_tracing(enabled bool) {
+    instance.tracing = enabled
+    if !enabled {
+        instance.last_trace = empty_trace()
+    }
+}
+
+pub fn (instance &Instance) is_tracing() bool {
+    << instance.tracing
+}
+
+pub fn (instance &Instance) trace() ExecTrace {
+    $hits := []int{}
+    hits.reserve(instance.last_trace.bb_hits.len)
+    for c in instance.last_trace.bb_hits { hits.push(c) }
+    << ExecTrace{
+        fn_index: instance.last_trace.fn_index,
+        retired_insts: instance.last_trace.retired_insts,
+        safepoints: instance.last_trace.safepoints,
+        backedges: instance.last_trace.backedges,
+        host_calls: instance.last_trace.host_calls,
+        signals_emitted: instance.last_trace.signals_emitted,
+        tier_executed: instance.last_trace.tier_executed,
+        bb_hits: hits,
+        trap_code: instance.last_trace.trap_code,
+        trap_pc: instance.last_trace.trap_pc,
+        trap_line: instance.last_trace.trap_line,
+        trap_col: instance.last_trace.trap_col,
+        trap_msg: instance.last_trace.trap_msg + ""
+    }
+}
+
+pub fn (instance $&Instance) begin_recording_tape(seed int) {
+    instance.set_seed(seed)
+    instance.tape_mode = TAPE_RECORD
+    instance.host_tape = []HostTapeEntry{}
+    instance.tape_cursor = 0
+}
+
+pub fn (instance &Instance) export_tape() []HostTapeEntry {
+    $out := []HostTapeEntry{}
+    out.reserve(instance.host_tape.len)
+    for e in instance.host_tape { out.push(e) }
+    << out
+}
+
+pub fn (instance $&Instance) begin_replay_tape(seed int, tape &[]HostTapeEntry) {
+    instance.set_seed(seed)
+    instance.tape_mode = TAPE_REPLAY
+    $copy := []HostTapeEntry{}
+    copy.reserve(tape.len)
+    for e in tape { copy.push(e) }
+    instance.host_tape = copy
+    instance.tape_cursor = 0
+}
+
+pub fn (instance $&Instance) stop_tape() {
+    instance.tape_mode = TAPE_OFF
+    instance.tape_cursor = 0
+}
+
+pub fn (instance &Instance) tape_position() int {
+    << instance.tape_cursor
+}

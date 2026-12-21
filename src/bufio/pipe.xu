@@ -1,0 +1,494 @@
+@bufio
+
+core #runtime/core
+#errors
+#io
+
+// Pooled zero-copy segmented byte buffer pipeline (C# `System.IO.Pipelines`
+// counterpart). Writers append into fixed-size pooled segments (or adopt full
+// owned chunks in O(1)) without reallocating earlier data; readers scan across
+// segments using SIMD `find_byte`, then commit separate `consumed` and
+// `examined` cursors so incomplete frames never trigger redundant re-scans or
+// sticky-packet buffer shifts.
+
+pub const PIPE_DEFAULT_SEG_SIZE = 4096
+pub const PIPE_DEFAULT_PAUSE_BYTES = 65536
+pub const PIPE_DEFAULT_RESUME_BYTES = 32768
+pub const PIPE_DEFAULT_MAX_POOL_SEGS = 16
+
+pub struct PipeOptions {
+    pub seg_size int
+    pub pause_threshold int
+    pub resume_threshold int
+    pub max_pool_segs int
+}
+
+pub struct BytePipe {
+    segs []string
+    seg_off []int
+    free_segs []string
+    free_len int
+    head int
+    tail int
+    active int
+    unread int
+    examined int
+    seg_size int
+    pause_threshold int
+    resume_threshold int
+    max_pool_segs int
+    allocs int
+    writer_done bool
+    reader_done bool
+}
+
+pub fn pipe_options() PipeOptions {
+    << PipeOptions{
+        seg_size: PIPE_DEFAULT_SEG_SIZE,
+        pause_threshold: PIPE_DEFAULT_PAUSE_BYTES,
+        resume_threshold: PIPE_DEFAULT_RESUME_BYTES,
+        max_pool_segs: PIPE_DEFAULT_MAX_POOL_SEGS
+    }
+}
+
+pub fn new_byte_pipe() BytePipe {
+    << new_byte_pipe_opts(pipe_options())
+}
+
+pub fn new_byte_pipe_opts(opts PipeOptions) BytePipe {
+    $seg_sz := opts.seg_size
+    if seg_sz <= 0 { seg_sz = PIPE_DEFAULT_SEG_SIZE }
+    $max_pool := opts.max_pool_segs
+    if max_pool < 0 { max_pool = 0 }
+    $pause_th := opts.pause_threshold
+    if pause_th < 0 { pause_th = 0 }
+    $resume_th := opts.resume_threshold
+    if resume_th < 0 { resume_th = 0 }
+    if pause_th > 0 && resume_th > pause_th { resume_th = pause_th }
+
+    $init_cap := 8
+    $segs := core.p26_make_empty_strings(init_cap)
+    $seg_off := []int{}
+    seg_off.reserve(init_cap)
+    for _ in 0:init_cap { seg_off.push(0) }
+
+    $free_segs := core.p26_make_empty_strings(max_pool)
+
+    << BytePipe{
+        segs: segs, seg_off: seg_off, free_segs: free_segs, free_len: 0,
+        head: 0, tail: 0, active: 0, unread: 0, examined: 0,
+        seg_size: seg_sz, pause_threshold: pause_th, resume_threshold: resume_th,
+        max_pool_segs: max_pool, allocs: 0, writer_done: false, reader_done: false
+    }
+}
+
+fn (p $&BytePipe) alloc_seg() string {
+    if p.free_len > 0 {
+        p.free_len -= 1
+        idx := p.free_len
+        $s := core.string_take($&p.free_segs[idx])
+        core.string_reset($&s)
+        << s
+    }
+    $s := ""
+    core.str_reserve($&s, p.seg_size)
+    p.allocs += 1
+    << s
+}
+
+fn (p $&BytePipe) recycle_seg(seg0 string) {
+    $seg := seg0
+    core.string_reset($&seg)
+    if p.free_len < p.max_pool_segs {
+        idx := p.free_len
+        if idx < p.free_segs.len {
+            p.free_segs[idx] = seg
+        } else {
+            p.free_segs.push(seg)
+        }
+        p.free_len += 1
+    }
+}
+
+fn (p $&BytePipe) grow_ring() {
+    old_cap := p.segs.len
+    $new_cap := old_cap * 2
+    if new_cap < 8 { new_cap = 8 }
+    $n_segs := core.p26_make_empty_strings(new_cap)
+    $n_off := []int{}
+    n_off.reserve(new_cap)
+    for _ in 0:new_cap { n_off.push(0) }
+
+    old_mask := old_cap - 1
+    for k in 0:p.active {
+        src_slot := (p.head + k) & old_mask
+        n_segs[k] = core.string_take($&p.segs[src_slot])
+        n_off[k] = p.seg_off[src_slot]
+    }
+    p.segs = n_segs
+    p.seg_off = n_off
+    p.head = 0
+    p.tail = p.active
+}
+
+fn (p $&BytePipe) push_back_seg(seg string, off int) int {
+    if p.active >= p.segs.len {
+        p.grow_ring()
+    }
+    cap := p.segs.len
+    slot := p.tail
+    p.segs[slot] = seg
+    p.seg_off[slot] = off
+    p.tail = (slot + 1) & (cap - 1)
+    p.active += 1
+    << slot
+}
+
+pub fn (p &BytePipe) unread_bytes() int { << p.unread }
+pub fn (p &BytePipe) examined_bytes() int { << p.examined }
+pub fn (p &BytePipe) active_segments() int { << p.active }
+pub fn (p &BytePipe) pooled_segments() int { << p.free_len }
+pub fn (p &BytePipe) alloc_count() int { << p.allocs }
+pub fn (p &BytePipe) is_contiguous() bool { << p.active <= 1 }
+pub fn (p &BytePipe) is_writer_done() bool { << p.writer_done }
+pub fn (p &BytePipe) is_reader_done() bool { << p.reader_done }
+
+pub fn (p &BytePipe) should_pause() bool {
+    << p.pause_threshold > 0 && p.unread >= p.pause_threshold
+}
+
+pub fn (p &BytePipe) can_resume() bool {
+    << p.unread <= p.resume_threshold
+}
+
+pub fn (p $&BytePipe) complete_writer() { p.writer_done = true }
+pub fn (p $&BytePipe) complete_reader() { p.reader_done = true }
+
+pub fn (p $&BytePipe) reset() {
+    mask := p.segs.len - 1
+    while p.active > 0 {
+        slot := p.head
+        seg := core.string_take($&p.segs[slot])
+        p.seg_off[slot] = 0
+        p.head = (slot + 1) & mask
+        p.active -= 1
+        p.recycle_seg(seg)
+    }
+    p.head = 0
+    p.tail = 0
+    p.unread = 0
+    p.examined = 0
+    p.writer_done = false
+    p.reader_done = false
+}
+
+pub fn (p &BytePipe) peek_head_len() int {
+    if p.active <= 0 { << 0 }
+    slot := p.head
+    rem := p.segs[slot].len - p.seg_off[slot]
+    if rem < 0 { << 0 }
+    << rem
+}
+
+fn (p $&BytePipe) pipe_append_str(data &string) int {
+    total := data.len
+    if total <= 0 { << 0 }
+    $pos := 0
+    while pos < total {
+        $slot := -1
+        if p.active > 0 {
+            last := (p.head + p.active - 1) & (p.segs.len - 1)
+            if p.segs[last].len < p.seg_size {
+                slot = last
+            }
+        }
+        if slot < 0 {
+            fresh := p.alloc_seg()
+            slot = p.push_back_seg(fresh, 0)
+        }
+        space := p.seg_size - p.segs[slot].len
+        $take := total - pos
+        if take > space { take = space }
+        core.string_append_range($&p.segs[slot], data, pos, take)
+        pos += take
+    }
+    p.unread += total
+    << total
+}
+
+pub fn (p $&BytePipe) write_chunk(data &string) int {
+    << p.pipe_append_str(data)
+}
+
+pub fn (p $&BytePipe) write_bytes(data &[]u8) int {
+    total := data.len
+    if total <= 0 { << 0 }
+    $pos := 0
+    while pos < total {
+        $slot := -1
+        if p.active > 0 {
+            last := (p.head + p.active - 1) & (p.segs.len - 1)
+            if p.segs[last].len < p.seg_size {
+                slot = last
+            }
+        }
+        if slot < 0 {
+            fresh := p.alloc_seg()
+            slot = p.push_back_seg(fresh, 0)
+        }
+        space := p.seg_size - p.segs[slot].len
+        $take := total - pos
+        if take > space { take = space }
+        for k in 0:take {
+            sref := $&p.segs[slot]
+            sref.push_byte(int(data[pos + k]) & 255)
+        }
+        pos += take
+    }
+    p.unread += total
+    << total
+}
+
+pub fn (p $&BytePipe) write_take(part $&string) int {
+    n := part.len
+    if n <= 0 { << 0 }
+    can_adopt := p.active == 0
+    if !can_adopt {
+        last := (p.head + p.active - 1) & (p.segs.len - 1)
+        if p.segs[last].len >= p.seg_size {
+            _ := p.push_back_seg(core.string_take(part), 0)
+            p.unread += n
+            << n
+        }
+        wrote := p.pipe_append_str(part)
+        core.string_reset(part)
+        << wrote
+    }
+    _ := p.push_back_seg(core.string_take(part), 0)
+    p.unread += n
+    << n
+}
+
+pub fn (p &BytePipe) peek_byte(off int) int {
+    if off < 0 || off >= p.unread || p.active <= 0 { << -1 }
+    mask := p.segs.len - 1
+    $rem := off
+    for k in 0:p.active {
+        slot := (p.head + k) & mask
+        so := p.seg_off[slot]
+        slen := p.segs[slot].len - so
+        if rem < slen {
+            << core.str_byte_fast(&p.segs[slot], so + rem)
+        }
+        rem -= slen
+    }
+    << -1
+}
+
+pub fn (p &BytePipe) find_byte(b int, from int) int {
+    $start := from
+    if start < 0 { start = 0 }
+    if start >= p.unread || p.active <= 0 { << -1 }
+    want := b & 255
+    mask := p.segs.len - 1
+    $global_base := 0
+    for k in 0:p.active {
+        slot := (p.head + k) & mask
+        so := p.seg_off[slot]
+        slen := p.segs[slot].len - so
+        seg_end := global_base + slen
+        if start < seg_end {
+            $local_from := so
+            if start > global_base {
+                local_from = so + (start - global_base)
+            }
+            hit := find_byte(&p.segs[slot], want, local_from)
+            if hit >= 0 {
+                << global_base + (hit - so)
+            }
+        }
+        global_base = seg_end
+    }
+    << -1
+}
+
+pub fn (p &BytePipe) find_seq(seq &string, from int) int {
+    $start := from
+    if start < 0 { start = 0 }
+    if seq.len == 0 {
+        if start > p.unread { << -1 }
+        << start
+    }
+    if seq.len == 1 {
+        << p.find_byte(core.str_byte_fast(seq, 0), start)
+    }
+    if start + seq.len > p.unread || p.active <= 0 { << -1 }
+    first_b := core.str_byte_fast(seq, 0)
+    $pos := start
+    while pos + seq.len <= p.unread {
+        cand := p.find_byte(first_b, pos)
+        if cand < 0 || cand + seq.len > p.unread { << -1 }
+        $matched := true
+        for j in 1:seq.len {
+            if p.peek_byte(cand + j) != core.str_byte_fast(seq, j) {
+                matched = false
+                <-
+            }
+        }
+        if matched { << cand }
+        pos = cand + 1
+    }
+    << -1
+}
+
+pub fn (p &BytePipe) slice_str(off int, n int) string {
+    if off < 0 || n < 0 || off > p.unread || n > p.unread - off {
+        >> errors.new("bufio: pipe slice_str out of range")
+    }
+    if n == 0 { << "" }
+    $out := ""
+    core.str_reserve($&out, n)
+    mask := p.segs.len - 1
+    $global_base := 0
+    $rem := n
+    for k in 0:p.active {
+        if rem <= 0 { <- }
+        slot := (p.head + k) & mask
+        so := p.seg_off[slot]
+        slen := p.segs[slot].len - so
+        seg_end := global_base + slen
+        if off < seg_end {
+            $local_start := so
+            if off > global_base {
+                local_start = so + (off - global_base)
+            }
+            avail := p.segs[slot].len - local_start
+            $take := rem
+            if take > avail { take = avail }
+            core.str_push_slice($&out, &p.segs[slot], local_start, local_start + take)
+            rem -= take
+        }
+        global_base = seg_end
+    }
+    << out
+}
+
+pub fn (p &BytePipe) copy_into(off int, dst $&[]u8, n int) int {
+    if off < 0 || n < 0 || off > p.unread || n > p.unread - off || n > dst.len {
+        >> errors.new("bufio: pipe copy_into out of range")
+    }
+    if n == 0 { << 0 }
+    mask := p.segs.len - 1
+    $global_base := 0
+    $written := 0
+    for k in 0:p.active {
+        if written >= n { <- }
+        slot := (p.head + k) & mask
+        so := p.seg_off[slot]
+        slen := p.segs[slot].len - so
+        seg_end := global_base + slen
+        if off + written < seg_end {
+            local_start := so + (off + written - global_base)
+            avail := p.segs[slot].len - local_start
+            $take := n - written
+            if take > avail { take = avail }
+            for j in 0:take {
+                dst[written + j] = u8(core.str_byte_fast(&p.segs[slot], local_start + j))
+            }
+            written += take
+        }
+        global_base = seg_end
+    }
+    << written
+}
+
+pub fn (p $&BytePipe) advance(consumed int, examined int) int {
+    if consumed < 0 || examined < consumed || examined > p.unread {
+        >> errors.new("bufio: invalid pipe advance")
+    }
+    $rem := consumed
+    mask := p.segs.len - 1
+    while rem > 0 && p.active > 0 {
+        slot := p.head
+        avail := p.segs[slot].len - p.seg_off[slot]
+        if rem >= avail {
+            rem -= avail
+            seg := core.string_take($&p.segs[slot])
+            p.seg_off[slot] = 0
+            p.head = (slot + 1) & mask
+            p.active -= 1
+            p.recycle_seg(seg)
+        } else {
+            p.seg_off[slot] = p.seg_off[slot] + rem
+            rem = 0
+        }
+    }
+    if p.active == 0 {
+        p.head = 0
+        p.tail = 0
+    }
+    p.unread -= consumed
+    p.examined = examined - consumed
+    << consumed
+}
+
+pub fn (p $&BytePipe) read_step(n int) io.IoStep#string {
+    if n < 0 {
+        << io.step_failed_str(errors.new("bufio: negative read count"))
+    }
+    if n == 0 {
+        << io.step_ready("")
+    }
+    if p.unread > 0 {
+        $take := n
+        if p.unread < take {
+            take = p.unread
+        }
+        out := p.slice_str(0, take) >>> (err) {
+            << io.step_failed_str(err)
+        }
+        _ := p.advance(take, take) >>> (err) {
+            << io.step_failed_str(err)
+        }
+        << io.step_ready(out)
+    }
+    if p.writer_done {
+        << io.step_ready("")
+    }
+    << io.step_pending_str(1)
+}
+
+pub fn (p $&BytePipe) read_into_step(dst $&[]u8, n int) io.IoStep#int {
+    if n < 0 || n > dst.len {
+        << io.step_failed_int(errors.new("bufio: invalid read_into count"))
+    }
+    if n == 0 {
+        << io.step_ready(0)
+    }
+    if p.unread > 0 {
+        copied := p.copy_into(0, dst, n) >>> (err) {
+            << io.step_failed_int(err)
+        }
+        _ := p.advance(copied, copied) >>> (err) {
+            << io.step_failed_int(err)
+        }
+        << io.step_ready(copied)
+    }
+    if p.writer_done {
+        << io.step_ready(0)
+    }
+    << io.step_pending_int(1)
+}
+
+pub fn (p $&BytePipe) write_step(data &string) io.IoStep#int {
+    if p.writer_done || p.reader_done {
+        << io.step_failed_int(errors.new("bufio: pipe closed"))
+    }
+    if data.len == 0 {
+        << io.step_ready(0)
+    }
+    if p.should_pause() {
+        << io.step_pending_int(2)
+    }
+    << io.step_ready(p.write_chunk(data))
+}

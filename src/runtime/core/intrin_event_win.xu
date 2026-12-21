@@ -1,0 +1,325 @@
+@runtime/core
+$windows
+
+const ES_WIN_MAGIC = 0x58554553
+
+// Windows persistent EventSet state block (96 bytes):
+// +0 magic, +8 wake_fd, +16 wake_pending, +24 len, +32 cap, +40 pfd_buf,
+// +48 tok_buf, +56 map_cap, +64 map_buf, +72 cursor, +80..+96 wake sockaddr_in.
+fn es_win_hash(key int, mask int) int {
+    << (((key * 7046029254386353131) >> 32) ^ key) & mask
+}
+
+fn es_win_find(st int, raw_sock int) int {
+    key := raw_sock + 1
+    if key <= 0 { << -1 }
+    mcap := rt_load(st + 56, 8)
+    mp := rt_load(st + 64, 8)
+    mask := mcap - 1
+    $pos := es_win_hash(key, mask)
+    for _ in 0:mcap {
+        k := rt_load(mp + pos * 16, 8)
+        if k == 0 { << -1 }
+        if k == key { << rt_load(mp + pos * 16 + 8, 8) }
+        pos = (pos + 1) & mask
+    }
+    << -1
+}
+
+fn es_win_map_put(mp int, mcap int, key int, idx int) {
+    mask := mcap - 1
+    $pos := es_win_hash(key, mask)
+    $tomb := -1
+    for _ in 0:mcap {
+        k := rt_load(mp + pos * 16, 8)
+        if k == key {
+            rt_store(mp + pos * 16 + 8, 8, idx)
+            <<
+        }
+        if k == 0 {
+            $dst := pos
+            if tomb >= 0 { dst = tomb }
+            rt_store(mp + dst * 16, 8, key)
+            rt_store(mp + dst * 16 + 8, 8, idx)
+            <<
+        }
+        if k == -1 && tomb < 0 {
+            tomb = pos
+        }
+        pos = (pos + 1) & mask
+    }
+    if tomb >= 0 {
+        rt_store(mp + tomb * 16, 8, key)
+        rt_store(mp + tomb * 16 + 8, 8, idx)
+    }
+}
+
+fn es_win_map_del(st int, raw_sock int) {
+    key := raw_sock + 1
+    if key <= 0 { << }
+    mcap := rt_load(st + 56, 8)
+    mp := rt_load(st + 64, 8)
+    mask := mcap - 1
+    $pos := es_win_hash(key, mask)
+    for _ in 0:mcap {
+        k := rt_load(mp + pos * 16, 8)
+        if k == 0 { << }
+        if k == key {
+            rt_store(mp + pos * 16, 8, -1)
+            rt_store(mp + pos * 16 + 8, 8, 0)
+            <<
+        }
+        pos = (pos + 1) & mask
+    }
+}
+
+fn es_win_ensure_cap(st int, need int) {
+    cap := rt_load(st + 32, 8)
+    len := rt_load(st + 24, 8)
+    if need > cap {
+        $ncap := cap * 2
+        if ncap < 64 { ncap = 64 }
+        while ncap < need { ncap = ncap * 2 }
+        npfd := alloc(ncap * WIN_POLLFD_SIZE)
+        ntok := alloc(ncap * 8)
+        opfd := rt_load(st + 40, 8)
+        otok := rt_load(st + 48, 8)
+        if len > 0 {
+            mem_copy(npfd, opfd, len * WIN_POLLFD_SIZE)
+            mem_copy(ntok, otok, len * 8)
+        }
+        rt_store(st + 32, 8, ncap)
+        rt_store(st + 40, 8, npfd)
+        rt_store(st + 48, 8, ntok)
+        free(opfd)
+        free(otok)
+    }
+    mcap := rt_load(st + 56, 8)
+    if need * 2 >= mcap {
+        $nmcap := mcap * 2
+        if nmcap < 128 { nmcap = 128 }
+        while need * 2 >= nmcap { nmcap = nmcap * 2 }
+        nmp := alloc(nmcap * 16)
+        omp := rt_load(st + 64, 8)
+        pfd := rt_load(st + 40, 8)
+        for i in 1:len {
+            rs := rt_load(pfd + i * WIN_POLLFD_SIZE, 8)
+            es_win_map_put(nmp, nmcap, rs + 1, i)
+        }
+        rt_store(st + 56, 8, nmcap)
+        rt_store(st + 64, 8, nmp)
+        free(omp)
+    }
+}
+
+fn es_win(out int, op int, handle int, fd int, interest int, token int, timeout int) int {
+    if op == 0 {
+        fp := win_ws(WF_WSA_POLL, "WSAPoll")
+        if fp == 0 { << es_fail(38) }
+        wfd := win_socket(2, 2, 17)
+        if wfd < 0 { << es_fail(0 - wfd) }
+        nb := host_sock_set_nonblock(wfd, true)
+        if nb < 0 {
+            _ := win_closesocket(wfd)
+            << es_fail(0 - nb)
+        }
+        $sa_buf := HostSockIn4{w0: 0, w1: 0}
+        sa := rt_addr($&sa_buf)
+        host_fill_sa_in4(sa, 127, 0, 0, 1, 0)
+        br := win_sock_bind(wfd, sa, 16)
+        if br < 0 {
+            _ := win_closesocket(wfd)
+            << es_fail(0 - br)
+        }
+        $namelen := 16
+        gr := win_getsockname(wfd, sa, rt_addr($&namelen))
+        if gr < 0 {
+            _ := win_closesocket(wfd)
+            << es_fail(0 - gr)
+        }
+        st := alloc(104)
+        pfd := alloc(64 * WIN_POLLFD_SIZE)
+        tok := alloc(64 * 8)
+        mp := alloc(128 * 16)
+        tbuf := alloc_unzeroed(ES_MAX * 16)
+        rt_store(pfd, 8, wfd - WIN_SOCK_TAG)
+        rt_store(pfd + 8, 2, 256)
+        rt_store(tok, 8, -1)
+        rt_store(st, 8, ES_WIN_MAGIC)
+        rt_store(st + 8, 8, wfd)
+        rt_store(st + 16, 8, 0)
+        rt_store(st + 24, 8, 1)
+        rt_store(st + 32, 8, 64)
+        rt_store(st + 40, 8, pfd)
+        rt_store(st + 48, 8, tok)
+        rt_store(st + 56, 8, 128)
+        rt_store(st + 64, 8, mp)
+        rt_store(st + 72, 8, 1)
+        mem_copy(st + 80, sa, 16)
+        rt_store(st + 96, 8, tbuf)
+        es_word_string(out, st)
+        << 0
+    }
+    if handle <= 0 || rt_load(handle, 8) != ES_WIN_MAGIC {
+        << es_fail(EBADF)
+    }
+    st := handle
+    if op == 1 || op == 2 {
+        if !win_is_sock(fd) { << es_fail(EBADF) }
+        raw_sock := fd - WIN_SOCK_TAG
+        if raw_sock < 0 { << es_fail(EBADF) }
+        pev := win_poll_flags((interest & 1) | ((interest & 2) << 1))
+        idx := es_win_find(st, raw_sock)
+        if idx > 0 {
+            pfd := rt_load(st + 40, 8)
+            tok := rt_load(st + 48, 8)
+            rt_store(pfd + idx * WIN_POLLFD_SIZE + 8, 2, pev)
+            rt_store(pfd + idx * WIN_POLLFD_SIZE + 10, 2, 0)
+            rt_store(tok + idx * 8, 8, token)
+            << 0
+        }
+        if op == 2 { << es_fail(2) }
+        len := rt_load(st + 24, 8)
+        es_win_ensure_cap(st, len + 1)
+        pfd := rt_load(st + 40, 8)
+        tok := rt_load(st + 48, 8)
+        at := pfd + len * WIN_POLLFD_SIZE
+        rt_store(at, 8, raw_sock)
+        rt_store(at + 8, 2, pev)
+        rt_store(at + 10, 2, 0)
+        rt_store(tok + len * 8, 8, token)
+        es_win_map_put(rt_load(st + 64, 8), rt_load(st + 56, 8), raw_sock + 1, len)
+        rt_store(st + 24, 8, len + 1)
+        << 0
+    }
+    if op == 3 {
+        if !win_is_sock(fd) { << es_fail(EBADF) }
+        raw_sock := fd - WIN_SOCK_TAG
+        idx := es_win_find(st, raw_sock)
+        if idx <= 0 { << 0 }
+        len := rt_load(st + 24, 8)
+        last := len - 1
+        pfd := rt_load(st + 40, 8)
+        tok := rt_load(st + 48, 8)
+        es_win_map_del(st, raw_sock)
+        if idx < last {
+            moved_sock := rt_load(pfd + last * WIN_POLLFD_SIZE, 8)
+            mem_copy(pfd + idx * WIN_POLLFD_SIZE, pfd + last * WIN_POLLFD_SIZE, WIN_POLLFD_SIZE)
+            rt_store(tok + idx * 8, 8, rt_load(tok + last * 8, 8))
+            es_win_map_put(rt_load(st + 64, 8), rt_load(st + 56, 8), moved_sock + 1, idx)
+        }
+        rt_store(st + 24, 8, last)
+        << 0
+    }
+    if op == 4 {
+        fp := win_ws(WF_WSA_POLL, "WSAPoll")
+        if fp == 0 { << es_fail(38) }
+        count := rt_load(st + 24, 8)
+        pfd := rt_load(st + 40, 8)
+        tok := rt_load(st + 48, 8)
+        has_signals := rt_signal_has_waiters()
+        $deadline_ns := 0
+        if timeout > 0 {
+            deadline_ns = host_now_ns() + timeout
+        }
+        $r := 0
+        while true {
+            if has_signals && win_poll_dispatch_signals() {
+                << 0
+            }
+            $slice_ms := -1
+            if timeout < 0 {
+                slice_ms = 0
+            } else if timeout > 0 {
+                rem_ns := deadline_ns - host_now_ns()
+                if rem_ns <= 0 {
+                    r = 0
+                    <-
+                }
+                slice_ms = min_int((rem_ns + 999999) / 1000000, 2147483647)
+                if has_signals && slice_ms > 5 { slice_ms = 5 }
+            } else if has_signals {
+                slice_ms = 5
+            }
+            r = win_sock_r(win_callp(fp, pfd, count, slice_ms, 0, 0, 0))
+            if r != 0 || timeout < 0 { <- }
+            if timeout > 0 && host_now_ns() >= deadline_ns { <- }
+        }
+        if r == 0 || r == 0 - EINTR { << 0 }
+        if r < 0 { << es_fail(0 - r) }
+        tp := rt_load(st + 96, 8)
+        $emit := 0
+        if rt_load(pfd + 10, 2) != 0 {
+            wfd := rt_load(st + 8, 8)
+            atomic_store(c_ptr(st + 16), 0)
+            $drain := NpKev2{a0: 0, a1: 0, a2: 0, a3: 0, b0: 0, b1: 0, b2: 0, b3: 0}
+            $dlen := 16
+            $dsa := HostSockIn4{w0: 0, w1: 0}
+            while win_recvfrom(wfd, rt_addr($&drain), 64, rt_addr($&dsa), rt_addr($&dlen)) > 0 {
+                dlen = 16
+            }
+            rt_store(tp, 8, -1)
+            rt_store(tp + 8, 8, 1)
+            emit = 1
+        }
+        user_n := count - 1
+        if user_n > 0 && emit < ES_MAX {
+            $cur := rt_load(st + 72, 8)
+            if cur < 1 || cur >= count { cur = 1 }
+            $scanned := 0
+            while scanned < user_n && emit < ES_MAX {
+                at := pfd + cur * WIN_POLLFD_SIZE
+                re := rt_load(at + 10, 2)
+                if re != 0 {
+                    ev_req := rt_load(at + 8, 2)
+                    $req_read := 0
+                    if (ev_req & 256) != 0 { req_read = 1 }
+                    mask := win_poll_result(re, req_read)
+                    $bits := 0
+                    if mask == 0 - EBADF {
+                        bits = 4
+                    } else if mask > 0 {
+                        bits = socket_wait_ready_bits(mask)
+                    }
+                    if bits != 0 {
+                        rt_store(tp + emit * 16, 8, rt_load(tok + cur * 8, 8))
+                        rt_store(tp + emit * 16 + 8, 8, bits)
+                        emit += 1
+                    }
+                }
+                cur += 1
+                if cur >= count { cur = 1 }
+                scanned += 1
+            }
+            rt_store(st + 72, 8, cur)
+        }
+        if emit == 0 { << 0 }
+        buf := alloc_unzeroed(emit * 16)
+        mem_copy(buf, tp, emit * 16)
+        set_desc(out, buf, emit * 16, emit * 16)
+        << 0
+    }
+    if op == 5 {
+        wfd := rt_load(st + 8, 8)
+        pfd := rt_load(st + 40, 8)
+        tok := rt_load(st + 48, 8)
+        mp := rt_load(st + 64, 8)
+        tbuf := rt_load(st + 96, 8)
+        rt_store(st, 8, 0)
+        r := win_closesocket(wfd)
+        free(pfd)
+        free(tok)
+        free(mp)
+        free(tbuf)
+        free(st)
+        if r < 0 { << es_fail(0 - r) }
+        << 0
+    }
+    // wake: coalesce concurrent wakes and send 1 loopback UDP datagram.
+    if atomic_cas(c_ptr(st + 16), 0, 1) {
+        wfd := rt_load(st + 8, 8)
+        $b := 1
+        _ := win_sendto(wfd, rt_addr($&b), 1, st + 80, 16)
+    }
+    << 0
+}

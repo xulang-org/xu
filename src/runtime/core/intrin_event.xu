@@ -1,0 +1,1997 @@
+@runtime/core
+// sys_event_set(op, handle, fd, interest, token, timeout_ns): a non-owning
+// socket event set on kqueue (macOS) or epoll (Linux), used by net/poller.
+// Ops: create 0, add 1, modify 2, remove 3, wait 4, close 5, wake 6.
+// Interest and result bits: read 1, write 2, error 4, hang-up 8.
+// The ok value is a byte string: create gives the 8-byte handle, wait up to
+// 64 (token, events) pairs of little-endian words; other ops give "".
+// A wake is delivered with token -1. On Linux the handle packs the epoll
+// descriptor (low 32 bits) and a wake eventfd (high 32 bits).
+// A blocking wait lets the other tasks run while it waits.
+
+const ES_MAX = 64
+const P17_HEX_UP = "0123456789ABCDEF"
+
+fn es_word_string(out int, v int) {
+    buf := alloc(8)
+    rt_store(buf, 8, v)
+    set_desc(out, buf, 8, 8)
+}
+
+fn es_fail(e int) int {
+    << host_err_msg(host_errno_text(e))
+}
+
+// kevent(kq, changes, nchanges, events, nevents, timeout).
+fn es_kevent(kq int, ch int, nch int, ev int, nev int, ts int) int {
+    << rt_syscall(363, kq, ch, nch, ev, nev, ts)
+}
+
+fn es_kev(at int, ident int, filter int, flags int, fflags int, udata int) {
+    rt_store(at, 8, ident)
+    rt_store(at + 8, 1, filter & 255)
+    rt_store(at + 9, 1, 255)
+    rt_store(at + 10, 1, flags & 255)
+    rt_store(at + 11, 1, (flags >> 8) & 255)
+    rt_store(at + 12, 4, fflags)
+    rt_store(at + 16, 8, 0)
+    rt_store(at + 24, 8, udata)
+}
+
+fn es_close_fd(fd int) int {
+    << rt_syscall(host_nr(6, 57), fd, 0, 0, 0, 0, 0)
+}
+
+pub fn intrin_event_set(out int, op int, handle int, fd int, interest int, token int, timeout int) int {
+    set_desc(out, 0, 0, 0)
+    if op < 0 || op > 6 {
+        << host_err_msg("invalid argument")
+    }
+    if op == 4 && timeout >= 0 && task_others() {
+        << es_wait_task(out, handle, timeout)
+    }
+    << es_op(out, op, handle, fd, interest, token, timeout)
+}
+
+// A blocking wait while other tasks exist: poll without blocking and let
+// them run in between, napping 1ms when none of them made progress.
+fn es_wait_task(out int, handle int, timeout int) int {
+    $deadline := 0
+    if timeout > 0 {
+        deadline = host_now_ns() + timeout
+    }
+    task_es_enter()
+    $skip_probe := false
+    while true {
+        if !task_others() {
+            $rem := 0
+            if timeout > 0 {
+                rem = deadline - host_now_ns()
+                if rem <= 0 {
+                    rem = -1
+                }
+            }
+            e3 := es_op(out, 4, handle, 0, 0, 0, rem)
+            if e3 == 0 && rt_load(out + 8, 8) > 0 { task_io_progress() }
+            task_es_leave()
+            << e3
+        }
+        if !skip_probe {
+            e := es_op(out, 4, handle, 0, 0, 0, -1)
+            if e != 0 || rt_load(out + 8, 8) > 0 {
+                if e == 0 { task_io_progress() }
+                task_es_leave()
+                << e
+            }
+        }
+        skip_probe = false
+        if timeout > 0 && host_now_ns() >= deadline {
+            task_es_leave()
+            << 0
+        }
+        if task_io_yield_kind(true) {
+            $pause := 1000000
+            if rt_mt_active() && atomic_load(c_ptr(sched() + S_DRAIN)) == 0 {
+                pause = 5000000
+            }
+            if timeout > 0 {
+                pause = min_int(pause, deadline - host_now_ns())
+                if pause <= 0 {
+                    task_es_leave()
+                    << 0
+                }
+            }
+            e2 := es_op(out, 4, handle, 0, 0, 0, pause)
+            if e2 != 0 || rt_load(out + 8, 8) > 0 {
+                if e2 == 0 { task_io_progress() }
+                task_es_leave()
+                << e2
+            }
+            skip_probe = true
+        }
+    }
+    task_es_leave()
+    << 0
+}
+
+fn es_op(out int, op int, handle int, fd int, interest int, token int, timeout int) int {
+    if host_xuos() {
+        << xuos_event_set_op(out, op, handle, fd, interest, token, timeout)
+    }
+    if host_win() {
+        << es_win(out, op, handle, fd, interest, token, timeout)
+    }
+    if host_linux() {
+        << es_linux(out, op, handle, fd, interest, token, timeout)
+    }
+    << es_darwin(out, op, handle, fd, interest, token, timeout)
+}
+
+fn es_darwin(out int, op int, kq int, fd int, interest int, token int, timeout int) int {
+    if op == 0 {
+        q := rt_syscall(362, 0, 0, 0, 0, 0, 0)
+        if q < 0 {
+            << es_fail(0 - q)
+        }
+        rt_syscall(92, q, 2, 1, 0, 0, 0)
+        $kev := NpKev1{f0: 0, f1: 0, f2: 0, f3: 0}
+        ch := rt_addr($&kev)
+        // EVFILT_USER with EV_ADD|EV_CLEAR carries wakes.
+        es_kev(ch, 0, -10, 33, 0, -1)
+        r := es_kevent(q, ch, 1, 0, 0, 0)
+        if r < 0 {
+            es_close_fd(q)
+            << es_fail(0 - r)
+        }
+        es_word_string(out, q)
+        << 0
+    }
+    if op == 1 {
+        $kev2 := NpKev2{a0: 0, a1: 0, a2: 0, a3: 0, b0: 0, b1: 0, b2: 0, b3: 0}
+        ch := rt_addr($&kev2)
+        $nch := 0
+        if (interest & 1) != 0 {
+            es_kev(ch + nch * 32, fd, -1, 5, 0, token)
+            nch += 1
+        }
+        if (interest & 2) != 0 {
+            es_kev(ch + nch * 32, fd, -2, 5, 0, token)
+            nch += 1
+        }
+        if nch == 0 {
+            << 0
+        }
+        r := es_kevent(kq, ch, nch, 0, 0, 0)
+        if r < 0 {
+            << es_fail(0 - r)
+        }
+        << 0
+    }
+    if op == 2 {
+        $kev2 := NpKev2{a0: 0, a1: 0, a2: 0, a3: 0, b0: 0, b1: 0, b2: 0, b3: 0}
+        ch := rt_addr($&kev2)
+        for i in 0:2 {
+            // EV_ADD|EV_ENABLE or EV_ADD|EV_DISABLE per direction.
+            $flags := 9
+            if (interest & (1 << i)) != 0 {
+                flags = 5
+            }
+            es_kev(ch + i * 32, fd, -1 - i, flags, 0, token)
+        }
+        r := es_kevent(kq, ch, 2, 0, 0, 0)
+        if r < 0 {
+            << es_fail(0 - r)
+        }
+        << 0
+    }
+    if op == 3 {
+        $kev2 := NpKev2{a0: 0, a1: 0, a2: 0, a3: 0, b0: 0, b1: 0, b2: 0, b3: 0}
+        $out_kev := NpKev2{a0: 0, a1: 0, a2: 0, a3: 0, b0: 0, b1: 0, b2: 0, b3: 0}
+        ch := rt_addr($&kev2)
+        ev_out := rt_addr($&out_kev)
+        // EV_DELETE | EV_RECEIPT (2 | 64 = 66) deletes each filter independently
+        // and reports ENOENT (2) per unregistered filter via EV_ERROR.
+        es_kev(ch, fd, -1, 66, 0, 0)
+        es_kev(ch + 32, fd, -2, 66, 0, 0)
+        r := es_kevent(kq, ch, 2, ev_out, 2, 0)
+        if r < 0 {
+            << es_fail(0 - r)
+        }
+        for i in 0:r {
+            ev := ev_out + i * 32
+            if (rt_load(ev + 11, 1) & 64) != 0 {
+                err := rt_load(ev + 16, 8)
+                if err != 0 && err != 2 {
+                    << es_fail(err)
+                }
+            }
+        }
+        << 0
+    }
+    if op == 4 {
+        $tsv := HostTimespec{sec: 0, nsec: 0}
+        $ts := 0
+        if timeout != 0 {
+            ts = rt_addr($&tsv)
+            if timeout > 0 {
+                tsv.sec = timeout / 1000000000
+                tsv.nsec = timeout % 1000000000
+            }
+        }
+        $evs := 0
+        $evs_owned := false
+        if rt_mt_active() {
+            evs = mt_es_evbuf()
+        }
+        if evs == 0 {
+            evs = alloc_unzeroed(ES_MAX * 32)
+            evs_owned = true
+        }
+        r := es_kevent(kq, 0, 0, evs, ES_MAX, ts)
+        if r == 0 - EINTR || r == 0 {
+            if evs_owned { free(evs) }
+            << 0
+        }
+        if r < 0 {
+            if evs_owned { free(evs) }
+            << es_fail(0 - r)
+        }
+        buf := alloc_unzeroed(r * 16)
+        for i in 0:r {
+            e := evs + i * 32
+            $bits := 2
+            if rt_load(e + 8, 1) == 255 {
+                bits = 1
+            }
+            hi := rt_load(e + 11, 1)
+            if (hi & 128) != 0 {
+                bits = bits | 8
+            }
+            if (hi & 64) != 0 {
+                bits = bits | 4
+            }
+            rt_store(buf + i * 16, 8, rt_load(e + 24, 8))
+            rt_store(buf + i * 16 + 8, 8, bits)
+        }
+        if evs_owned { free(evs) }
+        set_desc(out, buf, r * 16, r * 16)
+        << 0
+    }
+    if op == 5 {
+        r := es_close_fd(kq)
+        if r < 0 {
+            << es_fail(0 - r)
+        }
+        << 0
+    }
+    // wake: NOTE_TRIGGER on the user event.
+    $kev := NpKev1{f0: 0, f1: 0, f2: 0, f3: 0}
+    ch := rt_addr($&kev)
+    es_kev(ch, 0, -10, 0, 16777216, -1)
+    while true {
+        r := es_kevent(kq, ch, 1, 0, 0, 0)
+        if r != 0 - EINTR {
+            if r < 0 {
+                << es_fail(0 - r)
+            }
+            << 0
+        }
+    }
+    << 0
+}
+
+// struct epoll_event is packed on x64: {u32 events, u64 data} in 12 bytes.
+fn ep_event_size() int {
+    if arch_x64() { << 12 }
+    << 16
+}
+
+fn ep_data_off() int {
+    if arch_x64() { << 4 }
+    << 8
+}
+
+fn es_linux(out int, op int, handle int, fd int, interest int, token int, timeout int) int {
+    ep := handle & 4294967295
+    wfd := (handle >> 32) & 4294967295
+    if op == 0 {
+        q := rt_syscall(20, 524288, 0, 0, 0, 0, 0)
+        if q < 0 {
+            << es_fail(0 - q)
+        }
+        w := rt_syscall(19, 0, 526336, 0, 0, 0, 0)
+        if w < 0 {
+            es_close_fd(q)
+            << es_fail(0 - w)
+        }
+        $evv := NpEpEv{f0: 0, f1: 0}
+        ev := rt_addr($&evv)
+        rt_store(ev, 4, 1)
+        rt_store(ev + ep_data_off(), 8, -1)
+        r := rt_syscall(21, q, 1, w, ev, 0, 0)
+        if r < 0 {
+            es_close_fd(q)
+            es_close_fd(w)
+            << es_fail(0 - r)
+        }
+        es_word_string(out, q | (w << 32))
+        << 0
+    }
+    if op >= 1 && op <= 3 {
+        $evv := NpEpEv{f0: 0, f1: 0}
+        ev := rt_addr($&evv)
+        rt_store(ev, 4, (interest & 1) | ((interest & 2) << 1))
+        rt_store(ev + ep_data_off(), 8, token)
+        $ctl := 1
+        if op == 2 { ctl = 3 }
+        if op == 3 { ctl = 2 }
+        r := rt_syscall(21, ep, ctl, fd, ev, 0, 0)
+        if r == -2 && op == 3 {
+            << 0
+        }
+        if r < 0 {
+            << es_fail(0 - r)
+        }
+        << 0
+    }
+    if op == 4 {
+        $ms := -1
+        if timeout < 0 {
+            ms = 0
+        } else if timeout > 0 {
+            ms = (timeout + 999999) / 1000000
+            if ms > 2147483647 {
+                ms = 2147483647
+            }
+        }
+        $evs := 0
+        $evs_owned := false
+        if rt_mt_active() {
+            evs = mt_es_evbuf()
+        }
+        if evs == 0 {
+            evs = alloc_unzeroed(ES_MAX * 16)
+            evs_owned = true
+        }
+        r := rt_syscall(22, ep, evs, ES_MAX, ms, 0, 0)
+        esz := ep_event_size()
+        if r == 0 - EINTR || r == 0 {
+            if evs_owned { free(evs) }
+            << 0
+        }
+        if r < 0 {
+            if evs_owned { free(evs) }
+            << es_fail(0 - r)
+        }
+        buf := alloc_unzeroed(r * 16)
+        for i in 0:r {
+            e := evs + i * esz
+            tok := rt_load(e + ep_data_off(), 8)
+            kbits := rt_load(e, 4)
+            $bits := 0
+            if tok == -1 {
+                $drain := 0
+                rt_syscall(63, wfd, rt_addr($&drain), 8, 0, 0, 0)
+            } else {
+                if (kbits & 1) != 0 { bits = bits | 1 }
+                if (kbits & 4) != 0 { bits = bits | 2 }
+                if (kbits & 8) != 0 { bits = bits | 4 }
+                if (kbits & 16) != 0 { bits = bits | 8 }
+            }
+            rt_store(buf + i * 16, 8, tok)
+            rt_store(buf + i * 16 + 8, 8, bits)
+        }
+        if evs_owned { free(evs) }
+        set_desc(out, buf, r * 16, r * 16)
+        << 0
+    }
+    if op == 5 {
+        r := es_close_fd(ep)
+        r2 := es_close_fd(wfd)
+        if r < 0 {
+            << es_fail(0 - r)
+        }
+        if r2 < 0 {
+            << es_fail(0 - r2)
+        }
+        << 0
+    }
+    $one := 1
+    onep := rt_addr($&one)
+    while true {
+        r := rt_syscall(64, wfd, onep, 8, 0, 0, 0)
+        if r != 0 - EINTR {
+            if r < 0 && r != -11 {
+                << es_fail(0 - r)
+            }
+            << 0
+        }
+    }
+    << 0
+}
+
+
+// ===== PEM Exact-Capacity Encoder & Zero-Line-Alloc Decoder Helpers =====
+
+fn p17_pem_has_bad(sp int, n int, forbid_colon bool) bool {
+    for i in 0:n {
+        c := rt_load(sp + i, 1)
+        if c == 10 || c == 13 || (forbid_colon && c == 58) {
+            << true
+        }
+    }
+    << false
+}
+
+fn p17_pem_has_5dashes(sp int, n int) bool {
+    $i := 0
+    while i + 5 <= n {
+        p := find_byte_from(sp, n, 45, i)
+        if p < 0 || p + 5 > n {
+            << false
+        }
+        if rt_load(sp + p + 1, 1) == 45 && rt_load(sp + p + 2, 1) == 45 && rt_load(sp + p + 3, 1) == 45 && rt_load(sp + p + 4, 1) == 45 {
+            << true
+        }
+        i = p + 1
+    }
+    << false
+}
+
+pub fn pem_validate_headers(typ &string, keys &[]string, vals &[]string) bool {
+    tp := str_ptr(typ)
+    tlen := typ.len
+    if p17_pem_has_bad(tp, tlen, false) || p17_pem_has_5dashes(tp, tlen) {
+        << false
+    }
+    $n := keys.len
+    if vals.len < n {
+        n = vals.len
+    }
+    kp_base := desc_ptr(rt_addr(keys))
+    vp_base := desc_ptr(rt_addr(vals))
+    for i in 0:n {
+        kd := kp_base + i * 24
+        vd := vp_base + i * 24
+        if p17_pem_has_bad(desc_ptr(kd), desc_len(kd), true) || p17_pem_has_bad(desc_ptr(vd), desc_len(vd), false) {
+            << false
+        }
+    }
+    << true
+}
+
+pub fn pem_format_encoded(typ &string, keys &[]string, vals &[]string, b64 &string) string {
+    tlen := typ.len
+    tp := str_ptr(typ)
+    $n := keys.len
+    if vals.len < n {
+        n = vals.len
+    }
+    kp_base := desc_ptr(rt_addr(keys))
+    vp_base := desc_ptr(rt_addr(vals))
+
+    // "-----BEGIN " (11) + typ + "-----\n" (6) + "-----END " (9) + typ + "-----\n" (6) = 32 + 2*tlen
+    $tot := 32 + (tlen << 1)
+    if keys.len > 0 {
+        for i in 0:n {
+            tot += desc_len(kp_base + i * 24) + 2 + desc_len(vp_base + i * 24) + 1
+        }
+        tot += 1
+    }
+    blen := b64.len
+    tot += blen + ((blen + 63) >> 6)
+
+    $out := make_string_unzeroed(tot)
+    dp := str_ptr(&out)
+    beg_lit := "-----BEGIN "
+    end_lit := "-----END "
+    tail_lit := "-----\n"
+    mem_copy(dp, str_ptr(&beg_lit), 11)
+    $wp := 11
+    if tlen > 0 {
+        mem_copy(dp + wp, tp, tlen)
+        wp += tlen
+    }
+    mem_copy(dp + wp, str_ptr(&tail_lit), 6)
+    wp += 6
+
+    if keys.len > 0 {
+        for i in 0:n {
+            kd := kp_base + i * 24
+            vd := vp_base + i * 24
+            kl := desc_len(kd)
+            vl := desc_len(vd)
+            if kl > 0 {
+                mem_copy(dp + wp, desc_ptr(kd), kl)
+                wp += kl
+            }
+            rt_store(dp + wp, 1, 58)
+            rt_store(dp + wp + 1, 1, 32)
+            wp += 2
+            if vl > 0 {
+                mem_copy(dp + wp, desc_ptr(vd), vl)
+                wp += vl
+            }
+            rt_store(dp + wp, 1, 10)
+            wp += 1
+        }
+        rt_store(dp + wp, 1, 10)
+        wp += 1
+    }
+
+    bp := str_ptr(b64)
+    $bi := 0
+    while bi + 64 <= blen {
+        mem_copy(dp + wp, bp + bi, 64)
+        rt_store(dp + wp + 64, 1, 10)
+        wp += 65
+        bi += 64
+    }
+    if bi < blen {
+        rem := blen - bi
+        mem_copy(dp + wp, bp + bi, rem)
+        rt_store(dp + wp + rem, 1, 10)
+        wp += rem + 1
+    }
+
+    mem_copy(dp + wp, str_ptr(&end_lit), 9)
+    wp += 9
+    if tlen > 0 {
+        mem_copy(dp + wp, tp, tlen)
+        wp += tlen
+    }
+    mem_copy(dp + wp, str_ptr(&tail_lit), 6)
+    << out
+}
+
+fn p17_pem_line_after(sp int, n int, start int) int {
+    p := find_byte_from(sp, n, 10, start)
+    if p < 0 {
+        << n
+    }
+    << p + 1
+}
+
+fn p17_pem_line_end(sp int, start int, after int) int {
+    $e := after
+    if e > start && rt_load(sp + e - 1, 1) == 10 {
+        e -= 1
+    }
+    if e > start && rt_load(sp + e - 1, 1) == 13 {
+        e -= 1
+    }
+    while e > start {
+        c := rt_load(sp + e - 1, 1)
+        if c == 32 || c == 9 {
+            e -= 1
+        } else {
+            <-
+        }
+    }
+    << e
+}
+
+fn p17_pem_trim_str(data &string, sp int, a int, b int) string {
+    $s := a
+    $e := b
+    while s < e {
+        c := rt_load(sp + s, 1)
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12 {
+            s += 1
+        } else {
+            <-
+        }
+    }
+    while e > s {
+        c := rt_load(sp + e - 1, 1)
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12 {
+            e -= 1
+        } else {
+            <-
+        }
+    }
+    if e <= s {
+        << ""
+    }
+    << str_slice_ref(data, s, e)
+}
+
+fn p17_pem_find_begin(sp int, n int, from int) int {
+    beg := "-----BEGIN "
+    bp := str_ptr(&beg)
+    $i := from
+    while i + 11 <= n {
+        p := find_byte_from(sp, n, 45, i)
+        if p < 0 || p + 11 > n {
+            << -1
+        }
+        if mem_eq(sp + p, bp, 11) {
+            << p
+        }
+        i = p + 1
+    }
+    << -1
+}
+
+fn p17_pem_strip_ws_range(sp int, a int, b int) string {
+    if b <= a {
+        << ""
+    }
+    $out := make_string_unzeroed(b - a)
+    dp := str_ptr(&out)
+    $wp := 0
+    $i := a
+    fast64 := xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64
+    m21 := 0x2121212121212121
+    m80 := -9187201950435737472
+    while i < b {
+        if fast64 {
+            while i + 8 <= b {
+                w := rt_load(sp + i, 8)
+                // Any byte <= 32 sets high bit of (w - 0x21) & ~w
+                if ((w - m21) & (w ^ -1) & m80) != 0 { <- }
+                rt_store(dp + wp, 8, w)
+                wp += 8
+                i += 8
+            }
+        }
+        if i >= b { <- }
+        c := rt_load(sp + i, 1)
+        if c != 32 && c != 9 && c != 10 && c != 13 {
+            rt_store(dp + wp, 1, c)
+            wp += 1
+        }
+        i += 1
+    }
+    string_truncate($&out, wp)
+    << out
+}
+
+fn p17_pem_find_end_line(sp int, n int, from int, ep int) int {
+    $i := from
+    while i + 9 <= n {
+        p := find_byte_from(sp, n, 45, i)
+        if p < 0 || p + 9 > n {
+            << -1
+        }
+        if (p == 0 || rt_load(sp + p - 1, 1) == 10) && mem_eq(sp + p, ep, 9) {
+            << p
+        }
+        i = p + 1
+    }
+    << -1
+}
+
+pub fn pem_scan_block(data &string, out_typ $&string, out_keys $&[]string, out_vals $&[]string, out_b64 $&string, out_rest_off $&int) bool {
+    n := data.len
+    sp := str_ptr(data)
+    end_lit := "-----END "
+    ep := str_ptr(&end_lit)
+    dash_lit := "-----"
+    dp := str_ptr(&dash_lit)
+
+    $scan := 0
+    while scan <= n {
+        abs := p17_pem_find_begin(sp, n, scan)
+        if abs < 0 {
+            << false
+        }
+        if abs > 0 && rt_load(sp + abs - 1, 1) != 10 {
+            scan = abs + 1
+            ->
+        }
+        after := p17_pem_line_after(sp, n, abs)
+        lend := p17_pem_line_end(sp, abs, after)
+        llen := lend - abs
+        if llen < 16 || !mem_eq(sp + lend - 5, dp, 5) {
+            scan = after
+            ->
+        }
+        typ_start := abs + 11
+        typ_len := llen - 16
+        $i := after
+        $hbuf := [48]int{}
+        $hcnt := 0
+        $hextra := []int{}
+        $body_start := -1
+        $bad_block := false
+        $matched_end := -1
+        while i < n {
+            nxt := p17_pem_line_after(sp, n, i)
+            le := p17_pem_line_end(sp, i, nxt)
+            ln_len := le - i
+            if ln_len >= 9 && mem_eq(sp + i, ep, 9) {
+                matched_end = i
+                <-
+            }
+            if ln_len == 0 {
+                body_start = nxt
+                <-
+            }
+            col := find_byte_from(sp, le, 58, i)
+            if col > i {
+                if hcnt < 16 {
+                    b3 := hcnt * 3
+                    hbuf[b3] = i
+                    hbuf[b3 + 1] = col
+                    hbuf[b3 + 2] = le
+                } else {
+                    hextra.push(i)
+                    hextra.push(col)
+                    hextra.push(le)
+                }
+                hcnt += 1
+                i = nxt
+            } else if hcnt > 0 {
+                bad_block = true
+                <-
+            } else {
+                body_start = i
+                <-
+            }
+        }
+        if !bad_block && matched_end < 0 && body_start >= 0 {
+            matched_end = p17_pem_find_end_line(sp, n, body_start, ep)
+        }
+        if !bad_block && matched_end >= 0 {
+            end_nxt := p17_pem_line_after(sp, n, matched_end)
+            end_le := p17_pem_line_end(sp, matched_end, end_nxt)
+            end_len := end_le - matched_end
+            if end_len != 14 + typ_len || !mem_eq(sp + matched_end + 9, sp + typ_start, typ_len) || !mem_eq(sp + end_le - 5, dp, 5) {
+                bad_block = true
+            } else {
+                *out_typ = str_slice_ref(data, typ_start, typ_start + typ_len)
+                $lim := hcnt
+                if lim > 16 { lim = 16 }
+                for hk in 0:lim {
+                    b3 := hk * 3
+                    out_keys.push(p17_pem_trim_str(data, sp, hbuf[b3], hbuf[b3 + 1]))
+                    out_vals.push(p17_pem_trim_str(data, sp, hbuf[b3 + 1] + 1, hbuf[b3 + 2]))
+                }
+                $hi := 0
+                while hi + 2 < hextra.len {
+                    out_keys.push(p17_pem_trim_str(data, sp, hextra[hi], hextra[hi + 1]))
+                    out_vals.push(p17_pem_trim_str(data, sp, hextra[hi + 1] + 1, hextra[hi + 2]))
+                    hi += 3
+                }
+                if body_start >= 0 && matched_end > body_start {
+                    *out_b64 = p17_pem_strip_ws_range(sp, body_start, matched_end)
+                } else {
+                    *out_b64 = ""
+                }
+                *out_rest_off = end_nxt
+                << true
+            }
+        }
+        if !bad_block {
+            << false
+        }
+        scan = after
+    }
+    << false
+}
+
+
+// ===== ASN.1 DER Single-Allocation TLV Marshaling & Raw Decoding Helpers =====
+
+fn p17_asn1_len_size(n int) int {
+    if n < 128 { << 1 }
+    if n < 256 { << 2 }
+    if n < 65536 { << 3 }
+    if n < 16777216 { << 4 }
+    $k := 0
+    $x := n
+    while x > 0 {
+        k += 1
+        x = x >> 8
+    }
+    << 1 + k
+}
+
+fn p17_asn1_write_hdr(dp int, tag int, constructed int, n int) int {
+    $t := tag & 31
+    if constructed != 0 {
+        t = t | 32
+    }
+    rt_store(dp, 1, t)
+    if n < 128 {
+        rt_store(dp + 1, 1, n)
+        << 2
+    }
+    $k := 0
+    $x := n
+    while x > 0 {
+        k += 1
+        x = x >> 8
+    }
+    rt_store(dp + 1, 1, 128 + k)
+    $y := n
+    $i := k
+    while i > 0 {
+        i -= 1
+        rt_store(dp + 2 + i, 1, y & 255)
+        y = y >> 8
+    }
+    << 2 + k
+}
+
+pub fn asn1_marshal_bool_fast(v bool) string {
+    $out := make_string_unzeroed(3)
+    dp := str_ptr(&out)
+    rt_store(dp, 1, 1)
+    rt_store(dp + 1, 1, 1)
+    if v {
+        rt_store(dp + 2, 1, 255)
+    } else {
+        rt_store(dp + 2, 1, 0)
+    }
+    << out
+}
+
+pub fn asn1_marshal_null_fast() string {
+    $out := make_string_unzeroed(2)
+    dp := str_ptr(&out)
+    rt_store(dp, 1, 5)
+    rt_store(dp + 1, 1, 0)
+    << out
+}
+
+pub fn asn1_marshal_tlv_fast(tag int, constructed int, content &string, prefix_zero bool) string {
+    clen := content.len
+    $plen := clen
+    if prefix_zero {
+        plen += 1
+    }
+    hlen := 1 + p17_asn1_len_size(plen)
+    $out := make_string_unzeroed(hlen + plen)
+    dp := str_ptr(&out)
+    $wp := p17_asn1_write_hdr(dp, tag, constructed, plen)
+    if prefix_zero {
+        rt_store(dp + wp, 1, 0)
+        wp += 1
+    }
+    if clen > 0 {
+        mem_copy(dp + wp, str_ptr(content), clen)
+    }
+    << out
+}
+
+pub fn asn1_marshal_int_fast(n int) string {
+    $tmp := [2]int{0, 0}
+    tp := rt_addr($&tmp)
+    $k := 0
+    if n >= 0 {
+        $x := n
+        if x == 0 {
+            rt_store(tp, 1, 0)
+            k = 1
+        }
+        while x > 0 {
+            rt_store(tp + k, 1, x & 255)
+            k += 1
+            x = x >> 8
+        }
+        if (rt_load(tp + k - 1, 1) & 128) != 0 {
+            rt_store(tp + k, 1, 0)
+            k += 1
+        }
+    } else {
+        $x := n
+        for _ in 0:16 {
+            b := x & 255
+            rt_store(tp + k, 1, b)
+            k += 1
+            x = x >> 8
+            if x == -1 && (b & 128) != 0 {
+                <-
+            }
+        }
+    }
+    $out := make_string_unzeroed(2 + k)
+    dp := str_ptr(&out)
+    rt_store(dp, 1, 2)
+    rt_store(dp + 1, 1, k)
+    for j in 0:k {
+        rt_store(dp + 2 + j, 1, rt_load(tp + k - 1 - j, 1))
+    }
+    << out
+}
+
+fn p17_b128_len(n int) int {
+    if n < 128 { << 1 }
+    $k := 1
+    $x := n >> 7
+    while x > 0 {
+        k += 1
+        x = x >> 7
+    }
+    << k
+}
+
+fn p17_b128_write(dp int, pos int, n int) int {
+    if n < 128 {
+        rt_store(dp + pos, 1, n)
+        << pos + 1
+    }
+    k := p17_b128_len(n)
+    $x := n
+    $i := k
+    while i > 0 {
+        i -= 1
+        $b := x & 127
+        if i + 1 < k {
+            b = b | 128
+        }
+        rt_store(dp + pos + i, 1, b)
+        x = x >> 7
+    }
+    << pos + k
+}
+
+pub fn asn1_marshal_oid_fast(arcs &[]int, ok $&bool) string {
+    *ok = false
+    alen := arcs.len
+    if alen < 2 {
+        << ""
+    }
+    ap := desc_ptr(rt_addr(arcs))
+    a0 := rt_load(ap, 8)
+    a1 := rt_load(ap + 8, 8)
+    if a0 < 0 || a0 > 2 || a1 < 0 {
+        << ""
+    }
+    if a0 < 2 && a1 > 39 {
+        << ""
+    }
+    if a0 == 2 && a1 > 9223372036854775807 - 80 {
+        << ""
+    }
+    first_val := a0 * 40 + a1
+    $blen := p17_b128_len(first_val)
+    for i in 2:alen {
+        arc := rt_load(ap + (i << 3), 8)
+        if arc < 0 {
+            << ""
+        }
+        blen += p17_b128_len(arc)
+    }
+    hlen := 1 + p17_asn1_len_size(blen)
+    $out := make_string_unzeroed(hlen + blen)
+    dp := str_ptr(&out)
+    $wp := p17_asn1_write_hdr(dp, 6, 0, blen)
+    wp = p17_b128_write(dp, wp, first_val)
+    for j in 2:alen {
+        wp = p17_b128_write(dp, wp, rt_load(ap + (j << 3), 8))
+    }
+    *ok = true
+    << out
+}
+
+pub fn asn1_marshal_seq_fast(elems &[]string) string {
+    n := elems.len
+    ep := desc_ptr(rt_addr(elems))
+    $tot := 0
+    for i in 0:n {
+        tot += desc_len(ep + i * 24)
+    }
+    hlen := 1 + p17_asn1_len_size(tot)
+    $out := make_string_unzeroed(hlen + tot)
+    dp := str_ptr(&out)
+    $wp := p17_asn1_write_hdr(dp, 16, 1, tot)
+    for j in 0:n {
+        ed := ep + j * 24
+        el := desc_len(ed)
+        if el > 0 {
+            mem_copy(dp + wp, desc_ptr(ed), el)
+            wp += el
+        }
+    }
+    << out
+}
+
+// Returns 0 on success; 1=EOF, 2=high tag, 3=truncated tag/len, 4=indefinite,
+// 5=len>7, 6=non-minimal len, 7=truncated content.
+pub fn asn1_parse_tlv_raw(src &string, off int, out5 $&[5]int) int {
+    slen := src.len
+    if off < 0 || off >= slen {
+        << 1
+    }
+    sp := str_ptr(src)
+    b0 := rt_load(sp + off, 1)
+    $p := off + 1
+    cls := (b0 >> 6) & 3
+    $cons := 0
+    if (b0 & 32) != 0 {
+        cons = 1
+    }
+    tag := b0 & 31
+    if tag == 31 {
+        << 2
+    }
+    if p >= slen {
+        << 3
+    }
+    lb := rt_load(sp + p, 1)
+    p += 1
+    $length := 0
+    if (lb & 128) == 0 {
+        length = lb
+    } else {
+        num := lb & 127
+        if num == 0 { << 4 }
+        if num > 7 { << 5 }
+        if num > slen - p { << 3 }
+        if rt_load(sp + p, 1) == 0 { << 6 }
+        for _ in 0:num {
+            length = (length << 8) + rt_load(sp + p, 1)
+            p += 1
+        }
+        if length < 128 { << 6 }
+    }
+    if length < 0 || length > slen - p {
+        << 7
+    }
+    op := rt_addr(out5)
+    rt_store(op, 8, cls)
+    rt_store(op + 8, 8, cons)
+    rt_store(op + 16, 8, tag)
+    rt_store(op + 24, 8, p)
+    rt_store(op + 32, 8, length)
+    << 0
+}
+
+pub fn asn1_slice_sub(src &string, start int, length int) string {
+    if length <= 0 {
+        << ""
+    }
+    << str_slice_ref(src, start, start + length)
+}
+
+pub fn asn1_parse_oid_raw(bytes &string, err_code $&int) []int {
+    *err_code = 0
+    n := bytes.len
+    if n <= 0 {
+        *err_code = 1
+        << []int{}
+    }
+    sp := str_ptr(bytes)
+    $cnt := 1
+    for k in 0:n {
+        if (rt_load(sp + k, 1) & 128) == 0 {
+            cnt += 1
+        }
+    }
+    buf := alloc_unzeroed(cnt << 3)
+    $wp := 0
+    $acc := 0
+    $first := true
+    $start := true
+    for i in 0:n {
+        b := rt_load(sp + i, 1)
+        if start && b == 128 {
+            free(buf)
+            *err_code = 2 // non-minimal
+            << []int{}
+        }
+        if acc > 72057594037927935 {
+            free(buf)
+            *err_code = 3 // overflow
+            << []int{}
+        }
+        acc = (acc << 7) + (b & 127)
+        if (b & 128) == 0 {
+            if first {
+                $a0 := acc / 40
+                $a1 := acc - a0 * 40
+                if a0 > 2 {
+                    a1 = acc - 80
+                    a0 = 2
+                }
+                rt_store(buf, 8, a0)
+                rt_store(buf + 8, 8, a1)
+                wp = 2
+                first = false
+            } else {
+                rt_store(buf + (wp << 3), 8, acc)
+                wp += 1
+            }
+            acc = 0
+            start = true
+        } else {
+            start = false
+        }
+    }
+    if !start {
+        free(buf)
+        *err_code = 4 // truncated
+        << []int{}
+    }
+    $out := []int{}
+    set_desc(rt_addr($&out), buf, wp, cnt)
+    << out
+}
+
+
+// ===== Quoted-Printable Single-Allocation SWAR Encode & Decode Helpers =====
+
+fn p17_qp_hex(c int) int {
+    if c >= 48 && c <= 57 { << c - 48 }
+    if c >= 65 && c <= 70 { << c - 55 }
+    if c >= 97 && c <= 102 { << c - 87 }
+    << -1
+}
+
+fn p17_qp_must(c int) bool {
+    if c == 61 { << true }
+    if c == 9 || c == 32 || c == 10 || c == 13 { << false }
+    if c >= 33 && c <= 126 { << false }
+    << true
+}
+
+pub fn qp_decode_fast(s &string, ok $&bool) string {
+    *ok = true
+    n := s.len
+    if n <= 0 {
+        << ""
+    }
+    sp := str_ptr(s)
+    $out := make_string_unzeroed(n)
+    dp := str_ptr(&out)
+    $wp := 0
+    $i := 0
+    fast64 := xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64
+    m01 := 0x0101010101010101
+    m80 := -9187201950435737472 // 0x8080808080808080
+    m_eq := 0x3D3D3D3D3D3D3D3D
+    m_0e := 0x0E0E0E0E0E0E0E0E
+    while i < n {
+        if fast64 {
+            while i + 8 <= n {
+                w := rt_load(sp + i, 8)
+                x_eq := w ^ m_eq
+                // Any byte < 14 (covers \n=10 and \r=13) or == '=' (61) triggers fallback
+                has_ctrl := (w - m_0e) & (w ^ -1) & m80
+                has_eq := (x_eq - m01) & (x_eq ^ -1) & m80
+                if (has_ctrl | has_eq) != 0 { <- }
+                rt_store(dp + wp, 8, w)
+                wp += 8
+                i += 8
+            }
+        }
+        if i >= n { <- }
+        c := rt_load(sp + i, 1)
+        if c != 61 {
+            if c == 10 || c == 13 {
+                while wp > 0 {
+                    last := rt_load(dp + wp - 1, 1)
+                    if last == 32 || last == 9 {
+                        wp -= 1
+                    } else {
+                        <-
+                    }
+                }
+            }
+            rt_store(dp + wp, 1, c)
+            wp += 1
+            i += 1
+        } else if i + 1 >= n {
+            i = n
+        } else {
+            nxt := rt_load(sp + i + 1, 1)
+            if nxt == 10 {
+                i += 2
+            } else if nxt == 13 {
+                if i + 2 < n && rt_load(sp + i + 2, 1) == 10 {
+                    i += 3
+                } else {
+                    *ok = false
+                    << ""
+                }
+            } else if nxt == 32 || nxt == 9 {
+                $j := i + 1
+                while j < n {
+                    bj := rt_load(sp + j, 1)
+                    if bj == 32 || bj == 9 {
+                        j += 1
+                    } else {
+                        <-
+                    }
+                }
+                if j < n && rt_load(sp + j, 1) == 10 {
+                    i = j + 1
+                } else if j + 1 < n && rt_load(sp + j, 1) == 13 && rt_load(sp + j + 1, 1) == 10 {
+                    i = j + 2
+                } else {
+                    *ok = false
+                    << ""
+                }
+            } else {
+                if i + 2 >= n {
+                    *ok = false
+                    << ""
+                }
+                hb := p17_qp_hex(nxt)
+                lb := p17_qp_hex(rt_load(sp + i + 2, 1))
+                if hb < 0 || lb < 0 {
+                    *ok = false
+                    << ""
+                }
+                rt_store(dp + wp, 1, (hb << 4) + lb)
+                wp += 1
+                i += 3
+            }
+        }
+    }
+    string_truncate($&out, wp)
+    << out
+}
+
+pub fn qp_encode_fast(s &string) string {
+    n := s.len
+    if n <= 0 {
+        << ""
+    }
+    sp := str_ptr(s)
+    // Pass 1: exact output byte count so we allocate once with zero reallocations.
+    $tot := 0
+    $col := 0
+    $i := 0
+    fast64 := xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64
+    m01 := 0x0101010101010101
+    m80 := -9187201950435737472
+    m21 := 0x2121212121212121
+    m7e := 0x7E7E7E7E7E7E7E7E
+    m_eq := 0x3D3D3D3D3D3D3D3D
+    while i < n {
+        if fast64 && col <= 67 {
+            while i + 8 <= n && col <= 67 {
+                w := rt_load(sp + i, 8)
+                x_eq := w ^ m_eq
+                // Printable non-space 33..126 and != '=' (61)
+                non_print := ((w - m21) | (m7e - w) | w) & m80
+                has_eq := (x_eq - m01) & (x_eq ^ -1) & m80
+                if (non_print | has_eq) != 0 { <- }
+                tot += 8
+                col += 8
+                i += 8
+            }
+        }
+        if i >= n { <- }
+        c := rt_load(sp + i, 1)
+        if c == 13 || c == 10 {
+            if c == 13 && i + 1 < n && rt_load(sp + i + 1, 1) == 10 {
+                i += 1
+            }
+            tot += 2
+            col = 0
+            i += 1
+        } else {
+            $need := 1
+            if p17_qp_must(c) {
+                need = 3
+            } else if c == 32 || c == 9 {
+                if i + 1 >= n {
+                    need = 3
+                } else {
+                    nxt := rt_load(sp + i + 1, 1)
+                    if nxt == 10 || nxt == 13 {
+                        need = 3
+                    }
+                }
+            }
+            if col + need > 75 {
+                tot += 3
+                col = 0
+            }
+            tot += need
+            col += need
+            i += 1
+        }
+    }
+
+    $out := make_string_unzeroed(tot)
+    dp := str_ptr(&out)
+    hex_up := P17_HEX_UP
+    hp := str_ptr(&hex_up)
+    $wp := 0
+    col = 0
+    i = 0
+    while i < n {
+        if fast64 && col <= 67 {
+            while i + 8 <= n && col <= 67 {
+                w := rt_load(sp + i, 8)
+                x_eq := w ^ m_eq
+                non_print := ((w - m21) | (m7e - w) | w) & m80
+                has_eq := (x_eq - m01) & (x_eq ^ -1) & m80
+                if (non_print | has_eq) != 0 { <- }
+                rt_store(dp + wp, 8, w)
+                wp += 8
+                col += 8
+                i += 8
+            }
+        }
+        if i >= n { <- }
+        c := rt_load(sp + i, 1)
+        if c == 13 || c == 10 {
+            if c == 13 && i + 1 < n && rt_load(sp + i + 1, 1) == 10 {
+                i += 1
+            }
+            rt_store(dp + wp, 1, 13)
+            rt_store(dp + wp + 1, 1, 10)
+            wp += 2
+            col = 0
+            i += 1
+        } else {
+            $need := 1
+            $enc := false
+            if p17_qp_must(c) {
+                need = 3
+                enc = true
+            } else if c == 32 || c == 9 {
+                if i + 1 >= n {
+                    need = 3
+                    enc = true
+                } else {
+                    nxt := rt_load(sp + i + 1, 1)
+                    if nxt == 10 || nxt == 13 {
+                        need = 3
+                        enc = true
+                    }
+                }
+            }
+            if col + need > 75 {
+                rt_store(dp + wp, 1, 61)
+                rt_store(dp + wp + 1, 1, 13)
+                rt_store(dp + wp + 2, 1, 10)
+                wp += 3
+                col = 0
+            }
+            if enc {
+                rt_store(dp + wp, 1, 61)
+                rt_store(dp + wp + 1, 1, rt_load(hp + (c >> 4), 1))
+                rt_store(dp + wp + 2, 1, rt_load(hp + (c & 15), 1))
+                wp += 3
+                col += 3
+            } else {
+                rt_store(dp + wp, 1, c)
+                wp += 1
+                col += 1
+            }
+            i += 1
+        }
+    }
+    << out
+}
+
+
+// ===== net/url Single-Allocation Escaping, Parsing & Reference Helpers =====
+
+fn p17_url_is_unreserved(c int) bool {
+    if c >= 97 && c <= 122 { << true }
+    if c >= 65 && c <= 90 { << true }
+    if c >= 48 && c <= 57 { << true }
+    << c == 45 || c == 46 || c == 95 || c == 126
+}
+
+fn p17_url_is_path_keep(c int) bool {
+    if p17_url_is_unreserved(c) { << true }
+    << c == 36 || c == 38 || c == 43 || c == 44 || c == 47 || c == 58 || c == 59 || c == 61 || c == 64
+}
+
+fn p17_url_hex(c int) int {
+    if c >= 48 && c <= 57 { << c - 48 }
+    if c >= 97 && c <= 102 { << c - 87 }
+    if c >= 65 && c <= 70 { << c - 55 }
+    << -1
+}
+
+// Returns 0 on success;
+// 1 = too large, 2 = control char, 3 = missing scheme, 4 = invalid scheme,
+// 5 = invalid userinfo, 6 = missing ']' in host.
+// spans[0] = has_auth (0/1), spans[1] = ui_s, spans[2] = ui_e,
+// spans[3] = host_s, spans[4] = host_e, spans[5] = path_s, spans[6] = path_e,
+// spans[7] = force_q (0/1), spans[8] = q_s, spans[9] = q_e,
+// spans[10] = has_frag (0/1), spans[11] = frag_s.
+pub fn url_parse_raw(s &string, spans $&[12]int, out_scheme $&string) int {
+    n := s.len
+    if n > 1048576 {
+        << 1
+    }
+    sp := str_ptr(s)
+    $ci := 0
+    if xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64 {
+        m21 := 0x2121212121212121
+        m7e := 0x7E7E7E7E7E7E7E7E
+        m80 := -9187201950435737472
+        while ci + 8 <= n {
+            w := rt_load(sp + ci, 8)
+            if (((w - m21) | (m7e - w) | w) & m80) == 0 {
+                ci += 8
+            } else {
+                for k in 0:8 {
+                    b := rt_load(sp + ci + k, 1)
+                    if b <= 32 || b == 127 { << 2 }
+                }
+                ci += 8
+            }
+        }
+    }
+    while ci < n {
+        b := rt_load(sp + ci, 1)
+        if b <= 32 || b == 127 { << 2 }
+        ci += 1
+    }
+
+    $sc := -1
+    for j in 0:n {
+        c := rt_load(sp + j, 1)
+        if c == 58 {
+            sc = j
+            <-
+        }
+        if c == 47 || c == 63 || c == 35 {
+            <-
+        }
+    }
+
+    $i := 0
+    if sc >= 0 {
+        if sc == 0 { << 3 }
+        first := rt_load(sp, 1)
+        if !((first >= 97 && first <= 122) || (first >= 65 && first <= 90)) {
+            << 4
+        }
+        $has_upper := false
+        for j in 0:sc {
+            ch := rt_load(sp + j, 1)
+            ok_sc := (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) || ch == 43 || ch == 45 || ch == 46
+            if !ok_sc { << 4 }
+            if ch >= 65 && ch <= 90 { has_upper = true }
+        }
+        if !has_upper {
+            *out_scheme = str_slice_ref(s, 0, sc)
+        } else {
+            $sc_out := make_string_unzeroed(sc)
+            sdp := str_ptr(&sc_out)
+            for j in 0:sc {
+                $ch := rt_load(sp + j, 1)
+                if ch >= 65 && ch <= 90 { ch += 32 }
+                rt_store(sdp + j, 1, ch)
+            }
+            *out_scheme = sc_out
+        }
+        i = sc + 1
+    } else {
+        *out_scheme = ""
+    }
+
+    $has_auth := 0
+    $ui_s := 0
+    $ui_e := 0
+    $host_s := 0
+    $host_e := 0
+    if n - i >= 2 && rt_load(sp + i, 1) == 47 && rt_load(sp + i + 1, 1) == 47 {
+        has_auth = 1
+        i += 2
+        astart := i
+        while i < n {
+            c := rt_load(sp + i, 1)
+            if c == 47 || c == 63 || c == 35 { <- }
+            i += 1
+        }
+        $at := -1
+        for j in astart:i {
+            if rt_load(sp + j, 1) == 64 { at = j }
+        }
+        if at < 0 {
+            host_s = astart
+            host_e = i
+        } else {
+            for j in astart:at {
+                c := rt_load(sp + j, 1)
+                if c == 91 || c == 93 { << 5 }
+            }
+            ui_s = astart
+            ui_e = at
+            host_s = at + 1
+            host_e = i
+        }
+        if host_e > host_s && rt_load(sp + host_s, 1) == 91 {
+            if find_byte_from(sp, host_e, 93, host_s + 1) < 0 {
+                << 6
+            }
+        }
+    }
+
+    path_s := i
+    while i < n {
+        c := rt_load(sp + i, 1)
+        if c == 63 || c == 35 { <- }
+        i += 1
+    }
+    path_e := i
+
+    $force_q := 0
+    $q_s := 0
+    $q_e := 0
+    if i < n && rt_load(sp + i, 1) == 63 {
+        force_q = 1
+        i += 1
+        q_s = i
+        p_hash := find_byte_from(sp, n, 35, i)
+        if p_hash < 0 {
+            i = n
+        } else {
+            i = p_hash
+        }
+        q_e = i
+    }
+
+    $has_frag := 0
+    $frag_s := 0
+    if i < n && rt_load(sp + i, 1) == 35 {
+        has_frag = 1
+        frag_s = i + 1
+    }
+
+    op := rt_addr(spans)
+    rt_store(op, 8, has_auth)
+    rt_store(op + 8, 8, ui_s)
+    rt_store(op + 16, 8, ui_e)
+    rt_store(op + 24, 8, host_s)
+    rt_store(op + 32, 8, host_e)
+    rt_store(op + 40, 8, path_s)
+    rt_store(op + 48, 8, path_e)
+    rt_store(op + 56, 8, force_q)
+    rt_store(op + 64, 8, q_s)
+    rt_store(op + 72, 8, q_e)
+    rt_store(op + 80, 8, has_frag)
+    rt_store(op + 88, 8, frag_s)
+    << 0
+}
+
+pub fn url_sub(s &string, a int, b int) string {
+    if b <= a { << "" }
+    << str_slice_ref(s, a, b)
+}
+
+pub fn url_to_string_fast(scheme &string, has_auth bool, userinfo &string, host &string, path_s &string, force_q bool, raw_q &string, frag &string) string {
+    $tot := path_s.len
+    if scheme.len > 0 { tot += scheme.len + 1 }
+    if has_auth {
+        tot += 2 + host.len
+        if userinfo.len > 0 { tot += userinfo.len + 1 }
+    }
+    if force_q || raw_q.len > 0 { tot += 1 + raw_q.len }
+    if frag.len > 0 { tot += 1 + frag.len }
+    if tot <= 0 { << "" }
+
+    $out := make_string_unzeroed(tot)
+    dp := str_ptr(&out)
+    $wp := 0
+    if scheme.len > 0 {
+        mem_copy(dp, str_ptr(scheme), scheme.len)
+        wp += scheme.len
+        rt_store(dp + wp, 1, 58)
+        wp += 1
+    }
+    if has_auth {
+        rt_store(dp + wp, 1, 47)
+        rt_store(dp + wp + 1, 1, 47)
+        wp += 2
+        if userinfo.len > 0 {
+            mem_copy(dp + wp, str_ptr(userinfo), userinfo.len)
+            wp += userinfo.len
+            rt_store(dp + wp, 1, 64)
+            wp += 1
+        }
+        if host.len > 0 {
+            mem_copy(dp + wp, str_ptr(host), host.len)
+            wp += host.len
+        }
+    }
+    if path_s.len > 0 {
+        mem_copy(dp + wp, str_ptr(path_s), path_s.len)
+        wp += path_s.len
+    }
+    if force_q || raw_q.len > 0 {
+        rt_store(dp + wp, 1, 63)
+        wp += 1
+        if raw_q.len > 0 {
+            mem_copy(dp + wp, str_ptr(raw_q), raw_q.len)
+            wp += raw_q.len
+        }
+    }
+    if frag.len > 0 {
+        rt_store(dp + wp, 1, 35)
+        wp += 1
+        mem_copy(dp + wp, str_ptr(frag), frag.len)
+    }
+    << out
+}
+
+// mode: 0 = query_escape, 1 = path_escape, 2 = path_segment_escape
+pub fn url_escape_fast(s &string, mode int) string {
+    n := s.len
+    if n <= 0 { << "" }
+    sp := str_ptr(s)
+    $extra := 0
+    $has_space := false
+    for i in 0:n {
+        c := rt_load(sp + i, 1)
+        if mode == 0 {
+            if c == 32 {
+                has_space = true
+            } else if !p17_url_is_unreserved(c) {
+                extra += 2
+            }
+        } else if mode == 1 {
+            if !p17_url_is_path_keep(c) {
+                extra += 2
+            }
+        } else {
+            if !p17_url_is_unreserved(c) {
+                extra += 2
+            }
+        }
+    }
+    if extra == 0 && !has_space {
+        << str_clone_ref(s)
+    }
+    $out := make_string_unzeroed(n + extra)
+    dp := str_ptr(&out)
+    hex_up := P17_HEX_UP
+    hp := str_ptr(&hex_up)
+    $wp := 0
+    for i in 0:n {
+        c := rt_load(sp + i, 1)
+        $keep := false
+        if mode == 0 {
+            if c == 32 {
+                rt_store(dp + wp, 1, 43)
+                wp += 1
+                ->
+            }
+            keep = p17_url_is_unreserved(c)
+        } else if mode == 1 {
+            keep = p17_url_is_path_keep(c)
+        } else {
+            keep = p17_url_is_unreserved(c)
+        }
+        if keep {
+            rt_store(dp + wp, 1, c)
+            wp += 1
+        } else {
+            rt_store(dp + wp, 1, 37)
+            rt_store(dp + wp + 1, 1, rt_load(hp + (c >> 4), 1))
+            rt_store(dp + wp + 2, 1, rt_load(hp + (c & 15), 1))
+            wp += 3
+        }
+    }
+    << out
+}
+
+pub fn url_unescape_range(s &string, start int, end int, plus_space bool, ok $&bool) string {
+    *ok = true
+    n := end - start
+    if n <= 0 { << "" }
+    sp := str_ptr(s) + start
+    $pct := 0
+    $plus := false
+    $i := 0
+    while i < n {
+        c := rt_load(sp + i, 1)
+        if c == 37 {
+            if n - i < 3 {
+                *ok = false
+                << ""
+            }
+            hi := p17_url_hex(rt_load(sp + i + 1, 1))
+            lo := p17_url_hex(rt_load(sp + i + 2, 1))
+            if hi < 0 || lo < 0 {
+                *ok = false
+                << ""
+            }
+            pct += 1
+            i += 3
+        } else {
+            if plus_space && c == 43 { plus = true }
+            i += 1
+        }
+    }
+    if pct == 0 && !plus {
+        << str_slice_ref(s, start, end)
+    }
+    olen := n - (pct << 1)
+    $out := make_string_unzeroed(olen)
+    dp := str_ptr(&out)
+    $wp := 0
+    i = 0
+    while i < n {
+        c := rt_load(sp + i, 1)
+        if c == 37 {
+            hi := p17_url_hex(rt_load(sp + i + 1, 1))
+            lo := p17_url_hex(rt_load(sp + i + 2, 1))
+            rt_store(dp + wp, 1, ((hi << 4) + lo) & 255)
+            wp += 1
+            i += 3
+        } else if plus_space && c == 43 {
+            rt_store(dp + wp, 1, 32)
+            wp += 1
+            i += 1
+        } else {
+            rt_store(dp + wp, 1, c)
+            wp += 1
+            i += 1
+        }
+    }
+    << out
+}
+
+pub fn url_parse_query_fast(query &string, out_keys $&[]string, out_vals $&[]string) bool {
+    n := query.len
+    if n == 0 {
+        << true
+    }
+    sp := str_ptr(query)
+    $pairs := 1
+    for k in 0:n {
+        if rt_load(sp + k, 1) == 38 {
+            pairs += 1
+        }
+    }
+    out_keys.reserve(pairs)
+    out_vals.reserve(pairs)
+    $start := 0
+    while start <= n {
+        $amp := find_byte_from(sp, n, 38, start)
+        if amp < 0 { amp = n }
+        eq := find_byte_from(sp, amp, 61, start)
+        $ok := true
+        if eq < 0 {
+            k := url_unescape_range(query, start, amp, true, $&ok)
+            if !ok { << false }
+            out_keys.push(k)
+            out_vals.push("")
+        } else {
+            k := url_unescape_range(query, start, eq, true, $&ok)
+            if !ok { << false }
+            v := url_unescape_range(query, eq + 1, amp, true, $&ok)
+            if !ok { << false }
+            out_keys.push(k)
+            out_vals.push(v)
+        }
+        start = amp + 1
+    }
+    << true
+}
+
+pub fn url_join_encoded_pairs(ekeys &[]string, evals &[]string) string {
+    n := ekeys.len
+    if n <= 0 { << "" }
+    kp := desc_ptr(rt_addr(ekeys))
+    vp := desc_ptr(rt_addr(evals))
+    $tot := n - 1
+    for i in 0:n {
+        tot += desc_len(kp + i * 24) + 1 + desc_len(vp + i * 24)
+    }
+    $out := make_string_unzeroed(tot)
+    dp := str_ptr(&out)
+    $wp := 0
+    for i in 0:n {
+        if i > 0 {
+            rt_store(dp + wp, 1, 38)
+            wp += 1
+        }
+        kd := kp + i * 24
+        vd := vp + i * 24
+        kl := desc_len(kd)
+        vl := desc_len(vd)
+        if kl > 0 {
+            mem_copy(dp + wp, desc_ptr(kd), kl)
+            wp += kl
+        }
+        rt_store(dp + wp, 1, 61)
+        wp += 1
+        if vl > 0 {
+            mem_copy(dp + wp, desc_ptr(vd), vl)
+            wp += vl
+        }
+    }
+    << out
+}
+
+fn p17_starts2(sp int, n int, pos int, b0 int, b1 int) bool {
+    << pos + 2 <= n && rt_load(sp + pos, 1) == b0 && rt_load(sp + pos + 1, 1) == b1
+}
+
+fn p17_starts3(sp int, n int, pos int, b0 int, b1 int, b2 int) bool {
+    << pos + 3 <= n && rt_load(sp + pos, 1) == b0 && rt_load(sp + pos + 1, 1) == b1 && rt_load(sp + pos + 2, 1) == b2
+}
+
+fn p17_starts4(sp int, n int, pos int, b0 int, b1 int, b2 int, b3 int) bool {
+    << pos + 4 <= n && rt_load(sp + pos, 1) == b0 && rt_load(sp + pos + 1, 1) == b1 && rt_load(sp + pos + 2, 1) == b2 && rt_load(sp + pos + 3, 1) == b3
+}
+
+pub fn url_remove_dot_segments_fast(src &string) string {
+    n := src.len
+    if n <= 0 { << "" }
+    sp := str_ptr(src)
+    if find_byte_from(sp, n, 46, 0) < 0 {
+        << str_clone_ref(src)
+    }
+    $out := make_string_unzeroed(n)
+    dp := str_ptr(&out)
+    $olen := 0
+    $pos := 0
+    $vslash := false
+    while pos < n || vslash {
+        rem := n - pos
+        if !vslash {
+            if p17_starts2(sp, n, pos, 46, 47) {
+                pos += 2
+                ->
+            }
+            if p17_starts3(sp, n, pos, 46, 46, 47) {
+                pos += 3
+                ->
+            }
+            if p17_starts3(sp, n, pos, 47, 46, 47) {
+                pos += 3
+                vslash = true
+                ->
+            }
+            if rem == 2 && p17_starts2(sp, n, pos, 47, 46) {
+                pos = n
+                vslash = true
+                ->
+            }
+            if p17_starts4(sp, n, pos, 47, 46, 46, 47) {
+                while olen > 0 {
+                    c := rt_load(dp + olen - 1, 1)
+                    olen -= 1
+                    if c == 47 { <- }
+                }
+                pos += 4
+                vslash = true
+                ->
+            }
+            if rem == 3 && p17_starts3(sp, n, pos, 47, 46, 46) {
+                while olen > 0 {
+                    c := rt_load(dp + olen - 1, 1)
+                    olen -= 1
+                    if c == 47 { <- }
+                }
+                pos = n
+                vslash = true
+                ->
+            }
+            if (rem == 1 && rt_load(sp + pos, 1) == 46) || (rem == 2 && p17_starts2(sp, n, pos, 46, 46)) {
+                pos = n
+                ->
+            }
+        } else {
+            if p17_starts2(sp, n, pos, 46, 47) {
+                pos += 2
+                ->
+            }
+            if rem == 1 && rt_load(sp + pos, 1) == 46 {
+                pos = n
+                ->
+            }
+            if p17_starts3(sp, n, pos, 46, 46, 47) {
+                while olen > 0 {
+                    c := rt_load(dp + olen - 1, 1)
+                    olen -= 1
+                    if c == 47 { <- }
+                }
+                pos += 3
+                ->
+            }
+            if rem == 2 && p17_starts2(sp, n, pos, 46, 46) {
+                while olen > 0 {
+                    c := rt_load(dp + olen - 1, 1)
+                    olen -= 1
+                    if c == 47 { <- }
+                }
+                pos = n
+                ->
+            }
+        }
+        if vslash {
+            rt_store(dp + olen, 1, 47)
+            olen += 1
+            vslash = false
+        } else if pos < n && rt_load(sp + pos, 1) == 47 {
+            rt_store(dp + olen, 1, 47)
+            olen += 1
+            pos += 1
+        }
+        seg_start := pos
+        sl := find_byte_from(sp, n, 47, pos)
+        if sl < 0 {
+            pos = n
+        } else {
+            pos = sl
+        }
+        slen := pos - seg_start
+        if slen > 0 {
+            mem_copy(dp + olen, sp + seg_start, slen)
+            olen += slen
+        }
+    }
+    string_truncate($&out, olen)
+    << out
+}
+
+pub fn jpeg_rgba_to_ycbcr_planes(pix &[]int, stride int, w int, h int, ys $&string, cbs $&string, crs $&string) {
+    sp := desc_ptr(rt_addr(pix))
+    yp := str_ptr(ys)
+    cbp := str_ptr(cbs)
+    crp := str_ptr(crs)
+    $pi := 0
+    for y in 0:h {
+        rbase := sp + ((y * stride) << 3)
+        for x in 0:w {
+            p := rbase + (x << 5)
+            r1 := rt_load(p, 8) & 255
+            g1 := rt_load(p + 8, 8) & 255
+            b1 := rt_load(p + 16, 8) & 255
+            yy := ((19595 * r1 + 38470 * g1 + 7471 * b1 + 32768) >> 16) & 255
+            $cb := (8421376 - 11056 * r1 - 21712 * g1 + 32768 * b1) >> 16
+            if cb < 0 { cb = 0 } else if cb > 255 { cb = 255 }
+            $cr := (8421376 + 32768 * r1 - 27440 * g1 - 5328 * b1) >> 16
+            if cr < 0 { cr = 0 } else if cr > 255 { cr = 255 }
+            rt_store(yp + pi, 1, yy)
+            rt_store(cbp + pi, 1, cb)
+            rt_store(crp + pi, 1, cr)
+            pi += 1
+        }
+    }
+}
+
+pub fn jpeg_ycbcr_planes_to_rgba(planes &string, plane_sz int, ncomp int, adobe_tr int, out_pix $&[]int) bool {
+    pp := str_ptr(planes)
+    dp := desc_ptr(rt_addr(out_pix))
+    if ncomp == 1 {
+        for i in 0:plane_sz {
+            c := rt_load(pp + i, 1)
+            o := dp + (i << 5)
+            rt_store(o, 8, c)
+            rt_store(o + 8, 8, c)
+            rt_store(o + 16, 8, c)
+            rt_store(o + 24, 8, 255)
+        }
+        << true
+    }
+    if ncomp != 3 { << false }
+    p1 := pp + plane_sz
+    p2 := p1 + plane_sz
+    if adobe_tr == 0 {
+        for i in 0:plane_sz {
+            o := dp + (i << 5)
+            rt_store(o, 8, rt_load(pp + i, 1))
+            rt_store(o + 8, 8, rt_load(p1 + i, 1))
+            rt_store(o + 16, 8, rt_load(p2 + i, 1))
+            rt_store(o + 24, 8, 255)
+        }
+        << true
+    }
+    for i in 0:plane_sz {
+        yy1 := rt_load(pp + i, 1) * 65793
+        cb1 := rt_load(p1 + i, 1) - 128
+        cr1 := rt_load(p2 + i, 1) - 128
+        $r := (yy1 + 91881 * cr1) >> 16
+        if r < 0 { r = 0 } else if r > 255 { r = 255 }
+        $g := (yy1 - 22554 * cb1 - 46802 * cr1) >> 16
+        if g < 0 { g = 0 } else if g > 255 { g = 255 }
+        $b := (yy1 + 116130 * cb1) >> 16
+        if b < 0 { b = 0 } else if b > 255 { b = 255 }
+        o := dp + (i << 5)
+        rt_store(o, 8, r)
+        rt_store(o + 8, 8, g)
+        rt_store(o + 16, 8, b)
+        rt_store(o + 24, 8, 255)
+    }
+    << true
+}

@@ -1,0 +1,1356 @@
+@xu/opt
+// Compiler-level Differentiable MIR (@grad + @custom_vjp) reverse-mode synthesizer.
+//
+// Synthesizes zero-heap-allocation reverse-mode adjoint MIR directly inside
+// `@grad(primal_fn)` functions from lowered primal MIR:
+//   - Acyclic CFG (straight-line, ternary, if/else soft-contact masks, slice views,
+//     and @custom_vjp implicit solvers): static frame-slot reverse topological DAG
+//     (zero tape loop, 100% SROA-able into hardware FP registers).
+//   - Cyclic CFG (counted / bounded rollouts, iterative physics & policy loops):
+//     LIFO checkpoint tape unwinder backed by either a caller-supplied `tape $&[]f64`
+//     arena or a zero-heap stack-allocated `[4096]int` frame buffer.
+
+core #runtime/core
+#xu/mir
+#xu/rtabi
+
+const AD_F64_ZERO = 0
+const AD_F64_HALF = 4602678819172646912
+const AD_F64_ONE = 4607182418800017408
+const AD_F64_PIO2 = 4609753056924675352
+const AD_F64_TWO = 4611686018427387904
+const AD_F64_SIGN_BIT = 1 << 63
+const AD_STACK_TAPE_WORDS = 4096
+
+fn ad_load_saved(gf $&mir.MFn, rbb int, use_tape bool, fbase_ptr int, so int, dag_save_locs &[]int) int {
+    if use_tape {
+        << ad_emit_load_ptr(gf, rbb, fbase_ptr, so * 8, 8)
+    }
+    << ad_emit_load_loc(gf, rbb, dag_save_locs[so])
+}
+
+fn ad_is_trap_callee(callee &string) bool {
+    << *callee == rtabi.RT_INDEX_PANIC ||
+       *callee == rtabi.RT_RT_PANIC ||
+       *callee == rtabi.RT_INTRIN_ASSERT_FAIL ||
+       *callee == rtabi.RT_INTRIN_FATAL
+}
+
+fn ad_add_local(f $&mir.MFn, ty int, words int, name string) int {
+    id := f.locals.len
+    f.locals.push(ty)
+    $nw := words
+    if nw < 1 { nw = 1 }
+    f.locals_nslots.push(nw)
+    f.locals_owning.push(false)
+    f.local_names.push("." + name)
+    << id
+}
+
+fn ad_new_bb(f $&mir.MFn) int {
+    id := f.blocks.len
+    f.blocks.push(mir.mblock_new())
+    << id
+}
+
+fn ad_emit_load_loc(f $&mir.MFn, bb int, slot int) int {
+    t := mir.alloc_temp(f)
+    $ins := mir.minstr_new(mir.MI_LOAD_LOCAL)
+    ins.a = t
+    ins.b = slot
+    ins.c = 0
+    mir.emit_to_bb(f, bb, ins)
+    << t
+}
+
+fn ad_emit_store_loc(f $&mir.MFn, bb int, slot int, val int) {
+    $ins := mir.minstr_new(mir.MI_STORE_LOCAL)
+    ins.a = slot
+    ins.b = val
+    ins.c = 0
+    mir.emit_to_bb(f, bb, ins)
+}
+
+fn ad_emit_addr_loc(f $&mir.MFn, bb int, slot int) int {
+    t := mir.alloc_temp(f)
+    $ins := mir.minstr_new(mir.MI_ADDR)
+    ins.a = t
+    ins.b = slot
+    mir.emit_to_bb(f, bb, ins)
+    << t
+}
+
+fn ad_emit_load_ptr(f $&mir.MFn, bb int, base int, off int, width int) int {
+    t := mir.alloc_temp(f)
+    $ins := mir.minstr_new(mir.MI_LOAD_PTR)
+    ins.a = t
+    ins.b = base
+    ins.c = off
+    ins.d = width
+    mir.emit_to_bb(f, bb, ins)
+    << t
+}
+
+fn ad_emit_store_ptr(f $&mir.MFn, bb int, base int, off int, val int, width int) {
+    $ins := mir.minstr_new(mir.MI_STORE_PTR)
+    ins.a = base
+    ins.b = val
+    ins.c = off
+    ins.d = width
+    mir.emit_to_bb(f, bb, ins)
+}
+
+fn ad_emit_bin(f $&mir.MFn, bb int, op int, lhs int, rhs int) int {
+    t := mir.alloc_temp(f)
+    $ins := mir.minstr_new(mir.MI_BIN)
+    ins.a = t
+    ins.b = op
+    ins.c = lhs
+    ins.d = rhs
+    mir.emit_to_bb(f, bb, ins)
+    << t
+}
+
+fn ad_emit_un(f $&mir.MFn, bb int, op int, src int) int {
+    t := mir.alloc_temp(f)
+    $ins := mir.minstr_new(mir.MI_UN)
+    ins.a = t
+    ins.b = op
+    ins.c = src
+    mir.emit_to_bb(f, bb, ins)
+    << t
+}
+
+fn ad_emit_select(f $&mir.MFn, bb int, cond int, tv int, fv int) int {
+    t := mir.alloc_temp(f)
+    $ins := mir.minstr_new(mir.MI_SELECT)
+    ins.a = t
+    ins.b = cond
+    ins.c = tv
+    ins.d = fv
+    mir.emit_to_bb(f, bb, ins)
+    << t
+}
+
+fn ad_emit_call(f $&mir.MFn, bb int, label string, args &[]int) int {
+    t := mir.alloc_temp(f)
+    $head := -1
+    if args.len > 0 {
+        head = f.margs.len
+        for i in 0:args.len {
+            $nx := -1
+            if i + 1 < args.len { nx = f.margs.len + 1 }
+            f.margs.push(mir.MArg{v: args[i], next: nx})
+        }
+    }
+    $ins := mir.minstr_new(mir.MI_CALL)
+    ins.a = t
+    ins.c = head
+    ins.sym = mir.mfn_intern_sval_str(f, label)
+    mir.emit_to_bb(f, bb, ins)
+    << t
+}
+
+fn ad_add_adj_loc(f $&mir.MFn, bb int, adj_slot int, delta int) {
+    cur := ad_emit_load_loc(f, bb, adj_slot)
+    sum := ad_emit_bin(f, bb, mir.BIN_FADD, cur, delta)
+    ad_emit_store_loc(f, bb, adj_slot, sum)
+}
+
+fn ad_sub_adj_loc(f $&mir.MFn, bb int, adj_slot int, delta int) {
+    cur := ad_emit_load_loc(f, bb, adj_slot)
+    diff := ad_emit_bin(f, bb, mir.BIN_FSUB, cur, delta)
+    ad_emit_store_loc(f, bb, adj_slot, diff)
+}
+
+fn ad_materialize_pf_op(pf &mir.MFn, gf $&mir.MFn, bb int, op int, fwd_t_loc &[]int) int {
+    if op >= 0 && op < fwd_t_loc.len {
+        << ad_emit_load_loc(gf, bb, fwd_t_loc[op])
+    }
+    $cok := false
+    cv := opt_const_val(pf, op, $&cok)
+    if cok {
+        << mir.alloc_const(gf, cv)
+    }
+    << mir.alloc_const(gf, 0)
+}
+
+// Fast unchecked push after per-block capacity check (`tp + block_words <= cap`).
+fn ad_tape_push_unchecked(gf $&mir.MFn, bb int, base_ptr int, tp_loc int, val int) {
+    cur_tp := ad_emit_load_loc(gf, bb, tp_loc)
+    off := ad_emit_bin(gf, bb, mir.BIN_MUL, cur_tp, mir.alloc_const(gf, 8))
+    addr := ad_emit_bin(gf, bb, mir.BIN_ADD, base_ptr, off)
+    ad_emit_store_ptr(gf, bb, addr, 0, val, 8)
+    next_tp := ad_emit_bin(gf, bb, mir.BIN_ADD, cur_tp, mir.alloc_const(gf, 1))
+    ad_emit_store_loc(gf, bb, tp_loc, next_tp)
+}
+
+fn ad_tape_guard_block(gf $&mir.MFn, bb $&int, tape_base_loc int, tape_cap_loc int, tp_loc int, need_words int) int {
+    cur_bb := *bb
+    cur_tp := ad_emit_load_loc(gf, cur_bb, tp_loc)
+    end_tp := ad_emit_bin(gf, cur_bb, mir.BIN_ADD, cur_tp, mir.alloc_const(gf, need_words))
+    cap_w := ad_emit_load_loc(gf, cur_bb, tape_cap_loc)
+    ok_c := ad_emit_bin(gf, cur_bb, mir.BIN_LE, end_tp, cap_w)
+    ok_bb := ad_new_bb(gf)
+    trap_bb := ad_new_bb(gf)
+    gf.blocks[cur_bb].tkind = mir.TKIND_BRANCH
+    gf.blocks[cur_bb].ta = ok_c
+    gf.blocks[cur_bb].tb = ok_bb
+    gf.blocks[cur_bb].tc = trap_bb
+
+    $pargs := []int{}
+    pargs.push(mir.alloc_const(gf, 1))
+    _ := ad_emit_call(gf, trap_bb, rtabi.RT_RT_PANIC, &pargs)
+    gf.blocks[trap_bb].tkind = mir.TKIND_JUMP
+    gf.blocks[trap_bb].ta = ok_bb
+
+    *bb = ok_bb
+    << ad_emit_load_loc(gf, ok_bb, tape_base_loc)
+}
+
+fn ad_math_kind(callee &string) int {
+    if *callee == "_xu_math_sqrt" { << 1 }
+    if *callee == "_xu_math_exp" { << 2 }
+    if *callee == "_xu_math_sin" { << 3 }
+    if *callee == "_xu_math_cos" { << 4 }
+    if *callee == "_xu_math_tanh" { << 5 }
+    if *callee == "_xu_math_log" { << 6 }
+    if *callee == "_xu_math_abs" || *callee == "_xu_math_fabs" { << 7 }
+    << 0
+}
+
+fn ad_collect_call_args(f &mir.MFn, head int) []int {
+    $args := []int{}
+    $m := head
+    $guard := 0
+    while m >= 0 && m < f.margs.len && guard <= f.margs.len {
+        args.push(f.margs[m].v)
+        m = f.margs[m].next
+        guard += 1
+    }
+    << args
+}
+
+// Compute RPO, reachability, trap-block mask, and whether `pf` contains back-edges.
+fn ad_analyze_cfg(
+    pf &mir.MFn,
+    is_trap $&[]bool,
+    rpo $&[]int,
+    has_loops $&bool
+) {
+    nb := pf.blocks.len
+    is_trap.resize_zero(nb)
+    for bi in 0:nb {
+        $ii := pf.blocks[bi].head
+        while ii >= 0 {
+            ins := &pf.instrs[ii]
+            if ins.kind == mir.MI_CALL && ad_is_trap_callee(mir.mfn_sval_ref(pf, ins.sym)) {
+                is_trap[bi] = true
+                <-
+            }
+            ii = ins.next
+        }
+    }
+
+    $color := []int{}
+    color.resize_zero(nb)
+    $post := []int{}
+    $stk_u := []int{}
+    $stk_i := []int{}
+    *has_loops = false
+    if nb == 0 { << }
+
+    color[0] = 1
+    stk_u.push(0)
+    stk_i.push(0)
+    while stk_u.len > 0 {
+        top := stk_u.len - 1
+        u := stk_u[top]
+        si := stk_i[top]
+        $succs := []int{}
+        if !is_trap[u] {
+            blk := &pf.blocks[u]
+            if blk.tkind == mir.TKIND_JUMP {
+                if blk.ta >= 0 && blk.ta < nb { succs.push(blk.ta) }
+            } else if blk.tkind == mir.TKIND_BRANCH {
+                if blk.tb >= 0 && blk.tb < nb { succs.push(blk.tb) }
+                if blk.tc >= 0 && blk.tc < nb && blk.tc != blk.tb { succs.push(blk.tc) }
+            } else if blk.tkind == mir.TKIND_SWITCH {
+                raw_s := mir.switch_succs(pf, u)
+                for k in 0:raw_s.len {
+                    if raw_s[k] >= 0 && raw_s[k] < nb { succs.push(raw_s[k]) }
+                }
+            }
+        }
+        if si < succs.len {
+            stk_i[top] = si + 1
+            v := succs[si]
+            if color[v] == 1 {
+                *has_loops = true
+            } else if color[v] == 0 {
+                color[v] = 1
+                stk_u.push(v)
+                stk_i.push(0)
+            }
+        } else {
+            color[u] = 2
+            post.push(u)
+            stk_u = stk_u[0:top]
+            stk_i = stk_i[0:top]
+        }
+    }
+    $ri := post.len - 1
+    while ri >= 0 {
+        rpo.push(post[ri])
+        ri -= 1
+    }
+}
+
+fn ad_synthesize_grad_fn(
+    unit &mir.Mir,
+    gfi int,
+    pfi int,
+    lbl_idx &mir.LabelIndex,
+    out_fns $&[]mir.MFn,
+    errs $&[]string
+) bool {
+    pf := &unit.fns[pfi]
+    gf_orig := &unit.fns[gfi]
+    $gname := gf_orig.label + ""
+    if gf_orig.name.len > 0 { gname = gf_orig.name + "" }
+
+    if pf.ret != 4 {
+        errs.push("@grad error in '" + gname + "': primal function '" + pf.name + "' must return f64")
+        << false
+    }
+    np := pf.nparams
+    ng := gf_orig.nparams
+    if ng < np || pf.ami_param_tys.len != np || gf_orig.ami_param_tys.len != ng {
+        errs.push("@grad error in '" + gname + "': gradient function must start with the same " + str(np) + " primal parameter(s) as '" + pf.name + "'")
+        << false
+    }
+    for pi in 0:np {
+        if gf_orig.ami_param_tys[pi] != pf.ami_param_tys[pi] {
+            errs.push("@grad error in '" + gname + "': parameter " + str(pi + 1) + " type does not match primal '" + pf.name + "'")
+            << false
+        }
+    }
+
+    // Identify differentiable primal parameters (`f64` = 4, `&[]f64` = 304, `&f64` = 104).
+    $diff_params := []int{}
+    $adj_out_param := []int{} // primal param p -> gf param index for output adjoint, or -1
+    for _ in 0:np { adj_out_param.push(-1) }
+    for pi in 0:np {
+        pty := pf.ami_param_tys[pi]
+        if pty == 4 || pty == 304 || pty == 104 {
+            diff_params.push(pi)
+        }
+    }
+    if diff_params.len == 0 {
+        errs.push("@grad error in '" + gname + "': primal '" + pf.name + "' has no differentiable f64 or &[]f64 parameters")
+        << false
+    }
+
+    $wrt_scalar_param := -1
+    $seed_param := -1
+    $ext_tape_param := -1
+    if ng == np {
+        // Scalar WRT mode: return d(primal)/d(first f64 param).
+        first_p := diff_params[0]
+        if pf.ami_param_tys[first_p] != 4 || gf_orig.ret != 4 {
+            errs.push("@grad error in '" + gname + "': same-arity @grad requires first differentiable parameter and return type to be scalar f64")
+            << false
+        }
+        wrt_scalar_param = first_p
+    } else {
+        extra := ng - np
+        if extra < diff_params.len || extra > diff_params.len + 1 {
+            errs.push("@grad error in '" + gname + "': expected " + str(diff_params.len) + " output adjoint parameter(s) ($&f64 / $&[]f64) after primal parameters")
+            << false
+        }
+        for di in 0:diff_params.len {
+            p_idx := diff_params[di]
+            g_idx := np + di
+            pty := pf.ami_param_tys[p_idx]
+            gty := gf_orig.ami_param_tys[g_idx]
+            if (pty == 4 || pty == 104) && gty != 204 {
+                errs.push("@grad error in '" + gname + "': adjoint parameter " + str(g_idx + 1) + " must be $&f64")
+                << false
+            }
+            if pty == 304 && gty != 404 {
+                errs.push("@grad error in '" + gname + "': adjoint parameter " + str(g_idx + 1) + " must be $&[]f64")
+                << false
+            }
+            adj_out_param[p_idx] = g_idx
+        }
+        if extra == diff_params.len + 1 {
+            tail_idx := np + diff_params.len
+            tail_ty := gf_orig.ami_param_tys[tail_idx]
+            if tail_ty == 404 {
+                ext_tape_param = tail_idx
+            } else if tail_ty == 4 {
+                seed_param = tail_idx
+            } else {
+                errs.push("@grad error in '" + gname + "': optional trailing parameter must be `tape $&[]f64` or `seed f64`")
+                << false
+            }
+        }
+    }
+
+    $is_trap := []bool{}
+    $rpo := []int{}
+    $has_loops := false
+    ad_analyze_cfg(pf, $&is_trap, $&rpo, $&has_loops)
+    use_tape := has_loops || ext_tape_param >= 0
+
+    // Fixed-point float & pointer-origin inference across `pf`.
+    nl := pf.locals.len
+    nt := pf.temps.len
+    ni := pf.instrs.len
+    $is_flt_loc := []bool{}
+    $is_flt_tmp := []bool{}
+    is_flt_loc.resize_zero(nl)
+    is_flt_tmp.resize_zero(nt)
+    for pi in 0:np {
+        if pf.ami_param_tys[pi] == 4 { is_flt_loc[pi] = true }
+    }
+    for li in np:nl {
+        if pf.locals[li] == 4 { is_flt_loc[li] = true }
+    }
+
+    // Track pointer origin:
+    //   `desc_param[t]` = primal slice param `p` whose descriptor address is in `t` (-1 otherwise)
+    //   `data_param[t]` = primal slice/ref param `p` whose backing float data ptr (`+ offset`) is in `t` (-1 otherwise)
+    $desc_param := []int{}
+    $data_param := []int{}
+    core.p28_sym_init_table_raw($&desc_param, nt)
+    core.p28_sym_init_table_raw($&data_param, nt)
+
+    for _ in 0:4 {
+        for ii in 0:ni {
+            ins := &pf.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_LOAD_LOCAL && ins.a >= 0 && ins.a < nt && ins.b >= 0 && ins.b < nl && ins.c == 0 {
+                if is_flt_loc[ins.b] { is_flt_tmp[ins.a] = true }
+                if ins.b < np {
+                    pty := pf.ami_param_tys[ins.b]
+                    if pty == 304 { desc_param[ins.a] = ins.b }
+                    else if pty == 104 { data_param[ins.a] = ins.b }
+                }
+            } else if k == mir.MI_STORE_LOCAL && ins.a >= 0 && ins.a < nl && ins.c == 0 {
+                if ins.b >= 0 && ins.b < nt && is_flt_tmp[ins.b] {
+                    is_flt_loc[ins.a] = true
+                }
+            } else if k == mir.MI_COPY && ins.a >= 0 && ins.a < nt && ins.b >= 0 && ins.b < nt {
+                if is_flt_tmp[ins.b] { is_flt_tmp[ins.a] = true }
+                if desc_param[ins.b] >= 0 { desc_param[ins.a] = desc_param[ins.b] }
+                if data_param[ins.b] >= 0 { data_param[ins.a] = data_param[ins.b] }
+            } else if k == mir.MI_LOAD_PTR && ins.a >= 0 && ins.a < nt && ins.b >= 0 && ins.b < nt {
+                if desc_param[ins.b] >= 0 && ins.c == 0 && ins.d == 8 {
+                    data_param[ins.a] = desc_param[ins.b]
+                } else if data_param[ins.b] >= 0 && ins.d == 8 {
+                    is_flt_tmp[ins.a] = true
+                }
+            } else if k == mir.MI_BIN && ins.a >= 0 && ins.a < nt {
+                if ins.b >= mir.BIN_FADD && ins.b <= mir.BIN_FDIV {
+                    is_flt_tmp[ins.a] = true
+                    if ins.c >= 0 && ins.c < nt { is_flt_tmp[ins.c] = true }
+                    if ins.d >= 0 && ins.d < nt { is_flt_tmp[ins.d] = true }
+                } else if ins.b == mir.BIN_XOR {
+                    $rok := false
+                    rv := opt_const_val(pf, ins.d, $&rok)
+                    if rok && rv == AD_F64_SIGN_BIT && ((ins.c >= 0 && ins.c < nt && is_flt_tmp[ins.c]) || is_flt_tmp[ins.a]) {
+                        is_flt_tmp[ins.a] = true
+                        if ins.c >= 0 && ins.c < nt { is_flt_tmp[ins.c] = true }
+                    }
+                } else if ins.b == mir.BIN_ADD {
+                    if ins.c >= 0 && ins.c < nt && data_param[ins.c] >= 0 {
+                        data_param[ins.a] = data_param[ins.c]
+                    } else if ins.d >= 0 && ins.d < nt && data_param[ins.d] >= 0 {
+                        data_param[ins.a] = data_param[ins.d]
+                    }
+                }
+            } else if k == mir.MI_UN && ins.a >= 0 && ins.a < nt {
+                if ins.b == mir.UN_FSQRT || ins.b == mir.UN_I2F {
+                    is_flt_tmp[ins.a] = true
+                }
+            } else if k == mir.MI_SELECT && ins.a >= 0 && ins.a < nt {
+                if (ins.c >= 0 && ins.c < nt && is_flt_tmp[ins.c]) ||
+                   (ins.d >= 0 && ins.d < nt && is_flt_tmp[ins.d]) || is_flt_tmp[ins.a] {
+                    is_flt_tmp[ins.a] = true
+                    if ins.c >= 0 && ins.c < nt { is_flt_tmp[ins.c] = true }
+                    if ins.d >= 0 && ins.d < nt { is_flt_tmp[ins.d] = true }
+                }
+            } else if k == mir.MI_CALL && ins.a >= 0 && ins.a < nt {
+                callee := mir.mfn_sval_ref(pf, ins.sym)
+                if ad_math_kind(callee) > 0 {
+                    is_flt_tmp[ins.a] = true
+                } else {
+                    cfi := lbl_idx.get(callee)
+                    if cfi >= 0 && unit.fns[cfi].ret == 4 {
+                        is_flt_tmp[ins.a] = true
+                    }
+                }
+            }
+        }
+        for bi in 0:pf.blocks.len {
+            if pf.blocks[bi].tkind == mir.TKIND_RETURN && pf.blocks[bi].ta >= 0 && pf.blocks[bi].ta < nt {
+                is_flt_tmp[pf.blocks[bi].ta] = true
+            }
+        }
+    }
+
+    // Build fresh synthesized `MFn` preserving `gf_orig`'s header & incoming parameter slots `0..ng-1`.
+    $gf := mir.mfn_new(gf_orig.name + "", gf_orig.label + "")
+    gf.ret = gf_orig.ret
+    gf.ret_nslots = gf_orig.ret_nslots
+    gf.nparams = gf_orig.nparams
+    gf.scalar_params = gf_orig.scalar_params
+    gf.is_pub = gf_orig.is_pub
+    gf.is_exported = gf_orig.is_exported
+    gf.is_noinline = gf_orig.is_noinline
+    gf.is_used = gf_orig.is_used
+    gf.is_pcc = gf_orig.is_pcc
+    gf.src_file = gf_orig.src_file
+    gf.src_line = gf_orig.src_line
+    for pi in 0:gf_orig.ami_param_tys.len {
+        gf.ami_param_tys.push(gf_orig.ami_param_tys[pi])
+    }
+    for pi in 0:ng {
+        $ty := 1
+        if pi < gf_orig.locals.len { ty = gf_orig.locals[pi] }
+        $nm := "arg" + str(pi)
+        if pi < gf_orig.local_names.len { nm = gf_orig.local_names[pi] + "" }
+        slot := ad_add_local($&gf, ty, 1, nm + "")
+        gf.local_names[slot] = nm
+        gf.param_locals.push(slot)
+    }
+
+    // Allocate primal local mapping `fwd_l_loc[0..nl-1]`, primal temp slots `fwd_t_loc[0..nt-1]`,
+    // and adjoint slots `adj_l_loc[0..nl-1]` & `adj_t_loc[0..nt-1]`.
+    $fwd_l_loc := []int{}
+    for li in 0:nl {
+        if li < np {
+            // Clone incoming primal params into a mutable shadow local in case `pf` mutates its param slot.
+            fwd_l_loc.push(ad_add_local($&gf, pf.locals[li], pf.locals_nslots[li], "ad_pl" + str(li)))
+        } else {
+            fwd_l_loc.push(ad_add_local($&gf, pf.locals[li], pf.locals_nslots[li], "ad_l" + str(li)))
+        }
+    }
+    $fwd_t_loc := []int{}
+    for ti in 0:nt {
+        fwd_t_loc.push(ad_add_local($&gf, 1, 1, "ad_t" + str(ti)))
+    }
+    $adj_l_loc := []int{}
+    for li in 0:nl {
+        if is_flt_loc[li] {
+            adj_l_loc.push(ad_add_local($&gf, 4, 1, "ad_dl" + str(li)))
+        } else {
+            adj_l_loc.push(-1)
+        }
+    }
+    $adj_t_loc := []int{}
+    for ti in 0:nt {
+        if is_flt_tmp[ti] {
+            adj_t_loc.push(ad_add_local($&gf, 4, 1, "ad_dt" + str(ti)))
+        } else {
+            adj_t_loc.push(-1)
+        }
+    }
+
+    // Precomputed base pointers & byte capacities for slice/&f64 parameters.
+    $p_data_base_loc := []int{}
+    $adj_data_base_loc := []int{}
+    $adj_data_bytes_loc := []int{}
+    for pi in 0:np {
+        pty := pf.ami_param_tys[pi]
+        if pty == 304 || pty == 104 {
+            p_data_base_loc.push(ad_add_local($&gf, 1, 1, "ad_pbase" + str(pi)))
+        } else {
+            p_data_base_loc.push(-1)
+        }
+        if pty == 304 && adj_out_param[pi] >= 0 {
+            adj_data_base_loc.push(ad_add_local($&gf, 1, 1, "ad_dbase" + str(pi)))
+            adj_data_bytes_loc.push(ad_add_local($&gf, 1, 1, "ad_dbytes" + str(pi)))
+        } else {
+            adj_data_base_loc.push(-1)
+            adj_data_bytes_loc.push(-1)
+        }
+    }
+
+    ret_val_loc := ad_add_local($&gf, 4, 1, "ad_ret")
+    $tape_base_loc := -1
+    $tape_cap_loc := -1
+    $tp_loc := -1
+    $stack_tape_loc := -1
+    if use_tape {
+        tape_base_loc = ad_add_local($&gf, 1, 1, "ad_tbase")
+        tape_cap_loc = ad_add_local($&gf, 1, 1, "ad_tcap")
+        tp_loc = ad_add_local($&gf, 1, 1, "ad_tp")
+        if ext_tape_param < 0 {
+            stack_tape_loc = ad_add_local($&gf, 1, AD_STACK_TAPE_WORDS, "ad_stape")
+        }
+    }
+
+    // Plan per-instruction saved state slots (DAG mode: static local slots; Tape mode: per-block frame offsets).
+    $ins_diff_kind := []int{} // 0=none, 1=fadd, 2=fsub, 3=fmul, 4=fdiv, 5=fneg, 6=copy, 7=load_loc, 8=store_loc, 9=load_slice_or_ref, 10=select, 11..17=math, 20=custom_vjp
+    $ins_save_off := []int{}  // Tape mode: word offset within block's tape frame; DAG mode: first saved local slot
+    $ins_save_cnt := []int{}
+    $ins_meta := []int{}      // slice param index or VJP fn index
+    ins_diff_kind.resize_zero(ni)
+    ins_save_off.resize_zero(ni)
+    ins_save_cnt.resize_zero(ni)
+    core.p28_sym_init_table_raw($&ins_meta, ni)
+
+    $dag_save_locs := []int{}
+    $bb_has_diff := []bool{}
+    $bb_frame_words := []int{}
+    $bb_vis_loc := []int{}
+    nb := pf.blocks.len
+    bb_has_diff.resize_zero(nb)
+    bb_frame_words.resize_zero(nb)
+    core.p28_sym_init_table_raw($&bb_vis_loc, nb)
+
+    for ri in 0:rpo.len {
+        bi := rpo[ri]
+        if is_trap[bi] { -> }
+        $fwords := 0
+        $ii := pf.blocks[bi].head
+        while ii >= 0 {
+            ins := &pf.instrs[ii]
+            k := ins.kind
+            $dk := 0
+            $sc := 0
+            if k == mir.MI_LOAD_LOCAL && ins.c == 0 && ins.a >= 0 && ins.b >= 0 && is_flt_tmp[ins.a] && is_flt_loc[ins.b] {
+                dk = 7
+            } else if k == mir.MI_STORE_LOCAL && ins.c == 0 && ins.a >= 0 && is_flt_loc[ins.a] {
+                dk = 8
+            } else if k == mir.MI_COPY && ins.a >= 0 && is_flt_tmp[ins.a] {
+                dk = 6
+            } else if k == mir.MI_BIN && ins.a >= 0 && is_flt_tmp[ins.a] {
+                if ins.b == mir.BIN_FADD { dk = 1 }
+                else if ins.b == mir.BIN_FSUB { dk = 2 }
+                else if ins.b == mir.BIN_FMUL { dk = 3  sc = 2 }
+                else if ins.b == mir.BIN_FDIV { dk = 4  sc = 2 }
+                else if ins.b == mir.BIN_XOR { dk = 5 }
+            } else if k == mir.MI_UN && ins.a >= 0 && is_flt_tmp[ins.a] {
+                if ins.b == mir.UN_FSQRT { dk = 11  sc = 1 }
+            } else if k == mir.MI_SELECT && ins.a >= 0 && is_flt_tmp[ins.a] {
+                dk = 10
+                sc = 1
+            } else if k == mir.MI_LOAD_PTR && ins.a >= 0 && is_flt_tmp[ins.a] && ins.b >= 0 && data_param[ins.b] >= 0 && ins.d == 8 {
+                p_src := data_param[ins.b]
+                if adj_out_param[p_src] >= 0 || wrt_scalar_param == p_src {
+                    dk = 9
+                    sc = 1
+                    ins_meta[ii] = p_src
+                }
+            } else if k == mir.MI_CALL && ins.a >= 0 && is_flt_tmp[ins.a] {
+                callee := mir.mfn_sval_ref(pf, ins.sym)
+                mk := ad_math_kind(callee)
+                if mk > 0 {
+                    dk = 10 + mk
+                    sc = 1
+                } else {
+                    cfi := lbl_idx.get(callee)
+                    if cfi >= 0 {
+                        if unit.fns[cfi].custom_vjp.len > 0 {
+                            vfi := lbl_idx.get(&unit.fns[cfi].custom_vjp)
+                            if vfi < 0 {
+                                errs.push("@grad error in '" + gname + "': @custom_vjp function '" + unit.fns[cfi].custom_vjp + "' not found in MIR unit")
+                                << false
+                            }
+                            cargs := ad_collect_call_args(pf, ins.c)
+                            dk = 20
+                            sc = cargs.len + 1
+                            ins_meta[ii] = cfi
+                        } else {
+                            errs.push("@grad error in '" + gname + "': call to '" + unit.fns[cfi].name + "' inside differentiable path requires @custom_vjp(...) annotation")
+                            << false
+                        }
+                    }
+                }
+            }
+            if dk > 0 {
+                bb_has_diff[bi] = true
+                ins_diff_kind[ii] = dk
+                ins_save_cnt[ii] = sc
+                if use_tape {
+                    ins_save_off[ii] = fwords
+                    fwords += sc
+                } else if sc > 0 {
+                    first_sl := dag_save_locs.len
+                    ins_save_off[ii] = first_sl
+                    for si in 0:sc {
+                        dag_save_locs.push(ad_add_local($&gf, 1, 1, "ad_sv" + str(ii) + "_" + str(si)))
+                    }
+                }
+            }
+            ii = ins.next
+        }
+        if bb_has_diff[bi] {
+            bb_frame_words[bi] = fwords
+            if !use_tape && bi != 0 {
+                bb_vis_loc[bi] = ad_add_local($&gf, 1, 1, "ad_vis" + str(bi))
+            }
+        }
+    }
+
+    // Create entry prologue block (bb 0) and forward block clones `fwd_bb_map[0..nb-1]`.
+    entry_bb := ad_new_bb($&gf) // 0
+    gf.active_bb = entry_bb
+    $fwd_bb_map := []int{}
+    for _ in 0:nb {
+        fwd_bb_map.push(ad_new_bb($&gf))
+    }
+    rev_start_bb := ad_new_bb($&gf)
+
+    // Emit prologue in `entry_bb`: initialize shadow params, zero adjoints & visited flags, setup tape.
+    fzero := mir.alloc_const($&gf, AD_F64_ZERO)
+    izero := mir.alloc_const($&gf, 0)
+    for pi in 0:np {
+        pv := ad_emit_load_loc($&gf, entry_bb, pi)
+        ad_emit_store_loc($&gf, entry_bb, fwd_l_loc[pi], pv)
+        pty := pf.ami_param_tys[pi]
+        if pty == 304 {
+            base_p := ad_emit_load_ptr($&gf, entry_bb, pv, 0, 8)
+            ad_emit_store_loc($&gf, entry_bb, p_data_base_loc[pi], base_p)
+            if adj_out_param[pi] >= 0 {
+                dp_desc := ad_emit_load_loc($&gf, entry_bb, adj_out_param[pi])
+                dbase := ad_emit_load_ptr($&gf, entry_bb, dp_desc, 0, 8)
+                dlen := ad_emit_load_ptr($&gf, entry_bb, dp_desc, 8, 8)
+                dbytes := ad_emit_bin($&gf, entry_bb, mir.BIN_MUL, dlen, mir.alloc_const($&gf, 8))
+                ad_emit_store_loc($&gf, entry_bb, adj_data_base_loc[pi], dbase)
+                ad_emit_store_loc($&gf, entry_bb, adj_data_bytes_loc[pi], dbytes)
+            }
+        } else if pty == 104 {
+            ad_emit_store_loc($&gf, entry_bb, p_data_base_loc[pi], pv)
+        }
+    }
+    for li in np:nl {
+        if pf.locals_nslots[li] == 1 {
+            ad_emit_store_loc($&gf, entry_bb, fwd_l_loc[li], izero)
+        }
+    }
+    for li in 0:nl {
+        if adj_l_loc[li] >= 0 { ad_emit_store_loc($&gf, entry_bb, adj_l_loc[li], fzero) }
+    }
+    for ti in 0:nt {
+        if adj_t_loc[ti] >= 0 { ad_emit_store_loc($&gf, entry_bb, adj_t_loc[ti], fzero) }
+    }
+    for bi in 0:nb {
+        if bb_vis_loc[bi] >= 0 { ad_emit_store_loc($&gf, entry_bb, bb_vis_loc[bi], izero) }
+    }
+    if use_tape {
+        ad_emit_store_loc($&gf, entry_bb, tp_loc, izero)
+        if ext_tape_param >= 0 {
+            tdesc := ad_emit_load_loc($&gf, entry_bb, ext_tape_param)
+            tptr := ad_emit_load_ptr($&gf, entry_bb, tdesc, 0, 8)
+            tlen := ad_emit_load_ptr($&gf, entry_bb, tdesc, 8, 8)
+            ad_emit_store_loc($&gf, entry_bb, tape_base_loc, tptr)
+            ad_emit_store_loc($&gf, entry_bb, tape_cap_loc, tlen)
+        } else {
+            sptr := ad_emit_addr_loc($&gf, entry_bb, stack_tape_loc)
+            ad_emit_store_loc($&gf, entry_bb, tape_base_loc, sptr)
+            ad_emit_store_loc($&gf, entry_bb, tape_cap_loc, mir.alloc_const($&gf, AD_STACK_TAPE_WORDS))
+        }
+    }
+    gf.blocks[entry_bb].tkind = mir.TKIND_JUMP
+    gf.blocks[entry_bb].ta = fwd_bb_map[0]
+
+    // Emit Forward Pass across all reachable blocks in `rpo`.
+    for ri in 0:rpo.len {
+        bi := rpo[ri]
+        $cur_bb := fwd_bb_map[bi]
+        $tape_ptr_reg := -1
+        if !is_trap[bi] && bb_has_diff[bi] {
+            if use_tape {
+                // Reserve `bb_frame_words[bi] + 1` words on tape once for the entire basic block!
+                tape_ptr_reg = ad_tape_guard_block($&gf, $&cur_bb, tape_base_loc, tape_cap_loc, tp_loc, bb_frame_words[bi] + 1)
+            } else if bb_vis_loc[bi] >= 0 {
+                ad_emit_store_loc($&gf, cur_bb, bb_vis_loc[bi], mir.alloc_const($&gf, 1))
+            }
+        }
+
+        $ii := pf.blocks[bi].head
+        while ii >= 0 {
+            ins := &pf.instrs[ii]
+            k := ins.kind
+            dk := ins_diff_kind[ii]
+            if k == mir.MI_NOP {
+                // skip
+            } else if k == mir.MI_COPY {
+                v := ad_materialize_pf_op(pf, $&gf, cur_bb, ins.b, &fwd_t_loc)
+                ad_emit_store_loc($&gf, cur_bb, fwd_t_loc[ins.a], v)
+            } else if k == mir.MI_LOAD_LOCAL {
+                $t := mir.alloc_temp($&gf)
+                $lins := mir.minstr_new(mir.MI_LOAD_LOCAL)
+                lins.a = t
+                lins.b = fwd_l_loc[ins.b]
+                lins.c = ins.c
+                lins.d = ins.d
+                mir.emit_to_bb($&gf, cur_bb, lins)
+                ad_emit_store_loc($&gf, cur_bb, fwd_t_loc[ins.a], t)
+            } else if k == mir.MI_STORE_LOCAL {
+                v := ad_materialize_pf_op(pf, $&gf, cur_bb, ins.b, &fwd_t_loc)
+                $sins := mir.minstr_new(mir.MI_STORE_LOCAL)
+                sins.a = fwd_l_loc[ins.a]
+                sins.b = v
+                sins.c = ins.c
+                sins.d = ins.d
+                mir.emit_to_bb($&gf, cur_bb, sins)
+            } else if k == mir.MI_ADDR {
+                a := ad_emit_addr_loc($&gf, cur_bb, fwd_l_loc[ins.b])
+                ad_emit_store_loc($&gf, cur_bb, fwd_t_loc[ins.a], a)
+            } else if k == mir.MI_LOAD_PTR {
+                bptr := ad_materialize_pf_op(pf, $&gf, cur_bb, ins.b, &fwd_t_loc)
+                res := ad_emit_load_ptr($&gf, cur_bb, bptr, ins.c, ins.d)
+                ad_emit_store_loc($&gf, cur_bb, fwd_t_loc[ins.a], res)
+                if dk == 9 {
+                    p_src := ins_meta[ii]
+                    p_base := ad_emit_load_loc($&gf, cur_bb, p_data_base_loc[p_src])
+                    rel := ad_emit_bin($&gf, cur_bb, mir.BIN_SUB, bptr, p_base)
+                    $boff := rel
+                    if ins.c != 0 {
+                        boff = ad_emit_bin($&gf, cur_bb, mir.BIN_ADD, rel, mir.alloc_const($&gf, ins.c))
+                    }
+                    if use_tape {
+                        ad_tape_push_unchecked($&gf, cur_bb, tape_ptr_reg, tp_loc, boff)
+                    } else {
+                        ad_emit_store_loc($&gf, cur_bb, dag_save_locs[ins_save_off[ii]], boff)
+                    }
+                }
+            } else if k == mir.MI_STORE_PTR {
+                bptr := ad_materialize_pf_op(pf, $&gf, cur_bb, ins.a, &fwd_t_loc)
+                v := ad_materialize_pf_op(pf, $&gf, cur_bb, ins.b, &fwd_t_loc)
+                ad_emit_store_ptr($&gf, cur_bb, bptr, ins.c, v, ins.d)
+            } else if k == mir.MI_BIN {
+                lv := ad_materialize_pf_op(pf, $&gf, cur_bb, ins.c, &fwd_t_loc)
+                rv := ad_materialize_pf_op(pf, $&gf, cur_bb, ins.d, &fwd_t_loc)
+                res := ad_emit_bin($&gf, cur_bb, ins.b, lv, rv)
+                ad_emit_store_loc($&gf, cur_bb, fwd_t_loc[ins.a], res)
+                if dk == 3 {
+                    if use_tape {
+                        ad_tape_push_unchecked($&gf, cur_bb, tape_ptr_reg, tp_loc, lv)
+                        ad_tape_push_unchecked($&gf, cur_bb, tape_ptr_reg, tp_loc, rv)
+                    } else {
+                        so := ins_save_off[ii]
+                        ad_emit_store_loc($&gf, cur_bb, dag_save_locs[so], lv)
+                        ad_emit_store_loc($&gf, cur_bb, dag_save_locs[so + 1], rv)
+                    }
+                } else if dk == 4 {
+                    if use_tape {
+                        ad_tape_push_unchecked($&gf, cur_bb, tape_ptr_reg, tp_loc, res)
+                        ad_tape_push_unchecked($&gf, cur_bb, tape_ptr_reg, tp_loc, rv)
+                    } else {
+                        so := ins_save_off[ii]
+                        ad_emit_store_loc($&gf, cur_bb, dag_save_locs[so], res)
+                        ad_emit_store_loc($&gf, cur_bb, dag_save_locs[so + 1], rv)
+                    }
+                }
+            } else if k == mir.MI_UN {
+                sv := ad_materialize_pf_op(pf, $&gf, cur_bb, ins.c, &fwd_t_loc)
+                res := ad_emit_un($&gf, cur_bb, ins.b, sv)
+                ad_emit_store_loc($&gf, cur_bb, fwd_t_loc[ins.a], res)
+                if dk == 11 {
+                    if use_tape {
+                        ad_tape_push_unchecked($&gf, cur_bb, tape_ptr_reg, tp_loc, res)
+                    } else {
+                        ad_emit_store_loc($&gf, cur_bb, dag_save_locs[ins_save_off[ii]], res)
+                    }
+                }
+            } else if k == mir.MI_SELECT {
+                cv := ad_materialize_pf_op(pf, $&gf, cur_bb, ins.b, &fwd_t_loc)
+                tv := ad_materialize_pf_op(pf, $&gf, cur_bb, ins.c, &fwd_t_loc)
+                fv := ad_materialize_pf_op(pf, $&gf, cur_bb, ins.d, &fwd_t_loc)
+                res := ad_emit_select($&gf, cur_bb, cv, tv, fv)
+                ad_emit_store_loc($&gf, cur_bb, fwd_t_loc[ins.a], res)
+                if dk == 10 {
+                    if use_tape {
+                        ad_tape_push_unchecked($&gf, cur_bb, tape_ptr_reg, tp_loc, cv)
+                    } else {
+                        ad_emit_store_loc($&gf, cur_bb, dag_save_locs[ins_save_off[ii]], cv)
+                    }
+                }
+            } else if k == mir.MI_CALL {
+                callee := mir.mfn_sval(pf, ins.sym)
+                raw_args := ad_collect_call_args(pf, ins.c)
+                $margs := []int{}
+                for ai in 0:raw_args.len {
+                    margs.push(ad_materialize_pf_op(pf, $&gf, cur_bb, raw_args[ai], &fwd_t_loc))
+                }
+                res := ad_emit_call($&gf, cur_bb, callee + "", &margs)
+                if ins.a >= 0 && ins.a < nt {
+                    ad_emit_store_loc($&gf, cur_bb, fwd_t_loc[ins.a], res)
+                }
+                if dk >= 11 && dk <= 17 {
+                    $sv := res
+                    if dk == 13 || dk == 14 || dk == 16 || dk == 17 {
+                        if margs.len > 0 { sv = margs[0] } else { sv = fzero }
+                    }
+                    if use_tape {
+                        ad_tape_push_unchecked($&gf, cur_bb, tape_ptr_reg, tp_loc, sv)
+                    } else {
+                        ad_emit_store_loc($&gf, cur_bb, dag_save_locs[ins_save_off[ii]], sv)
+                    }
+                } else if dk == 20 {
+                    if use_tape {
+                        for ai in 0:margs.len {
+                            ad_tape_push_unchecked($&gf, cur_bb, tape_ptr_reg, tp_loc, margs[ai])
+                        }
+                        ad_tape_push_unchecked($&gf, cur_bb, tape_ptr_reg, tp_loc, res)
+                    } else {
+                        so := ins_save_off[ii]
+                        for ai in 0:margs.len {
+                            ad_emit_store_loc($&gf, cur_bb, dag_save_locs[so + ai], margs[ai])
+                        }
+                        ad_emit_store_loc($&gf, cur_bb, dag_save_locs[so + margs.len], res)
+                    }
+                }
+            }
+            ii = ins.next
+        }
+
+        if !is_trap[bi] && bb_has_diff[bi] && use_tape {
+            ad_tape_push_unchecked($&gf, cur_bb, tape_ptr_reg, tp_loc, mir.alloc_const($&gf, bi))
+        }
+
+        pblk := &pf.blocks[bi]
+        if pblk.tkind == mir.TKIND_JUMP {
+            gf.blocks[cur_bb].tkind = mir.TKIND_JUMP
+            gf.blocks[cur_bb].ta = fwd_bb_map[pblk.ta]
+        } else if pblk.tkind == mir.TKIND_BRANCH {
+            cv := ad_materialize_pf_op(pf, $&gf, cur_bb, pblk.ta, &fwd_t_loc)
+            gf.blocks[cur_bb].tkind = mir.TKIND_BRANCH
+            gf.blocks[cur_bb].ta = cv
+            gf.blocks[cur_bb].tb = fwd_bb_map[pblk.tb]
+            gf.blocks[cur_bb].tc = fwd_bb_map[pblk.tc]
+        } else if pblk.tkind == mir.TKIND_RETURN {
+            rv := ad_materialize_pf_op(pf, $&gf, cur_bb, pblk.ta, &fwd_t_loc)
+            ad_emit_store_loc($&gf, cur_bb, ret_val_loc, rv)
+            $seed_v := mir.alloc_const($&gf, AD_F64_ONE)
+            if seed_param >= 0 {
+                seed_v = ad_emit_load_loc($&gf, cur_bb, seed_param)
+            }
+            if pblk.ta >= 0 && pblk.ta < nt && adj_t_loc[pblk.ta] >= 0 {
+                ad_add_adj_loc($&gf, cur_bb, adj_t_loc[pblk.ta], seed_v)
+            }
+            gf.blocks[cur_bb].tkind = mir.TKIND_JUMP
+            gf.blocks[cur_bb].ta = rev_start_bb
+        } else {
+            gf.blocks[cur_bb].tkind = mir.TKIND_JUMP
+            gf.blocks[cur_bb].ta = rev_start_bb
+        }
+    }
+
+    // Build Reverse Pass!
+    epilogue_bb := ad_new_bb($&gf)
+    $pop_hdr_bb := -1
+    $frame_base_loc := -1
+    if use_tape {
+        pop_hdr_bb = rev_start_bb
+        frame_base_loc = ad_add_local($&gf, 1, 1, "ad_fbase")
+    }
+
+    // Collect differentiable blocks in reverse topological order (`rpo` reversed).
+    $diff_bbs := []int{}
+    $r_idx := rpo.len - 1
+    while r_idx >= 0 {
+        bi := rpo[r_idx]
+        if !is_trap[bi] && bb_has_diff[bi] {
+            diff_bbs.push(bi)
+        }
+        r_idx -= 1
+    }
+
+    $rev_exec_bbs := []int{}
+    $rev_next_bbs := []int{}
+    for di in 0:diff_bbs.len {
+        rev_exec_bbs.push(ad_new_bb($&gf))
+    }
+
+    if use_tape {
+        // `pop_hdr_bb`: if `tp <= 0` jump `epilogue_bb`; else pop `tag = tape[tp - 1]` and dispatch!
+        cur_tp := ad_emit_load_loc($&gf, pop_hdr_bb, tp_loc)
+        has_more := ad_emit_bin($&gf, pop_hdr_bb, mir.BIN_GT, cur_tp, mir.alloc_const($&gf, 0))
+        pop_tag_bb := ad_new_bb($&gf)
+        gf.blocks[pop_hdr_bb].tkind = mir.TKIND_BRANCH
+        gf.blocks[pop_hdr_bb].ta = has_more
+        gf.blocks[pop_hdr_bb].tb = pop_tag_bb
+        gf.blocks[pop_hdr_bb].tc = epilogue_bb
+
+        tp_m1 := ad_emit_bin($&gf, pop_tag_bb, mir.BIN_SUB, cur_tp, mir.alloc_const($&gf, 1))
+        tbase := ad_emit_load_loc($&gf, pop_tag_bb, tape_base_loc)
+        toff := ad_emit_bin($&gf, pop_tag_bb, mir.BIN_MUL, tp_m1, mir.alloc_const($&gf, 8))
+        taddr := ad_emit_bin($&gf, pop_tag_bb, mir.BIN_ADD, tbase, toff)
+        tag_v := ad_emit_load_ptr($&gf, pop_tag_bb, taddr, 0, 8)
+        ad_emit_store_loc($&gf, pop_tag_bb, tp_loc, tp_m1)
+
+        $disp_bb := pop_tag_bb
+        for di in 0:diff_bbs.len {
+            bi := diff_bbs[di]
+            $next_disp := epilogue_bb
+            if di + 1 < diff_bbs.len { next_disp = ad_new_bb($&gf) }
+            is_match := ad_emit_bin($&gf, disp_bb, mir.BIN_EQ, tag_v, mir.alloc_const($&gf, bi))
+            gf.blocks[disp_bb].tkind = mir.TKIND_BRANCH
+            gf.blocks[disp_bb].ta = is_match
+            gf.blocks[disp_bb].tb = rev_exec_bbs[di]
+            gf.blocks[disp_bb].tc = next_disp
+            disp_bb = next_disp
+            rev_next_bbs.push(pop_hdr_bb)
+        }
+        if diff_bbs.len == 0 {
+            gf.blocks[pop_tag_bb].tkind = mir.TKIND_JUMP
+            gf.blocks[pop_tag_bb].ta = epilogue_bb
+        }
+    } else {
+        if diff_bbs.len == 0 {
+            gf.blocks[rev_start_bb].tkind = mir.TKIND_JUMP
+            gf.blocks[rev_start_bb].ta = epilogue_bb
+        } else {
+            $gate_bb := rev_start_bb
+            for di in 0:diff_bbs.len {
+                bi := diff_bbs[di]
+                $after_bb := epilogue_bb
+                if di + 1 < diff_bbs.len { after_bb = ad_new_bb($&gf) }
+                rev_next_bbs.push(after_bb)
+                if bb_vis_loc[bi] >= 0 {
+                    vis := ad_emit_load_loc($&gf, gate_bb, bb_vis_loc[bi])
+                    cond := ad_emit_bin($&gf, gate_bb, mir.BIN_NE, vis, mir.alloc_const($&gf, 0))
+                    gf.blocks[gate_bb].tkind = mir.TKIND_BRANCH
+                    gf.blocks[gate_bb].ta = cond
+                    gf.blocks[gate_bb].tb = rev_exec_bbs[di]
+                    gf.blocks[gate_bb].tc = after_bb
+                } else {
+                    gf.blocks[gate_bb].tkind = mir.TKIND_JUMP
+                    gf.blocks[gate_bb].ta = rev_exec_bbs[di]
+                }
+                gate_bb = after_bb
+            }
+        }
+    }
+
+    // Populate each `rev_exec_bbs[di]` walking block `bi`'s instructions in exact reverse order!
+    for di in 0:diff_bbs.len {
+        bi := diff_bbs[di]
+        $rbb := rev_exec_bbs[di]
+        $fbase_ptr := -1
+        if use_tape {
+            cur_tp2 := ad_emit_load_loc($&gf, rbb, tp_loc)
+            fb_idx := ad_emit_bin($&gf, rbb, mir.BIN_SUB, cur_tp2, mir.alloc_const($&gf, bb_frame_words[bi]))
+            ad_emit_store_loc($&gf, rbb, frame_base_loc, fb_idx)
+            ad_emit_store_loc($&gf, rbb, tp_loc, fb_idx)
+            tbase2 := ad_emit_load_loc($&gf, rbb, tape_base_loc)
+            fb_bytes := ad_emit_bin($&gf, rbb, mir.BIN_MUL, fb_idx, mir.alloc_const($&gf, 8))
+            fbase_ptr = ad_emit_bin($&gf, rbb, mir.BIN_ADD, tbase2, fb_bytes)
+        }
+
+        $ins_list := []int{}
+        $ii := pf.blocks[bi].head
+        while ii >= 0 {
+            if ins_diff_kind[ii] > 0 {
+                ins_list.push(ii)
+            }
+            ii = pf.instrs[ii].next
+        }
+
+        $ki := ins_list.len - 1
+        while ki >= 0 {
+             cur_ii := ins_list[ki]
+            ki -= 1
+            ins := &pf.instrs[cur_ii]
+            dk := ins_diff_kind[cur_ii]
+            so := ins_save_off[cur_ii]
+
+            if dk == 8 {
+                // `store_local(slot, val)`: `d(val) += dl[slot]`; `dl[slot] = 0.0`!
+                dl_slot := adj_l_loc[ins.a]
+                if dl_slot >= 0 {
+                    dl_v := ad_emit_load_loc($&gf, rbb, dl_slot)
+                    ad_emit_store_loc($&gf, rbb, dl_slot, mir.alloc_const($&gf, AD_F64_ZERO))
+                    if ins.b >= 0 && ins.b < nt && adj_t_loc[ins.b] >= 0 {
+                        ad_add_adj_loc($&gf, rbb, adj_t_loc[ins.b], dl_v)
+                    }
+                }
+            } else {
+                // Instruction defines float temp `ins.a`: read `dy = adj_t[ins.a]` and reset `adj_t[ins.a] = 0.0`!
+                dt_slot := adj_t_loc[ins.a]
+                dy := ad_emit_load_loc($&gf, rbb, dt_slot)
+                ad_emit_store_loc($&gf, rbb, dt_slot, mir.alloc_const($&gf, AD_F64_ZERO))
+
+                if dk == 7 {
+                    // `a = load_local(slot)`: `dl[slot] += dy`
+                    if adj_l_loc[ins.b] >= 0 {
+                        ad_add_adj_loc($&gf, rbb, adj_l_loc[ins.b], dy)
+                    }
+                } else if dk == 6 {
+                    // `a = copy(b)`: `db += dy`
+                    if ins.b >= 0 && ins.b < nt && adj_t_loc[ins.b] >= 0 {
+                        ad_add_adj_loc($&gf, rbb, adj_t_loc[ins.b], dy)
+                    }
+                } else if dk == 5 {
+                    // `a = -c` (XOR sign bit): `dc -= dy`
+                    if ins.c >= 0 && ins.c < nt && adj_t_loc[ins.c] >= 0 {
+                        ad_sub_adj_loc($&gf, rbb, adj_t_loc[ins.c], dy)
+                    }
+                } else if dk == 1 {
+                    // `a = c + d`
+                    if ins.c >= 0 && ins.c < nt && adj_t_loc[ins.c] >= 0 {
+                        ad_add_adj_loc($&gf, rbb, adj_t_loc[ins.c], dy)
+                    }
+                    if ins.d >= 0 && ins.d < nt && adj_t_loc[ins.d] >= 0 {
+                        ad_add_adj_loc($&gf, rbb, adj_t_loc[ins.d], dy)
+                    }
+                } else if dk == 2 {
+                    // `a = c - d`
+                    if ins.c >= 0 && ins.c < nt && adj_t_loc[ins.c] >= 0 {
+                        ad_add_adj_loc($&gf, rbb, adj_t_loc[ins.c], dy)
+                    }
+                    if ins.d >= 0 && ins.d < nt && adj_t_loc[ins.d] >= 0 {
+                        ad_sub_adj_loc($&gf, rbb, adj_t_loc[ins.d], dy)
+                    }
+                } else if dk == 3 {
+                    // `a = c * d`: saved `[c_val, d_val]`
+                    c_val := ad_load_saved($&gf, rbb, use_tape, fbase_ptr, so, &dag_save_locs)
+                    d_val := ad_load_saved($&gf, rbb, use_tape, fbase_ptr, so + 1, &dag_save_locs)
+                    if ins.c >= 0 && ins.c < nt && adj_t_loc[ins.c] >= 0 {
+                        dc := ad_emit_bin($&gf, rbb, mir.BIN_FMUL, dy, d_val)
+                        ad_add_adj_loc($&gf, rbb, adj_t_loc[ins.c], dc)
+                    }
+                    if ins.d >= 0 && ins.d < nt && adj_t_loc[ins.d] >= 0 {
+                        dd := ad_emit_bin($&gf, rbb, mir.BIN_FMUL, dy, c_val)
+                        ad_add_adj_loc($&gf, rbb, adj_t_loc[ins.d], dd)
+                    }
+                } else if dk == 4 {
+                    // `a = c / d`: saved `[a_val, d_val]`; `dc += dy / d`, `dd -= (dy * a_val) / d`
+                    a_val := ad_load_saved($&gf, rbb, use_tape, fbase_ptr, so, &dag_save_locs)
+                    d_val := ad_load_saved($&gf, rbb, use_tape, fbase_ptr, so + 1, &dag_save_locs)
+                    dy_div_d := ad_emit_bin($&gf, rbb, mir.BIN_FDIV, dy, d_val)
+                    if ins.c >= 0 && ins.c < nt && adj_t_loc[ins.c] >= 0 {
+                        ad_add_adj_loc($&gf, rbb, adj_t_loc[ins.c], dy_div_d)
+                    }
+                    if ins.d >= 0 && ins.d < nt && adj_t_loc[ins.d] >= 0 {
+                        dd := ad_emit_bin($&gf, rbb, mir.BIN_FMUL, dy_div_d, a_val)
+                        ad_sub_adj_loc($&gf, rbb, adj_t_loc[ins.d], dd)
+                    }
+                } else if dk == 10 {
+                    // `a = select(cond, tv, fv)`: saved `[cond]`
+                    c_val := ad_load_saved($&gf, rbb, use_tape, fbase_ptr, so, &dag_save_locs)
+                    fz := mir.alloc_const($&gf, AD_F64_ZERO)
+                    if ins.c >= 0 && ins.c < nt && adj_t_loc[ins.c] >= 0 {
+                        dt := ad_emit_select($&gf, rbb, c_val, dy, fz)
+                        ad_add_adj_loc($&gf, rbb, adj_t_loc[ins.c], dt)
+                    }
+                    if ins.d >= 0 && ins.d < nt && adj_t_loc[ins.d] >= 0 {
+                        df := ad_emit_select($&gf, rbb, c_val, fz, dy)
+                        ad_add_adj_loc($&gf, rbb, adj_t_loc[ins.d], df)
+                    }
+                } else if dk == 9 {
+                    // `a = load_ptr` from slice (`&[]f64`) or scalar ref (`&f64`) param `p_src`
+                    p_src := ins_meta[cur_ii]
+                    boff := ad_load_saved($&gf, rbb, use_tape, fbase_ptr, so, &dag_save_locs)
+                    if pf.ami_param_tys[p_src] == 104 && adj_out_param[p_src] >= 0 {
+                        out_ptr := ad_emit_load_loc($&gf, rbb, adj_out_param[p_src])
+                        old_g := ad_emit_load_ptr($&gf, rbb, out_ptr, 0, 8)
+                        ad_emit_store_ptr($&gf, rbb, out_ptr, 0, ad_emit_bin($&gf, rbb, mir.BIN_FADD, old_g, dy), 8)
+                    } else if pf.ami_param_tys[p_src] == 304 && adj_out_param[p_src] >= 0 {
+                        dbase := ad_emit_load_loc($&gf, rbb, adj_data_base_loc[p_src])
+                        dbytes := ad_emit_load_loc($&gf, rbb, adj_data_bytes_loc[p_src])
+                        ge0 := ad_emit_bin($&gf, rbb, mir.BIN_GE, boff, mir.alloc_const($&gf, 0))
+                        lt_cap := ad_emit_bin($&gf, rbb, mir.BIN_LT, boff, dbytes)
+                        in_b := ad_emit_bin($&gf, rbb, mir.BIN_AND, ge0, lt_cap)
+                        acc_bb := ad_new_bb($&gf)
+                        join_bb := ad_new_bb($&gf)
+                        gf.blocks[rbb].tkind = mir.TKIND_BRANCH
+                        gf.blocks[rbb].ta = in_b
+                        gf.blocks[rbb].tb = acc_bb
+                        gf.blocks[rbb].tc = join_bb
+
+                        eptr := ad_emit_bin($&gf, acc_bb, mir.BIN_ADD, dbase, boff)
+                        old_g := ad_emit_load_ptr($&gf, acc_bb, eptr, 0, 8)
+                        ad_emit_store_ptr($&gf, acc_bb, eptr, 0, ad_emit_bin($&gf, acc_bb, mir.BIN_FADD, old_g, dy), 8)
+                        gf.blocks[acc_bb].tkind = mir.TKIND_JUMP
+                        gf.blocks[acc_bb].ta = join_bb
+                        rbb = join_bb
+                    }
+                } else if dk >= 11 && dk <= 17 {
+                    sv := ad_load_saved($&gf, rbb, use_tape, fbase_ptr, so, &dag_save_locs)
+                    $arg0 := ins.c
+                    if ins.kind == mir.MI_CALL {
+                        cargs := ad_collect_call_args(pf, ins.c)
+                        if cargs.len > 0 { arg0 = cargs[0] } else { arg0 = -1 }
+                    }
+                    if arg0 >= 0 && arg0 < nt && adj_t_loc[arg0] >= 0 {
+                        $dx := dy
+                        if dk == 11 {
+                            // sqrt: dy / (2.0 * y)
+                            two_y := ad_emit_bin($&gf, rbb, mir.BIN_FMUL, mir.alloc_const($&gf, AD_F64_TWO), sv)
+                            dx = ad_emit_bin($&gf, rbb, mir.BIN_FDIV, dy, two_y)
+                        } else if dk == 12 {
+                            // exp: dy * y
+                            dx = ad_emit_bin($&gf, rbb, mir.BIN_FMUL, dy, sv)
+                        } else if dk == 13 {
+                            // sin: dy * cos(x) (fallback to sin(pi/2 - x) when math.cos is not lowered)
+                            $cos_x := mir.alloc_const($&gf, AD_F64_ZERO)
+                            cos_sym := "_xu_math_cos"
+                            if lbl_idx.get(&cos_sym) >= 0 {
+                                $ca := []int{}
+                                ca.push(sv)
+                                cos_x = ad_emit_call($&gf, rbb, "_xu_math_cos", &ca)
+                            } else {
+                                sh := ad_emit_bin($&gf, rbb, mir.BIN_FSUB, mir.alloc_const($&gf, AD_F64_PIO2), sv)
+                                $ca := []int{}
+                                ca.push(sh)
+                                cos_x = ad_emit_call($&gf, rbb, "_xu_math_sin", &ca)
+                            }
+                            dx = ad_emit_bin($&gf, rbb, mir.BIN_FMUL, dy, cos_x)
+                        } else if dk == 14 {
+                            // cos: -dy * sin(x) (fallback to cos(pi/2 - x) when math.sin is not lowered)
+                            $sin_x := mir.alloc_const($&gf, AD_F64_ZERO)
+                            sin_sym := "_xu_math_sin"
+                            if lbl_idx.get(&sin_sym) >= 0 {
+                                $sa := []int{}
+                                sa.push(sv)
+                                sin_x = ad_emit_call($&gf, rbb, "_xu_math_sin", &sa)
+                            } else {
+                                sh := ad_emit_bin($&gf, rbb, mir.BIN_FSUB, mir.alloc_const($&gf, AD_F64_PIO2), sv)
+                                $sa := []int{}
+                                sa.push(sh)
+                                sin_x = ad_emit_call($&gf, rbb, "_xu_math_cos", &sa)
+                            }
+                            prod := ad_emit_bin($&gf, rbb, mir.BIN_FMUL, dy, sin_x)
+                            dx = ad_emit_bin($&gf, rbb, mir.BIN_FSUB, mir.alloc_const($&gf, AD_F64_ZERO), prod)
+                        } else if dk == 15 {
+                            // tanh: dy * (1.0 - y * y)
+                            ysq := ad_emit_bin($&gf, rbb, mir.BIN_FMUL, sv, sv)
+                            om := ad_emit_bin($&gf, rbb, mir.BIN_FSUB, mir.alloc_const($&gf, AD_F64_ONE), ysq)
+                            dx = ad_emit_bin($&gf, rbb, mir.BIN_FMUL, dy, om)
+                        } else if dk == 16 {
+                            // log: dy / x
+                            dx = ad_emit_bin($&gf, rbb, mir.BIN_FDIV, dy, sv)
+                        } else if dk == 17 {
+                            // abs: select(x >= 0, dy, -dy)
+                            is_pos := ad_emit_bin($&gf, rbb, mir.BIN_FGE, sv, mir.alloc_const($&gf, AD_F64_ZERO))
+                            ndy := ad_emit_bin($&gf, rbb, mir.BIN_FSUB, mir.alloc_const($&gf, AD_F64_ZERO), dy)
+                            dx = ad_emit_select($&gf, rbb, is_pos, dy, ndy)
+                        }
+                        ad_add_adj_loc($&gf, rbb, adj_t_loc[arg0], dx)
+                    }
+                } else if dk == 20 {
+                    // `@custom_vjp(vjp_fn)` implicit differentiation bridge!
+                    // Signature: `vjp_fn(arg_0, ..., arg_{M-1}, primal_out, dy, $&d_arg_i...)`
+                    cfi := ins_meta[cur_ii]
+                    callee_fn := &unit.fns[cfi]
+                    cargs := ad_collect_call_args(pf, ins.c)
+                    $vjp_args := []int{}
+                    for ai in 0:cargs.len {
+                        av := ad_load_saved($&gf, rbb, use_tape, fbase_ptr, so + ai, &dag_save_locs)
+                        vjp_args.push(av)
+                    }
+                    p_out := ad_load_saved($&gf, rbb, use_tape, fbase_ptr, so + cargs.len, &dag_save_locs)
+                    vjp_args.push(p_out)
+                    vjp_args.push(dy)
+
+                    $tmp_out_slots := []int{}
+                    $tmp_out_arg_idx := []int{}
+                    for ai in 0:cargs.len {
+                        $caty := 4
+                        if ai < callee_fn.ami_param_tys.len {
+                            caty = callee_fn.ami_param_tys[ai]
+                        }
+                        if caty == 4 {
+                            tslot := ad_add_local($&gf, 4, 1, "ad_vjp_d" + str(cur_ii) + "_" + str(ai))
+                            ad_emit_store_loc($&gf, rbb, tslot, mir.alloc_const($&gf, AD_F64_ZERO))
+                            vjp_args.push(ad_emit_addr_loc($&gf, rbb, tslot))
+                            tmp_out_slots.push(tslot)
+                            tmp_out_arg_idx.push(ai)
+                        } else if caty == 304 && cargs[ai] >= 0 && cargs[ai] < nt && desc_param[cargs[ai]] >= 0 {
+                            sp := desc_param[cargs[ai]]
+                            if adj_out_param[sp] >= 0 {
+                                vjp_args.push(ad_emit_load_loc($&gf, rbb, adj_out_param[sp]))
+                            }
+                        }
+                    }
+                    _ := ad_emit_call($&gf, rbb, callee_fn.custom_vjp + "", &vjp_args)
+                    for ti_o in 0:tmp_out_slots.len {
+                        ai := tmp_out_arg_idx[ti_o]
+                        orig_op := cargs[ai]
+                        if orig_op >= 0 && orig_op < nt && adj_t_loc[orig_op] >= 0 {
+                            dv := ad_emit_load_loc($&gf, rbb, tmp_out_slots[ti_o])
+                            ad_add_adj_loc($&gf, rbb, adj_t_loc[orig_op], dv)
+                        }
+                    }
+                }
+            }
+        }
+
+        gf.blocks[rbb].tkind = mir.TKIND_JUMP
+        gf.blocks[rbb].ta = rev_next_bbs[di]
+    }
+
+    // Emit Epilogue in `epilogue_bb`: write scalar `$&f64` outputs and return!
+    if wrt_scalar_param >= 0 {
+        gval := ad_emit_load_loc($&gf, epilogue_bb, adj_l_loc[wrt_scalar_param])
+        gf.blocks[epilogue_bb].tkind = mir.TKIND_RETURN
+        gf.blocks[epilogue_bb].ta = gval
+    } else {
+        for di in 0:diff_params.len {
+            pi := diff_params[di]
+            if pf.ami_param_tys[pi] == 4 && adj_out_param[pi] >= 0 && adj_l_loc[pi] >= 0 {
+                out_ptr := ad_emit_load_loc($&gf, epilogue_bb, adj_out_param[pi])
+                old_g := ad_emit_load_ptr($&gf, epilogue_bb, out_ptr, 0, 8)
+                g_add := ad_emit_load_loc($&gf, epilogue_bb, adj_l_loc[pi])
+                ad_emit_store_ptr($&gf, epilogue_bb, out_ptr, 0, ad_emit_bin($&gf, epilogue_bb, mir.BIN_FADD, old_g, g_add), 8)
+            }
+        }
+        if gf.ret == 4 {
+            rv_final := ad_emit_load_loc($&gf, epilogue_bb, ret_val_loc)
+            gf.blocks[epilogue_bb].tkind = mir.TKIND_RETURN
+            gf.blocks[epilogue_bb].ta = rv_final
+        } else {
+            gf.blocks[epilogue_bb].tkind = mir.TKIND_RETURN
+            gf.blocks[epilogue_bb].ta = mir.alloc_const($&gf, 0)
+        }
+    }
+
+    out_fns.push(~gf)
+    << true
+}
+
+pub fn opt_autodiff_unit(unit $&mir.Mir, errs $&[]string) bool {
+    nf := unit.fns.len
+    $has_grad := false
+    for fi in 0:nf {
+        if unit.fns[fi].grad_target.len > 0 {
+            has_grad = true
+            <-
+        }
+    }
+    if !has_grad {
+        << true
+    }
+
+    $lbl_idx := mir.label_index_new(nf + 8)
+    for fi in 0:nf {
+        lbl_idx.put(&unit.fns[fi].label, fi)
+    }
+
+    $ok := true
+    for fi in 0:nf {
+        if unit.fns[fi].grad_target.len == 0 { -> }
+        tgt := unit.fns[fi].grad_target + ""
+        pfi := lbl_idx.get(&tgt)
+        if pfi < 0 {
+            errs.push("@grad error in '" + unit.fns[fi].name + "': lowered primal '" + tgt + "' not found in MIR unit")
+            ok = false
+            ->
+        }
+        $out_fns := []mir.MFn{}
+        if !ad_synthesize_grad_fn(unit, fi, pfi, &lbl_idx, $&out_fns, errs) {
+            ok = false
+        } else if out_fns.len > 0 {
+            unit.fns[fi] = mir.mfn_copy(&out_fns[0])
+        }
+    }
+    << ok
+}

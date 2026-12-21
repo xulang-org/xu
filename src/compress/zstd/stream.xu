@@ -1,0 +1,627 @@
+@compress/zstd
+#io
+#errors
+#hash/xxhash
+
+const STREAM_READ_CHUNK = 32768
+const STREAM_HIST_KEEP = 65536
+
+fn xxh_reset_ref(dg $&xxhash.Digest64) {
+    dg.reset()
+}
+
+fn xxh_write_ref(dg $&xxhash.Digest64, p &string) int {
+    << dg.write(p)
+}
+
+fn str_push_ref(dst $&string, s string) {
+    dst.push_str(s)
+}
+
+fn ring_append_bytes_ref(r $&RingWindow, chunk &string) {
+    r.append_bytes(chunk)
+}
+
+fn zstd_stream_read#R:StreamReader(r $&R, n int) string {
+    << r.read_n(n) >>>
+}
+
+fn zstd_stream_write#W:StreamWriter(w $&W, data string) int {
+    << w.write_str(data) >>>
+}
+
+pub struct StreamDecoder#R:StreamReader {
+    pub r R
+    in_buf string
+    in_pos int
+    eof bool
+    done bool
+    seen_frame bool
+    in_frame bool
+    fh FrameHeader
+    state FrameDecState
+    digest xxhash.Digest64
+    frame_decoded int
+    total_decoded int
+    max_out int
+    max_window int
+    out_buf string
+    out_pos int
+}
+
+pub fn new_stream_decoder#R:StreamReader(r R) StreamDecoder#R {
+    << new_stream_decoder_limit(r, DEFAULT_MAX_OUTPUT, DEFAULT_MAX_WINDOW) >>>
+}
+
+pub fn new_stream_decoder_limit#R:StreamReader(r R, max_out int, max_window int) StreamDecoder#R {
+    if max_out < 0 || max_window < 0 {
+        >> errors.new("compress/zstd: negative stream decoder limit")
+    }
+    << StreamDecoder#R{
+        r: r,
+        in_buf: "",
+        in_pos: 0,
+        eof: false,
+        done: false,
+        seen_frame: false,
+        in_frame: false,
+        fh: FrameHeader{
+            header_size: 0,
+            window_size: 0,
+            fcs: -1,
+            single_segment: false,
+            checksum_flag: false
+        },
+        state: new_frame_dec_state(0, false),
+        digest: xxhash.new64(),
+        frame_decoded: 0,
+        total_decoded: 0,
+        max_out: max_out,
+        max_window: max_window,
+        out_buf: "",
+        out_pos: 0
+    }
+}
+
+pub fn (d &StreamDecoder#R) inner() &R {
+    << &d.r
+}
+
+pub fn (d $&StreamDecoder#R) inner_mut() $&R {
+    << $&d.r
+}
+
+fn (d $&StreamDecoder#R) compact_input() {
+    if d.in_pos > 65536 {
+        if d.in_pos >= d.in_buf.len {
+            d.in_buf = ""
+        } else {
+            d.in_buf = d.in_buf[d.in_pos:d.in_buf.len]
+        }
+        d.in_pos = 0
+    }
+}
+
+fn (d $&StreamDecoder#R) fill_input(need int) int {
+    d.compact_input()
+    while d.in_buf.len - d.in_pos < need && !d.eof {
+        $req := STREAM_READ_CHUNK
+        missing := need - (d.in_buf.len - d.in_pos)
+        if missing > req {
+            req = missing
+        }
+        chunk := zstd_stream_read($&d.r, req) >>> (err) {
+            if err.msg() == io.EOF {
+                d.eof = true
+                << 0
+            }
+            >> err
+        }
+        if chunk.len == 0 {
+            d.eof = true
+            << 0
+        }
+        str_push_ref($&d.in_buf, chunk)
+    }
+    << 0
+}
+
+fn (d $&StreamDecoder#R) skip_bytes_from_stream(count int) int {
+    $rem := count
+    avail := d.in_buf.len - d.in_pos
+    if avail >= rem {
+        d.in_pos += rem
+        d.compact_input()
+        << 0
+    }
+    rem -= avail
+    d.in_buf = ""
+    d.in_pos = 0
+    while rem > 0 {
+        $req := STREAM_READ_CHUNK
+        if rem < req {
+            req = rem
+        }
+        chunk := zstd_stream_read($&d.r, req) >>> (err) {
+            if err.msg() == io.EOF {
+                >> errors.new("compress/zstd: truncated skippable frame payload")
+            }
+            >> err
+        }
+        if chunk.len == 0 {
+            >> errors.new("compress/zstd: truncated skippable frame payload")
+        }
+        if chunk.len <= rem {
+            rem -= chunk.len
+        } else {
+            d.in_buf = chunk[rem:chunk.len]
+            d.in_pos = 0
+            rem = 0
+        }
+    }
+    << 0
+}
+
+fn (d $&StreamDecoder#R) step_decode() int {
+    if !d.in_frame {
+        _ := d.fill_input(4) >>>
+        avail := d.in_buf.len - d.in_pos
+        if avail == 0 {
+            if !d.seen_frame {
+                >> errors.new("compress/zstd: empty compressed stream")
+            }
+            d.done = true
+            << 0
+        }
+        if avail < 4 {
+            >> errors.new("compress/zstd: truncated frame magic")
+        }
+        magic := read_u32_le(&d.in_buf, d.in_pos)
+        d.in_pos += 4
+
+        if (magic & SKIPPABLE_MAGIC_MASK) == SKIPPABLE_MAGIC_BASE {
+            _ := d.fill_input(4) >>>
+            if d.in_buf.len - d.in_pos < 4 {
+                >> errors.new("compress/zstd: truncated skippable frame size")
+            }
+            skip_len := read_u32_le(&d.in_buf, d.in_pos)
+            d.in_pos += 4
+            _ := d.skip_bytes_from_stream(skip_len) >>>
+            d.seen_frame = true
+            << 0
+        }
+
+        if magic != MAGIC {
+            >> errors.new("compress/zstd: invalid frame magic")
+        }
+
+        _ := d.fill_input(1) >>>
+        if d.in_buf.len - d.in_pos < 1 {
+            >> errors.new("compress/zstd: truncated frame header descriptor")
+        }
+        fhd := u8_at(&d.in_buf, d.in_pos)
+        if (fhd & 8) != 0 {
+            >> errors.new("compress/zstd: reserved bit set in frame header descriptor")
+        }
+        hdr_need := frame_header_needed_bytes(fhd)
+        _ := d.fill_input(hdr_need) >>>
+        if d.in_buf.len - d.in_pos < hdr_need {
+            >> errors.new("compress/zstd: truncated frame header")
+        }
+
+        fh := parse_frame_header(&d.in_buf, d.in_pos, d.max_out, d.max_window) >>>
+        d.in_pos += fh.header_size
+        if fh.fcs >= 0 && d.max_out > 0 && d.total_decoded + fh.fcs > d.max_out {
+            >> errors.new("compress/zstd: decompressed output exceeds max_out")
+        }
+
+        $eff_win := fh.window_size
+        if !fh.single_segment && eff_win < 1024 {
+            eff_win = 1024
+        }
+        d.fh = fh
+        d.state = new_frame_dec_state(eff_win, fh.single_segment)
+        xxh_reset_ref($&d.digest)
+        d.frame_decoded = 0
+        d.in_frame = true
+        d.seen_frame = true
+    }
+
+    _ := d.fill_input(3) >>>
+    if d.in_buf.len - d.in_pos < 3 {
+        >> errors.new("compress/zstd: truncated block header")
+    }
+    bh := read_u24_le(&d.in_buf, d.in_pos)
+    d.in_pos += 3
+
+    last_blk := bh & 1
+    blk_type := ushr(bh, 1) & 3
+    blk_size := ushr(bh, 3) & 0x1FFFFF
+
+    if blk_type == BLOCK_RESERVED {
+        >> errors.new("compress/zstd: reserved block type")
+    }
+    if blk_size > MAX_BLOCK_SIZE {
+        >> errors.new("compress/zstd: block size exceeds 128 KiB")
+    }
+    if blk_type != BLOCK_COMPRESSED && d.fh.window_size < MAX_BLOCK_SIZE && blk_size > d.fh.window_size {
+        >> errors.new("compress/zstd: block size exceeds frame window size")
+    }
+
+    $rem_budget := 0
+    if d.max_out > 0 {
+        rem_budget = d.max_out - d.total_decoded
+        if rem_budget < 0 {
+            >> errors.new("compress/zstd: decompressed output exceeds max_out")
+        }
+    }
+
+    $produced := ""
+    if blk_type == BLOCK_RAW {
+        _ := d.fill_input(blk_size) >>>
+        if d.in_buf.len - d.in_pos < blk_size {
+            >> errors.new("compress/zstd: truncated raw block")
+        }
+        if d.max_out > 0 && blk_size > rem_budget {
+            >> errors.new("compress/zstd: decompressed output exceeds max_out")
+        }
+        produced = d.in_buf[d.in_pos:d.in_pos + blk_size]
+        d.in_pos += blk_size
+        state_append_bytes($&d.state, &produced)
+    } else if blk_type == BLOCK_RLE {
+        _ := d.fill_input(1) >>>
+        if d.in_buf.len - d.in_pos < 1 {
+            >> errors.new("compress/zstd: truncated rle block")
+        }
+        if d.max_out > 0 && blk_size > rem_budget {
+            >> errors.new("compress/zstd: decompressed output exceeds max_out")
+        }
+        bval := u8_at(&d.in_buf, d.in_pos)
+        d.in_pos += 1
+        $rle_chunk := make_string(blk_size)
+        for k in 0:blk_size {
+            rle_chunk[k] = bval
+        }
+        state_append_bytes($&d.state, &rle_chunk)
+        produced = rle_chunk
+    } else {
+        _ := d.fill_input(blk_size) >>>
+        if d.in_buf.len - d.in_pos < blk_size {
+            >> errors.new("compress/zstd: truncated compressed block")
+        }
+        $blk_max := MAX_BLOCK_SIZE
+        if d.fh.window_size < blk_max {
+            blk_max = d.fh.window_size
+        }
+        blk_slice := d.in_buf[d.in_pos:d.in_pos + blk_size]
+        has_max_out := d.max_out > 0
+        produced = decode_compressed_block(&blk_slice, 0, blk_size, $&d.state, blk_max, has_max_out, rem_budget) >>>
+        d.in_pos += blk_size
+    }
+
+    if produced.len > 0 {
+        if d.fh.checksum_flag {
+            hashed_n := xxh_write_ref($&d.digest, &produced)
+            if hashed_n < 0 {
+                >> errors.new("compress/zstd: xxhash write error")
+            }
+        }
+        d.frame_decoded += produced.len
+        d.total_decoded += produced.len
+        if d.out_pos >= d.out_buf.len {
+            d.out_buf = produced
+            d.out_pos = 0
+        } else {
+            str_push_ref($&d.out_buf, produced)
+        }
+    }
+
+    if last_blk == 1 {
+        if d.fh.fcs >= 0 && d.frame_decoded != d.fh.fcs {
+            >> errors.new("compress/zstd: frame content size mismatch")
+        }
+        if d.fh.checksum_flag {
+            _ := d.fill_input(4) >>>
+            if d.in_buf.len - d.in_pos < 4 {
+                >> errors.new("compress/zstd: truncated content checksum")
+            }
+            expected_chk := read_u32_le(&d.in_buf, d.in_pos)
+            d.in_pos += 4
+            actual_chk := d.digest.sum64() & 0xFFFFFFFF
+            if actual_chk != expected_chk {
+                >> errors.new("compress/zstd: content checksum mismatch")
+            }
+        }
+        d.in_frame = false
+        d.state = new_frame_dec_state(0, false)
+    }
+    d.compact_input()
+    << 0
+}
+
+pub fn (d $&StreamDecoder#R) read_n(max int) string {
+    if max <= 0 {
+        << ""
+    }
+    while d.out_buf.len - d.out_pos == 0 && !d.done {
+        _ := d.step_decode() >>>
+    }
+    avail := d.out_buf.len - d.out_pos
+    if avail == 0 {
+        >> errors.new(io.EOF)
+    }
+    $take := max
+    if take > avail {
+        take = avail
+    }
+    res := d.out_buf[d.out_pos:d.out_pos + take]
+    d.out_pos += take
+    if d.out_pos >= d.out_buf.len {
+        d.out_buf = ""
+        d.out_pos = 0
+    } else if d.out_pos > 65536 {
+        d.out_buf = d.out_buf[d.out_pos:d.out_buf.len]
+        d.out_pos = 0
+    }
+    << res
+}
+
+pub struct StreamEncoder#W:StreamWriter {
+    pub w W
+    level int
+    checksum bool
+    header_written bool
+    closed bool
+    window_size int
+    hist string
+    pending string
+    rep []int
+    tables PredefinedEncTables
+    digest xxhash.Digest64
+}
+
+pub fn new_stream_encoder#W:StreamWriter(w W) StreamEncoder#W {
+    << new_stream_encoder_level(w, LEVEL_DEFAULT) >>>
+}
+
+pub fn new_stream_encoder_level#W:StreamWriter(w W, level int) StreamEncoder#W {
+    << new_stream_encoder_options(w, level, true) >>>
+}
+
+pub fn new_stream_encoder_options#W:StreamWriter(w W, level int, checksum bool) StreamEncoder#W {
+    norm_lvl := normalize_level(level) >>>
+    $rep := make_ints(3, 0)
+    rep[0] = 1
+    rep[1] = 4
+    rep[2] = 8
+    << StreamEncoder#W{
+        w: w,
+        level: norm_lvl,
+        checksum: checksum,
+        header_written: false,
+        closed: false,
+        window_size: ENC_WINDOW_SIZE,
+        hist: "",
+        pending: "",
+        rep: rep,
+        tables: new_predefined_enc_tables(),
+        digest: xxhash.new64()
+    }
+}
+
+pub fn (e &StreamEncoder#W) inner() &W {
+    << &e.w
+}
+
+pub fn (e $&StreamEncoder#W) inner_mut() $&W {
+    << $&e.w
+}
+
+fn (e $&StreamEncoder#W) write_all_raw(data string) int {
+    total := data.len
+    if total == 0 {
+        << 0
+    }
+    $sent := 0
+    while sent < total {
+        n := zstd_stream_write($&e.w, data[sent:total]) >>>
+        if n <= 0 {
+            >> errors.new("compress/zstd: short write on underlying StreamWriter")
+        }
+        sent += n
+    }
+    << total
+}
+
+fn (e $&StreamEncoder#W) ensure_header() int {
+    if e.header_written {
+        << 0
+    }
+    $hdr := ""
+    e.window_size = write_stream_frame_header($&hdr, e.checksum)
+    nw := e.write_all_raw(hdr) >>>
+    e.header_written = true
+    << nw
+}
+
+fn (e $&StreamEncoder#W) emit_block_chunk(blk_bytes &string, is_last int) int {
+    hdr_w := e.ensure_header() >>>
+    $combined := e.hist + ""
+    bstart := combined.len
+    combined.push_str(blk_bytes + "")
+    bend := combined.len
+
+    res := encode_block(&combined, bstart, bend, e.level, &e.rep, e.window_size, &e.tables)
+    if res.block_type == BLOCK_COMPRESSED {
+        e.rep[0] = res.rep0
+        e.rep[1] = res.rep1
+        e.rep[2] = res.rep2
+    }
+    $bsize := res.payload.len
+    if res.block_type == BLOCK_RLE {
+        bsize = blk_bytes.len
+    }
+    bh := is_last | (res.block_type << 1) | (bsize << 3)
+    $wire := ""
+    append_u24_le($&wire, bh)
+    wire.push_str(res.payload)
+    written := e.write_all_raw(wire) >>>
+
+    if combined.len > STREAM_HIST_KEEP {
+        e.hist = combined[combined.len - STREAM_HIST_KEEP:combined.len]
+    } else {
+        e.hist = combined
+    }
+    << hdr_w + written
+}
+
+pub fn (e $&StreamEncoder#W) write_str(chunk string) int {
+    if e.closed {
+        >> errors.new("compress/zstd: write on closed StreamEncoder")
+    }
+    n := chunk.len
+    if n == 0 {
+        << 0
+    }
+    if e.checksum {
+        hashed_n := xxh_write_ref($&e.digest, &chunk)
+        if hashed_n < 0 {
+            >> errors.new("compress/zstd: xxhash write error")
+        }
+    }
+    str_push_ref($&e.pending, chunk)
+    $flushed_wire := 0
+    while e.pending.len > MAX_BLOCK_SIZE {
+        blk := e.pending[0:MAX_BLOCK_SIZE]
+        e.pending = e.pending[MAX_BLOCK_SIZE:e.pending.len]
+        flushed_wire += e.emit_block_chunk(&blk, 0) >>>
+    }
+    if flushed_wire < 0 {
+        >> errors.new("compress/zstd: invalid wire count")
+    }
+    << n
+}
+
+pub fn (e $&StreamEncoder#W) flush() int {
+    if e.closed {
+        >> errors.new("compress/zstd: flush on closed StreamEncoder")
+    }
+    $written := e.ensure_header() >>>
+    while e.pending.len > 0 {
+        $take := MAX_BLOCK_SIZE
+        if e.pending.len < take {
+            take = e.pending.len
+        }
+        blk := e.pending[0:take]
+        if take == e.pending.len {
+            e.pending = ""
+        } else {
+            e.pending = e.pending[take:e.pending.len]
+        }
+        written += e.emit_block_chunk(&blk, 0) >>>
+    }
+    << written
+}
+
+pub fn (e $&StreamEncoder#W) close() int {
+    if e.closed {
+        << 0
+    }
+    $written := e.ensure_header() >>>
+    if e.pending.len == 0 {
+        bh := 1 | (BLOCK_RAW << 1) | (0 << 3)
+        $wire := ""
+        append_u24_le($&wire, bh)
+        written += e.write_all_raw(wire) >>>
+    } else {
+        while e.pending.len > 0 {
+            $take := MAX_BLOCK_SIZE
+            if e.pending.len < take {
+                take = e.pending.len
+            }
+            $is_last := 0
+            if take == e.pending.len {
+                is_last = 1
+            }
+            blk := e.pending[0:take]
+            if take == e.pending.len {
+                e.pending = ""
+            } else {
+                e.pending = e.pending[take:e.pending.len]
+            }
+            written += e.emit_block_chunk(&blk, is_last) >>>
+        }
+    }
+
+    if e.checksum {
+        chk := e.digest.sum64() & 0xFFFFFFFF
+        $chk_wire := ""
+        append_u32_le($&chk_wire, chk)
+        written += e.write_all_raw(chk_wire) >>>
+    }
+    e.hist = ""
+    e.closed = true
+    << written
+}
+
+pub fn copy_stream#R:StreamReader,W:StreamWriter(r R, w W) int {
+    << copy_stream_level(r, w, LEVEL_DEFAULT) >>>
+}
+
+pub fn copy_stream_level#R:StreamReader,W:StreamWriter(r R, w W, level int) int {
+    $rd := r
+    $enc := new_stream_encoder_level(w, level) >>>
+    $total := 0
+    while true {
+        chunk := rd.read_n(STREAM_READ_CHUNK) >>> (err) {
+            if err.msg() == io.EOF {
+                closed_w := enc.close() >>>
+                if closed_w < 0 {
+                    >> errors.new("compress/zstd: stream close error")
+                }
+                << total
+            }
+            >> err
+        }
+        if chunk.len == 0 {
+            <-
+        }
+        total += chunk.len
+        nw := enc.write_str(chunk) >>>
+        if nw < 0 {
+            >> errors.new("compress/zstd: stream write error")
+        }
+    }
+    closed_w := enc.close() >>>
+    if closed_w < 0 {
+        >> errors.new("compress/zstd: stream close error")
+    }
+    << total
+}
+
+pub fn decompress_stream#R:StreamReader,W:StreamWriter(r R, w W) int {
+    $dec := new_stream_decoder(r) >>>
+    $wr := w
+    $total := 0
+    while true {
+        chunk := dec.read_n(STREAM_READ_CHUNK) >>> (err) {
+            if err.msg() == io.EOF {
+                << total
+            }
+            >> err
+        }
+        if chunk.len == 0 {
+            <-
+        }
+        $sent := 0
+        while sent < chunk.len {
+            n := wr.write_str(chunk[sent:chunk.len]) >>>
+            if n <= 0 {
+                >> errors.new("compress/zstd: short write in decompress_stream")
+            }
+            sent += n
+        }
+        total += chunk.len
+    }
+    << total
+}

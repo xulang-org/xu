@@ -1,0 +1,633 @@
+@net
+
+#crypto/rand
+#errors
+#os
+core #runtime/core
+
+// DNS uses UDP with TCP fallback for truncated replies (RFC 1035 / RFC 7766).
+// Each socket operation has a two-second timeout. All targets honor
+// XU_DNS_SERVER (or DNS_SERVER); Unix otherwise reads /etc/resolv.conf,
+// and Windows/mobile without resolv.conf fall back to public resolvers.
+
+// Compression-pointer traversal budget while decoding a DNS name.
+const DNS_NAME_MAX_HOPS = 128
+// Iteration budget for reading one framed DNS reply.
+const DNS_READ_MAX_ITERATIONS = 4096
+// Maximum bytes in one uncompressed DNS label.
+const DNS_LABEL_MAX_BYTES = 63
+// Low bits of the first compression-pointer byte that hold the offset.
+const DNS_COMPRESSION_OFFSET_MASK = 63
+// High-bit mask and tag identifying a DNS compression pointer.
+const DNS_COMPRESSION_TAG_MASK = 192
+// Fixed DNS message header length in bytes.
+const DNS_HEADER_BYTES = 12
+// Maximum payload length carried by the two-byte DNS-over-TCP frame.
+const DNS_MAX_TCP_PAYLOAD_BYTES = 65535
+// Mask for the 16-bit DNS transaction ID.
+const DNS_QUERY_ID_MASK = 65535
+
+const DNS_TYPE_A = 1
+const DNS_TYPE_NS = 2
+const DNS_TYPE_CNAME = 5
+const DNS_TYPE_PTR = 12
+const DNS_TYPE_MX = 15
+const DNS_TYPE_TXT = 16
+const DNS_TYPE_AAAA = 28
+const DNS_TYPE_SRV = 33
+const DNS_CLASS_IN = 1
+
+// Maximum wire-encoded domain name length in bytes (RFC 1035 §2.3.4).
+const DNS_NAME_MAX_BYTES = 255
+const DNS_DEFAULT_TIMEOUT_NS = 5000000000
+const DNS_EXCHANGE_DEFAULT_TIMEOUT_NS = 2000000000
+const DNS_DEFAULT_NDOTS = 1
+const DNS_DEFAULT_ATTEMPTS = 2
+const DNS_MAX_CACHE_TTL_S = 300
+const DNS_MAX_CACHE_ENTRIES = 256
+
+pub struct ResolvConfig {
+    pub nameservers []string
+    pub search []string
+    pub domain string
+    pub ndots int
+    pub timeout_ns int
+    pub attempts int
+}
+
+struct DnsName {
+    text string
+    off int
+}
+
+struct DnsRR {
+    name string
+    typ int
+    class int
+    ttl int
+    data string
+    next int
+}
+
+struct DnsMsg {
+    id int
+    flags int
+    question []DnsRR
+    answer []DnsRR
+}
+
+fn dns_pack_name(name string) string {
+    $ec := 0
+    out := core.p27_dns_pack_name_raw(&name, $&ec)
+    if ec == 1 { >> errors.new("dns: invalid name") }
+    if ec == 2 { >> errors.new("dns: name too long") }
+    << out
+}
+
+fn dns_unpack_name(msg &string, start int) DnsName {
+    $end_off := start
+    $ec := 0
+    txt := core.p27_dns_unpack_name_raw(msg, start, $&end_off, $&ec)
+    if ec != 0 {
+        if ec == 1 { >> errors.new("dns: name overflow") }
+        if ec == 2 { >> errors.new("dns: name too long") }
+        if ec == 3 { >> errors.new("dns: pointer overflow") }
+        if ec == 4 { >> errors.new("dns: bad pointer") }
+        if ec == 5 { >> errors.new("dns: invalid label") }
+        if ec == 6 { >> errors.new("dns: label overflow") }
+        >> errors.new("dns: name loop")
+    }
+    << DnsName{text: txt, off: end_off}
+}
+
+fn dns_pack_query(id int, name string, qtype int) string {
+    $ec := 0
+    out := core.p27_dns_pack_query_raw(id, &name, qtype, $&ec)
+    if ec == 1 { >> errors.new("dns: invalid name") }
+    if ec == 2 { >> errors.new("dns: name too long") }
+    << out
+}
+
+fn conn_read_full(fd int, n int) string {
+    $out := ""
+    $guard := 0
+    while out.len < n {
+        if guard > DNS_READ_MAX_ITERATIONS {
+            >> errors.new("dns: read stalled")
+        }
+        chunk := conn_read(fd, n - out.len)
+        if chunk.len == 0 {
+            >> errors.new("dns: unexpected eof")
+        }
+        out = out + chunk
+        guard = guard + 1
+    }
+    << out
+}
+
+fn conn_write_all(fd int, data string) int {
+    $sent := 0
+    src := data + ""
+    while sent < src.len {
+        rest := src[sent:src.len]
+        n := conn_write(fd, &rest)
+        if n <= 0 {
+            >> errors.new("dns: short write")
+        }
+        sent = sent + n
+    }
+    << sent
+}
+
+fn dns_unpack_rr(msg &string, start int) DnsRR {
+    nm := dns_unpack_name(msg, start)
+    $off := nm.off
+    if off + 10 > msg.len {
+        >> errors.new("dns: rr overflow")
+    }
+    typ := u16_be(msg, off)
+    class := u16_be(msg, off + 2)
+    ttl := u32_be(msg, off + 4)
+    rdlen := u16_be(msg, off + 8)
+    off = off + 10
+    if typ < 0 || class < 0 || rdlen < 0 || off + rdlen > msg.len {
+        >> errors.new("dns: rdlen overflow")
+    }
+    next := off + rdlen
+    $data := ""
+    if typ == DNS_TYPE_A || typ == DNS_TYPE_AAAA || typ == DNS_TYPE_TXT {
+        data = core.str_slice_ref(msg, off, next)
+    } else if typ == DNS_TYPE_CNAME || typ == DNS_TYPE_NS || typ == DNS_TYPE_PTR {
+        dnm := dns_unpack_name(msg, off)
+        if dnm.off > next { >> errors.new("dns: rdata name overflow") }
+        data = dnm.text
+    } else if typ == DNS_TYPE_MX {
+        if rdlen < 2 { >> errors.new("dns: mx overflow") }
+        pref := u16_be(msg, off)
+        dnm := dns_unpack_name(msg, off + 2)
+        if dnm.off > next { >> errors.new("dns: rdata name overflow") }
+        $mx := ""
+        core.str_reserve($&mx, 2 + dnm.text.len)
+        mx.push_byte((pref >> 8) & 255)
+        mx.push_byte(pref & 255)
+        core.str_push_slice($&mx, &dnm.text, 0, dnm.text.len)
+        data = mx
+    } else if typ == DNS_TYPE_SRV {
+        if rdlen < 6 { >> errors.new("dns: srv overflow") }
+        prio := u16_be(msg, off)
+        weight := u16_be(msg, off + 2)
+        port := u16_be(msg, off + 4)
+        dnm := dns_unpack_name(msg, off + 6)
+        if dnm.off > next { >> errors.new("dns: rdata name overflow") }
+        $sv := ""
+        core.str_reserve($&sv, 6 + dnm.text.len)
+        sv.push_byte((prio >> 8) & 255)
+        sv.push_byte(prio & 255)
+        sv.push_byte((weight >> 8) & 255)
+        sv.push_byte(weight & 255)
+        sv.push_byte((port >> 8) & 255)
+        sv.push_byte(port & 255)
+        core.str_push_slice($&sv, &dnm.text, 0, dnm.text.len)
+        data = sv
+    } else {
+        data = core.str_slice_ref(msg, off, next)
+    }
+    << DnsRR{name: nm.text, typ: typ, class: class, ttl: ttl, data: data, next: next}
+}
+
+fn dns_unpack_msg(msg &string) DnsMsg {
+    if msg.len < DNS_HEADER_BYTES {
+        >> errors.new("dns: short header")
+    }
+    id := u16_be(msg, 0)
+    flags := u16_be(msg, 2)
+    qd := u16_be(msg, 4)
+    an := u16_be(msg, 6)
+    if id < 0 || flags < 0 || qd < 0 || an < 0 {
+        >> errors.new("dns: bad header")
+    }
+    $off := DNS_HEADER_BYTES
+    $questions := []DnsRR{}
+    $qi := 0
+    while qi < qd {
+        nm := dns_unpack_name(msg, off) >>>
+        if nm.off + 4 > msg.len {
+            >> errors.new("dns: question overflow")
+        }
+        qtyp := u16_be(msg, nm.off)
+        qcls := u16_be(msg, nm.off + 2)
+        questions.push(DnsRR{name: nm.text, typ: qtyp, class: qcls, ttl: 0, data: "", next: nm.off + 4})
+        off = nm.off + 4
+        qi = qi + 1
+    }
+    $answers := []DnsRR{}
+    $ai := 0
+    while ai < an {
+        rr := dns_unpack_rr(msg, off) >>>
+        off = rr.next
+        answers.push(rr)
+        ai = ai + 1
+    }
+    << DnsMsg{id: id, flags: flags, question: questions, answer: answers}
+}
+
+fn dns_random_txid() int {
+    rb := sys_random_fill(2) >>>
+    if rb.len < 2 {
+        >> errors.new("dns: random source failed")
+    }
+    $id := ((rb[0] & 255) << 8) | (rb[1] & 255)
+    if id == 0 {
+        id = 1
+    }
+    << id
+}
+
+fn dns_verify_response(msg &DnsMsg, id int, name &string, qtype int) int {
+    if msg.id != id {
+        >> errors.new("dns: id mismatch")
+    }
+    if (msg.flags & 32768) == 0 {
+        >> errors.new("dns: not a response")
+    }
+    if msg.question.len < 1 {
+        >> errors.new("dns: missing question")
+    }
+    want_raw := strip_trailing_dot(name + "")
+    $want := ascii_lower(&want_raw)
+    if want.len == 0 { want = "." }
+    q := &msg.question[0]
+    qraw := strip_trailing_dot(q.name + "")
+    $qname := ascii_lower(&qraw)
+    if qname.len == 0 { qname = "." }
+    if qname != want || q.typ != qtype || q.class != DNS_CLASS_IN {
+        >> errors.new("dns: question mismatch")
+    }
+    << 0
+}
+
+fn dns_dial_ns_tcp_timeout(ns_ip &string, port int, timeout_ns int) int {
+    v4 := ip_to4(ns_ip)
+    if v4.len == 4 {
+        << sys_dial_tcp4_timeout(v4[0] & 255, v4[1] & 255, v4[2] & 255, v4[3] & 255, port, timeout_ns) >>>
+    }
+    if ns_ip.len == 16 {
+        << sys_dial_tcp6(ns_ip + "", port, timeout_ns) >>>
+    }
+    >> errors.new("dns: invalid nameserver address")
+}
+
+fn dns_exchange_tcp_timeout(ns_ip string, port int, name string, qtype int, timeout_ns int) DnsMsg {
+    $eff_ns := timeout_ns
+    if eff_ns <= 0 { eff_ns = DNS_EXCHANGE_DEFAULT_TIMEOUT_NS }
+    id := dns_random_txid() >>>
+    q := dns_pack_query(id, name + "", qtype) >>>
+    frame := be16(q.len) + q
+    fd := dns_dial_ns_tcp_timeout(&ns_ip, port, eff_ns) >>>
+    os.set_sock_read_timeout(fd, eff_ns) >>> (err) {
+        close_quiet(fd)
+        >> err
+    }
+    os.set_sock_write_timeout(fd, eff_ns) >>> (err) {
+        close_quiet(fd)
+        >> err
+    }
+    conn_write_all(fd, frame) >>> (err) {
+        close_quiet(fd)
+        >> err
+    }
+    hdr := conn_read_full(fd, 2) >>> (err) {
+        close_quiet(fd)
+        >> err
+    }
+    ln := u16_be(&hdr, 0)
+    if ln < DNS_HEADER_BYTES || ln > DNS_MAX_TCP_PAYLOAD_BYTES {
+        close_quiet(fd)
+        >> errors.new("dns: bad length")
+    }
+    body := conn_read_full(fd, ln) >>> (err) {
+        close_quiet(fd)
+        >> err
+    }
+    close_quiet(fd)
+    msg := dns_unpack_msg(&body) >>>
+    dns_verify_response(&msg, id, &name, qtype) >>>
+    rcode := msg.flags & 15
+    if rcode == 3 {
+        >> errors.new("no such host")
+    }
+    if rcode != 0 {
+        >> errors.new("dns: rcode " + str(rcode))
+    }
+    << msg
+}
+
+fn close_packet_quiet(c $&PacketConn) {
+    c.close() >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn dns_exchange_udp_timeout(ns_ip string, port int, name string, qtype int, timeout_ns int) DnsMsg {
+    $eff_ns := timeout_ns
+    if eff_ns <= 0 { eff_ns = DNS_EXCHANGE_DEFAULT_TIMEOUT_NS }
+    $netw := "udp4"
+    $remote_ip := ip_to4(&ns_ip)
+    if remote_ip.len != 4 {
+        if ns_ip.len != 16 { >> errors.new("dns: invalid nameserver address") }
+        netw = "udp6"
+        remote_ip = ns_ip + ""
+    }
+    id := dns_random_txid() >>>
+    query := dns_pack_query(id, name + "", qtype) >>>
+    local := UDPAddr{ip: "", port: 0, zone: ""}
+    remote := UDPAddr{ip: remote_ip, port: port, zone: ""}
+    $conn := dial_udp(netw, local, remote) >>>
+    conn.set_deadline(now_ns() + eff_ns) >>>
+    written := conn.write(&query) >>> (err) {
+        close_packet_quiet($&conn)
+        >> err
+    }
+    if written != query.len {
+        close_packet_quiet($&conn)
+        >> errors.new("dns: short datagram write")
+    }
+    body := conn.read(DNS_MAX_TCP_PAYLOAD_BYTES) >>> (err) {
+        close_packet_quiet($&conn)
+        >> err
+    }
+    conn.close() >>>
+    if body.len < DNS_HEADER_BYTES { >> errors.new("dns: short header") }
+    if u16_be(&body, 0) != id { >> errors.new("dns: id mismatch") }
+    flags := u16_be(&body, 2)
+    if (flags & 32768) == 0 { >> errors.new("dns: not a response") }
+    if (flags & 512) != 0 {
+        << dns_exchange_tcp_timeout(ns_ip, port, name, qtype, eff_ns) >>>
+    }
+    msg := dns_unpack_msg(&body) >>>
+    dns_verify_response(&msg, id, &name, qtype) >>>
+    rcode := flags & 15
+    if rcode == 3 { >> errors.new("no such host") }
+    if rcode != 0 { >> errors.new("dns: rcode " + str(rcode)) }
+    << msg
+}
+
+fn dns_exchange_timeout(ns_ip string, port int, name string, qtype int, timeout_ns int) DnsMsg {
+    << dns_exchange_udp_timeout(ns_ip + "", port, name + "", qtype, timeout_ns) >>> (err) {
+        if err.msg() == "no such host" {
+            >> err
+        }
+        << dns_exchange_tcp_timeout(ns_ip, port, name, qtype, timeout_ns) >>>
+    }
+}
+
+fn dns_exchange(ns_ip string, port int, name string, qtype int) DnsMsg {
+    << dns_exchange_timeout(ns_ip, port, name, qtype, DNS_EXCHANGE_DEFAULT_TIMEOUT_NS) >>>
+}
+
+fn resolv_conf_path() string {
+    << "/etc/resolv.conf"
+}
+
+fn env_nameservers() []string {
+    $out := []string{}
+    $raw := env_get("XU_DNS_SERVER")
+    if raw.len == 0 {
+        raw = env_get("DNS_SERVER")
+    }
+    $i := 0
+    while i < raw.len {
+        while i < raw.len {
+            c := raw[i] & 255
+            if c != 44 && c != 32 && c != 9 && c != 10 && c != 13 { <- }
+            i = i + 1
+        }
+        $start := i
+        while i < raw.len {
+            c := raw[i] & 255
+            if c == 44 || c == 32 || c == 9 || c == 10 || c == 13 { <- }
+            i = i + 1
+        }
+        if i > start {
+            tok := raw[start:i] + ""
+            ip := parse_ip(&tok)
+            if ip.len == 4 || ip.len == 16 {
+                out.push(tok)
+            }
+        }
+    }
+    << out
+}
+
+fn default_nameservers() []string {
+    $s := []string{}
+    if xu_target_os() == 6 {
+        s.push("10.0.2.3")
+    }
+    s.push("8.8.8.8")
+    s.push("1.1.1.1")
+    << s
+}
+
+fn strip_resolv_comment(line &string) string {
+    for i in 0:line.len {
+        c := line[i] & 255
+        if c == 35 || c == 59 {
+            << (*line)[0:i]
+        }
+    }
+    << *line + ""
+}
+
+fn parse_resolv_opt_int(opt &string, prefix string) int {
+    if opt.len <= prefix.len {
+        << -1
+    }
+    for i in 0:prefix.len {
+        $c := opt[i] & 255
+        if c >= 65 && c <= 90 { c = c + 32 }
+        if c != (prefix[i] & 255) {
+            << -1
+        }
+    }
+    num_s := (*opt)[prefix.len:opt.len]
+    << dtoi_full(&num_s)
+}
+
+fn dns_ci_eq_lit(s &string, lit string) bool {
+    if s.len != lit.len { << false }
+    for i in 0:lit.len {
+        $c := (*s)[i] & 255
+        if c >= 65 && c <= 90 { c += 32 }
+        if c != (lit[i] & 255) { << false }
+    }
+    << true
+}
+
+pub fn parse_resolv_conf(body &string) ResolvConfig {
+    $nameservers := []string{}
+    $search := []string{}
+    $domain := ""
+    $ndots := DNS_DEFAULT_NDOTS
+    $timeout_ns := DNS_DEFAULT_TIMEOUT_NS
+    $attempts := DNS_DEFAULT_ATTEMPTS
+    blen := body.len
+    $i := 0
+    while i < blen {
+        rel_nl := core.p25_view_find_byte_raw(body, i, blen - i, 10)
+        $line_end := blen
+        if rel_nl >= 0 { line_end = i + rel_nl }
+        $hi := line_end
+        if hi > i && ((*body)[hi - 1] & 255) == 13 { hi -= 1 }
+        $clo := i
+        while clo < hi {
+            cb := (*body)[clo] & 255
+            if cb == 32 || cb == 9 { clo += 1 } else { <- }
+        }
+        if clo < hi {
+            c0 := (*body)[clo] & 255
+            if c0 != 35 && c0 != 59 {
+                $chi := hi
+                for k in clo:hi {
+                    ck := (*body)[k] & 255
+                    if ck == 35 || ck == 59 {
+                        chi = k
+                        <-
+                    }
+                }
+                clean := core.str_slice_ref(body, clo, chi)
+                f := core.p27_get_fields_raw(&clean)
+                if f.len >= 2 {
+                    k0 := &f[0]
+                    if dns_ci_eq_lit(k0, "nameserver") {
+                        hz := split_host_zone(core.str_clone_ref(&f[1]))
+                        ip := parse_ip(&hz.host)
+                        if ip.len == 4 || ip.len == 16 {
+                            nameservers.push(hz.host)
+                        }
+                    } else if dns_ci_eq_lit(k0, "domain") {
+                        domain = core.str_clone_ref(&f[1])
+                        $ds := []string{}
+                        ds.push(core.str_clone_ref(&domain))
+                        search = ds
+                    } else if dns_ci_eq_lit(k0, "search") {
+                        $ns := []string{}
+                        core.reserve_strings($&ns, f.len - 1)
+                        for j in 1:f.len {
+                            ns.push(core.str_clone_ref(&f[j]))
+                        }
+                        search = ns
+                    } else if dns_ci_eq_lit(k0, "options") {
+                        for j in 1:f.len {
+                            opt := &f[j]
+                            $nd := parse_resolv_opt_int(opt, "ndots:")
+                            if nd >= 0 {
+                                if nd > 15 { nd = 15 }
+                                ndots = nd
+                            } else {
+                                $to := parse_resolv_opt_int(opt, "timeout:")
+                                if to >= 0 {
+                                    if to < 1 { to = 1 }
+                                    if to > 30 { to = 30 }
+                                    timeout_ns = to * 1000000000
+                                } else {
+                                    $att := parse_resolv_opt_int(opt, "attempts:")
+                                    if att >= 0 {
+                                        if att < 1 { att = 1 }
+                                        if att > 5 { att = 5 }
+                                        attempts = att
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = line_end + 1
+    }
+    << ResolvConfig{
+        nameservers: nameservers,
+        search: search,
+        domain: domain,
+        ndots: ndots,
+        timeout_ns: timeout_ns,
+        attempts: attempts
+    }
+}
+
+fn read_resolv_conf_or_empty() string {
+    if xu_target_os() == 6 {
+        p := resolv_conf_path()
+        if core.xuos_ring_vfs_stat(&p) <= 0 {
+            << ""
+        }
+    }
+    << read_file(resolv_conf_path()) >>> (err) {
+        _ := err
+        << ""
+    }
+}
+
+pub fn read_resolv_config() ResolvConfig {
+    $cfg := ResolvConfig{
+        nameservers: []string{},
+        search: []string{},
+        domain: "",
+        ndots: DNS_DEFAULT_NDOTS,
+        timeout_ns: DNS_DEFAULT_TIMEOUT_NS,
+        attempts: DNS_DEFAULT_ATTEMPTS
+    }
+    if xu_target_os() != 2 {
+        body := read_resolv_conf_or_empty()
+        if body.len > 0 {
+            cfg = parse_resolv_conf(&body)
+        }
+    }
+    env_ns := env_nameservers()
+    if env_ns.len > 0 {
+        $copied := []string{}
+        for i in 0:env_ns.len {
+            copied.push(env_ns[i] + "")
+        }
+        cfg.nameservers = copied
+    }
+    if cfg.nameservers.len == 0 {
+        cfg.nameservers = default_nameservers()
+    }
+    << cfg
+}
+
+fn read_nameservers() []string {
+    cfg := read_resolv_config()
+    $out := []string{}
+    for i in 0:cfg.nameservers.len {
+        out.push(cfg.nameservers[i] + "")
+    }
+    << out
+}
+
+fn dns_query(name string, qtype int) DnsMsg {
+    servers := read_nameservers()
+    if servers.len == 0 {
+        >> errors.new("dns: no nameservers")
+    }
+    $i := 0
+    $last := "dns: no nameservers"
+    while i < servers.len {
+        addr := servers[i] + ""
+        ip := parse_ip(&addr)
+        msg := dns_exchange(ip, 53, name + "", qtype) >>> (err) {
+            if err.msg() == "no such host" {
+                >> err
+            }
+            last = err.msg()
+            i = i + 1
+            ->
+        }
+        << msg
+    }
+    >> errors.new(last)
+    << DnsMsg{id: 0, flags: 0, question: []DnsRR{}, answer: []DnsRR{}}
+}

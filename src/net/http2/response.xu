@@ -1,0 +1,267 @@
+@net/http2
+
+#errors
+#strconv
+
+const MAX_FRAME_BYTES = 16384
+const MAX_HEADER_BYTES = 65536
+const MAX_BODY_BYTES = 16777216
+const MAX_RESPONSE_FRAMES = 4096
+pub const MAX_CONTINUATION_FRAMES = 32
+pub const MAX_EMPTY_DATA_FRAMES = 64
+const WINDOW_UPDATE_BATCH_THRESHOLD = 16384
+
+struct ResponseState {
+    status int
+    body string
+    headers string
+    resp_headers []Header
+    resp_trailers []Header
+    pending_headers bool
+    pending_end bool
+    final_headers bool
+    frames int
+    continuation_frames int
+    empty_data_frames int
+}
+
+fn response_state() ResponseState {
+    << ResponseState{
+        status: 0,
+        body: "",
+        headers: "",
+        resp_headers: []Header{},
+        resp_trailers: []Header{},
+        pending_headers: false,
+        pending_end: false,
+        final_headers: false,
+        frames: 0,
+        continuation_frames: 0,
+        empty_data_frames: 0
+    }
+}
+
+fn clone_h2_headers(src &[]Header) []Header {
+    $out := []Header{}
+    for i in 0:src.len {
+        out.push(Header{name: src[i].name + "", value: src[i].value + ""})
+    }
+    << out
+}
+
+fn response_result(state &ResponseState, ok bool, message string) Response {
+    hdrs := clone_h2_headers(&state.resp_headers)
+    trls := clone_h2_headers(&state.resp_trailers)
+    << Response{status: state.status, body: state.body + "", headers: hdrs, ok: ok, err: message, trailers: trls}
+}
+
+fn clone_response_state(s &ResponseState) ResponseState {
+    << ResponseState{
+        status: s.status,
+        body: s.body + "",
+        headers: s.headers + "",
+        resp_headers: clone_h2_headers(&s.resp_headers),
+        resp_trailers: clone_h2_headers(&s.resp_trailers),
+        pending_headers: s.pending_headers,
+        pending_end: s.pending_end,
+        final_headers: s.final_headers,
+        frames: s.frames,
+        continuation_frames: s.continuation_frames,
+        empty_data_frames: s.empty_data_frames
+    }
+}
+
+fn clone_response(r &Response) Response {
+    << Response{
+        status: r.status,
+        body: r.body + "",
+        headers: clone_h2_headers(&r.headers),
+        ok: r.ok,
+        err: r.err + "",
+        trailers: clone_h2_headers(&r.trailers)
+    }
+}
+
+fn frame_header(header &string) Frame {
+    if header.len != 9 { >> errors.new("http2: truncated frame header") }
+    << frame_header_at(header, 0) >>>
+}
+
+fn frame_header_at(buf &string, off int) Frame {
+    if buf.len - off < 9 { >> errors.new("http2: truncated frame header") }
+    size := u24_at(buf, off)
+    if size > MAX_FRAME_BYTES { >> errors.new("http2: frame size limit exceeded") }
+    << Frame{typ: buf[off + 3] & 255, flags: buf[off + 4] & 255, stream_id: u32_at(buf, off + 5) & 2147483647, payload: ""}
+}
+
+fn validate_settings(f &Frame) int {
+    if f.stream_id != 0 || f.payload.len % 6 != 0 { >> errors.new("http2: invalid SETTINGS") }
+    if (f.flags & FLAG_ACK) != 0 && f.payload.len != 0 { >> errors.new("http2: invalid SETTINGS ack") }
+    $off := 0
+    while off < f.payload.len {
+        id := ((f.payload[off] & 255) << 8) | (f.payload[off + 1] & 255)
+        value := u32_at(&f.payload, off + 2)
+        if id == 2 && value > 1 { >> errors.new("http2: invalid ENABLE_PUSH") }
+        if id == 4 && value > 2147483647 { >> errors.new("http2: invalid initial window") }
+        if id == 5 && (value < MAX_FRAME_BYTES || value > 16777215) { >> errors.new("http2: invalid max frame size") }
+        off += 6
+    }
+    << 0
+}
+
+pub fn validate_settings_payload(payload &string) int {
+    << validate_settings(&Frame{typ: FRAME_SETTINGS, flags: 0, stream_id: 0, payload: (*payload) + ""}) >>>
+}
+
+fn initial_settings(f &Frame) int {
+    if f.typ != FRAME_SETTINGS || (f.flags & FLAG_ACK) != 0 { >> errors.new("http2: expected initial SETTINGS") }
+    << validate_settings(f) >>>
+}
+
+// encode_headers_frames splits a serialized HPACK block across HEADERS and
+// CONTINUATION frames according to max_frame_size.
+fn encode_headers_frames(sid int, blk &string, max_frame int, end_stream bool) string {
+    $limit := max_frame
+    if limit < MAX_FRAME_BYTES { limit = MAX_FRAME_BYTES }
+    $es_flag := 0
+    if end_stream { es_flag = FLAG_END_STREAM }
+    if blk.len <= limit {
+        << encode_frame(FRAME_HEADERS, es_flag | FLAG_END_HEADERS, sid, blk + "")
+    }
+    $out := encode_frame(FRAME_HEADERS, es_flag, sid, blk[0:limit])
+    $off := limit
+    while off < blk.len {
+        $end := off + limit
+        if end > blk.len { end = blk.len }
+        $cf := 0
+        if end == blk.len { cf = FLAG_END_HEADERS }
+        out.push_str(encode_frame(FRAME_CONTINUATION, cf, sid, blk[off:end]))
+        off = end
+    }
+    << out
+}
+
+// The caller writes this response before it considers the received frame done.
+fn control_reply(f &Frame, sid int) string {
+    if f.typ == FRAME_SETTINGS && (f.flags & FLAG_ACK) == 0 {
+        << encode_frame(FRAME_SETTINGS, FLAG_ACK, 0, "")
+    }
+    if f.typ == FRAME_PING && (f.flags & FLAG_ACK) == 0 {
+        << encode_frame(FRAME_PING, FLAG_ACK, 0, f.payload + "")
+    }
+    if f.typ == FRAME_DATA && f.payload.len > 0 {
+        $out := encode_frame(FRAME_WINDOW_UPDATE, 0, 0, be32(f.payload.len))
+        if f.stream_id == sid && (f.flags & FLAG_END_STREAM) == 0 {
+            out.push_str(encode_frame(FRAME_WINDOW_UPDATE, 0, sid, be32(f.payload.len)))
+        }
+        << out
+    }
+    << ""
+}
+
+fn field_fragment(f &Frame) string {
+    $start := 0
+    $end := f.payload.len
+    if (f.flags & FLAG_PADDED) != 0 {
+        if end == 0 { >> errors.new("http2: missing pad length") }
+        padding := f.payload[0] & 255
+        start = 1
+        if padding > end - start { >> errors.new("http2: invalid padding") }
+        end -= padding
+    }
+    if f.typ == FRAME_HEADERS && (f.flags & FLAG_PRIORITY) != 0 {
+        if end - start < 5 { >> errors.new("http2: truncated priority") }
+        if (u32_at(&f.payload, start) & 2147483647) == f.stream_id { >> errors.new("http2: self-dependent priority") }
+        start += 5
+    }
+    << f.payload[start:end]
+}
+
+fn (s $&ResponseState) finish_headers_with_table(table $&HpackTable) bool {
+    $hdrs := []Header{}
+    code := decode_block_into(table, &s.headers, $&hdrs, false, s.final_headers) >>>
+    s.headers = ""
+    s.pending_headers = false
+    if s.final_headers {
+        if code != 0 || !s.pending_end { >> errors.new("http2: invalid trailers") }
+        s.resp_trailers = hdrs
+        << true
+    }
+    if code == 0 || code == 101 { >> errors.new("http2: missing or invalid status") }
+    if code < 200 {
+        if s.pending_end { >> errors.new("http2: informational response ended stream") }
+        << false
+    }
+    s.status = code
+    s.resp_headers = hdrs
+    s.final_headers = true
+    << s.pending_end
+}
+
+fn (s $&ResponseState) finish_headers() bool {
+    $t := hpack_table_new(MAX_HPACK_DYNAMIC_UPDATE_SIZE)
+    << s.finish_headers_with_table($&t) >>>
+}
+
+fn (s $&ResponseState) append_headers(data string) int {
+    if data.len > MAX_HEADER_BYTES - s.headers.len { >> errors.new("http2: header size limit exceeded") }
+    h := $&s.headers
+    h.push_str(data)
+    << 0
+}
+
+// Count every frame, including connection-level and unrelated-stream frames.
+// END_STREAM only completes DATA or a fully assembled field block for sid.
+fn (s $&ResponseState) accept(f &Frame, sid int) bool {
+    s.frames += 1
+    if s.frames > MAX_RESPONSE_FRAMES { >> errors.new("http2: response frame limit exceeded") }
+    if s.pending_headers {
+        if f.typ != FRAME_CONTINUATION || f.stream_id != sid { >> errors.new("http2: expected CONTINUATION") }
+        s.append_headers(f.payload + "") >>>
+        if (f.flags & FLAG_END_HEADERS) != 0 { << s.finish_headers() >>> }
+        << false
+    }
+    if f.typ == FRAME_CONTINUATION { >> errors.new("http2: unexpected CONTINUATION") }
+    if f.typ == FRAME_GOAWAY {
+        if f.stream_id != 0 || f.payload.len < 8 { >> errors.new("http2: invalid GOAWAY") }
+        >> errors.new("http2: goaway " + strconv.itoa(u32_at(&f.payload, 4)))
+    }
+    if f.typ == FRAME_SETTINGS {
+        validate_settings(f) >>>
+        << false
+    }
+    if f.typ == FRAME_PING {
+        if f.stream_id != 0 || f.payload.len != 8 { >> errors.new("http2: invalid PING") }
+        << false
+    }
+    if f.typ == FRAME_WINDOW_UPDATE {
+        if f.payload.len != 4 || (u32_at(&f.payload, 0) & 2147483647) == 0 { >> errors.new("http2: invalid WINDOW_UPDATE") }
+        << false
+    }
+    if f.typ == FRAME_RST_STREAM {
+        if f.stream_id == 0 || f.payload.len != 4 { >> errors.new("http2: invalid RST_STREAM") }
+        if f.stream_id == sid { >> errors.new("http2: stream reset " + strconv.itoa(u32_at(&f.payload, 0))) }
+        << false
+    }
+    if f.typ == FRAME_PUSH_PROMISE { >> errors.new("http2: server push is unsupported") }
+    if f.typ == FRAME_HEADERS || f.typ == FRAME_DATA {
+        if f.stream_id == 0 { >> errors.new("http2: zero stream id") }
+    }
+    if f.stream_id != sid { << false }
+    if f.typ == FRAME_HEADERS {
+        s.pending_end = (f.flags & FLAG_END_STREAM) != 0
+        s.append_headers(field_fragment(f) >>>) >>>
+        if (f.flags & FLAG_END_HEADERS) != 0 { << s.finish_headers() >>> }
+        s.pending_headers = true
+        << false
+    }
+    if f.typ == FRAME_DATA {
+        if !s.final_headers { >> errors.new("http2: DATA before final headers") }
+        data := field_fragment(f) >>>
+        if data.len > MAX_BODY_BYTES - s.body.len { >> errors.new("http2: body size limit exceeded") }
+        b := $&s.body
+        b.push_str(data)
+        << (f.flags & FLAG_END_STREAM) != 0
+    }
+    << false
+}

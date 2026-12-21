@@ -1,0 +1,1622 @@
+@xu/codegen
+// Baseline WebAssembly module emission for typed MIR (wasm32 + WASI).
+//
+// Values are i64 words, like the native backends; addresses are 32-bit
+// linear-memory offsets held in those words. Temps become wasm locals (no
+// MIR instruction takes a temp's address); locals live in a frame below the
+// stack-pointer global $sp. Every MIR function has type (i64 * nparams) ->
+// i64. Blocks are dispatched by a loop around nested blocks and br_table on
+// the block number; a jump to the next block falls through.
+//
+// Function values are table indices plus one (0 stays null). The runtime's
+// rt_syscall reaches __xu_syscall: WASI_SLOT_BASE + k calls WASI import k
+// with its arguments in a..f, WASI_SLOT_BASE + 4096 + k reads them from the
+// word array at a; -4/-5 copy/zero memory, -7 grows memory by a bytes and
+// returns the old end (or -ENOMEM). Task switches (-1) trap: wasm cannot
+// switch stacks. Other numbers fail with -ENOSYS.
+//
+// Linear memory: the runtime state block at WASM_GLOBALS, string data from
+// WASM_DATA, then the frame stack (WASM_STACK bytes, growing down) and the
+// heap, which grows the memory.
+
+#xu/rtabi
+#xu/mir
+#xu/mc
+
+const WASM_GLOBALS = 4096
+const WASM_DATA = 131072
+const WASM_STACK = 8388608
+const WASI_SLOT_BASE = 65536
+
+// Defined functions before the MIR ones.
+const WF_SYSCALL = 0
+const WF_GLOBALS = 1
+const WF_DIV = 2
+const WF_MOD = 3
+const WF_TRAP = 4
+const WF_START = 5
+const WF_FIRST_MIR = 6
+
+const WASI_PROC_EXIT = 22
+
+pub fn wasi_import_names() []string {
+    << ["args_get", "args_sizes_get", "environ_get", "environ_sizes_get", "clock_time_get", "fd_close", "fd_read", "fd_write", "fd_seek", "fd_filestat_get", "fd_readdir", "fd_prestat_get", "fd_prestat_dir_name", "path_create_directory", "path_filestat_get", "path_open", "path_readlink", "path_remove_directory", "path_rename", "path_symlink", "path_unlink_file", "poll_oneoff", "proc_exit", "random_get", "sched_yield", "fd_fdstat_get"]
+}
+
+// Parameter kinds (i = i32, l = i64) per import; every result is an i32
+// errno except proc_exit's.
+fn wasi_import_params() []string {
+    << ["ii", "ii", "ii", "ii", "ili", "i", "iiii", "iiii", "ilii", "ii", "iiili", "ii", "iii", "iii", "iiiii", "iiiiillii", "iiiiii", "iii", "iiiiii", "iiiii", "iii", "iiii", "i", "ii", "", "ii"]
+}
+
+// ===== byte encoding =====
+
+fn wu(b $&[]int, v int) {
+    $n := v
+    while n >= 128 {
+        b.push((n & 127) | 128)
+        n = n >> 7
+    }
+    b.push(n)
+}
+
+fn ws(b $&[]int, v int) {
+    $n := v
+    while true {
+        x := n & 127
+        n = n >> 7
+        if (n == 0 && (x & 64) == 0) || (n == -1 && (x & 64) != 0) {
+            b.push(x)
+            <-
+        }
+        b.push(x | 128)
+    }
+}
+
+fn wname(b $&[]int, s string) {
+    wu(b, s.len)
+    for i in 0:s.len {
+        b.push(s[i])
+    }
+}
+
+fn wbytes(b $&[]int, v &[]int) {
+    for i in 0:v.len {
+        b.push(v[i])
+    }
+}
+
+fn wsection(out $&[]int, id int, body &[]int) {
+    out.push(id)
+    wu(out, body.len)
+    wbytes(out, body)
+}
+
+fn wi32(b $&[]int, v int) {
+    b.push(0x41)
+    ws(b, v)
+}
+
+fn wi64(b $&[]int, v int) {
+    b.push(0x42)
+    ws(b, v)
+}
+
+fn wget(b $&[]int, i int) {
+    b.push(0x20)
+    wu(b, i)
+}
+
+fn wset(b $&[]int, i int) {
+    b.push(0x21)
+    wu(b, i)
+}
+
+fn wtee(b $&[]int, i int) {
+    b.push(0x22)
+    wu(b, i)
+}
+
+fn wcall(b $&[]int, f int) {
+    b.push(0x10)
+    wu(b, f)
+}
+
+// Memory access with alignment hint 0 and a non-negative offset.
+fn wmem(b $&[]int, op int, off int) {
+    b.push(op)
+    wu(b, 0)
+    wu(b, off)
+}
+
+fn wbr(b $&[]int, depth int) {
+    b.push(0x0C)
+    wu(b, depth)
+}
+
+fn wbr_if(b $&[]int, depth int) {
+    b.push(0x0D)
+    wu(b, depth)
+}
+
+fn wgget(b $&[]int, gi int) {
+    b.push(0x23)
+    wu(b, gi)
+}
+
+fn wf64_bits(b $&[]int, bits int) {
+    b.push(0x44)
+    for k in 0:8 {
+        b.push((bits >> (k * 8)) & 255)
+    }
+}
+
+fn wf32_bits(b $&[]int, bits int) {
+    b.push(0x43)
+    for k in 0:4 {
+        b.push((bits >> (k * 8)) & 255)
+    }
+}
+
+// ===== label lookup (open addressing on FNV-1a) =====
+
+struct WLabels {
+    names []string
+    slots []int
+}
+
+fn wl_hash(s &string) int {
+    $h := 2166136261
+    for i in 0:s.len {
+        h = ((h ^ s[i]) * 16777619) & 4294967295
+    }
+    << h
+}
+
+fn wl_new(names &[]string) WLabels {
+    $cap := 16
+    while cap < names.len * 2 {
+        cap = cap * 2
+    }
+    $t := WLabels{names: []string{}, slots: []int{}}
+    for i in 0:cap {
+        t.slots.push(-1)
+    }
+    for i in 0:names.len {
+        t.names.push(names[i] + "")
+        $h := wl_hash(&names[i]) & (cap - 1)
+        while t.slots[h] >= 0 {
+            h = (h + 1) & (cap - 1)
+        }
+        t.slots[h] = i
+    }
+    << t
+}
+
+fn (t &WLabels) find(s &string) int {
+    key := ~s
+    cap := t.slots.len
+    $h := wl_hash(s) & (cap - 1)
+    while t.slots[h] >= 0 {
+        if t.names[t.slots[h]] == key {
+            << t.slots[h]
+        }
+        h = (h + 1) & (cap - 1)
+    }
+    << -1
+}
+
+// ===== types =====
+
+// Type index of signature (params, results) as i/l strings, added on
+// first use.
+fn wtype(types $&[]string, params string, results string) int {
+    key := params + ">" + results
+    for i in 0:types.len {
+        if types[i] == key {
+            << i
+        }
+    }
+    types.push(key)
+    << types.len - 1
+}
+
+fn wtype_mir(types $&[]string, n int) int {
+    $p := ""
+    for i in 0:n {
+        p.push_byte(108)
+    }
+    << wtype(types, p, "l")
+}
+
+fn wval_type(b $&[]int, c int) {
+    if c == 105 {
+        b.push(0x7F)
+    } else {
+        b.push(0x7E)
+    }
+}
+
+// ===== module =====
+
+struct WCtx {
+    nimports int
+    labels WLabels
+    types []string
+    data []int
+    str_keys []string
+    str_addrs []int
+    str_slots []int
+    unresolved []string
+    fn_tab_slot []int
+    ntab_fns int
+    cpool WConstPool
+    strip_names bool
+}
+
+fn (w $&WCtx) fn_index(label &string) int {
+    i := w.labels.find(label)
+    if i < 0 {
+        << -1
+    }
+    << w.nimports + WF_FIRST_MIR + i
+}
+
+// Table index + 1 of a function value; __xu_task_entry (and anything
+// unknown) is the trap function.
+fn (w $&WCtx) fn_value(label &string) int {
+    i := w.labels.find(label)
+    if i < 0 {
+        << w.ntab_fns + 1
+    }
+    if i < w.fn_tab_slot.len && w.fn_tab_slot[i] > 0 {
+        << w.fn_tab_slot[i]
+    }
+    << w.ntab_fns + 1
+}
+
+fn wasm_str_hash(s &string) int {
+    $h := (2166136261 ^ s.len) & 4294967295
+    $step := 1
+    if s.len > 1024 {
+        step = s.len >> 9
+    }
+    $i := 0
+    while i < s.len {
+        h = ((h ^ s[i]) * 16777619) & 4294967295
+        i += step
+    }
+    if s.len > 0 {
+        h = ((h ^ s[s.len - 1]) * 16777619) & 4294967295
+    }
+    << h
+}
+
+fn wasm_rehash_strs(w $&WCtx, new_cap int) {
+    w.str_slots = []int{}
+    for _ in 0:new_cap {
+        w.str_slots.push(-1)
+    }
+    mask := new_cap - 1
+    for i in 0:w.str_keys.len {
+        $h := wasm_str_hash(&w.str_keys[i]) & mask
+        while w.str_slots[h] >= 0 {
+            h = (h + 1) & mask
+        }
+        w.str_slots[h] = i
+    }
+}
+
+fn wasm_ascii_lower(ch int) int {
+    if ch >= 65 && ch <= 90 {
+        << ch + 32
+    }
+    << ch
+}
+
+fn wasm_str_contains_ci(s &string, pat string) bool {
+    if pat.len == 0 { << true }
+    if s.len < pat.len { << false }
+    lim := s.len - pat.len + 1
+    for i in 0:lim {
+        $ok := true
+        for j in 0:pat.len {
+            if wasm_ascii_lower(s[i + j]) != wasm_ascii_lower(pat[j]) {
+                ok = false
+                <-
+            }
+        }
+        if ok { << true }
+    }
+    << false
+}
+
+fn wasm_is_cold_diag_str(s &string) bool {
+    if s.len < 6 { << false }
+    // Strictly preserve binary static blobs (e.g. boxed ZST headers containing NUL/0xFF).
+    for i in 0:s.len {
+        b := s[i]
+        if (b < 32 && b != 9 && b != 10 && b != 13) || b > 126 {
+            << false
+        }
+    }
+    << wasm_str_contains_ci(s, "panic:") ||
+       wasm_str_contains_ci(s, "assertion failed") ||
+       wasm_str_contains_ci(s, "index out of bounds") ||
+       wasm_str_contains_ci(s, "slice out of bounds") ||
+       wasm_str_contains_ci(s, "division by zero") ||
+       wasm_str_contains_ci(s, "modulo by zero") ||
+       wasm_str_contains_ci(s, "stack overflow") ||
+       wasm_str_contains_ci(s, "integer overflow") ||
+       wasm_str_contains_ci(s, "bounds check") ||
+       wasm_str_contains_ci(s, "nil pointer") ||
+       wasm_str_contains_ci(s, "unwrap on ") ||
+       wasm_str_contains_ci(s, "unreachable")
+}
+
+fn wasm_redact_diag_str(n int) string {
+    $out := ""
+    if n <= 0 { << out }
+    out.push_byte(33)
+    for _ in 1:n {
+        out.push_byte(32)
+    }
+    << out
+}
+
+fn (w $&WCtx) str_addr(s &string) int {
+    if w.strip_names && wasm_is_cold_diag_str(s) {
+        $red := wasm_redact_diag_str(s.len)
+        w.strip_names = false
+        raddr := w.str_addr(&red)
+        w.strip_names = true
+        << raddr
+    }
+    if w.str_slots.len == 0 {
+        wasm_rehash_strs(w, 64)
+    }
+    mask := w.str_slots.len - 1
+    $h := wasm_str_hash(s) & mask
+    while w.str_slots[h] >= 0 {
+        idx := w.str_slots[h]
+        if w.str_keys[idx].len == s.len && w.str_keys[idx] == *s {
+            << w.str_addrs[idx]
+        }
+        h = (h + 1) & mask
+    }
+    addr := WASM_DATA + w.data.len
+    for i in 0:s.len {
+        w.data.push(s[i])
+    }
+    w.data.push(0)
+    idx := w.str_keys.len
+    w.str_keys.push(*s + "")
+    w.str_addrs.push(addr)
+    if (idx + 1) * 2 > w.str_slots.len {
+        wasm_rehash_strs(w, w.str_slots.len * 2)
+    } else {
+        w.str_slots[h] = idx
+    }
+    << addr
+}
+
+pub fn emit_wasm_module(m &mir.Mir, cb $&mc.CodeBuffer, main_label string, exports &[]string) int {
+    << emit_wasm_module_ex(m, cb, main_label, exports, true)
+}
+
+// Builds the whole module into cb. When use_wasi is false (freestanding wasm32),
+// emits no WASI imports and drops main's return word instead of calling proc_exit.
+// Returns the number of unresolved call targets (reported on stdout).
+pub fn emit_wasm_module_ex(m &mir.Mir, cb $&mc.CodeBuffer, main_label string, exports &[]string, use_wasi bool) int {
+    << emit_wasm_module_opts(m, cb, main_label, exports, use_wasi, false)
+}
+
+pub fn emit_wasm_module_opts(m &mir.Mir, cb $&mc.CodeBuffer, main_label string, exports &[]string, use_wasi bool, strip_names bool) int {
+    $dummy_sizes := []int{}
+    << emit_wasm_module_sized(m, cb, main_label, exports, use_wasi, strip_names, $&dummy_sizes)
+}
+
+pub fn emit_wasm_module_sized(m &mir.Mir, cb $&mc.CodeBuffer, main_label string, exports &[]string, use_wasi bool, strip_names bool, out_fn_sizes $&[]int) int {
+    $imports := []string{}
+    $iparams := []string{}
+    if use_wasi {
+        imports = wasi_import_names()
+        iparams = wasi_import_params()
+    }
+    $fn_order := []int{}
+    $fn_rank := []int{}
+    wasm_compute_fn_order(m, &main_label, exports, imports.len + WF_FIRST_MIR, $&fn_order, $&fn_rank)
+    $names := []string{}
+    for pos in 0:m.fns.len {
+        names.push(m.fns[fn_order[pos]].label + "")
+    }
+    $w := WCtx{nimports: imports.len, labels: wl_new(&names), types: []string{}, data: []int{}, str_keys: []string{}, str_addrs: []int{}, str_slots: []int{}, unresolved: []string{}, fn_tab_slot: []int{}, ntab_fns: 0, cpool: wasm_build_const_pool(m), strip_names: strip_names}
+    $addr_taken := []bool{}
+    for _ in 0:m.fns.len {
+        addr_taken.push(false)
+    }
+    for fi in 0:m.fns.len {
+        f := &m.fns[fi]
+        for bi in 0:f.blocks.len {
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                if f.instrs[ii].kind == mir.MI_LOAD_FN_ADDR {
+                    tpos := w.labels.find(mir.mfn_sval_ref(f, f.instrs[ii].sym))
+                    if tpos >= 0 && tpos < addr_taken.len {
+                        addr_taken[tpos] = true
+                    }
+                }
+                if ii == f.blocks[bi].tail {
+                    <-
+                }
+                ii = f.instrs[ii].next
+            }
+        }
+    }
+    for pos in 0:m.fns.len {
+        if addr_taken[pos] {
+            w.ntab_fns += 1
+            w.fn_tab_slot.push(w.ntab_fns)
+        } else {
+            w.fn_tab_slot.push(0)
+        }
+    }
+    $import_types := []int{}
+    for i in 0:imports.len {
+        $res := "i"
+        if i == WASI_PROC_EXIT {
+            res = ""
+        }
+        import_types.push(wtype($&w.types, iparams[i] + "", res))
+    }
+    // Defined function types: syscall, globals, div, mod, trap, start.
+    $def_types := []int{}
+    def_types.push(wtype_mir($&w.types, 7))
+    def_types.push(wtype_mir($&w.types, 0))
+    def_types.push(wtype_mir($&w.types, 2))
+    def_types.push(wtype_mir($&w.types, 2))
+    def_types.push(wtype_mir($&w.types, 0))
+    def_types.push(wtype($&w.types, "", ""))
+    for pos in 0:m.fns.len {
+        def_types.push(wtype_mir($&w.types, m.fns[fn_order[pos]].nparams))
+    }
+    $export_targets := []int{}
+    for name in exports {
+        label := "_xu_main_" + name
+        pos := w.labels.find(&label)
+        if pos < 0 {
+            eprintln("wasm: missing lowered export: " + name)
+            << 1
+        }
+        export_targets.push(pos)
+        $params := ""
+        for _ in 0:m.fns[fn_order[pos]].nparams { params.push_byte(105) }
+        def_types.push(wtype($&w.types, params, "i"))
+    }
+    // Bodies first: they add call_indirect types and string data.
+    $bodies := []int{}
+    $body := []int{}
+    $sys_fn := -1
+    for pos in 0:names.len {
+        if names[pos] == rtabi.RT_WASI_SYS {
+            sys_fn = imports.len + WF_FIRST_MIR + pos
+        }
+    }
+    wasm_syscall_body($&body, imports.len, &iparams, sys_fn)
+    wu($&bodies, body.len)
+    wbytes($&bodies, &body)
+    body = [0, 0x41]
+    ws($&body, WASM_GLOBALS)
+    body.push(0xAD)
+    body.push(0x0B)
+    wu($&bodies, body.len)
+    wbytes($&bodies, &body)
+    body = []int{}
+    wasm_divmod_body($&body, false)
+    wu($&bodies, body.len)
+    wbytes($&bodies, &body)
+    body = []int{}
+    wasm_divmod_body($&body, true)
+    wu($&bodies, body.len)
+    wbytes($&bodies, &body)
+    body = [0, 0x00, 0x0B]
+    wu($&bodies, body.len)
+    wbytes($&bodies, &body)
+    body = [0]
+    main_i := w.fn_index(&main_label)
+    if main_i < 0 {
+        w.unresolved.push(main_label + "")
+        if use_wasi {
+            wi64($&body, 0)
+        }
+    } else {
+        wcall($&body, main_i)
+    }
+    if use_wasi {
+        // i32.wrap_i64
+        body.push(0xA7)
+        wcall($&body, WASI_PROC_EXIT)
+    } else if main_i >= 0 {
+        body.push(0x1A) // drop unused exit word
+    }
+    body.push(0x0B)
+    wu($&bodies, body.len)
+    wbytes($&bodies, &body)
+    out_fn_sizes.resize_zero(m.fns.len)
+    for pos in 0:m.fns.len {
+        old_fi := fn_order[pos]
+        body = []int{}
+        wasm_fn_body($&w, &m.fns[old_fi], $&body)
+        out_fn_sizes[old_fi] = body.len
+        wu($&bodies, body.len)
+        wbytes($&bodies, &body)
+    }
+    for pos in export_targets {
+        body = [0]
+        for param in 0:m.fns[fn_order[pos]].nparams {
+            wget($&body, param)
+            body.push(0xAC) // i64.extend_i32_s
+        }
+        wcall($&body, imports.len + WF_FIRST_MIR + pos)
+        body.push(0xA7) // i32.wrap_i64
+        body.push(0x0B)
+        wu($&bodies, body.len)
+        wbytes($&bodies, &body)
+    }
+
+    $out := [0, 97, 115, 109, 1, 0, 0, 0]
+    // 1 types
+    $sec := []int{}
+    wu($&sec, w.types.len)
+    for i in 0:w.types.len {
+        t := w.types[i] + ""
+        $gt := 0
+        while t[gt] != 62 {
+            gt += 1
+        }
+        sec.push(0x60)
+        wu($&sec, gt)
+        for j in 0:gt {
+            wval_type($&sec, t[j])
+        }
+        wu($&sec, t.len - gt - 1)
+        for j in gt + 1:t.len {
+            wval_type($&sec, t[j])
+        }
+    }
+    wsection($&out, 1, &sec)
+    // 2 imports
+    if imports.len > 0 {
+        sec = []int{}
+        wu($&sec, imports.len)
+        for i in 0:imports.len {
+            wname($&sec, "wasi_snapshot_preview1")
+            wname($&sec, imports[i] + "")
+            sec.push(0)
+            wu($&sec, import_types[i])
+        }
+        wsection($&out, 2, &sec)
+    }
+    // 3 functions
+    sec = []int{}
+    wu($&sec, def_types.len)
+    for i in 0:def_types.len {
+        wu($&sec, def_types[i])
+    }
+    wsection($&out, 3, &sec)
+    // 4 table: slot 0 null, address-taken MIR functions, then the trap function.
+    ntab := w.ntab_fns + 2
+    sec = [1, 0x70, 0]
+    wu($&sec, ntab)
+    wsection($&out, 4, &sec)
+    // 5 memory: initial pages cover data and the stack.
+    data_end := WASM_DATA + w.data.len
+    stack_top := (data_end + 65535) / 65536 * 65536 + WASM_STACK
+    sec = [1, 0]
+    wu($&sec, stack_top / 65536)
+    wsection($&out, 5, &sec)
+    // 6 globals: $sp + pooled immutable i64 constants
+    sec = []int{}
+    wu($&sec, 1 + w.cpool.vals.len)
+    sec.push(0x7F)
+    sec.push(1)
+    sec.push(0x41)
+    ws($&sec, stack_top)
+    sec.push(0x0B)
+    for gv in w.cpool.vals {
+        sec.push(0x7E)
+        sec.push(0)
+        wi64($&sec, gv)
+        sec.push(0x0B)
+    }
+    wsection($&out, 6, &sec)
+    // 7 exports
+    sec = []int{}
+    wu($&sec, 2 + exports.len)
+    wname($&sec, "memory")
+    sec.push(2)
+    wu($&sec, 0)
+    wname($&sec, "_start")
+    sec.push(0)
+    wu($&sec, imports.len + WF_START)
+    for i in 0:exports.len {
+        wname($&sec, exports[i] + "")
+        sec.push(0)
+        wu($&sec, imports.len + WF_FIRST_MIR + m.fns.len + i)
+    }
+    wsection($&out, 7, &sec)
+    // 9 elements: table[1..] = address-taken MIR functions, then trap.
+    sec = [1, 0, 0x41, 1, 0x0B]
+    wu($&sec, w.ntab_fns + 1)
+    for i in 0:m.fns.len {
+        if w.fn_tab_slot[i] > 0 {
+            wu($&sec, imports.len + WF_FIRST_MIR + i)
+        }
+    }
+    wu($&sec, imports.len + WF_TRAP)
+    wsection($&out, 9, &sec)
+    // 12 data count (memory.copy / memory.fill need bulk memory, not it).
+    // 10 code
+    sec = []int{}
+    wu($&sec, def_types.len)
+    wbytes($&sec, &bodies)
+    wsection($&out, 10, &sec)
+    // 11 data (MemoryPacking: omit trailing zeros and split interior zero runs >= 12B)
+    wasm_emit_packed_data_section($&out, &w.data, WASM_DATA)
+    // custom "name": function names (omitted when stripped)
+    if !strip_names {
+        $fnames := []int{}
+        wu($&fnames, imports.len + def_types.len)
+        for i in 0:imports.len {
+            wu($&fnames, i)
+            wname($&fnames, imports[i] + "")
+        }
+        stub_names := ["__xu_syscall", "__xu_globals", "__xu_div", "__xu_mod", "__xu_trap", "_start"]
+        for i in 0:stub_names.len {
+            wu($&fnames, imports.len + i)
+            wname($&fnames, stub_names[i] + "")
+        }
+        for pos in 0:m.fns.len {
+            wu($&fnames, imports.len + WF_FIRST_MIR + pos)
+            wname($&fnames, m.fns[fn_order[pos]].label + "")
+        }
+        for i in 0:exports.len {
+            wu($&fnames, imports.len + WF_FIRST_MIR + m.fns.len + i)
+            wname($&fnames, exports[i] + "")
+        }
+        sec = []int{}
+        wname($&sec, "name")
+        sec.push(1)
+        wu($&sec, fnames.len)
+        wbytes($&sec, &fnames)
+        wsection($&out, 0, &sec)
+    }
+
+    // custom "producers" (WebAssembly Tool Conventions; omitted when stripped)
+    if !strip_names {
+        sec = []int{}
+        wname($&sec, "producers")
+        wu($&sec, 2) // 2 fields: language, processed-by
+        wname($&sec, "language")
+        wu($&sec, 1)
+        wname($&sec, "Xu")
+        wname($&sec, "")
+        wname($&sec, "processed-by")
+        wu($&sec, 1)
+        wname($&sec, "xu")
+        wname($&sec, "")
+        wsection($&out, 0, &sec)
+    }
+
+    for i in 0:out.len {
+        cb.emit_u8(out[i])
+    }
+    for i in 0:w.unresolved.len {
+        println("unresolved symbol: " + w.unresolved[i])
+    }
+    << w.unresolved.len
+}
+
+// a / b or a % b with the arm64 results: x / 0 == 0, x % 0 == x,
+// INT_MIN / -1 wraps, x % -1 == 0.
+fn wasm_divmod_body(b $&[]int, is_mod bool) {
+    b.push(0)
+    // if b == 0
+    wget(b, 1)
+    b.push(0x50)
+    b.push(0x04)
+    b.push(0x40)
+    if is_mod {
+        wget(b, 0)
+    } else {
+        wi64(b, 0)
+    }
+    b.push(0x0F)
+    b.push(0x0B)
+    // if b == -1
+    wget(b, 1)
+    wi64(b, -1)
+    b.push(0x51)
+    b.push(0x04)
+    b.push(0x40)
+    if is_mod {
+        wi64(b, 0)
+    } else {
+        wi64(b, 0)
+        wget(b, 0)
+        b.push(0x7D)
+    }
+    b.push(0x0F)
+    b.push(0x0B)
+    wget(b, 0)
+    wget(b, 1)
+    if is_mod {
+        b.push(0x81)
+    } else {
+        b.push(0x7F)
+    }
+    b.push(0x0B)
+}
+
+// __xu_syscall(nr, a, b, c, d, e, f): params 0..6, local 7 is an i32.
+// Anything not handled here goes to sys_fn (the runtime's emulation of the
+// Linux system calls on WASI), or fails with -ENOSYS.
+fn wasm_syscall_body(b $&[]int, nimports int, iparams &[]string, sys_fn int) {
+    b.push(1)
+    b.push(1)
+    b.push(0x7F)
+    // -4: memory.copy(a, b, c)
+    wasm_if_nr(b, -4)
+    for i in 1:4 {
+        wget(b, i)
+        b.push(0xA7)
+    }
+    b.push(0xFC)
+    wu(b, 10)
+    b.push(0)
+    b.push(0)
+    wi64(b, 0)
+    b.push(0x0F)
+    b.push(0x0B)
+    // -5: memory.fill(a, 0, b)
+    wasm_if_nr(b, -5)
+    wget(b, 1)
+    b.push(0xA7)
+    wi32(b, 0)
+    wget(b, 2)
+    b.push(0xA7)
+    b.push(0xFC)
+    wu(b, 11)
+    b.push(0)
+    wi64(b, 0)
+    b.push(0x0F)
+    b.push(0x0B)
+    // -7: memory.grow by a bytes; old end, or -ENOMEM.
+    wasm_if_nr(b, -7)
+    wget(b, 1)
+    wi64(b, 65535)
+    b.push(0x7C)
+    wi64(b, 16)
+    b.push(0x88)
+    b.push(0xA7)
+    b.push(0x40)
+    b.push(0)
+    b.push(0x22)
+    wu(b, 7)
+    wi32(b, -1)
+    b.push(0x46)
+    b.push(0x04)
+    b.push(0x7E)
+    wi64(b, -12)
+    b.push(0x05)
+    wget(b, 7)
+    b.push(0xAD)
+    wi64(b, 16)
+    b.push(0x86)
+    b.push(0x0B)
+    b.push(0x0F)
+    b.push(0x0B)
+    // -1: task switch
+    wasm_if_nr(b, -1)
+    b.push(0x00)
+    b.push(0x0B)
+    // -2 / -3: no frame chain or code addresses to report.
+    wasm_if_nr(b, -2)
+    wi64(b, 0)
+    b.push(0x0F)
+    b.push(0x0B)
+    wasm_if_nr(b, -3)
+    wi64(b, 0)
+    b.push(0x0F)
+    b.push(0x0B)
+    for k in 0:nimports {
+        p := iparams[k] + ""
+        for mode in 0:2 {
+            if mode == 0 && p.len > 6 {
+                ->
+            }
+            wasm_if_nr(b, WASI_SLOT_BASE + mode * 4096 + k)
+            for j in 0:p.len {
+                if mode == 0 {
+                    wget(b, j + 1)
+                } else {
+                    wget(b, 1)
+                    b.push(0xA7)
+                    wmem(b, 0x29, j * 8)
+                }
+                if p[j] == 105 {
+                    b.push(0xA7)
+                }
+            }
+            wcall(b, k)
+            if k == WASI_PROC_EXIT {
+                wi64(b, 0)
+            } else {
+                b.push(0xAD)
+            }
+            b.push(0x0F)
+            b.push(0x0B)
+        }
+    }
+    if sys_fn >= 0 {
+        for i in 0:7 {
+            wget(b, i)
+        }
+        wcall(b, sys_fn)
+    } else {
+        wi64(b, -38)
+    }
+    b.push(0x0B)
+}
+
+// if (nr == v) {
+fn wasm_if_nr(b $&[]int, v int) {
+    wget(b, 0)
+    wi64(b, v)
+    b.push(0x51)
+    b.push(0x04)
+    b.push(0x40)
+}
+
+fn wasm_operand_opt(b $&[]int, w &WCtx, f &mir.MFn, plan &WasmOptPlan, v int, stack_t $&int) {
+    if v >= 0 && v < f.temps.len {
+        if *stack_t == v {
+            *stack_t = -1
+            <<
+        }
+        wget(b, plan.temp_slot[v])
+    } else if v <= -2 {
+        cval := f.consts[0 - v - 2]
+        gi := wconst_find(&w.cpool, cval)
+        if gi >= 0 {
+            wgget(b, 1 + gi)
+        } else {
+            wi64(b, cval)
+        }
+    } else {
+        wi64(b, 0)
+    }
+}
+
+fn wasm_f64_operand(b $&[]int, w &WCtx, f &mir.MFn, plan &WasmOptPlan, v int, stack_t $&int, stack_f64_t $&int) {
+    if v >= 0 && v < f.temps.len && *stack_f64_t == v {
+        *stack_f64_t = -1
+        <<
+    }
+    if v <= -2 {
+        cval := f.consts[0 - v - 2]
+        gi := wconst_find(&w.cpool, cval)
+        if gi >= 0 {
+            wgget(b, 1 + gi)
+            b.push(0xBF)
+            <<
+        }
+        if wasm_sleb_len(cval) >= 7 {
+            wf64_bits(b, cval)
+            <<
+        }
+        wi64(b, cval)
+        b.push(0xBF)
+        <<
+    }
+    wasm_operand_opt(b, w, f, plan, v, stack_t)
+    b.push(0xBF)
+}
+
+fn wasm_f32_operand(b $&[]int, w &WCtx, f &mir.MFn, plan &WasmOptPlan, v int, stack_t $&int) {
+    if v <= -2 {
+        cval := f.consts[0 - v - 2]
+        if wasm_sleb_len(cval) > 2 {
+            wf32_bits(b, cval)
+            <<
+        }
+        wi64(b, cval)
+        b.push(0xA7)
+        b.push(0xBE)
+        <<
+    }
+    wasm_operand_opt(b, w, f, plan, v, stack_t)
+    b.push(0xA7)
+    b.push(0xBE)
+}
+
+fn wasm_set_temp_opt(b $&[]int, f &mir.MFn, plan &WasmOptPlan, bi int, next_ii int, t int, stack_t $&int) {
+    if t >= 0 && t < plan.temp_uses.len && plan.temp_uses[t] > 0 {
+        if wasm_next_accepts(f, plan, bi, next_ii, t) {
+            if plan.temp_uses[t] == 1 {
+                *stack_t = t
+            } else {
+                wtee(b, plan.temp_slot[t])
+                *stack_t = t
+            }
+        } else {
+            wset(b, plan.temp_slot[t])
+        }
+    } else {
+        b.push(0x1A)
+    }
+}
+
+fn wasm_set_f64_temp_opt(b $&[]int, f &mir.MFn, plan &WasmOptPlan, bi int, next_ii int, t int, stack_t $&int, stack_f64_t $&int) {
+    if t >= 0 && t < plan.temp_uses.len && plan.temp_uses[t] > 0 {
+        if wasm_next_consumes_f64(f, plan, bi, next_ii, t) {
+            *stack_f64_t = t
+        } else {
+            b.push(0xBD)
+            wasm_set_temp_opt(b, f, plan, bi, next_ii, t, stack_t)
+        }
+    } else {
+        b.push(0x1A)
+    }
+}
+
+// i32 address of operand v plus off; returns the remaining memarg offset.
+fn wasm_addr_opt(b $&[]int, w &WCtx, f &mir.MFn, plan &WasmOptPlan, v int, off int, stack_t $&int) int {
+    wasm_operand_opt(b, w, f, plan, v, stack_t)
+    b.push(0xA7)
+    if off >= 0 && off < 1073741824 {
+        << off
+    }
+    wi32(b, off)
+    b.push(0x6A)
+    << 0
+}
+
+fn wasm_operand_u_opt(b $&[]int, w &WCtx, f &mir.MFn, plan &WasmOptPlan, v int, stack_t $&int, is_u32 bool) {
+    wasm_operand_opt(b, w, f, plan, v, stack_t)
+    if is_u32 {
+        wi64(b, 4294967295)
+        b.push(0x83)
+    }
+}
+
+fn wasm_bin_opt_u(b $&[]int, w $&WCtx, op int, skip_cmp_extend bool, is_u bool) {
+    if is_u {
+        if op == mir.BIN_SHR {
+            b.push(0x88)
+            <<
+        }
+        if op >= mir.BIN_LT && op <= mir.BIN_GE {
+            $cu := 0x54
+            if op == mir.BIN_GT { cu = 0x56 }
+            else if op == mir.BIN_LE { cu = 0x58 }
+            else if op == mir.BIN_GE { cu = 0x5A }
+            b.push(cu)
+            if !skip_cmp_extend { b.push(0xAD) }
+            <<
+        }
+    }
+    wasm_bin_opt(b, w, op, skip_cmp_extend)
+}
+
+fn wasm_bin_opt(b $&[]int, w $&WCtx, op int, skip_cmp_extend bool) {
+    if op >= mir.BIN_F32_EQ && op <= mir.BIN_F32_GE {
+        $c := 0x5B
+        if op == mir.BIN_F32_NE { c = 0x5C }
+        else if op == mir.BIN_F32_LT { c = 0x5D }
+        else if op == mir.BIN_F32_GT { c = 0x5E }
+        else if op == mir.BIN_F32_LE { c = 0x5F }
+        else if op == mir.BIN_F32_GE { c = 0x60 }
+        b.push(c)
+        if !skip_cmp_extend { b.push(0xAD) }
+        <<
+    }
+    if op >= mir.BIN_F32_ADD && op <= mir.BIN_F32_DIV {
+        b.push(0x92 + op - mir.BIN_F32_ADD)
+        b.push(0xBC)
+        b.push(0xAD)
+        <<
+    }
+    if op >= mir.BIN_FEQ && op <= mir.BIN_FGE {
+        $c := 0x61
+        if op == mir.BIN_FNE { c = 0x62 }
+        else if op == mir.BIN_FLT { c = 0x63 }
+        else if op == mir.BIN_FGT { c = 0x64 }
+        else if op == mir.BIN_FLE { c = 0x65 }
+        else if op == mir.BIN_FGE { c = 0x66 }
+        b.push(c)
+        if !skip_cmp_extend { b.push(0xAD) }
+        <<
+    }
+    if op >= mir.BIN_FADD && op <= mir.BIN_FDIV {
+        b.push(0xA0 + op - mir.BIN_FADD)
+        b.push(0xBD)
+        <<
+    }
+    if op == mir.BIN_DIV {
+        wcall(b, w.nimports + WF_DIV)
+        <<
+    }
+    if op == mir.BIN_MOD {
+        wcall(b, w.nimports + WF_MOD)
+        <<
+    }
+    $c := 0
+    if op == mir.BIN_ADD { c = 0x7C }
+    else if op == mir.BIN_SUB { c = 0x7D }
+    else if op == mir.BIN_MUL { c = 0x7E }
+    else if op == mir.BIN_AND { c = 0x83 }
+    else if op == mir.BIN_OR { c = 0x84 }
+    else if op == mir.BIN_XOR { c = 0x85 }
+    else if op == mir.BIN_SHL { c = 0x86 }
+    else if op == mir.BIN_SHR { c = 0x87 }
+    if c != 0 {
+        b.push(c)
+        <<
+    }
+    c = 0x51
+    if op == mir.BIN_NE { c = 0x52 }
+    else if op == mir.BIN_LT { c = 0x53 }
+    else if op == mir.BIN_GT { c = 0x55 }
+    else if op == mir.BIN_LE { c = 0x57 }
+    else if op == mir.BIN_GE { c = 0x59 }
+    b.push(c)
+    if !skip_cmp_extend { b.push(0xAD) }
+}
+
+fn wasm_ret_opt(b $&[]int, plan &WasmOptPlan, emit_return_op bool) {
+    if plan.frame_size > 0 {
+        wget(b, plan.fp_slot)
+        wi32(b, plan.frame_size)
+        b.push(0x6A)
+        b.push(0x24)
+        wu(b, 0)
+    }
+    if emit_return_op {
+        b.push(0x0F)
+    }
+}
+
+// Jump target depth for block t from within block bi (after closed open_blks ended).
+fn wasm_target_depth(plan &WasmOptPlan, bi int, closed int, t int) int {
+    if t > bi {
+        << plan.blk_rank[t] - closed
+    }
+    << plan.open_blks.len - closed
+}
+
+// Unconditional jump to block t from the end of block bi.
+fn wasm_goto_opt(b $&[]int, plan &WasmOptPlan, bi int, closed int, t int) {
+    if t <= bi && plan.need_bb {
+        wi32(b, plan.disp_idx[t])
+        wset(b, plan.bb_slot)
+    }
+    wbr(b, wasm_target_depth(plan, bi, closed, t))
+}
+
+// Conditional jump to block t when top-of-stack i32 != 0 (consumes i32).
+fn wasm_cond_goto_opt(b $&[]int, plan &WasmOptPlan, bi int, closed int, t int) {
+    if t <= bi && plan.need_bb {
+        b.push(0x04)
+        b.push(0x40)
+        wi32(b, plan.disp_idx[t])
+        wset(b, plan.bb_slot)
+        wbr(b, plan.open_blks.len - closed + 1)
+        b.push(0x0B)
+    } else {
+        wbr_if(b, wasm_target_depth(plan, bi, closed, t))
+    }
+}
+
+fn wasm_fn_body(w $&WCtx, f &mir.MFn, b $&[]int) {
+    plan := wasm_plan_fn(f)
+    $n_i32 := 0
+    if plan.fp_slot >= 0 { n_i32 += 1 }
+    if plan.bb_slot >= 0 { n_i32 += 1 }
+    $groups := 0
+    if plan.n_extra_i64 > 0 { groups += 1 }
+    if n_i32 > 0 { groups += 1 }
+    if plan.n_v128 > 0 { groups += 1 }
+    wu(b, groups)
+    if plan.n_extra_i64 > 0 {
+        wu(b, plan.n_extra_i64)
+        b.push(0x7E)
+    }
+    if n_i32 > 0 {
+        wu(b, n_i32)
+        b.push(0x7F)
+    }
+    if plan.n_v128 > 0 {
+        wu(b, plan.n_v128)
+        b.push(0x7B)
+    }
+    if plan.frame_size > 0 {
+        // fp = sp = sp - size
+        b.push(0x23)
+        wu(b, 0)
+        wi32(b, plan.frame_size)
+        b.push(0x6B)
+        b.push(0x22)
+        wu(b, plan.fp_slot)
+        b.push(0x24)
+        wu(b, 0)
+        for i in 0:f.nparams {
+            if i < plan.local_off.len && plan.local_off[i] >= 0 {
+                wget(b, plan.fp_slot)
+                wget(b, i)
+                wmem(b, 0x37, plan.local_off[i])
+            }
+        }
+    }
+    n := f.blocks.len
+    if n == 0 {
+        wi64(b, 0)
+        wasm_ret_opt(b, &plan, false)
+        b.push(0x0B)
+        <<
+    }
+    $stack_t := -1
+    $stack_f64_t := -1
+    $stack_i32_cond := false
+    $cond_inverted := false
+    if plan.flat_single {
+        $ii := f.blocks[0].head
+        while ii >= 0 {
+            ins := ~f.instrs[ii]
+            $nx := -1
+            if ii != f.blocks[0].tail {
+                nx = ins.next
+            }
+            wasm_instr_opt(w, f, &plan, b, &ins, 0, nx, $&stack_t, $&stack_f64_t, $&stack_i32_cond, $&cond_inverted)
+            if ii == f.blocks[0].tail {
+                <-
+            }
+            ii = ins.next
+        }
+        if plan.blk_noreturn[0] {
+            b.push(0x00)
+        } else {
+            blk := ~f.blocks[0]
+            wasm_operand_opt(b, w, f, &plan, blk.ta, $&stack_t)
+            wasm_ret_opt(b, &plan, false)
+        }
+        b.push(0x0B)
+        <<
+    }
+    m_blks := plan.open_blks.len
+    if plan.has_backedge {
+        b.push(0x03)
+        b.push(0x40)
+    }
+    for _ in 0:m_blks {
+        b.push(0x02)
+        b.push(0x40)
+    }
+    if plan.need_bb {
+        wget(b, plan.bb_slot)
+        b.push(0x0E)
+        ndisp := plan.disp_targets.len
+        wu(b, ndisp)
+        for di in 0:ndisp {
+            wu(b, plan.blk_rank[plan.disp_targets[di]])
+        }
+        wu(b, 0)
+    }
+    $closed := 0
+    for bi in 0:n {
+        if closed < m_blks && plan.open_blks[closed] == bi {
+            b.push(0x0B)
+            closed += 1
+        }
+        stack_t = -1
+        stack_f64_t = -1
+        stack_i32_cond = false
+        cond_inverted = false
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := ~f.instrs[ii]
+            $nx := -1
+            if ii != f.blocks[bi].tail {
+                nx = ins.next
+            }
+            wasm_instr_opt(w, f, &plan, b, &ins, bi, nx, $&stack_t, $&stack_f64_t, $&stack_i32_cond, $&cond_inverted)
+            if ii == f.blocks[bi].tail {
+                <-
+            }
+            ii = ins.next
+        }
+        blk := ~f.blocks[bi]
+        emit_ret := plan.has_backedge || bi != n - 1
+        if bi < plan.blk_noreturn.len && plan.blk_noreturn[bi] {
+            b.push(0x00)
+        } else if blk.tkind == mir.TKIND_RETURN {
+            wasm_operand_opt(b, w, f, &plan, blk.ta, $&stack_t)
+            wasm_ret_opt(b, &plan, emit_ret)
+        } else if blk.tkind == mir.TKIND_JUMP {
+            if blk.ta != bi + 1 {
+                wasm_goto_opt(b, &plan, bi, closed, blk.ta)
+            }
+        } else if blk.tkind == mir.TKIND_BRANCH {
+            tb := blk.tb
+            tc := blk.tc
+            nxt := bi + 1
+            if tb == nxt && tc == nxt {
+                if stack_i32_cond {
+                    b.push(0x1A)
+                    stack_i32_cond = false
+                    cond_inverted = false
+                } else if stack_t >= 0 && stack_t == blk.ta {
+                    b.push(0x1A)
+                    stack_t = -1
+                }
+            } else if tc == nxt {
+                if stack_i32_cond {
+                    stack_i32_cond = false
+                } else {
+                    wasm_operand_opt(b, w, f, &plan, blk.ta, $&stack_t)
+                    b.push(0x50)
+                    b.push(0x45)
+                }
+                wasm_cond_goto_opt(b, &plan, bi, closed, tb)
+            } else if tb == nxt {
+                if stack_i32_cond {
+                    if !cond_inverted {
+                        b.push(0x45)
+                    }
+                    stack_i32_cond = false
+                    cond_inverted = false
+                } else {
+                    wasm_operand_opt(b, w, f, &plan, blk.ta, $&stack_t)
+                    b.push(0x50)
+                }
+                wasm_cond_goto_opt(b, &plan, bi, closed, tc)
+            } else if tb > bi || !plan.need_bb {
+                if stack_i32_cond {
+                    stack_i32_cond = false
+                } else {
+                    wasm_operand_opt(b, w, f, &plan, blk.ta, $&stack_t)
+                    b.push(0x50)
+                    b.push(0x45)
+                }
+                wasm_cond_goto_opt(b, &plan, bi, closed, tb)
+                wasm_goto_opt(b, &plan, bi, closed, tc)
+            } else if tc > bi {
+                if stack_i32_cond {
+                    b.push(0x45)
+                    stack_i32_cond = false
+                } else {
+                    wasm_operand_opt(b, w, f, &plan, blk.ta, $&stack_t)
+                    b.push(0x50)
+                }
+                wasm_cond_goto_opt(b, &plan, bi, closed, tc)
+                wasm_goto_opt(b, &plan, bi, closed, tb)
+            } else {
+                if stack_i32_cond {
+                    stack_i32_cond = false
+                } else {
+                    wasm_operand_opt(b, w, f, &plan, blk.ta, $&stack_t)
+                    b.push(0x50)
+                    b.push(0x45)
+                }
+                b.push(0x04)
+                b.push(0x7F)
+                wi32(b, plan.disp_idx[tb])
+                b.push(0x05)
+                wi32(b, plan.disp_idx[tc])
+                b.push(0x0B)
+                wset(b, plan.bb_slot)
+                wbr(b, m_blks - closed)
+            }
+        } else {
+            wi64(b, 0)
+            wasm_ret_opt(b, &plan, emit_ret)
+        }
+    }
+    if plan.has_backedge {
+        b.push(0x0B)
+        b.push(0x00)
+    }
+    b.push(0x0B)
+}
+
+fn wasm_instr_opt(w $&WCtx, f &mir.MFn, plan &WasmOptPlan, b $&[]int, ins &mir.MInstr, bi int, next_ii int, stack_t $&int, stack_f64_t $&int, stack_i32_cond $&bool, cond_inverted $&bool) {
+    k := ins.kind
+    if k == mir.MI_NOP {
+        <<
+    }
+    if k == mir.MI_LOAD_LOCAL {
+        if ins.d == 16 {
+            wasm_emit_v128_local_load(f, plan, b, ins)
+            <<
+        }
+        li := ins.b
+        if li >= 0 && li < plan.scalar_slot.len && plan.scalar_slot[li] >= 0 {
+            if ins.a >= 0 && ins.a < plan.temp_uses.len && plan.temp_uses[ins.a] > 0 {
+                wget(b, plan.scalar_slot[li])
+                wasm_set_temp_opt(b, f, plan, bi, next_ii, ins.a, stack_t)
+            }
+            <<
+        }
+        $wd := ins.c
+        if wd < 0 { wd = 0 }
+        wget(b, plan.fp_slot)
+        wmem(b, 0x29, plan.local_off[li] + wd * 8)
+        wasm_set_temp_opt(b, f, plan, bi, next_ii, ins.a, stack_t)
+    } else if k == mir.MI_STORE_LOCAL {
+        if ins.d == 16 {
+            wasm_emit_v128_local_store(f, plan, b, ins)
+            <<
+        }
+        li := ins.a
+        if li >= 0 && li < plan.scalar_slot.len && plan.scalar_slot[li] >= 0 {
+            wasm_operand_opt(b, w, f, plan, ins.b, stack_t)
+            wset(b, plan.scalar_slot[li])
+            <<
+        }
+        $wd := ins.c
+        if wd < 0 { wd = 0 }
+        wget(b, plan.fp_slot)
+        wasm_operand_opt(b, w, f, plan, ins.b, stack_t)
+        wmem(b, 0x37, plan.local_off[li] + wd * 8)
+    } else if k == mir.MI_ADDR {
+        wget(b, plan.fp_slot)
+        if plan.local_off[ins.b] != 0 {
+            wi32(b, plan.local_off[ins.b])
+            b.push(0x6A)
+        }
+        b.push(0xAD)
+        wasm_set_temp_opt(b, f, plan, bi, next_ii, ins.a, stack_t)
+    } else if k == mir.MI_LOAD_PTR {
+        off := wasm_addr_opt(b, w, f, plan, ins.b, ins.c, stack_t)
+        $op := 0x29
+        if ins.d == 1 { op = 0x31 }
+        else if ins.d == -1 { op = 0x30 }
+        else if ins.d == 2 { op = 0x33 }
+        else if ins.d == -2 { op = 0x32 }
+        else if ins.d == 4 { op = 0x35 }
+        else if ins.d == -4 { op = 0x34 }
+        wmem(b, op, off)
+        wasm_set_temp_opt(b, f, plan, bi, next_ii, ins.a, stack_t)
+    } else if k == mir.MI_STORE_PTR {
+        off := wasm_addr_opt(b, w, f, plan, ins.a, ins.c, stack_t)
+        wasm_operand_opt(b, w, f, plan, ins.b, stack_t)
+        $op := 0x37
+        if ins.d == 1 || ins.d == -1 { op = 0x3C }
+        else if ins.d == 2 || ins.d == -2 { op = 0x3D }
+        else if ins.d == 4 || ins.d == -4 { op = 0x3E }
+        wmem(b, op, off)
+    } else if k == mir.MI_BIN {
+        $active_t := *stack_t
+        if *stack_f64_t >= 0 {
+            active_t = *stack_f64_t
+        }
+        $op := ins.b
+        $lhs := ins.c
+        $rhs := ins.d
+        if active_t >= 0 && rhs == active_t && lhs != active_t && wasm_bin_swap_op(op) >= 0 {
+            op = wasm_bin_swap_op(op)
+            lhs = ins.d
+            rhs = ins.c
+        }
+        fuse_cmp := wasm_is_cmp_bin(op) &&
+                    ins.a >= 0 && ins.a < plan.temp_uses.len &&
+                    plan.temp_uses[ins.a] == 1 &&
+                    !plan.blk_noreturn[bi] &&
+                    wasm_is_last_before_branch(f, bi, next_ii) &&
+                    f.blocks[bi].ta == ins.a
+        if fuse_cmp && op >= mir.BIN_EQ && op <= mir.BIN_GE &&
+           f.blocks[bi].tkind == mir.TKIND_BRANCH &&
+           f.blocks[bi].tb == bi + 1 && f.blocks[bi].tc != bi + 1 {
+            op = wasm_inv_int_cmp(op)
+            *cond_inverted = true
+        }
+        fl := op >= mir.BIN_FADD && op <= mir.BIN_FGE
+        fl32 := op >= mir.BIN_F32_ADD && op <= mir.BIN_F32_GE
+        if !fl && !fl32 && (op == mir.BIN_EQ || op == mir.BIN_NE) &&
+           ((rhs <= -2 && f.consts[0 - rhs - 2] == 0) || (lhs <= -2 && f.consts[0 - lhs - 2] == 0)) {
+            $other := lhs
+            if lhs <= -2 && f.consts[0 - lhs - 2] == 0 {
+                other = rhs
+            }
+            wasm_operand_opt(b, w, f, plan, other, stack_t)
+            b.push(0x50)
+            if op == mir.BIN_NE {
+                b.push(0x45)
+            }
+            if !fuse_cmp {
+                b.push(0xAD)
+            }
+            if fuse_cmp {
+                *stack_i32_cond = true
+            } else {
+                wasm_set_temp_opt(b, f, plan, bi, next_ii, ins.a, stack_t)
+            }
+            <<
+        }
+        is_u32 := mir.mfn_sval_eq(f, ins.sym, "u32")
+        is_u := is_u32 || mir.mfn_sval_eq(f, ins.sym, "u")
+        if is_u && (op == mir.BIN_DIV || op == mir.BIN_MOD) {
+            $rhs_nz_const := false
+            if rhs <= -2 {
+                $rc := f.consts[0 - rhs - 2]
+                if is_u32 { rc = rc & 4294967295 }
+                rhs_nz_const = rc != 0
+            }
+            if rhs_nz_const {
+                wasm_operand_u_opt(b, w, f, plan, lhs, stack_t, is_u32)
+                wasm_operand_u_opt(b, w, f, plan, rhs, stack_t, is_u32)
+                if op == mir.BIN_DIV { b.push(0x80) } else { b.push(0x82) }
+            } else {
+                if *stack_t >= 0 {
+                    wset(b, plan.temp_slot[*stack_t])
+                    *stack_t = -1
+                }
+                wasm_operand_u_opt(b, w, f, plan, rhs, stack_t, is_u32)
+                b.push(0x50)
+                b.push(0x04)
+                b.push(0x7E)
+                if op == mir.BIN_MOD {
+                    wasm_operand_u_opt(b, w, f, plan, lhs, stack_t, is_u32)
+                } else {
+                    wi64(b, 0)
+                }
+                b.push(0x05)
+                wasm_operand_u_opt(b, w, f, plan, lhs, stack_t, is_u32)
+                wasm_operand_u_opt(b, w, f, plan, rhs, stack_t, is_u32)
+                if op == mir.BIN_DIV { b.push(0x80) } else { b.push(0x82) }
+                b.push(0x0B)
+            }
+            wasm_set_temp_opt(b, f, plan, bi, next_ii, ins.a, stack_t)
+            <<
+        }
+        if fl {
+            wasm_f64_operand(b, w, f, plan, lhs, stack_t, stack_f64_t)
+            wasm_f64_operand(b, w, f, plan, rhs, stack_t, stack_f64_t)
+        } else if fl32 {
+            wasm_f32_operand(b, w, f, plan, lhs, stack_t)
+            wasm_f32_operand(b, w, f, plan, rhs, stack_t)
+        } else if is_u32 && (op == mir.BIN_SHR || (op >= mir.BIN_EQ && op <= mir.BIN_GE)) {
+            wasm_operand_u_opt(b, w, f, plan, lhs, stack_t, true)
+            if op == mir.BIN_SHR {
+                wasm_operand_opt(b, w, f, plan, rhs, stack_t)
+                wi64(b, 31)
+                b.push(0x83)
+            } else {
+                wasm_operand_u_opt(b, w, f, plan, rhs, stack_t, true)
+            }
+        } else {
+            wasm_operand_opt(b, w, f, plan, lhs, stack_t)
+            wasm_operand_opt(b, w, f, plan, rhs, stack_t)
+        }
+        if op >= mir.BIN_FADD && op <= mir.BIN_FDIV {
+            b.push(0xA0 + op - mir.BIN_FADD)
+            wasm_set_f64_temp_opt(b, f, plan, bi, next_ii, ins.a, stack_t, stack_f64_t)
+            <<
+        }
+        wasm_bin_opt_u(b, w, op, fuse_cmp, is_u)
+        if fuse_cmp {
+            *stack_i32_cond = true
+        } else {
+            wasm_set_temp_opt(b, f, plan, bi, next_ii, ins.a, stack_t)
+        }
+    } else if k == mir.MI_UN {
+        if ins.b == mir.UN_I2F {
+            wasm_operand_opt(b, w, f, plan, ins.c, stack_t)
+            b.push(0xB9)
+            wasm_set_f64_temp_opt(b, f, plan, bi, next_ii, ins.a, stack_t, stack_f64_t)
+        } else if ins.b == mir.UN_F2I {
+            // i64.trunc_sat_f64_s saturates and maps NaN to 0, like fcvtzs.
+            wasm_f64_operand(b, w, f, plan, ins.c, stack_t, stack_f64_t)
+            b.push(0xFC)
+            wu(b, 6)
+            wasm_set_temp_opt(b, f, plan, bi, next_ii, ins.a, stack_t)
+        } else if ins.b == mir.UN_FSQRT {
+            wasm_f64_operand(b, w, f, plan, ins.c, stack_t, stack_f64_t)
+            b.push(0x9F)
+            wasm_set_f64_temp_opt(b, f, plan, bi, next_ii, ins.a, stack_t, stack_f64_t)
+        } else if ins.b == mir.UN_F32_LOAD {
+            wasm_f32_operand(b, w, f, plan, ins.c, stack_t)
+            b.push(0xBB)
+            wasm_set_f64_temp_opt(b, f, plan, bi, next_ii, ins.a, stack_t, stack_f64_t)
+        } else if ins.b == mir.UN_F32_STORE {
+            wasm_f64_operand(b, w, f, plan, ins.c, stack_t, stack_f64_t)
+            b.push(0xB6)
+            b.push(0xBC)
+            b.push(0xAD)
+            wasm_set_temp_opt(b, f, plan, bi, next_ii, ins.a, stack_t)
+        } else {
+            wasm_operand_opt(b, w, f, plan, ins.c, stack_t)
+            b.push(0x00)
+            wasm_set_temp_opt(b, f, plan, bi, next_ii, ins.a, stack_t)
+        }
+    } else if k == mir.MI_COPY {
+        if ins.a >= 0 && ins.a < plan.is_v128_temp.len && plan.is_v128_temp[ins.a] {
+            wasm_emit_v128_copy(plan, b, ins)
+            <<
+        }
+        if ins.a >= 0 && ins.a < plan.temp_uses.len && plan.temp_uses[ins.a] == 0 {
+            if *stack_t >= 0 && *stack_t == ins.b {
+                *stack_t = -1
+                b.push(0x1A)
+            }
+            <<
+        }
+        wasm_operand_opt(b, w, f, plan, ins.b, stack_t)
+        wasm_set_temp_opt(b, f, plan, bi, next_ii, ins.a, stack_t)
+    } else if k == mir.MI_SELECT {
+        if *stack_t >= 0 && *stack_t == ins.c && ins.c != ins.d {
+            wasm_operand_opt(b, w, f, plan, ins.c, stack_t)
+            wasm_operand_opt(b, w, f, plan, ins.d, stack_t)
+            wasm_operand_opt(b, w, f, plan, ins.b, stack_t)
+            b.push(0x50)
+            b.push(0x45)
+        } else {
+            wasm_operand_opt(b, w, f, plan, ins.d, stack_t)
+            wasm_operand_opt(b, w, f, plan, ins.c, stack_t)
+            wasm_operand_opt(b, w, f, plan, ins.b, stack_t)
+            b.push(0x50)
+        }
+        b.push(0x1B)
+        wasm_set_temp_opt(b, f, plan, bi, next_ii, ins.a, stack_t)
+    } else if k == mir.MI_CALL || k == mir.MI_CALL_IND {
+        $a := ins.c
+        $nargs := 0
+        while a >= 0 {
+            wasm_operand_opt(b, w, f, plan, f.margs[a].v, stack_t)
+            nargs += 1
+            a = f.margs[a].next
+        }
+        if k == mir.MI_CALL_IND {
+            wasm_operand_opt(b, w, f, plan, ins.b, stack_t)
+            b.push(0xA7)
+            b.push(0x11)
+            wu(b, wtype_mir($&w.types, nargs))
+            wu(b, 0)
+        } else {
+            $idx := w.fn_index(mir.mfn_sval_ref(f, ins.sym))
+            if mir.mfn_sval_eq(f, ins.sym, "__xu_syscall") {
+                idx = w.nimports + WF_SYSCALL
+            } else if mir.mfn_sval_eq(f, ins.sym, "__xu_globals") {
+                idx = w.nimports + WF_GLOBALS
+            }
+            if idx < 0 {
+                w.unresolved.push(mir.mfn_sval(f, ins.sym))
+                idx = w.nimports + WF_TRAP
+                for i in 0:nargs {
+                    b.push(0x1A)
+                }
+            }
+            wcall(b, idx)
+        }
+        wasm_set_temp_opt(b, f, plan, bi, next_ii, ins.a, stack_t)
+    } else if k == mir.MI_STR_CONST {
+        wi64(b, w.str_addr(mir.mfn_sval_ref(f, ins.sym)))
+        wasm_set_temp_opt(b, f, plan, bi, next_ii, ins.a, stack_t)
+    } else if k == mir.MI_LOAD_FN_ADDR {
+        wi64(b, w.fn_value(mir.mfn_sval_ref(f, ins.sym)))
+        wasm_set_temp_opt(b, f, plan, bi, next_ii, ins.a, stack_t)
+    } else if k == mir.MI_VLOAD128 {
+        wasm_emit_vload128(w, f, plan, b, ins, stack_t)
+    } else if k == mir.MI_VSTORE128 {
+        wasm_emit_vstore128(w, f, plan, b, ins, stack_t)
+    } else if k == mir.MI_VBIN128 {
+        wasm_emit_vbin128(f, plan, b, ins)
+    } else if k == mir.MI_VPACK128 {
+        wasm_emit_vpack128(w, f, plan, b, ins, stack_t)
+    } else if k == mir.MI_VEXTRACT {
+        wasm_emit_vextract(f, plan, b, ins, bi, next_ii, stack_t)
+    } else {
+        // Unknown kinds are a lowering bug; trap loudly at run time.
+        b.push(0x00)
+    }
+}

@@ -1,0 +1,1243 @@
+@database/sql
+
+#errors
+#context
+#time
+#strconv
+#database/sql/driver
+
+// Go `database/sql` user API over `database/sql/driver`.
+//
+// Open takes a Driver value, not a registry name: Xu has no mutable
+// package global (same constraint as slog.SetDefault), so there is no
+// `Register`. Go's `OpenDB(Connector)` is `open_db`. DriverContext
+// is the same concrete type boxed as Connector (Gen1 cannot put
+// OpenConnector on Driver: iface forward-ref). `prepare_context` on
+// driver.Conn is Go ConnPrepareContext.
+//
+// The pool matches Go `sql.DB`: lazy Open/OpenDB, idle list, get/put
+// around Query/Exec/Ping. Query puts the conn back after the driver
+// returns (v1 Rows is a snapshot; Go holds the conn until Rows.Close
+// for streaming cursors). Tx holds a conn until Commit/Rollback.
+// DB.Prepare does not pin (Go: release after prepare, re-prepare on
+// the borrowed conn). Idle conns live on a channel because
+// `[]driver.Conn` cannot move an element by runtime index (M2b).
+// Open stores Driver+DSN and calls Driver.open (Go `dsnConnector` is
+// inlined: a second Connector impl next to the user's would collide
+// on Gen1 itable). OpenDB keeps the Connector on a cap-1 chan.
+// sql.Conn is a pool handle (per-op get/put), not a checked-out
+// exclusive box: struct@ cannot live in Conn and return to idle
+// without a dup that aliases the unique box. Close only marks
+// done. `raw` dups a checkout; drop that dup before the next
+// pool op.
+// SetMaxOpenConns(0)=unlimited; default max idle is 2.
+// Lifetime/idle-time expire on get/put (no background cleaner).
+// Idle reuse calls is_valid + reset_session (Go Validator /
+// SessionResetter). Invalid conns are closed, not returned to
+// idle. Idle queue cap is 64.
+// DB Ping/Exec/Query retry `driver.ErrBadConn` up to 3 attempts
+// (Go `maxBadConnRetries` + alwaysNewConn). Args are snapshotted
+// as cloneable wire strings because `temp` cannot be reused.
+// Tx/Stmt do not retry (bound to one conn / one prepare).
+//
+// Exec/Query take `...temp` like Go (int/string/bool/f64/time.Time/[]u8/NamedArg;
+// collect_snaps / nvs_from_snaps iterate arbitrary parameter counts via MS6 B2). Scan cannot take pointer dests
+// (`temp` 拒借用); `Rows.next` + `take` returns a local `[]temp` of Values.
+// Prepare is Go `Conn.Prepare` → `driver.Stmt`. Begin is Go `Conn.Begin`
+// → `driver.Tx`. Tx holds a dup handle to the same conn (struct@ is
+// move-only; dup shares the driver object). Isolation is the driver's:
+// rollback restores the snapshot taken at Begin.
+// QueryRow is Go-shaped: it does not throw; `Row.take` surfaces ErrNoRows
+// / query errors (Go `QueryRow` + `Scan`). sql.Rows owns a v1 snapshot
+// from `driver.RowsResult` (not Go streaming `driver.Rows`); next/take
+// walk flat cells. ColumnType* stubs return "" / ok=false at this layer.
+// Context methods borrow `&context.Context`, check `context.err`, then
+// forward (Go `PingContext` &c).
+// BeginTx with non-default isolation/read-only errors like Go when the
+// driver has no ConnBeginTx. Driver.dup is Xu-only (struct@ is move-only).
+// `Conn` is Go `sql.Conn` (dedicated pooled handle). Field `dc` is the
+// driver conn so `conn(ctx)` can match Go `DB.Conn`. Exec/Query args
+// become `[]driver.NamedValue` (Go QueryerContext). NamedArg fills
+// Name+Value; others are ordinal-only. Stmt.NumInput ≥ 0 must match
+// argc (Go). Connector.Connect borrows context. `raw` returns a dup of
+// the dedicated driver conn. ColumnType.decimal_size is Go DecimalSize.
+
+pub const LEVEL_DEFAULT = 0
+pub const LEVEL_READ_UNCOMMITTED = 1
+pub const LEVEL_READ_COMMITTED = 2
+pub const LEVEL_WRITE_COMMITTED = 3
+pub const LEVEL_REPEATABLE_READ = 4
+pub const LEVEL_SNAPSHOT = 5
+pub const LEVEL_SERIALIZABLE = 6
+pub const LEVEL_LINEARIZABLE = 7
+
+const NV_NULL = 0
+const NV_INT = 1
+const NV_STR = 2
+const NV_BOOL = 3
+const NV_FLOAT = 4
+const NV_TIME = 5
+const NV_BYTES = 6
+const MAX_CACHED_STMTS = 64
+
+const ISOLATION_NAMES [8]string = [8]string{
+    "Default",
+    "Read Uncommitted",
+    "Read Committed",
+    "Write Committed",
+    "Repeatable Read",
+    "Snapshot",
+    "Serializable",
+    "Linearizable"
+}
+
+pub struct TxOptions {
+    pub isolation int
+    pub read_only bool
+}
+
+pub struct NamedArg {
+    pub name string
+    pub value temp
+}
+
+pub struct DBStats {
+    pub max_open_connections int
+    pub open_connections int
+    pub in_use int
+    pub idle int
+    pub wait_count int
+    pub wait_duration_ns int
+    pub max_idle_closed int
+    pub max_idle_time_closed int
+    pub max_lifetime_closed int
+}
+
+struct ClosedQuery {
+    q string
+    epoch int
+}
+
+struct PoolState {
+    pub closed int
+    pub max_open int
+    pub max_idle int
+    pub num_open int
+    pub num_in_use int
+    pub wait_count int
+    pub wait_duration_ns int
+    pub max_idle_closed int
+    pub max_idle_time_closed int
+    pub max_lifetime_closed int
+    pub max_lifetime_ns int
+    pub max_idle_time_ns int
+    // A generation channel wakes all callers that observed an unavailable
+    // pool. It is replaced under st before releasing that same state token.
+    pub changed chan int
+    pub waiters int
+    idle_q []chan PooledConn
+    idle_head int
+    stmt_epoch int
+    closed_qs []ClosedQuery
+}
+
+struct StmtBox {
+    ds driver.Stmt
+}
+
+struct CachedStmt {
+    q string
+    epoch int
+    box chan StmtBox
+}
+
+struct PooledConn {
+    pub dc driver.Conn
+    pub created_ns int
+    pub idle_ns int
+    stmts []CachedStmt
+    stmt_evict int
+    epoch int
+}
+
+// Sendable wrapper: bare `chan driver.Connector` is illegal (struct@ is a
+// dynamic box). A plain struct field around it is sendable, like PooledConn.
+struct ConnSlot {
+    pub c driver.Connector
+}
+
+pub struct DB {
+    pub drv driver.Driver
+    pub dsn string
+    pub use_connector int
+    pub opener chan ConnSlot
+    pub idle chan PooledConn
+    pub st chan PoolState
+}
+
+struct ConnState {
+    closed int
+    in_tx int
+    bad int
+}
+
+pub struct Conn {
+    pub closed int
+    pub slot chan PooledConn
+    pub created_ns int
+    pub idle_ns int
+    pub idle chan PooledConn
+    pub pst chan PoolState
+    pub drv driver.Driver
+    pub dsn string
+    pub use_connector int
+    pub opener chan ConnSlot
+    ctrl chan ConnState
+}
+
+pub struct Tx {
+    pub slot chan PooledConn
+    pub dtx driver.Tx
+    pub done int
+    pub from_pool int
+    pub created_ns int
+    pub idle_ns int
+    pub idle chan PooledConn
+    pub pst chan PoolState
+    pub drv driver.Driver
+    pub dsn string
+    pub use_connector int
+    pub opener chan ConnSlot
+    from_conn int
+    conn_ctrl chan ConnState
+    conn_slot chan PooledConn
+    tx_state chan int
+}
+
+pub struct Result {
+    pub last_insert_id int
+    pub rows_affected int
+}
+
+pub struct NullInt64 {
+    pub v int
+    pub valid bool
+}
+
+pub struct NullString {
+    pub s string
+    pub valid bool
+}
+
+pub struct NullBool {
+    pub v bool
+    pub valid bool
+}
+
+pub struct NullFloat64 {
+    pub v f64
+    pub valid bool
+}
+
+pub struct NullInt32 {
+    pub v i32
+    pub valid bool
+}
+
+pub struct NullByte {
+    pub v u8
+    pub valid bool
+}
+
+pub struct NullTime {
+    pub t time.Time
+    pub valid bool
+}
+
+pub struct ColumnType {
+    pub col string
+    pub db_type string
+    pub length int
+    pub length_ok bool
+    pub nullable bool
+    pub nullable_ok bool
+    pub precision int
+    pub scale int
+    pub precision_ok bool
+}
+
+pub struct Rows {
+    pub cols []string
+    pub cells []string
+    pub cur []string
+    pub ncols int
+    pub i int
+    pub closed int
+    pub err string
+    pub has int
+    pub pooled int
+    pub idle chan PooledConn
+    pub pst chan PoolState
+    res driver.RowsResult
+    is_stream bool
+    cur_box chan driver.CursorBox
+    cur_row []string
+    col_types []string
+    hold_mode int
+    hold_slot chan PooledConn
+    parent_ctrl chan ConnState
+    parent_slot chan PooledConn
+    has_cached_stmt bool
+    stmt_q string
+    stmt_box chan StmtBox
+}
+
+pub struct Row {
+    pub cells []string
+    pub err string
+    cols []string
+}
+
+pub struct Stmt {
+    pub ds driver.Stmt
+    pub qtext string
+    pub closed int
+    pub from_db int
+    pub created_ns int
+    pub idle_ns int
+    pub idle chan PooledConn
+    pub pst chan PoolState
+    pub drv driver.Driver
+    pub dsn string
+    pub use_connector int
+    pub opener chan ConnSlot
+    num_inputs int
+    scope int
+    parent_slot chan PooledConn
+    parent_ctrl chan ConnState
+    tx_state chan int
+}
+
+pub fn named(name string, value temp) NamedArg {
+    << NamedArg{name: name + "", value: value}
+}
+
+fn default_pool_state() PoolState {
+    changed := chan int{cap: 0}
+    << PoolState{
+        closed: 0,
+        max_open: 0,
+        max_idle: 2,
+        num_open: 0,
+        num_in_use: 0,
+        wait_count: 0,
+        wait_duration_ns: 0,
+        max_idle_closed: 0,
+        max_idle_time_closed: 0,
+        max_lifetime_closed: 0,
+        max_lifetime_ns: 0,
+        max_idle_time_ns: 0,
+        changed: changed,
+        waiters: 0,
+        idle_q: []chan PooledConn{},
+        idle_head: 0,
+        stmt_epoch: 0,
+        closed_qs: []ClosedQuery{}
+    }
+}
+
+// Cancellation may leave a conservative waiter count until the next state
+// change. That only causes one unnecessary notification; it cannot lose a wake.
+fn pool_notify(s $&PoolState) {
+    if s.waiters == 0 { << }
+    previous := s.changed
+    s.changed = chan int{cap: 0}
+    s.waiters = 0
+    close(previous)
+}
+
+fn new_db(drv driver.Driver, dsn string, use_connector int, opener chan ConnSlot) DB {
+    idle := chan PooledConn{cap: 1}
+    st := chan PoolState{cap: 1}
+    st <- default_pool_state()
+    << DB{drv: drv, dsn: dsn, use_connector: use_connector, opener: opener, idle: idle, st: st}
+}
+
+fn pool_open_src(drv driver.Driver, dsn string, use_connector int, opener chan ConnSlot, ctx &context.Context) driver.Conn {
+    if use_connector != 0 {
+        select {
+            slot := <-opener {
+                c := slot.c.connect(ctx)
+                opener <- slot
+                err_msg := c.last_error()
+                if err_msg.len > 0 {
+                    _ := driver.close_conn(c)
+                    >> errors.new(err_msg)
+                }
+                << c
+            }
+            _ := <-ctx.done {
+                context.err(ctx) >>>
+                >> errors.new("context canceled")
+            }
+        }
+    }
+    d := drv.dup()
+    c := d.open(dsn + "")
+    err_msg := c.last_error()
+    if err_msg.len > 0 {
+        _ := driver.close_conn(c)
+        >> errors.new(err_msg)
+    }
+    << c
+}
+
+fn close_pooled_conn(pc PooledConn) string {
+    for i in 0:pc.stmts.len {
+        select {
+            b := <-pc.stmts[i].box {
+                _ := b.ds.close()
+            }
+            else {
+            }
+        }
+    }
+    << pc.dc.close()
+}
+
+fn pc_evict_closed_stmts(pc $&PooledConn, closed_qs &[]ClosedQuery) []StmtBox {
+    $to_close := []StmtBox{}
+    if closed_qs.len == 0 || pc.stmts.len == 0 {
+        << to_close
+    }
+    for i in 0:pc.stmts.len {
+        if pc.stmts[i].q.len == 0 {
+            ->
+        }
+        $evict := false
+        for j in 0:closed_qs.len {
+            if closed_qs[j].q == pc.stmts[i].q && closed_qs[j].epoch > pc.stmts[i].epoch {
+                evict = true
+                <-
+            }
+        }
+        if evict {
+            select {
+                b := <-pc.stmts[i].box {
+                    to_close.push(b)
+                }
+                else {
+                }
+            }
+            pc.stmts[i].q = ""
+        }
+    }
+    << to_close
+}
+
+fn pc_stmt_take(pc $&PooledConn, ctx &context.Context, q &string) StmtBox {
+    for i in 0:pc.stmts.len {
+        if pc.stmts[i].q == *q {
+            select {
+                b := <-pc.stmts[i].box {
+                    << b
+                }
+                else {
+                }
+            }
+        }
+    }
+    s := pc.dc.prepare_context(ctx, *q + "")
+    err_msg := s.last_error()
+    if err_msg.len > 0 {
+        _ := driver.close_stmt(s)
+        >> errors.new(err_msg)
+    }
+    << StmtBox{ds: s}
+}
+
+fn pc_stmt_put(pc $&PooledConn, q &string, sb StmtBox) {
+    for i in 0:pc.stmts.len {
+        if pc.stmts[i].q == *q {
+            select {
+                b := <-pc.stmts[i].box {
+                    _ := b.ds.close()
+                }
+                else {
+                }
+            }
+            pc.stmts[i].epoch = pc.epoch
+            pc.stmts[i].box <- sb
+            <<
+        }
+    }
+    for i in 0:pc.stmts.len {
+        if pc.stmts[i].q.len == 0 {
+            pc.stmts[i].q = *q + ""
+            pc.stmts[i].epoch = pc.epoch
+            pc.stmts[i].box <- sb
+            <<
+        }
+    }
+    if pc.stmts.len < MAX_CACHED_STMTS {
+        box := chan StmtBox{cap: 1}
+        box <- sb
+        pc.stmts.push(CachedStmt{q: *q + "", epoch: pc.epoch, box: box})
+        <<
+    }
+    idx := pc.stmt_evict % MAX_CACHED_STMTS
+    select {
+        b := <-pc.stmts[idx].box {
+            _ := b.ds.close()
+        }
+        else {
+        }
+    }
+    pc.stmts[idx].q = *q + ""
+    pc.stmts[idx].epoch = pc.epoch
+    pc.stmts[idx].box <- sb
+    pc.stmt_evict = (idx + 1) % MAX_CACHED_STMTS
+}
+
+fn pool_put(idle chan PooledConn, pst chan PoolState, pc PooledConn) {
+    _ := idle
+    if !pc.dc.is_valid() {
+        pool_drop(pst, pc)
+        <<
+    }
+    $s := <-pst
+    if s.num_in_use > 0 {
+        s.num_in_use = s.num_in_use - 1
+    }
+    if s.closed != 0 {
+        if s.num_open > 0 {
+            s.num_open = s.num_open - 1
+        }
+        pool_notify($&s)
+        pst <- s
+        _ := close_pooled_conn(pc)
+        <<
+    }
+    now := time.now()
+    if s.max_lifetime_ns > 0 {
+        if now - pc.created_ns >= s.max_lifetime_ns {
+            s.max_lifetime_closed = s.max_lifetime_closed + 1
+            if s.num_open > 0 {
+                s.num_open = s.num_open - 1
+            }
+            pool_notify($&s)
+            pst <- s
+            _ := close_pooled_conn(pc)
+            <<
+        }
+    }
+    idle_n := s.idle_q.len - s.idle_head
+    if s.max_idle == 0 || idle_n >= s.max_idle {
+        s.max_idle_closed = s.max_idle_closed + 1
+        if s.num_open > 0 {
+            s.num_open = s.num_open - 1
+        }
+        pool_notify($&s)
+        pst <- s
+        _ := close_pooled_conn(pc)
+        <<
+    }
+    $x := pc
+    x.idle_ns = now
+    evicted := pc_evict_closed_stmts($&x, &s.closed_qs)
+    slot := chan PooledConn{cap: 1}
+    slot <- x
+    s.idle_q.push(slot)
+    pool_notify($&s)
+    pst <- s
+    for i in 0:evicted.len {
+        _ := evicted[i].ds.close()
+    }
+}
+
+// Go: ErrBadConn conn is closed, not returned to idle.
+fn pool_drop(pst chan PoolState, pc PooledConn) {
+    $s := <-pst
+    if s.num_in_use > 0 {
+        s.num_in_use = s.num_in_use - 1
+    }
+    if s.num_open > 0 {
+        s.num_open = s.num_open - 1
+    }
+    pool_notify($&s)
+    pst <- s
+    _ := close_pooled_conn(pc)
+}
+
+fn pool_expired(s &PoolState, created_ns int, idle_ns int, now int) int {
+    if s.max_lifetime_ns > 0 {
+        if now - created_ns >= s.max_lifetime_ns {
+            << 1
+        }
+    }
+    if s.max_idle_time_ns > 0 {
+        if idle_ns > 0 {
+            if now - idle_ns >= s.max_idle_time_ns {
+                << 2
+            }
+        }
+    }
+    << 0
+}
+
+fn pool_release(idle chan PooledConn, pst chan PoolState, pc PooledConn, is_bad bool) {
+    if is_bad {
+        pool_drop(pst, pc)
+        <<
+    }
+    pool_put(idle, pst, pc)
+}
+
+fn release_stmt_box(pc $&PooledConn, q &string, sb StmtBox, keep bool) {
+    if keep {
+        pc_stmt_put(pc, q, sb)
+        <<
+    }
+    _ := sb.ds.close()
+}
+
+fn compact_idle_q(s $&PoolState) {
+    if s.idle_head >= s.idle_q.len {
+        s.idle_q = []chan PooledConn{}
+        s.idle_head = 0
+        <<
+    }
+    if s.idle_head > 64 && s.idle_head * 2 >= s.idle_q.len {
+        $next := []chan PooledConn{}
+        $i := s.idle_head
+        while i < s.idle_q.len {
+            next.push(s.idle_q[i])
+            i = i + 1
+        }
+        s.idle_q = next
+        s.idle_head = 0
+    }
+}
+
+fn pool_pop_idle(s $&PoolState) chan PooledConn {
+    slot := s.idle_q[s.idle_head]
+    s.idle_head = s.idle_head + 1
+    compact_idle_q(s)
+    << slot
+}
+
+fn pool_wait_step(pst chan PoolState, waited $&bool, wait_start $&int, ctx &context.Context) int {
+    $s := <-pst
+    if s.closed != 0 {
+        if *waited {
+            s.wait_duration_ns = s.wait_duration_ns + (time.now() - *wait_start)
+        }
+        pst <- s
+        >> errors.new("sql: database is closed")
+    }
+    if s.idle_q.len > s.idle_head {
+        pst <- s
+        << 1
+    }
+    if s.max_open > 0 && s.num_open >= s.max_open {
+        if !(*waited) {
+            s.wait_count = s.wait_count + 1
+            *wait_start = time.now()
+            *waited = true
+        }
+        changed := s.changed
+        s.waiters = s.waiters + 1
+        pst <- s
+        select {
+            _ := <-changed {
+            }
+            _ := <-ctx.done {
+                $sw := <-pst
+                sw.wait_duration_ns = sw.wait_duration_ns + (time.now() - *wait_start)
+                pst <- sw
+                context.err(ctx) >>>
+                >> errors.new("context canceled")
+            }
+        }
+        << 0
+    }
+    pst <- s
+    << 2
+}
+
+fn pool_get_src(drv driver.Driver, dsn string, use_connector int, opener chan ConnSlot, idle chan PooledConn, pst chan PoolState, ctx &context.Context) PooledConn {
+    _ := idle
+    context.err(ctx) >>>
+    $spin := 1
+    $waited := false
+    $wait_start := 0
+    while spin != 0 {
+        context.err(ctx) >>> (err) {
+            if waited {
+                $sw := <-pst
+                sw.wait_duration_ns = sw.wait_duration_ns + (time.now() - wait_start)
+                pst <- sw
+            }
+            >> err
+        }
+        $s := <-pst
+        if s.closed != 0 {
+            if waited {
+                s.wait_duration_ns = s.wait_duration_ns + (time.now() - wait_start)
+            }
+            pst <- s
+            >> errors.new("sql: database is closed")
+        }
+        if s.idle_q.len > s.idle_head {
+            slot := pool_pop_idle($&s)
+            $got := <-slot
+            now := time.now()
+            kind := pool_expired(&s, got.created_ns, got.idle_ns, now)
+            if kind != 0 {
+                if kind == 1 {
+                    s.max_lifetime_closed = s.max_lifetime_closed + 1
+                } else {
+                    s.max_idle_time_closed = s.max_idle_time_closed + 1
+                }
+                if s.num_open > 0 {
+                    s.num_open = s.num_open - 1
+                }
+                pool_notify($&s)
+                pst <- s
+                _ := close_pooled_conn(got)
+                ->
+            }
+            if waited {
+                s.wait_duration_ns = s.wait_duration_ns + (now - wait_start)
+                waited = false
+            }
+            got.epoch = s.stmt_epoch
+            s.num_in_use = s.num_in_use + 1
+            pst <- s
+            if !got.dc.is_valid() {
+                pool_drop(pst, got)
+                ->
+            }
+            rmsg := got.dc.reset_session(ctx)
+            if rmsg.len > 0 {
+                pool_drop(pst, got)
+                ->
+            }
+            << got
+        }
+        if s.max_open > 0 && s.num_open >= s.max_open {
+            if !waited {
+                s.wait_count = s.wait_count + 1
+                wait_start = time.now()
+                waited = true
+            }
+            changed := s.changed
+            s.waiters = s.waiters + 1
+            pst <- s
+            select {
+                _ := <-changed {
+                }
+                _ := <-ctx.done {
+                    $sw := <-pst
+                    sw.wait_duration_ns = sw.wait_duration_ns + (time.now() - wait_start)
+                    pst <- sw
+                    context.err(ctx) >>>
+                    >> errors.new("context canceled")
+                }
+            }
+            ->
+        }
+        if waited {
+            s.wait_duration_ns = s.wait_duration_ns + (time.now() - wait_start)
+            waited = false
+        }
+        epoch := s.stmt_epoch
+        s.num_open = s.num_open + 1
+        s.num_in_use = s.num_in_use + 1
+        pst <- s
+        c := pool_open_src(drv, dsn + "", use_connector, opener, ctx) >>> (err) {
+            $s2 := <-pst
+            if s2.num_in_use > 0 { s2.num_in_use = s2.num_in_use - 1 }
+            if s2.num_open > 0 { s2.num_open = s2.num_open - 1 }
+            pool_notify($&s2)
+            pst <- s2
+            >> err
+        }
+        now := time.now()
+        << PooledConn{dc: c, created_ns: now, idle_ns: 0, stmts: []CachedStmt{}, stmt_evict: 0, epoch: epoch}
+    }
+    >> errors.new("sql: database is closed")
+}
+
+fn pool_get(db &DB, ctx &context.Context) PooledConn {
+    << pool_get_src(db.drv.dup(), db.dsn + "", db.use_connector, db.opener, db.idle, db.st, ctx) >>>
+}
+
+fn pool_get_stmt(s &Stmt, ctx &context.Context) PooledConn {
+    << pool_get_src(s.drv.dup(), s.dsn + "", s.use_connector, s.opener, s.idle, s.pst, ctx) >>>
+}
+
+fn pool_trim_idle(idle chan PooledConn, pst chan PoolState) {
+    _ := idle
+    $to_close := []chan PooledConn{}
+    $s := <-pst
+    while s.idle_q.len - s.idle_head > s.max_idle {
+        slot := s.idle_q[s.idle_head]
+        s.idle_head = s.idle_head + 1
+        to_close.push(slot)
+        if s.num_open > 0 {
+            s.num_open = s.num_open - 1
+        }
+        s.max_idle_closed = s.max_idle_closed + 1
+    }
+    compact_idle_q($&s)
+    if to_close.len > 0 {
+        pool_notify($&s)
+    }
+    pst <- s
+    for i in 0:to_close.len {
+        pc := <-to_close[i]
+        _ := close_pooled_conn(pc)
+    }
+}
+
+struct NvSnap {
+    name string
+    ordinal int
+    kind int
+    i_val int
+    f_val f64
+    b_val bool
+    s_val string
+    bs_val []u8
+    t_val time.Time
+}
+
+fn clone_u8s(src &[]u8) []u8 {
+    $out := []u8{}
+    if src.len == 0 { << out }
+    out.reserve(src.len)
+    for i in 0:src.len {
+        out.push(src[i])
+    }
+    << out
+}
+
+fn snap_null(nm string, ord int) NvSnap {
+    << NvSnap{name: nm, ordinal: ord, kind: NV_NULL, i_val: 0, f_val: 0.0, b_val: false, s_val: "", bs_val: []u8{}, t_val: time.unix(0, 0)}
+}
+
+fn snap_int(nm string, ord int, v int) NvSnap {
+    << NvSnap{name: nm, ordinal: ord, kind: NV_INT, i_val: v, f_val: 0.0, b_val: false, s_val: "", bs_val: []u8{}, t_val: time.unix(0, 0)}
+}
+
+fn snap_str(nm string, ord int, v string) NvSnap {
+    << NvSnap{name: nm, ordinal: ord, kind: NV_STR, i_val: 0, f_val: 0.0, b_val: false, s_val: v + "", bs_val: []u8{}, t_val: time.unix(0, 0)}
+}
+
+fn snap_bool(nm string, ord int, v bool) NvSnap {
+    << NvSnap{name: nm, ordinal: ord, kind: NV_BOOL, i_val: 0, f_val: 0.0, b_val: v, s_val: "", bs_val: []u8{}, t_val: time.unix(0, 0)}
+}
+
+fn snap_float(nm string, ord int, v f64) NvSnap {
+    << NvSnap{name: nm, ordinal: ord, kind: NV_FLOAT, i_val: 0, f_val: v, b_val: false, s_val: "", bs_val: []u8{}, t_val: time.unix(0, 0)}
+}
+
+fn snap_time(nm string, ord int, v time.Time) NvSnap {
+    << NvSnap{name: nm, ordinal: ord, kind: NV_TIME, i_val: 0, f_val: 0.0, b_val: false, s_val: "", bs_val: []u8{}, t_val: v}
+}
+
+fn snap_bytes(nm string, ord int, v []u8) NvSnap {
+    << NvSnap{name: nm, ordinal: ord, kind: NV_BYTES, i_val: 0, f_val: 0.0, b_val: false, s_val: "", bs_val: clone_u8s(&v), t_val: time.unix(0, 0)}
+}
+
+fn snap_from_val(nm string, ord int, val temp) NvSnap {
+    if val is int { << snap_int(nm, ord, val as int) }
+    if val is string { << snap_str(nm, ord, val as string) }
+    if val is bool { << snap_bool(nm, ord, val as bool) }
+    if val is f64 { << snap_float(nm, ord, val as f64) }
+    if val is time.Time { << snap_time(nm, ord, val as time.Time) }
+    if val is []u8 { << snap_bytes(nm, ord, val as []u8) }
+    << snap_null(nm, ord)
+}
+
+fn nvs_from_snaps(snaps &[]NvSnap) []driver.NamedValue {
+    $out := []driver.NamedValue{}
+    if snaps.len == 0 { << out }
+    out.reserve(snaps.len)
+    for i in 0:snaps.len {
+        nm := snaps[i].name + ""
+        ord := snaps[i].ordinal
+        k := snaps[i].kind
+        if k == NV_INT {
+            out.push(driver.NamedValue{name: nm, ordinal: ord, value: snaps[i].i_val})
+        } else if k == NV_STR {
+            out.push(driver.NamedValue{name: nm, ordinal: ord, value: snaps[i].s_val + ""})
+        } else if k == NV_BOOL {
+            out.push(driver.NamedValue{name: nm, ordinal: ord, value: snaps[i].b_val})
+        } else if k == NV_FLOAT {
+            out.push(driver.NamedValue{name: nm, ordinal: ord, value: snaps[i].f_val})
+        } else if k == NV_TIME {
+            out.push(driver.NamedValue{name: nm, ordinal: ord, value: snaps[i].t_val})
+        } else if k == NV_BYTES {
+            out.push(driver.NamedValue{name: nm, ordinal: ord, value: clone_u8s(&snaps[i].bs_val)})
+        } else {
+            out.push(driver.NamedValue{name: nm, ordinal: ord, value: driver.Null{}})
+        }
+    }
+    << out
+}
+
+fn named_payload(na NamedArg) temp {
+    if na.value is int { << na.value as int }
+    if na.value is i32 { << int(na.value as i32) }
+    if na.value is i64 { << int(na.value as i64) }
+    if na.value is u8 { << int(na.value as u8) }
+    if na.value is u32 { << int(na.value as u32) }
+    if na.value is string { << na.value as string }
+    if na.value is bool { << na.value as bool }
+    if na.value is f64 { << na.value as f64 }
+    if na.value is time.Time { << na.value as time.Time }
+    if na.value is []u8 { << na.value as []u8 }
+    if na.value is driver.Null { << driver.Null{} }
+    if na.value is NullInt64 {
+        x := na.value as NullInt64
+        if x.valid { << x.v }
+        << driver.Null{}
+    }
+    if na.value is NullString {
+        x := na.value as NullString
+        if x.valid { << x.s }
+        << driver.Null{}
+    }
+    if na.value is NullBool {
+        x := na.value as NullBool
+        if x.valid { << x.v }
+        << driver.Null{}
+    }
+    if na.value is NullFloat64 {
+        x := na.value as NullFloat64
+        if x.valid { << x.v }
+        << driver.Null{}
+    }
+    if na.value is NullInt32 {
+        x := na.value as NullInt32
+        if x.valid { << int(x.v) }
+        << driver.Null{}
+    }
+    if na.value is NullByte {
+        x := na.value as NullByte
+        if x.valid { << int(x.v) }
+        << driver.Null{}
+    }
+    if na.value is NullTime {
+        x := na.value as NullTime
+        if x.valid { << x.t }
+        << driver.Null{}
+    }
+    >> errors.new("sql: unsupported argument type")
+}
+
+// Convert `...temp` -> typed cloneable snaps (retry needs a second `[]NamedValue`).
+fn collect_snaps(args []temp) []NvSnap {
+    $out := []NvSnap{}
+    if args.len == 0 { << out }
+    out.reserve(args.len)
+    for i in 0:args.len {
+        ord := i + 1
+        if args[i] is NamedArg {
+            na := args[i] as NamedArg
+            nm := na.name + ""
+            val := named_payload(na) >>>
+            out.push(snap_from_val(nm, ord, val))
+        } else if args[i] is int {
+            out.push(snap_int("", ord, args[i] as int))
+        } else if args[i] is i32 {
+            out.push(snap_int("", ord, int(args[i] as i32)))
+        } else if args[i] is i64 {
+            out.push(snap_int("", ord, int(args[i] as i64)))
+        } else if args[i] is u8 {
+            out.push(snap_int("", ord, int(args[i] as u8)))
+        } else if args[i] is u32 {
+            out.push(snap_int("", ord, int(args[i] as u32)))
+        } else if args[i] is string {
+            out.push(snap_str("", ord, args[i] as string))
+        } else if args[i] is bool {
+            out.push(snap_bool("", ord, args[i] as bool))
+        } else if args[i] is f64 {
+            out.push(snap_float("", ord, args[i] as f64))
+        } else if args[i] is time.Time {
+            out.push(snap_time("", ord, args[i] as time.Time))
+        } else if args[i] is []u8 {
+            out.push(snap_bytes("", ord, args[i] as []u8))
+        } else if args[i] is driver.Null {
+            out.push(snap_null("", ord))
+        } else if args[i] is NullInt64 {
+            x := args[i] as NullInt64
+            if x.valid { out.push(snap_int("", ord, x.v)) }
+            else { out.push(snap_null("", ord)) }
+        } else if args[i] is NullString {
+            x := args[i] as NullString
+            if x.valid { out.push(snap_str("", ord, x.s)) }
+            else { out.push(snap_null("", ord)) }
+        } else if args[i] is NullBool {
+            x := args[i] as NullBool
+            if x.valid { out.push(snap_bool("", ord, x.v)) }
+            else { out.push(snap_null("", ord)) }
+        } else if args[i] is NullFloat64 {
+            x := args[i] as NullFloat64
+            if x.valid { out.push(snap_float("", ord, x.v)) }
+            else { out.push(snap_null("", ord)) }
+        } else if args[i] is NullInt32 {
+            x := args[i] as NullInt32
+            if x.valid { out.push(snap_int("", ord, int(x.v))) }
+            else { out.push(snap_null("", ord)) }
+        } else if args[i] is NullByte {
+            x := args[i] as NullByte
+            if x.valid { out.push(snap_int("", ord, int(x.v))) }
+            else { out.push(snap_null("", ord)) }
+        } else if args[i] is NullTime {
+            x := args[i] as NullTime
+            if x.valid { out.push(snap_time("", ord, x.t)) }
+            else { out.push(snap_null("", ord)) }
+        } else {
+            >> errors.new("sql: unsupported argument type")
+        }
+    }
+    << out
+}
+
+fn collect_nvs_direct(args []temp) []driver.NamedValue {
+    $out := []driver.NamedValue{}
+    if args.len == 0 { << out }
+    out.reserve(args.len)
+    for i in 0:args.len {
+        ord := i + 1
+        if args[i] is NamedArg {
+            na := args[i] as NamedArg
+            nm := na.name + ""
+            val := named_payload(na) >>>
+            out.push(driver.NamedValue{name: nm, ordinal: ord, value: val})
+        } else if args[i] is int {
+            out.push(driver.NamedValue{name: "", ordinal: ord, value: args[i] as int})
+        } else if args[i] is i32 {
+            out.push(driver.NamedValue{name: "", ordinal: ord, value: int(args[i] as i32)})
+        } else if args[i] is i64 {
+            out.push(driver.NamedValue{name: "", ordinal: ord, value: int(args[i] as i64)})
+        } else if args[i] is u8 {
+            out.push(driver.NamedValue{name: "", ordinal: ord, value: int(args[i] as u8)})
+        } else if args[i] is u32 {
+            out.push(driver.NamedValue{name: "", ordinal: ord, value: int(args[i] as u32)})
+        } else if args[i] is string {
+            out.push(driver.NamedValue{name: "", ordinal: ord, value: args[i] as string})
+        } else if args[i] is bool {
+            out.push(driver.NamedValue{name: "", ordinal: ord, value: args[i] as bool})
+        } else if args[i] is f64 {
+            out.push(driver.NamedValue{name: "", ordinal: ord, value: args[i] as f64})
+        } else if args[i] is time.Time {
+            out.push(driver.NamedValue{name: "", ordinal: ord, value: args[i] as time.Time})
+        } else if args[i] is []u8 {
+            out.push(driver.NamedValue{name: "", ordinal: ord, value: args[i] as []u8})
+        } else if args[i] is driver.Null {
+            out.push(driver.NamedValue{name: "", ordinal: ord, value: driver.Null{}})
+        } else if args[i] is NullInt64 {
+            x := args[i] as NullInt64
+            if x.valid { out.push(driver.NamedValue{name: "", ordinal: ord, value: x.v}) }
+            else { out.push(driver.NamedValue{name: "", ordinal: ord, value: driver.Null{}}) }
+        } else if args[i] is NullString {
+            x := args[i] as NullString
+            if x.valid { out.push(driver.NamedValue{name: "", ordinal: ord, value: x.s}) }
+            else { out.push(driver.NamedValue{name: "", ordinal: ord, value: driver.Null{}}) }
+        } else if args[i] is NullBool {
+            x := args[i] as NullBool
+            if x.valid { out.push(driver.NamedValue{name: "", ordinal: ord, value: x.v}) }
+            else { out.push(driver.NamedValue{name: "", ordinal: ord, value: driver.Null{}}) }
+        } else if args[i] is NullFloat64 {
+            x := args[i] as NullFloat64
+            if x.valid { out.push(driver.NamedValue{name: "", ordinal: ord, value: x.v}) }
+            else { out.push(driver.NamedValue{name: "", ordinal: ord, value: driver.Null{}}) }
+        } else if args[i] is NullInt32 {
+            x := args[i] as NullInt32
+            if x.valid { out.push(driver.NamedValue{name: "", ordinal: ord, value: int(x.v)}) }
+            else { out.push(driver.NamedValue{name: "", ordinal: ord, value: driver.Null{}}) }
+        } else if args[i] is NullByte {
+            x := args[i] as NullByte
+            if x.valid { out.push(driver.NamedValue{name: "", ordinal: ord, value: int(x.v)}) }
+            else { out.push(driver.NamedValue{name: "", ordinal: ord, value: driver.Null{}}) }
+        } else if args[i] is NullTime {
+            x := args[i] as NullTime
+            if x.valid { out.push(driver.NamedValue{name: "", ordinal: ord, value: x.t}) }
+            else { out.push(driver.NamedValue{name: "", ordinal: ord, value: driver.Null{}}) }
+        } else {
+            >> errors.new("sql: unsupported argument type")
+        }
+    }
+    << out
+}
+
+fn stmt_arity(s &Stmt, n int) int {
+    $want := -1
+    if s.from_db != 0 {
+        want = s.num_inputs
+    } else {
+        want = s.ds.num_input()
+    }
+    if want >= 0 {
+        if n != want {
+            >> errors.new("sql: expected " + str(want) + " arguments, got " + str(n))
+        }
+    }
+    << 0
+}
+
+pub fn open(d driver.Driver, name string) DB {
+    held := d.dup()
+    opener := chan ConnSlot{cap: 1}
+    << new_db(held, name + "", 0, opener)
+}
+
+pub fn open_db(c driver.Connector) DB {
+    d := c.driver()
+    opener := chan ConnSlot{cap: 1}
+    opener <- ConnSlot{c: c}
+    << new_db(d, "", 1, opener)
+}
+
+pub fn open_db_context(ctx &context.Context, c driver.Connector) DB {
+    context.err(ctx) >>>
+    << open_db(c)
+}
+
+fn clone_strs(src &[]string) []string {
+    $out := []string{}
+    $i := 0
+    while i < src.len {
+        out.push(src[i] + "")
+        i = i + 1
+    }
+    << out
+}
+
+fn conn_restow_raw(ctrl chan ConnState, slot chan PooledConn, idle chan PooledConn, pst chan PoolState, pc PooledConn, bad bool) {
+    $cs := <-ctrl
+    if bad {
+        cs.bad = 1
+        ctrl <- cs
+        pool_drop(pst, pc)
+        <<
+    }
+    if cs.closed != 0 {
+        ctrl <- cs
+        pool_put(idle, pst, pc)
+        <<
+    }
+    slot <- pc
+    ctrl <- cs
+}
+
+fn wrap_rows_held(out_in driver.RowsResult, idle chan PooledConn, pst chan PoolState, hold_mode int, hold_slot chan PooledConn, parent_ctrl chan ConnState, parent_slot chan PooledConn, has_cached_stmt bool, stmt_q string, stmt_box chan StmtBox) Rows {
+    $out := out_in
+    nc := out.ncols
+    msg := out.err + ""
+    cols := clone_strs(&out.columns)
+    col_types := out.column_types()
+    $is_stream := out.has_stream()
+    cb := chan driver.CursorBox{cap: 1}
+    if is_stream {
+        cb <- out.take_cursor()
+    }
+    << Rows{
+        cols: cols,
+        cells: []string{},
+        cur: []string{},
+        ncols: nc,
+        i: 0,
+        closed: 0,
+        err: msg,
+        has: 0,
+        pooled: 0,
+        idle: idle,
+        pst: pst,
+        res: out,
+        is_stream: is_stream,
+        cur_box: cb,
+        cur_row: []string{},
+        col_types: col_types,
+        hold_mode: hold_mode,
+        hold_slot: hold_slot,
+        parent_ctrl: parent_ctrl,
+        parent_slot: parent_slot,
+        has_cached_stmt: has_cached_stmt,
+        stmt_q: stmt_q,
+        stmt_box: stmt_box
+    }
+}
+
+fn wrap_rows(out driver.RowsResult, idle chan PooledConn, pst chan PoolState) Rows {
+    << wrap_rows_held(out, idle, pst, 0, chan PooledConn{cap: 1}, chan ConnState{cap: 1}, chan PooledConn{cap: 1}, false, "", chan StmtBox{cap: 1})
+}
+
+fn drop_rows_with_bad(r $&Rows, is_bad bool) {
+    if r.closed != 0 {
+        <<
+    }
+    r.closed = 1
+    $close_err := ""
+    if r.is_stream {
+        select {
+            b := <-r.cur_box {
+                close_err = driver.close_cursor(b)
+            }
+            else {
+            }
+        }
+    }
+    bad := is_bad || driver.is_bad_conn(close_err)
+    $has_pc := false
+    $pc := PooledConn{dc: driver.Conn(SqlNullConn{}), created_ns: 0, idle_ns: 0, stmts: []CachedStmt{}, stmt_evict: 0, epoch: 0}
+    if r.hold_mode != 0 {
+        select {
+            got := <-r.hold_slot {
+                pc = got
+                has_pc = true
+            }
+            else {
+            }
+        }
+    }
+    if r.has_cached_stmt {
+        select {
+            sb := <-r.stmt_box {
+                release_stmt_box($&pc, &r.stmt_q, sb, has_pc && !bad)
+            }
+            else {
+            }
+        }
+        r.has_cached_stmt = false
+    }
+    hm := r.hold_mode
+    r.hold_mode = 0
+    if !has_pc {
+        <<
+    }
+    if hm == 1 {
+        pool_release(r.idle, r.pst, pc, bad)
+        <<
+    }
+    if hm == 2 {
+        conn_restow_raw(r.parent_ctrl, r.parent_slot, r.idle, r.pst, pc, bad)
+        <<
+    }
+    r.parent_slot <- pc
+}
+
+fn drop_rows(r $&Rows) {
+    drop_rows_with_bad(r, false)
+}
+
+fn take_query(out driver.RowsResult, idle chan PooledConn, pst chan PoolState) Rows {
+    if out.err.len > 0 {
+        >> errors.new(out.err + "")
+    }
+    << wrap_rows(out, idle, pst)
+}

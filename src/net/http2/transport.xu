@@ -1,0 +1,958 @@
+@net/http2
+
+#crypto/tls
+#errors
+#net
+#strconv
+
+pub struct ClientConfig {
+    pub dial_timeout_ns int
+    pub io_timeout_ns int
+}
+
+pub fn default_client_config() ClientConfig {
+    << ClientConfig{dial_timeout_ns: DEFAULT_TLS_TIMEOUT_NS, io_timeout_ns: DEFAULT_TLS_TIMEOUT_NS}
+}
+
+struct H2State {
+    next_sid int
+    rbuf string
+    rpos int
+    dyn_dec HpackTable
+    dyn_enc HpackTable
+    enc_size_update bool
+    active_sids []int
+    active_states []ResponseState
+    stream_send_wins []int
+    stream_recv_unacked []int
+    done_sids []int
+    done_resps []Response
+    conn_send_win int
+    conn_recv_unacked int
+    peer_max_frame int
+    peer_init_win int
+    pending_header_sid int
+    goaway_seen bool
+    closed bool
+}
+
+pub struct TcpClient {
+    c net.Conn
+    pub timeout_ns int
+    st H2State
+}
+
+pub struct TlsClient {
+    c tls.Conn
+    pub timeout_ns int
+    st H2State
+}
+
+fn h2_state_new() H2State {
+    << H2State{
+        next_sid: 1,
+        rbuf: "",
+        rpos: 0,
+        dyn_dec: hpack_table_new(DEFAULT_HPACK_TABLE_SIZE),
+        dyn_enc: hpack_table_new(DEFAULT_HPACK_TABLE_SIZE),
+        enc_size_update: false,
+        active_sids: []int{},
+        active_states: []ResponseState{},
+        stream_send_wins: []int{},
+        stream_recv_unacked: []int{},
+        done_sids: []int{},
+        done_resps: []Response{},
+        conn_send_win: DEFAULT_WINDOW_SIZE,
+        conn_recv_unacked: 0,
+        peer_max_frame: DEFAULT_MAX_FRAME_SIZE,
+        peer_init_win: DEFAULT_WINDOW_SIZE,
+        pending_header_sid: 0,
+        goaway_seen: false,
+        closed: false
+    }
+}
+
+fn find_sid_idx(sids &[]int, sid int) int {
+    for i in 0:sids.len {
+        if sids[i] == sid { << i }
+    }
+    << -1
+}
+
+fn remove_int_from(arr &[]int, idx int) []int {
+    $out := []int{}
+    for i in 0:arr.len {
+        if i != idx { out.push(arr[i]) }
+    }
+    << out
+}
+
+fn remove_state_from(arr &[]ResponseState, idx int) []ResponseState {
+    $out := []ResponseState{}
+    for i in 0:arr.len {
+        if i != idx { out.push(clone_response_state(&arr[i])) }
+    }
+    << out
+}
+
+fn remove_resp_from(arr &[]Response, idx int) []Response {
+    $out := []Response{}
+    for i in 0:arr.len {
+        if i != idx { out.push(clone_response(&arr[i])) }
+    }
+    << out
+}
+
+fn apply_peer_window_delta(stream_wins $&[]int, delta int) int {
+    for i in 0:stream_wins.len {
+        next := stream_wins[i] + delta
+        if next > 2147483647 {
+            >> errors.new("http2: SETTINGS_INITIAL_WINDOW_SIZE flow control overflow")
+        }
+        stream_wins[i] = next
+    }
+    << 0
+}
+
+fn apply_peer_settings_block(f &Frame, dyn_enc $&HpackTable, enc_size_update $&bool, peer_max_frame $&int, peer_init_win $&int, stream_wins $&[]int) int {
+    validate_settings(f) >>>
+    $off := 0
+    while off < f.payload.len {
+        id := ((f.payload[off] & 255) << 8) | (f.payload[off + 1] & 255)
+        value := u32_at(&f.payload, off + 2)
+        if id == SETTINGS_HEADER_TABLE_SIZE {
+            $cap_sz := value
+            if cap_sz > DEFAULT_HPACK_TABLE_SIZE { cap_sz = DEFAULT_HPACK_TABLE_SIZE }
+            dyn_enc.set_max_size(cap_sz)
+            *enc_size_update = true
+        } else if id == SETTINGS_INITIAL_WINDOW_SIZE {
+            delta := value - *peer_init_win
+            apply_peer_window_delta(stream_wins, delta) >>>
+            *peer_init_win = value
+        } else if id == SETTINGS_MAX_FRAME_SIZE {
+            *peer_max_frame = value
+        }
+        off += 6
+    }
+    << 0
+}
+
+fn build_post_header_lists(content_type string, authorization string, extra_names []string, extra_vals []string, out_names $&[]string, out_vals $&[]string) int {
+    if extra_names.len != extra_vals.len {
+        >> errors.new("http2: header names/values length mismatch")
+    }
+    out_names.push("content-type")
+    out_vals.push(content_type)
+    if authorization.len > 0 {
+        out_names.push("authorization")
+        out_vals.push(authorization)
+    }
+    for i in 0:extra_names.len {
+        out_names.push(extra_names[i] + "")
+        out_vals.push(extra_vals[i] + "")
+    }
+    << 0
+}
+
+fn err_response(msg string) Response {
+    st := response_state()
+    << response_result(&st, false, msg)
+}
+
+fn (st $&H2State) reset_closed() {
+    st.closed = true
+    st.rbuf = ""
+    st.rpos = 0
+}
+
+fn (st $&H2State) fail_streams(message string) {
+    for i in 0:st.active_sids.len {
+        st.done_sids.push(st.active_sids[i])
+        st.done_resps.push(response_result(&st.active_states[i], false, message))
+    }
+    st.active_sids = []int{}
+    st.active_states = []ResponseState{}
+    st.stream_send_wins = []int{}
+    st.stream_recv_unacked = []int{}
+}
+
+fn (st $&H2State) take_done_or_err(sid int, fallback_err string) Response {
+    didx := find_sid_idx(&st.done_sids, sid)
+    if didx >= 0 {
+        out := clone_response(&st.done_resps[didx])
+        st.done_sids = remove_int_from(&st.done_sids, didx)
+        st.done_resps = remove_resp_from(&st.done_resps, didx)
+        << out
+    }
+    << err_response(fallback_err)
+}
+
+fn (st $&H2State) stream_wait_status(sid int) int {
+    if find_sid_idx(&st.done_sids, sid) >= 0 { << 1 }
+    if find_sid_idx(&st.active_sids, sid) < 0 { << 2 }
+    << 0
+}
+
+fn (st $&H2State) finish_wait_status(sid int, status int, missing_msg string) Response {
+    if status == 1 { << st.take_done_or_err(sid, "") }
+    << err_response(missing_msg)
+}
+
+fn (st $&H2State) complete_active_stream(idx int, ok bool, msg string) {
+    sid := st.active_sids[idx]
+    resp := response_result(&st.active_states[idx], ok, msg)
+    st.active_sids = remove_int_from(&st.active_sids, idx)
+    st.active_states = remove_state_from(&st.active_states, idx)
+    st.stream_send_wins = remove_int_from(&st.stream_send_wins, idx)
+    st.stream_recv_unacked = remove_int_from(&st.stream_recv_unacked, idx)
+    st.done_sids.push(sid)
+    st.done_resps.push(resp)
+}
+
+fn (st $&H2State) prepare_read(need int) int {
+    avail := st.rbuf.len - st.rpos
+    if avail >= need { << 0 }
+    if st.rpos > 0 {
+        if avail <= 0 {
+            st.rbuf = ""
+            st.rpos = 0
+        } else {
+            st.rbuf = st.rbuf[st.rpos:st.rbuf.len]
+            st.rpos = 0
+        }
+    }
+    << 1
+}
+
+fn (st $&H2State) next_want(need int) int {
+    avail := st.rbuf.len - st.rpos
+    if avail >= need { << 0 }
+    missing := need - avail
+    $want := 16384
+    if missing > want { want = missing }
+    << want
+}
+
+fn (st $&H2State) append_chunk(chunk string, want int) int {
+    if chunk.len == 0 { >> errors.new("http2: unexpected EOF") }
+    if chunk.len > want { >> errors.new("http2: invalid read progress") }
+    rb := $&st.rbuf
+    rb.push_str(chunk)
+    << 0
+}
+
+fn (st $&H2State) parse_frame_hdr(size_out $&int) Frame {
+    f := frame_header_at(&st.rbuf, st.rpos) >>>
+    *size_out = u24_at(&st.rbuf, st.rpos)
+    st.rpos += 9
+    << f
+}
+
+fn (st $&H2State) finish_frame(f $&Frame, size int) {
+    if size > 0 {
+        f.payload = st.rbuf[st.rpos:(st.rpos + size)]
+        st.rpos += size
+    }
+    if st.rpos >= st.rbuf.len {
+        st.rbuf = ""
+        st.rpos = 0
+    }
+}
+
+fn (st $&H2State) apply_preface_settings(f &Frame) int {
+    initial_settings(f) >>>
+    apply_peer_settings_block(f, $&st.dyn_enc, $&st.enc_size_update, $&st.peer_max_frame, $&st.peer_init_win, $&st.stream_send_wins) >>>
+    << 0
+}
+
+fn (st $&H2State) process_frame(f &Frame, out_wire $&string, complete_idx $&int) int {
+    *out_wire = ""
+    *complete_idx = -1
+    if st.pending_header_sid != 0 {
+        if f.typ != FRAME_CONTINUATION || f.stream_id != st.pending_header_sid {
+            >> errors.new("http2: expected CONTINUATION")
+        }
+        if f.payload.len == 0 && (f.flags & FLAG_END_HEADERS) == 0 {
+            >> errors.new("http2: empty CONTINUATION frame without END_HEADERS")
+        }
+        idx := find_sid_idx(&st.active_sids, f.stream_id)
+        if idx < 0 { >> errors.new("http2: CONTINUATION for unknown stream") }
+        ast := $&st.active_states[idx]
+        ast.frames += 1
+        ast.continuation_frames += 1
+        if ast.continuation_frames > MAX_CONTINUATION_FRAMES {
+            >> errors.new("http2: too many CONTINUATION frames")
+        }
+        if ast.frames > MAX_RESPONSE_FRAMES { >> errors.new("http2: response frame limit exceeded") }
+        ast.append_headers(f.payload + "") >>>
+        if (f.flags & FLAG_END_HEADERS) != 0 {
+            ast.continuation_frames = 0
+            st.pending_header_sid = 0
+            done := ast.finish_headers_with_table($&st.dyn_dec) >>>
+            if done {
+                st.complete_active_stream(idx, true, "")
+            }
+        }
+        << 0
+    }
+    if f.typ == FRAME_CONTINUATION { >> errors.new("http2: unexpected CONTINUATION") }
+    if f.typ == FRAME_SETTINGS {
+        apply_peer_settings_block(f, $&st.dyn_enc, $&st.enc_size_update, $&st.peer_max_frame, $&st.peer_init_win, $&st.stream_send_wins) >>>
+        if (f.flags & FLAG_ACK) == 0 {
+            *out_wire = encode_frame(FRAME_SETTINGS, FLAG_ACK, 0, "")
+        }
+        << 0
+    }
+    if f.typ == FRAME_PING {
+        if f.stream_id != 0 || f.payload.len != 8 { >> errors.new("http2: invalid PING") }
+        if (f.flags & FLAG_ACK) == 0 {
+            *out_wire = encode_frame(FRAME_PING, FLAG_ACK, 0, f.payload + "")
+        }
+        << 0
+    }
+    if f.typ == FRAME_WINDOW_UPDATE {
+        if f.payload.len != 4 { >> errors.new("http2: invalid WINDOW_UPDATE") }
+        inc := u32_at(&f.payload, 0) & 2147483647
+        if inc == 0 { >> errors.new("http2: invalid WINDOW_UPDATE") }
+        if f.stream_id == 0 {
+            if st.conn_send_win > 2147483647 - inc { >> errors.new("http2: flow control window overflow") }
+            st.conn_send_win += inc
+        } else {
+            idx := find_sid_idx(&st.active_sids, f.stream_id)
+            if idx >= 0 {
+                if st.stream_send_wins[idx] > 2147483647 - inc { >> errors.new("http2: flow control window overflow") }
+                st.stream_send_wins[idx] += inc
+            }
+        }
+        << 0
+    }
+    if f.typ == FRAME_GOAWAY {
+        if f.stream_id != 0 || f.payload.len < 8 { >> errors.new("http2: invalid GOAWAY") }
+        last_sid := u32_at(&f.payload, 0) & 2147483647
+        err_code := u32_at(&f.payload, 4)
+        st.goaway_seen = true
+        msg := "http2: goaway " + strconv.itoa(err_code)
+        $i := st.active_sids.len - 1
+        while i >= 0 {
+            if err_code != 0 || st.active_sids[i] > last_sid {
+                st.complete_active_stream(i, false, msg)
+            }
+            i -= 1
+        }
+        << 0
+    }
+    if f.typ == FRAME_RST_STREAM {
+        if f.stream_id == 0 || f.payload.len != 4 { >> errors.new("http2: invalid RST_STREAM") }
+        err_code := u32_at(&f.payload, 0)
+        idx := find_sid_idx(&st.active_sids, f.stream_id)
+        if idx >= 0 {
+            st.complete_active_stream(idx, false, "http2: stream reset " + strconv.itoa(err_code))
+        }
+        << 0
+    }
+    if f.typ == FRAME_PUSH_PROMISE { >> errors.new("http2: server push is unsupported") }
+    if f.typ == FRAME_HEADERS || f.typ == FRAME_DATA {
+        if f.stream_id == 0 { >> errors.new("http2: zero stream id") }
+    }
+    idx := find_sid_idx(&st.active_sids, f.stream_id)
+    if f.typ == FRAME_HEADERS {
+        if idx < 0 { << 0 }
+        ast := $&st.active_states[idx]
+        ast.frames += 1
+        if ast.frames > MAX_RESPONSE_FRAMES { >> errors.new("http2: response frame limit exceeded") }
+        ast.pending_end = (f.flags & FLAG_END_STREAM) != 0
+        frag := field_fragment(f) >>>
+        ast.append_headers(frag) >>>
+        if (f.flags & FLAG_END_HEADERS) != 0 {
+            done := ast.finish_headers_with_table($&st.dyn_dec) >>>
+            if done {
+                st.complete_active_stream(idx, true, "")
+            }
+        } else {
+            ast.pending_headers = true
+            st.pending_header_sid = f.stream_id
+        }
+        << 0
+    }
+    if f.typ == FRAME_DATA {
+        $wu := ""
+        if f.payload.len > 0 {
+            st.conn_recv_unacked += f.payload.len
+            if st.conn_recv_unacked >= WINDOW_UPDATE_BATCH_THRESHOLD {
+                wu.push_str(encode_frame(FRAME_WINDOW_UPDATE, 0, 0, be32(st.conn_recv_unacked)))
+                st.conn_recv_unacked = 0
+            }
+        }
+        if idx >= 0 {
+            ast := $&st.active_states[idx]
+            ast.frames += 1
+            if ast.frames > MAX_RESPONSE_FRAMES { >> errors.new("http2: response frame limit exceeded") }
+            if !ast.final_headers { >> errors.new("http2: DATA before final headers") }
+            data := field_fragment(f) >>>
+            if data.len == 0 && (f.flags & FLAG_END_STREAM) == 0 {
+                ast.empty_data_frames += 1
+                if ast.empty_data_frames > MAX_EMPTY_DATA_FRAMES {
+                    >> errors.new("http2: too many empty DATA frames")
+                }
+            }
+            if data.len > MAX_BODY_BYTES - ast.body.len { >> errors.new("http2: body size limit exceeded") }
+            b := $&ast.body
+            b.push_str(data)
+            if (f.flags & FLAG_END_STREAM) != 0 {
+                *out_wire = wu
+                *complete_idx = idx
+                << 0
+            }
+            if f.payload.len > 0 {
+                st.stream_recv_unacked[idx] += f.payload.len
+                if st.stream_recv_unacked[idx] >= WINDOW_UPDATE_BATCH_THRESHOLD {
+                    wu.push_str(encode_frame(FRAME_WINDOW_UPDATE, 0, f.stream_id, be32(st.stream_recv_unacked[idx])))
+                    st.stream_recv_unacked[idx] = 0
+                }
+            }
+        }
+        *out_wire = wu
+        << 0
+    }
+    << 0
+}
+
+fn (st $&H2State) open_stream_headers(
+    method string,
+    scheme string,
+    authority string,
+    path string,
+    extra_names []string,
+    extra_vals []string,
+    body_empty bool,
+    hdr_wire_out $&string
+) int {
+    if st.closed { >> errors.new("http2: connection closed") }
+    if st.goaway_seen { >> errors.new("http2: connection received GOAWAY") }
+    sid := st.next_sid
+    if sid <= 0 || sid > 2147483647 { >> errors.new("http2: stream id exhausted") }
+    hdr_blk := encode_request_headers_dyn($&st.dyn_enc, st.enc_size_update, method, scheme, authority, path, extra_names, extra_vals) >>>
+    st.enc_size_update = false
+    st.next_sid += 2
+    st.active_sids.push(sid)
+    st.active_states.push(response_state())
+    st.stream_send_wins.push(st.peer_init_win)
+    st.stream_recv_unacked.push(0)
+    *hdr_wire_out = encode_headers_frames(sid, &hdr_blk, st.peer_max_frame, body_empty)
+    << sid
+}
+
+fn (st &H2State) window_avail(sid int, missing_msg string) int {
+    sidx := find_sid_idx(&st.active_sids, sid)
+    if sidx < 0 { >> errors.new(missing_msg) }
+    $avail := st.conn_send_win
+    if st.stream_send_wins[sidx] < avail { avail = st.stream_send_wins[sidx] }
+    << avail
+}
+
+fn (st $&H2State) next_data_frame(sid int, body &string, off int, avail int, chunk_len_out $&int) string {
+    sidx := find_sid_idx(&st.active_sids, sid)
+    if sidx < 0 { >> errors.new("http2: stream closed while waiting for window") }
+    $chunk_len := body.len - off
+    if chunk_len > st.peer_max_frame { chunk_len = st.peer_max_frame }
+    if chunk_len > avail { chunk_len = avail }
+    $dflags := 0
+    if off + chunk_len == body.len { dflags = FLAG_END_STREAM }
+    st.conn_send_win -= chunk_len
+    st.stream_send_wins[sidx] -= chunk_len
+    *chunk_len_out = chunk_len
+    << encode_frame(FRAME_DATA, dflags, sid, body[off:(off + chunk_len)])
+}
+
+// Best-effort close is isolated from the caller's primary transport error.
+fn tcp_discard(t $&TcpClient) {
+    t.st.reset_closed()
+    c := $&t.c
+    c.close() >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn tls_discard(t $&TlsClient) {
+    t.st.reset_closed()
+    conn := $&t.c
+    conn.close() >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn (t $&TcpClient) fail_all(message string) {
+    tcp_discard(t)
+    t.st.fail_streams(message)
+}
+
+fn (t $&TlsClient) fail_all(message string) {
+    tls_discard(t)
+    t.st.fail_streams(message)
+}
+
+fn clear_tcp_deadline(c $&net.Conn) {
+    _ := c.set_deadline(0) >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn clear_tls_deadline(c $&tls.Conn) {
+    _ := c.set_deadline(0) >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn close_net_ignore(c $&net.Conn) {
+    _ := c.close() >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn close_tls_ignore(c $&tls.Conn) {
+    _ := c.close() >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+pub fn (t $&TcpClient) set_timeout(ns int) {
+    t.timeout_ns = ns
+    if ns <= 0 {
+        clear_tcp_deadline($&t.c)
+    }
+}
+
+pub fn (t $&TlsClient) set_timeout(ns int) {
+    t.timeout_ns = ns
+    if ns <= 0 {
+        clear_tls_deadline($&t.c)
+    }
+}
+
+fn (t $&TcpClient) apply_request_deadline() int {
+    if t.timeout_ns < 0 { >> errors.new("http2: negative timeout") }
+    if t.timeout_ns > 0 {
+        deadline := now_ns() + t.timeout_ns
+        c := $&t.c
+        c.set_deadline(deadline) >>>
+    }
+    << 0
+}
+
+fn (t $&TlsClient) apply_request_deadline() int {
+    if t.timeout_ns < 0 { >> errors.new("http2: negative timeout") }
+    if t.timeout_ns > 0 {
+        deadline := now_ns() + t.timeout_ns
+        c := $&t.c
+        c.set_deadline(deadline) >>>
+    }
+    << 0
+}
+
+fn (t $&TcpClient) wr(data &string) int {
+    $off := 0
+    c := &t.c
+    while off < data.len {
+        $count := 0
+        if off == 0 {
+            count = c.write(data) >>>
+        } else {
+            part := data[off:data.len]
+            count = c.write(&part) >>>
+        }
+        if count <= 0 || count > data.len - off { >> errors.new("http2: invalid write progress") }
+        off += count
+    }
+    << 0
+}
+
+fn tls_wr(conn $&tls.Conn, data &string) int {
+    $off := 0
+    while off < data.len {
+        $count := 0
+        if off == 0 {
+            count = conn.write(data) >>>
+        } else {
+            part := data[off:data.len]
+            count = conn.write(&part) >>>
+        }
+        if count <= 0 || count > data.len - off { >> errors.new("http2: invalid write progress") }
+        off += count
+    }
+    << 0
+}
+
+fn (t $&TcpClient) fill_buf(need int) int {
+    if t.st.prepare_read(need) == 0 { << 0 }
+    c := &t.c
+    $want := t.st.next_want(need)
+    while want > 0 {
+        chunk := c.read(want) >>>
+        t.st.append_chunk(chunk, want) >>>
+        want = t.st.next_want(need)
+    }
+    << 0
+}
+
+fn (t $&TcpClient) rd_frame() Frame {
+    t.fill_buf(9) >>>
+    $size := 0
+    $f := t.st.parse_frame_hdr($&size) >>>
+    if size > 0 {
+        t.fill_buf(size) >>>
+    }
+    t.st.finish_frame($&f, size)
+    << f
+}
+
+fn (t $&TlsClient) fill_buf(need int) int {
+    if t.st.prepare_read(need) == 0 { << 0 }
+    conn := $&t.c
+    $want := t.st.next_want(need)
+    while want > 0 {
+        chunk := conn.read(want) >>>
+        t.st.append_chunk(chunk, want) >>>
+        want = t.st.next_want(need)
+    }
+    << 0
+}
+
+fn (t $&TlsClient) rd_frame() Frame {
+    t.fill_buf(9) >>>
+    $size := 0
+    $f := t.st.parse_frame_hdr($&size) >>>
+    if size > 0 {
+        t.fill_buf(size) >>>
+    }
+    t.st.finish_frame($&f, size)
+    << f
+}
+
+fn new_tcp_client(nc net.Conn, timeout_ns int) TcpClient {
+    << TcpClient{c: nc, timeout_ns: timeout_ns, st: h2_state_new()}
+}
+
+fn new_tls_client(conn tls.Conn, timeout_ns int) TlsClient {
+    << TlsClient{c: conn, timeout_ns: timeout_ns, st: h2_state_new()}
+}
+
+fn h2_preface_payload() string {
+    << PREFACE + encode_frame(FRAME_SETTINGS, 0, 0, initial_settings_payload())
+}
+
+// dial_tcp_config speaks prior-knowledge h2c with explicit timeout config.
+pub fn dial_tcp_config(addr string, cfg ClientConfig) TcpClient {
+    if cfg.dial_timeout_ns < 0 || cfg.io_timeout_ns < 0 {
+        >> errors.new("http2: negative timeout")
+    }
+    $nc := net.closed_conn()
+    if cfg.dial_timeout_ns > 0 {
+        nc = net.dial_timeout("tcp", addr, cfg.dial_timeout_ns) >>>
+    } else {
+        nc = net.dial_to("tcp", addr) >>>
+    }
+    $t := new_tcp_client(nc, cfg.io_timeout_ns)
+    if cfg.dial_timeout_ns > 0 {
+        c := $&t.c
+        c.set_deadline(now_ns() + cfg.dial_timeout_ns) >>> (err) {
+            tcp_discard($&t)
+            >> err
+        }
+    }
+    preface := h2_preface_payload()
+    t.wr(&preface) >>> (err) {
+        tcp_discard($&t)
+        >> err
+    }
+    f := t.rd_frame() >>> (err) {
+        tcp_discard($&t)
+        >> err
+    }
+    t.st.apply_preface_settings(&f) >>> (err) {
+        tcp_discard($&t)
+        >> err
+    }
+    ack := encode_frame(FRAME_SETTINGS, FLAG_ACK, 0, "")
+    t.wr(&ack) >>> (err) {
+        tcp_discard($&t)
+        >> err
+    }
+    if cfg.dial_timeout_ns > 0 {
+        clear_tcp_deadline($&t.c)
+    }
+    << t
+}
+
+// dial_tcp speaks prior-knowledge h2c. Failed prefaces close the connection.
+pub fn dial_tcp(addr string) TcpClient {
+    << dial_tcp_config(addr, ClientConfig{dial_timeout_ns: 0, io_timeout_ns: 0}) >>>
+}
+
+// from_tls_conn completes the HTTP/2 client preface over an already-handshaked TLS connection.
+pub fn from_tls_conn(tc tls.Conn, cfg ClientConfig) TlsClient {
+    if cfg.dial_timeout_ns < 0 || cfg.io_timeout_ns < 0 {
+        >> errors.new("http2: negative timeout")
+    }
+    $t := new_tls_client(tc, cfg.io_timeout_ns)
+    if cfg.dial_timeout_ns > 0 {
+        tc_dl := $&t.c
+        tc_dl.set_deadline(now_ns() + cfg.dial_timeout_ns) >>> (err) {
+            tls_discard($&t)
+            >> err
+        }
+    }
+    preface := h2_preface_payload()
+    tc_w := $&t.c
+    tls_wr(tc_w, &preface) >>> (err) {
+        tls_discard($&t)
+        >> err
+    }
+    f := t.rd_frame() >>> (err) {
+        tls_discard($&t)
+        >> err
+    }
+    t.st.apply_preface_settings(&f) >>> (err) {
+        tls_discard($&t)
+        >> err
+    }
+    ack := encode_frame(FRAME_SETTINGS, FLAG_ACK, 0, "")
+    tc_w2 := $&t.c
+    tls_wr(tc_w2, &ack) >>> (err) {
+        tls_discard($&t)
+        >> err
+    }
+    if cfg.dial_timeout_ns > 0 {
+        clear_tls_deadline($&t.c)
+    }
+    << t
+}
+
+// dial_tls_with_config dials TLS with an explicit tls.Config, verifies h2 ALPN, and completes the HTTP/2 preface.
+pub fn dial_tls_with_config(addr string, tls_cfg &tls.Config, cfg ClientConfig) TlsClient {
+    if cfg.dial_timeout_ns < 0 || cfg.io_timeout_ns < 0 {
+        >> errors.new("http2: negative timeout")
+    }
+    $nc := net.closed_conn()
+    if cfg.dial_timeout_ns > 0 {
+        nc = net.dial_timeout("tcp", addr, cfg.dial_timeout_ns) >>>
+        nc_dl := $&nc
+        nc_dl.set_deadline(now_ns() + cfg.dial_timeout_ns) >>> (err) {
+            close_net_ignore($&nc)
+            >> err
+        }
+    } else {
+        nc = net.dial_to("tcp", addr) >>>
+    }
+    $conn := tls.client(nc, tls_cfg) >>>
+    if cfg.dial_timeout_ns > 0 {
+        clear_tls_deadline($&conn)
+    }
+    st := conn.connection_state()
+    if st.negotiated_protocol != "h2" {
+        close_tls_ignore($&conn)
+        >> errors.new("http2: ALPN did not negotiate h2")
+    }
+    << from_tls_conn(conn, cfg) >>>
+}
+
+// dial_tls_config verifies the peer, requires h2 ALPN, and completes the HTTP/2 preface.
+pub fn dial_tls_config(addr string, server_name string, cfg ClientConfig) TlsClient {
+    if cfg.dial_timeout_ns < 0 || cfg.io_timeout_ns < 0 {
+        >> errors.new("http2: negative timeout")
+    }
+    $tcfg := tls.new_config(server_name)
+    tcfg.set_next_protos(["h2"])
+    d := tls.Dialer{timeout_ns: cfg.dial_timeout_ns, config: tcfg}
+    $conn := d.dial("tcp", addr) >>>
+    st := conn.connection_state()
+    if st.negotiated_protocol != "h2" {
+        close_tls_ignore($&conn)
+        >> errors.new("http2: ALPN did not negotiate h2")
+    }
+    << from_tls_conn(conn, cfg) >>>
+}
+
+// dial_tls verifies the peer, offers h2 ALPN and completes the HTTP/2 preface.
+pub fn dial_tls(addr string, server_name string) TlsClient {
+    << dial_tls_config(addr, server_name, default_client_config()) >>>
+}
+
+fn (t $&TcpClient) pump_one_frame() int {
+    f := t.rd_frame() >>>
+    $out_wire := ""
+    $comp_idx := -1
+    t.st.process_frame(&f, $&out_wire, $&comp_idx) >>>
+    if out_wire.len > 0 { t.wr(&out_wire) >>> }
+    if comp_idx >= 0 { t.st.complete_active_stream(comp_idx, true, "") }
+    << 0
+}
+
+fn (t $&TlsClient) pump_one_frame() int {
+    f := t.rd_frame() >>>
+    $out_wire := ""
+    $comp_idx := -1
+    t.st.process_frame(&f, $&out_wire, $&comp_idx) >>>
+    if out_wire.len > 0 {
+        tc := $&t.c
+        tls_wr(tc, &out_wire) >>>
+    }
+    if comp_idx >= 0 { t.st.complete_active_stream(comp_idx, true, "") }
+    << 0
+}
+
+pub fn (t $&TcpClient) start_request(method string, authority string, path string, extra_names []string, extra_vals []string, body string) int {
+    t.apply_request_deadline() >>>
+    $hdr_wire := ""
+    sid := t.st.open_stream_headers(method, "http", authority, path, extra_names, extra_vals, body.len == 0, $&hdr_wire) >>>
+    t.wr(&hdr_wire) >>>
+    $off := 0
+    while off < body.len {
+        $avail := t.st.window_avail(sid, "http2: stream closed while sending body") >>>
+        while avail <= 0 {
+            t.pump_one_frame() >>>
+            avail = t.st.window_avail(sid, "http2: stream closed while waiting for window") >>>
+        }
+        $chunk_len := 0
+        df := t.st.next_data_frame(sid, &body, off, avail, $&chunk_len) >>>
+        t.wr(&df) >>>
+        off += chunk_len
+    }
+    << sid
+}
+
+pub fn (t $&TlsClient) start_request(method string, authority string, path string, extra_names []string, extra_vals []string, body string) int {
+    t.apply_request_deadline() >>>
+    $hdr_wire := ""
+    sid := t.st.open_stream_headers(method, "https", authority, path, extra_names, extra_vals, body.len == 0, $&hdr_wire) >>>
+    tc := $&t.c
+    tls_wr(tc, &hdr_wire) >>>
+    $off := 0
+    while off < body.len {
+        $avail := t.st.window_avail(sid, "http2: stream closed while sending body") >>>
+        while avail <= 0 {
+            t.pump_one_frame() >>>
+            avail = t.st.window_avail(sid, "http2: stream closed while waiting for window") >>>
+        }
+        $chunk_len := 0
+        df := t.st.next_data_frame(sid, &body, off, avail, $&chunk_len) >>>
+        tc_w := $&t.c
+        tls_wr(tc_w, &df) >>>
+        off += chunk_len
+    }
+    << sid
+}
+
+pub fn (t $&TcpClient) wait_stream(sid int) Response {
+    pre := t.st.stream_wait_status(sid)
+    if pre != 0 { << t.st.finish_wait_status(sid, pre, "http2: unknown stream id") }
+    t.apply_request_deadline() >>> (err) {
+        t.fail_all(err.msg())
+        << t.st.take_done_or_err(sid, err.msg())
+    }
+    while true {
+        step := t.st.stream_wait_status(sid)
+        if step != 0 { << t.st.finish_wait_status(sid, step, "http2: stream missing") }
+        t.pump_one_frame() >>> (err) {
+            t.fail_all(err.msg())
+            << t.st.take_done_or_err(sid, err.msg())
+        }
+    }
+}
+
+pub fn (t $&TlsClient) wait_stream(sid int) Response {
+    pre := t.st.stream_wait_status(sid)
+    if pre != 0 { << t.st.finish_wait_status(sid, pre, "http2: unknown stream id") }
+    t.apply_request_deadline() >>> (err) {
+        t.fail_all(err.msg())
+        << t.st.take_done_or_err(sid, err.msg())
+    }
+    while true {
+        step := t.st.stream_wait_status(sid)
+        if step != 0 { << t.st.finish_wait_status(sid, step, "http2: stream missing") }
+        t.pump_one_frame() >>> (err) {
+            t.fail_all(err.msg())
+            << t.st.take_done_or_err(sid, err.msg())
+        }
+    }
+}
+
+pub fn (t $&TcpClient) wait_all(sids []int) []Response {
+    $out := []Response{}
+    for i in 0:sids.len {
+        out.push(t.wait_stream(sids[i]))
+    }
+    << out
+}
+
+pub fn (t $&TlsClient) wait_all(sids []int) []Response {
+    $out := []Response{}
+    for i in 0:sids.len {
+        out.push(t.wait_stream(sids[i]))
+    }
+    << out
+}
+
+pub fn (t $&TcpClient) request(method string, authority string, path string, extra_names []string, extra_vals []string, body string) Response {
+    sid := t.start_request(method, authority, path, extra_names, extra_vals, body) >>> (err) {
+        t.fail_all(err.msg())
+        << err_response(err.msg())
+    }
+    << t.wait_stream(sid)
+}
+
+pub fn (t $&TlsClient) request(method string, authority string, path string, extra_names []string, extra_vals []string, body string) Response {
+    sid := t.start_request(method, authority, path, extra_names, extra_vals, body) >>> (err) {
+        t.fail_all(err.msg())
+        << err_response(err.msg())
+    }
+    << t.wait_stream(sid)
+}
+
+pub fn (t $&TcpClient) get(authority string, path string) Response {
+    << t.request("GET", authority, path, []string{}, []string{}, "")
+}
+
+pub fn (t $&TlsClient) get(authority string, path string) Response {
+    << t.request("GET", authority, path, []string{}, []string{}, "")
+}
+
+pub fn (t $&TcpClient) post(authority string, path string, content_type string, authorization string, body string) Response {
+    << t.post_with_headers(authority, path, content_type, authorization, []string{}, []string{}, body)
+}
+
+pub fn (t $&TcpClient) post_with_headers(authority string, path string, content_type string, authorization string, extra_names []string, extra_vals []string, body string) Response {
+    $all_names := []string{}
+    $all_vals := []string{}
+    build_post_header_lists(content_type, authorization, extra_names, extra_vals, $&all_names, $&all_vals) >>> (err) {
+        t.fail_all(err.msg())
+        << err_response(err.msg())
+    }
+    << t.request("POST", authority, path, all_names, all_vals, body)
+}
+
+pub fn (t $&TlsClient) post(authority string, path string, content_type string, authorization string, body string) Response {
+    << t.post_with_headers(authority, path, content_type, authorization, []string{}, []string{}, body)
+}
+
+pub fn (t $&TlsClient) post_with_headers(authority string, path string, content_type string, authorization string, extra_names []string, extra_vals []string, body string) Response {
+    $all_names := []string{}
+    $all_vals := []string{}
+    build_post_header_lists(content_type, authorization, extra_names, extra_vals, $&all_names, $&all_vals) >>> (err) {
+        t.fail_all(err.msg())
+        << err_response(err.msg())
+    }
+    << t.request("POST", authority, path, all_names, all_vals, body)
+}
+
+pub fn (t $&TcpClient) close() { tcp_discard(t) }
+pub fn (t $&TlsClient) close() { tls_discard(t) }
+
+pub fn from_closed_placeholder() TlsClient {
+    << new_tls_client(tls.closed_conn(), 0)
+}

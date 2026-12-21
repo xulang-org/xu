@@ -1,0 +1,1927 @@
+@xu/opt
+
+#xu/mir
+
+// Look-Ahead & Extended SLP Helpers (`opt_slp_la.xu`).
+//
+// Extends `opt_slp.xu` with:
+//   1. Multi-level pair affinity scoring (`slp_la_pair_score`), associative
+//      subtree flattening (`slp_la_try_assoc`), and 4-way integer reduction
+//      matching (`slp_la_match_red4`).
+//   2. Same-base scaled-index modular bucket disjointness (`slp_la_scaled_disjoint`)
+//      and intra-block redundant load forwarding (`slp_la_forward_loads`).
+//   3. Alternating `(BIN_FSUB, BIN_FADD)` / `(BIN_FADD, BIN_FSUB)` butterfly
+//      supernodes (`slp_la_try_addsub`) with `[-w, +w]` FMA fusion or `BIN_V2D_ADDSUB`,
+//      plus multi-use dual-store vector continuity (`slp_la_check_uses_or_ext`,
+//      `slp_la_dce_vextract`).
+//   4. 4-lane narrow-to-`i64` widening MAC/mul-store SLP (`slp_la_vec_widening_i64`)
+//      using `BIN_V2D_SMULL_LO` / `BIN_V2D_SMULL_HI`.
+
+struct SlpScaledInfo {
+    pos_loc []bool
+    def_blk []int
+    piv_l1 []int
+    piv_l2 []int
+    piv_sh []int
+}
+
+fn slp_la_const_of(f &mir.MFn, def_cnt &[]int, def_ii &[]int, v int, out_c $&int) bool {
+    if v <= -2 {
+        *out_c = lp_cval(f, v)
+        << true
+    }
+    if v >= 0 && v < def_cnt.len && def_cnt[v] == 1 && def_ii[v] >= 0 {
+        dii := def_ii[v]
+        ins := &f.instrs[dii]
+        if ins.kind == mir.MI_COPY && ins.b <= -2 {
+            *out_c = lp_cval(f, ins.b)
+            << true
+        }
+    }
+    << false
+}
+
+fn slp_la_peel_copy1(f &mir.MFn, def_cnt &[]int, def_ii &[]int, v int) int {
+    if v >= 0 && v < def_cnt.len && def_cnt[v] == 1 && def_ii[v] >= 0 {
+        dii := def_ii[v]
+        if f.instrs[dii].kind == mir.MI_COPY && f.instrs[dii].b >= 0 {
+            << f.instrs[dii].b
+        }
+    }
+    << v
+}
+
+fn slp_la_is_pos_delta_raw(f &mir.MFn, def_cnt &[]int, def_ii &[]int, pos_loc &[]bool, v int) bool {
+    max_b := 4503599627370496 // 2^52
+    $cv := 0
+    if slp_la_const_of(f, def_cnt, def_ii, v, $&cv) {
+        << (cv >= 1 && cv <= max_b) || (cv <= -1 && cv >= 0 - max_b)
+    }
+    if v < 0 || v >= def_cnt.len || def_cnt[v] != 1 || def_ii[v] < 0 { << false }
+    dii := def_ii[v]
+    ins := &f.instrs[dii]
+    if ins.kind == mir.MI_COPY {
+        << slp_la_is_pos_delta_raw(f, def_cnt, def_ii, pos_loc, ins.b)
+    }
+    if ins.kind == mir.MI_LOAD_LOCAL && ins.c == 0 && ins.b >= 0 && ins.b < pos_loc.len && pos_loc[ins.b] {
+        << true
+    }
+    << false
+}
+
+fn slp_la_add_affine_term(
+    f &mir.MFn, def_cnt &[]int, def_ii &[]int,
+    v int, sign int, sh int, depth int,
+    term_v $&[]int, term_c $&[]int, const_acc $&int
+) bool {
+    if sh < 0 || sh > 6 || depth > 7 { << false }
+    max_b := 4503599627370496 // 2^52
+    $cv := 0
+    if slp_la_const_of(f, def_cnt, def_ii, v, $&cv) {
+        if cv < 0 - max_b || cv > max_b { << false }
+        *const_acc = *const_acc + sign * (cv << sh)
+        lim := max_b << 7
+        << *const_acc >= 0 - lim && *const_acc <= lim
+    }
+    if v < 0 { << false }
+    if depth < 7 && v < def_cnt.len && def_cnt[v] == 1 && def_ii[v] >= 0 {
+        dii := def_ii[v]
+        ins := &f.instrs[dii]
+        if ins.kind == mir.MI_COPY {
+            << slp_la_add_affine_term(f, def_cnt, def_ii, ins.b, sign, sh, depth + 1, term_v, term_c, const_acc)
+        }
+        if ins.kind == mir.MI_BIN {
+            if ins.b == mir.BIN_ADD {
+                << slp_la_add_affine_term(f, def_cnt, def_ii, ins.c, sign, sh, depth + 1, term_v, term_c, const_acc) &&
+                   slp_la_add_affine_term(f, def_cnt, def_ii, ins.d, sign, sh, depth + 1, term_v, term_c, const_acc)
+            }
+            if ins.b == mir.BIN_SUB {
+                << slp_la_add_affine_term(f, def_cnt, def_ii, ins.c, sign, sh, depth + 1, term_v, term_c, const_acc) &&
+                   slp_la_add_affine_term(f, def_cnt, def_ii, ins.d, 0 - sign, sh, depth + 1, term_v, term_c, const_acc)
+            }
+            if ins.b == mir.BIN_SHL {
+                $k := 0
+                if slp_la_const_of(f, def_cnt, def_ii, ins.d, $&k) && k >= 0 && sh + k <= 6 {
+                    << slp_la_add_affine_term(f, def_cnt, def_ii, ins.c, sign, sh + k, depth + 1, term_v, term_c, const_acc)
+                }
+            }
+        }
+    }
+    w := sign * (1 << sh)
+    for i in 0:term_v.len {
+        if term_v[i] == v {
+            term_c[i] = term_c[i] + w
+            << true
+        }
+    }
+    if term_v.len >= 12 { << false }
+    term_v.push(v)
+    term_c.push(w)
+    << true
+}
+
+fn slp_la_affine_bucket_shift_pos(
+    f &mir.MFn, def_cnt &[]int, def_ii &[]int, pos_loc &[]bool, v1 int, v2 int
+) int {
+    if v1 == v2 { << 0 }
+    $tv := []int{}
+    $tc := []int{}
+    $c_acc := 0
+    if !slp_la_add_affine_term(f, def_cnt, def_ii, v1, 1, 0, 0, $&tv, $&tc, $&c_acc) ||
+       !slp_la_add_affine_term(f, def_cnt, def_ii, v2, -1, 0, 0, $&tv, $&tc, $&c_acc) {
+        << 0
+    }
+    $nz_cnt := 0
+    $nz_v := -1
+    $nz_c := 0
+    for i in 0:tv.len {
+        if tc[i] != 0 {
+            nz_cnt += 1
+            nz_v = tv[i]
+            nz_c = tc[i]
+        }
+    }
+    max_b := 4503599627370496 // 2^52
+    if nz_cnt == 0 && c_acc != 0 {
+        $ac := c_acc
+        if ac < 0 { ac = 0 - ac }
+        $best_s := 0
+        for s in 1:7 {
+            if (ac & ((1 << s) - 1)) == 0 {
+                q := ac >> s
+                if q >= 1 && q <= max_b { best_s = s }
+            }
+        }
+        << best_s
+    }
+    if nz_cnt == 1 && c_acc == 0 {
+        $ac := nz_c
+        if ac < 0 { ac = 0 - ac }
+        $sh := 0
+        for s in 1:7 {
+            if ac == (1 << s) { sh = s }
+        }
+        if sh >= 1 && slp_la_is_pos_delta_raw(f, def_cnt, def_ii, pos_loc, nz_v) {
+            << sh
+        }
+    }
+    << 0
+}
+
+fn slp_la_piv_blk_order_ok(f &mir.MFn, blk int, l1 int, sii1 int, l2 int, sii2 int, loads_after bool) bool {
+    $seen1 := false
+    $seen2 := false
+    $ii := f.blocks[blk].head
+    while ii >= 0 {
+        if ii == sii1 { seen1 = true }
+        if ii == sii2 { seen2 = true }
+        ins := &f.instrs[ii]
+        if ins.kind == mir.MI_LOAD_LOCAL && (ins.b == l1 || ins.b == l2) {
+            if loads_after {
+                if !seen1 || !seen2 { << false }
+            } else {
+                if seen1 || seen2 { << false }
+            }
+        }
+        ii = ins.next
+    }
+    << seen1 && seen2
+}
+
+fn slp_la_match_piv_step(
+    f &mir.MFn, def_cnt &[]int, def_blk &[]int, def_ii &[]int,
+    sb int, loc int, sv int, out_step $&int
+) bool {
+    u := slp_la_peel_copy1(f, def_cnt, def_ii, sv)
+    if u < 0 || u >= def_cnt.len || def_cnt[u] != 1 || def_blk[u] != sb || def_ii[u] < 0 {
+        << false
+    }
+    uii := def_ii[u]
+    ains := &f.instrs[uii]
+    if ains.kind != mir.MI_BIN || ains.b != mir.BIN_ADD { << false }
+    for side in 0:2 {
+        $ld_op := ains.c
+        $step_op := ains.d
+        if side == 1 { ld_op = ains.d  step_op = ains.c }
+        ld_u := slp_la_peel_copy1(f, def_cnt, def_ii, ld_op)
+        if ld_u >= 0 && ld_u < def_cnt.len && def_cnt[ld_u] == 1 && def_blk[ld_u] == sb && def_ii[ld_u] >= 0 {
+            lii := def_ii[ld_u]
+            lins := &f.instrs[lii]
+            if lins.kind == mir.MI_LOAD_LOCAL && lins.b == loc && lins.c == 0 {
+                *out_step = slp_la_peel_copy1(f, def_cnt, def_ii, step_op)
+                << true
+            }
+        }
+    }
+    << false
+}
+
+fn slp_la_build_scaled_info(f &mir.MFn, def_cnt &[]int, def_ii &[]int) SlpScaledInfo {
+    nl := f.locals.len
+    nt := f.temps.len
+    $pos_loc := []bool{}
+    $taken := []bool{}
+    $def_blk := []int{}
+    $piv_l1 := []int{}
+    $piv_l2 := []int{}
+    $piv_sh := []int{}
+    for _ in 0:nl {
+        pos_loc.push(false)
+        taken.push(false)
+    }
+    for _ in 0:nt {
+        def_blk.push(-1)
+    }
+    if nl == 0 || f.blocks.len == 0 {
+        << SlpScaledInfo{pos_loc: ~pos_loc, def_blk: ~def_blk, piv_l1: ~piv_l1, piv_l2: ~piv_l2, piv_sh: ~piv_sh}
+    }
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if opt_defines_all(ins.kind) && ins.a >= 0 && ins.a < nt {
+                def_blk[ins.a] = bi
+            }
+            if ins.kind == mir.MI_ADDR && ins.b >= 0 && ins.b < nl {
+                taken[ins.b] = true
+            }
+            ii = ins.next
+        }
+    }
+    $st_cnt := []int{}
+    $all_const_pos := []bool{}
+    $st_blks := [][]int{}
+    $st_iis := [][]int{}
+    $st_vals := [][]int{}
+    $use_blks := [][]int{}
+    $piv_cand_ok := []bool{}
+    for l in 0:nl {
+        st_cnt.push(0)
+        ok_l := l >= f.nparams && l < f.locals_nslots.len && f.locals_nslots[l] == 1 && !taken[l]
+        all_const_pos.push(ok_l)
+        piv_cand_ok.push(ok_l)
+        st_blks.push([]int{})
+        st_iis.push([]int{})
+        st_vals.push([]int{})
+        use_blks.push([]int{})
+    }
+    max_b := 4503599627370496 // 2^52
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind == mir.MI_STORE_LOCAL && ins.a >= 0 && ins.a < nl {
+                l := ins.a
+                st_cnt[l] = st_cnt[l] + 1
+                $cv := 0
+                if ins.c != 0 || !slp_la_const_of(f, def_cnt, def_ii, ins.b, $&cv) || cv < 1 || cv > max_b {
+                    all_const_pos[l] = false
+                }
+                if ins.c != 0 {
+                    piv_cand_ok[l] = false
+                } else if piv_cand_ok[l] {
+                    if slp_in_int_list(&st_blks[l], bi) || st_blks[l].len >= 4 {
+                        piv_cand_ok[l] = false
+                    } else {
+                        st_blks[l].push(bi)
+                        st_iis[l].push(ii)
+                        st_vals[l].push(ins.b)
+                    }
+                    if !slp_in_int_list(&use_blks[l], bi) { use_blks[l].push(bi) }
+                }
+            } else if ins.kind == mir.MI_LOAD_LOCAL && ins.b >= 0 && ins.b < nl {
+                l := ins.b
+                if ins.c != 0 {
+                    piv_cand_ok[l] = false
+                } else if piv_cand_ok[l] && !slp_in_int_list(&use_blks[l], bi) {
+                    use_blks[l].push(bi)
+                }
+            }
+            ii = ins.next
+        }
+    }
+    for l in 0:nl {
+        if all_const_pos[l] && st_cnt[l] >= 1 {
+            pos_loc[l] = true
+        }
+    }
+
+    loops := mir.find_loops(f, false)
+    for li in 0:loops.len {
+        lp := &loops[li]
+        for l in f.nparams:nl {
+            if pos_loc[l] || taken[l] || l >= f.locals_nslots.len || f.locals_nslots[l] != 1 || st_cnt[l] != 2 { -> }
+            $init_ok := false
+            $latch_b := -1
+            $sh_k := 0
+            $bad_st := false
+            for bi in 0:f.blocks.len {
+                $ii := f.blocks[bi].head
+                while ii >= 0 {
+                    ins := &f.instrs[ii]
+                    if ins.kind == mir.MI_STORE_LOCAL && ins.a == l {
+                        if ins.c != 0 { bad_st = true  <- }
+                        if !in_loop(lp, bi) {
+                            $c0 := 0
+                            if !init_ok && slp_la_const_of(f, def_cnt, def_ii, ins.b, $&c0) && c0 >= 1 && c0 <= 1048576 {
+                                init_ok = true
+                            } else {
+                                bad_st = true
+                            }
+                        } else if latch_b < 0 && ins.b >= 0 && ins.b < nt && def_cnt[ins.b] == 1 && def_ii[ins.b] >= 0 {
+                            sii := def_ii[ins.b]
+                            sins := &f.instrs[sii]
+                            $sk := 0
+                            if sins.kind == mir.MI_BIN && sins.b == mir.BIN_SHL &&
+                               sins.c >= 0 && sins.c < nt && def_cnt[sins.c] == 1 && def_ii[sins.c] >= 0 &&
+                               f.instrs[def_ii[sins.c]].kind == mir.MI_LOAD_LOCAL &&
+                               f.instrs[def_ii[sins.c]].b == l && f.instrs[def_ii[sins.c]].c == 0 &&
+                               slp_la_const_of(f, def_cnt, def_ii, sins.d, $&sk) && sk >= 1 && sk <= 4 {
+                                latch_b = bi
+                                sh_k = sk
+                            } else {
+                                bad_st = true
+                            }
+                        } else {
+                            bad_st = true
+                        }
+                    }
+                    ii = ins.next
+                }
+                if bad_st { <- }
+            }
+            if bad_st || !init_ok || latch_b < 0 { -> }
+            lblk := &f.blocks[latch_b]
+            if lblk.tkind != mir.TKIND_BRANCH || lblk.tb != lp.header || in_loop(lp, lblk.tc) { -> }
+            if lblk.ta < 0 || lblk.ta >= nt || def_cnt[lblk.ta] != 1 || def_ii[lblk.ta] < 0 { -> }
+            cii := def_ii[lblk.ta]
+            cins := &f.instrs[cii]
+            $n_lim := 0
+            if cins.kind != mir.MI_BIN || (cins.b != mir.BIN_LT && cins.b != mir.BIN_LE) ||
+               !slp_la_const_of(f, def_cnt, def_ii, cins.d, $&n_lim) { -> }
+            if cins.b == mir.BIN_LE { n_lim += 1 }
+            if n_lim < 1 || sh_k * n_lim > 32 { -> }
+            c_step := cins.c
+            if c_step < 0 || c_step >= nt || def_cnt[c_step] != 1 || def_ii[c_step] < 0 { -> }
+            aii := def_ii[c_step]
+            ains := &f.instrs[aii]
+            $step_one := 0
+            if ains.kind != mir.MI_BIN || ains.b != mir.BIN_ADD ||
+               !slp_la_const_of(f, def_cnt, def_ii, ains.d, $&step_one) || step_one != 1 { -> }
+            if ains.c < 0 || ains.c >= nt || def_cnt[ains.c] != 1 || def_ii[ains.c] < 0 { -> }
+            lii := def_ii[ains.c]
+            lins := &f.instrs[lii]
+            if lins.kind != mir.MI_LOAD_LOCAL || lins.c != 0 || lins.b < f.nparams || lins.b >= nl ||
+               lins.b == l || taken[lins.b] || st_cnt[lins.b] != 2 { -> }
+            c_loc := lins.b
+            $c_init_ok := false
+            $c_latch_ok := false
+            $c_bad := false
+            for bi in 0:f.blocks.len {
+                $ii := f.blocks[bi].head
+                while ii >= 0 {
+                    ins := &f.instrs[ii]
+                    if ins.kind == mir.MI_STORE_LOCAL && ins.a == c_loc {
+                        if ins.c != 0 { c_bad = true  <- }
+                        if !in_loop(lp, bi) {
+                            $ci0 := -1
+                            if !c_init_ok && slp_la_const_of(f, def_cnt, def_ii, ins.b, $&ci0) && ci0 >= 0 && ci0 <= n_lim {
+                                c_init_ok = true
+                            } else {
+                                c_bad = true
+                            }
+                        } else if bi == latch_b && ins.b == c_step && !c_latch_ok {
+                            c_latch_ok = true
+                        } else {
+                            c_bad = true
+                        }
+                    }
+                    ii = ins.next
+                }
+                if c_bad { <- }
+            }
+            if !c_bad && c_init_ok && c_latch_ok {
+                pos_loc[l] = true
+            }
+        }
+    }
+
+    // Discover synchronous co-stepped `.piv` pointer pairs `(l1, l2)`.
+    $cands := []int{}
+    for l in f.nparams:nl {
+        if piv_cand_ok[l] && st_blks[l].len >= 2 && st_blks[l].len <= 4 && cands.len < 32 {
+            cands.push(l)
+        }
+    }
+    for ci in 0:cands.len {
+        l1 := cands[ci]
+        k := st_blks[l1].len
+        for cj in (ci + 1):cands.len {
+            l2 := cands[cj]
+            if st_blks[l2].len != k { -> }
+            $m2 := []int{}
+            $same_blks := true
+            for s in 0:k {
+                sb := st_blks[l1][s]
+                $found := -1
+                for q in 0:k {
+                    if st_blks[l2][q] == sb { found = q  <- }
+                }
+                if found < 0 { same_blks = false  <- }
+                m2.push(found)
+            }
+            if !same_blks { -> }
+            $init_idx := -1
+            for s in 0:k {
+                ib := st_blks[l1][s]
+                $dom_all := true
+                for ui in 0:use_blks[l1].len {
+                    if !block_dom(f, ib, use_blks[l1][ui]) { dom_all = false  <- }
+                }
+                if dom_all {
+                    for ui in 0:use_blks[l2].len {
+                        if !block_dom(f, ib, use_blks[l2][ui]) { dom_all = false  <- }
+                    }
+                }
+                if dom_all { init_idx = s  <- }
+            }
+            if init_idx < 0 { -> }
+            ib := st_blks[l1][init_idx]
+            m2_init := m2[init_idx]
+            if !slp_la_piv_blk_order_ok(f, ib, l1, st_iis[l1][init_idx], l2, st_iis[l2][m2_init], true) { -> }
+            sh := slp_la_affine_bucket_shift_pos(f, def_cnt, def_ii, &pos_loc, st_vals[l1][init_idx], st_vals[l2][m2_init])
+            if sh < 1 { -> }
+            $steps_ok := true
+            for s in 0:k {
+                if s == init_idx { -> }
+                sb := st_blks[l1][s]
+                s2 := m2[s]
+                if !slp_la_piv_blk_order_ok(f, sb, l1, st_iis[l1][s], l2, st_iis[l2][s2], false) {
+                    steps_ok = false
+                    <-
+                }
+                $step1 := -1
+                $step2 := -1
+                if !slp_la_match_piv_step(f, def_cnt, &def_blk, def_ii, sb, l1, st_vals[l1][s], $&step1) ||
+                   !slp_la_match_piv_step(f, def_cnt, &def_blk, def_ii, sb, l2, st_vals[l2][s2], $&step2) {
+                    steps_ok = false
+                    <-
+                }
+                if step1 != step2 {
+                    $sc1 := 0
+                    $sc2 := 0
+                    if !slp_la_const_of(f, def_cnt, def_ii, step1, $&sc1) ||
+                       !slp_la_const_of(f, def_cnt, def_ii, step2, $&sc2) || sc1 != sc2 {
+                        steps_ok = false
+                        <-
+                    }
+                }
+            }
+            if steps_ok {
+                piv_l1.push(l1)
+                piv_l2.push(l2)
+                piv_sh.push(sh)
+            }
+        }
+    }
+    << SlpScaledInfo{pos_loc: ~pos_loc, def_blk: ~def_blk, piv_l1: ~piv_l1, piv_l2: ~piv_l2, piv_sh: ~piv_sh}
+}
+
+fn slp_la_scaled_disjoint(
+    f &mir.MFn, def_cnt &[]int, def_ii &[]int, si &SlpScaledInfo,
+    b1 int, off1 int, w1 int, b2 int, off2 int, w2 int
+) bool {
+    if b1 == b2 || off1 < 0 || off2 < 0 || w1 <= 0 || w2 <= 0 { << false }
+    sh0 := slp_la_affine_bucket_shift_pos(f, def_cnt, def_ii, &si.pos_loc, b1, b2)
+    if sh0 >= 1 {
+        bk0 := 1 << sh0
+        if off1 + w1 <= bk0 && off2 + w2 <= bk0 { << true }
+    }
+    if si.piv_l1.len == 0 { << false }
+    $u1 := slp_la_peel_copy1(f, def_cnt, def_ii, b1)
+    $u2 := slp_la_peel_copy1(f, def_cnt, def_ii, b2)
+    for _ in 0:3 {
+        if u1 < 0 || u2 < 0 || u1 >= def_cnt.len || u2 >= def_cnt.len ||
+           def_cnt[u1] != 1 || def_cnt[u2] != 1 || def_ii[u1] < 0 || def_ii[u2] < 0 {
+            <-
+        }
+        d1 := def_ii[u1]
+        d2 := def_ii[u2]
+        i1 := &f.instrs[d1]
+        i2 := &f.instrs[d2]
+        if i1.kind != mir.MI_BIN || i2.kind != mir.MI_BIN || i1.b != mir.BIN_ADD || i2.b != mir.BIN_ADD {
+            <-
+        }
+        if i1.c == i2.c {
+            u1 = slp_la_peel_copy1(f, def_cnt, def_ii, i1.d)
+            u2 = slp_la_peel_copy1(f, def_cnt, def_ii, i2.d)
+        } else if i1.d == i2.d {
+            u1 = slp_la_peel_copy1(f, def_cnt, def_ii, i1.c)
+            u2 = slp_la_peel_copy1(f, def_cnt, def_ii, i2.c)
+        } else if i1.c == i2.d {
+            u1 = slp_la_peel_copy1(f, def_cnt, def_ii, i1.d)
+            u2 = slp_la_peel_copy1(f, def_cnt, def_ii, i2.c)
+        } else if i1.d == i2.c {
+            u1 = slp_la_peel_copy1(f, def_cnt, def_ii, i1.c)
+            u2 = slp_la_peel_copy1(f, def_cnt, def_ii, i2.d)
+        } else {
+            <-
+        }
+    }
+    if u1 >= 0 && u2 >= 0 && u1 != u2 && u1 < def_cnt.len && u2 < def_cnt.len &&
+       def_cnt[u1] == 1 && def_cnt[u2] == 1 && def_ii[u1] >= 0 && def_ii[u2] >= 0 &&
+       u1 < si.def_blk.len && u2 < si.def_blk.len && si.def_blk[u1] >= 0 && si.def_blk[u1] == si.def_blk[u2] {
+        ld1_ii := def_ii[u1]
+        ld2_ii := def_ii[u2]
+        ld1 := &f.instrs[ld1_ii]
+        ld2 := &f.instrs[ld2_ii]
+        if ld1.kind == mir.MI_LOAD_LOCAL && ld2.kind == mir.MI_LOAD_LOCAL && ld1.c == 0 && ld2.c == 0 {
+            for pi in 0:si.piv_l1.len {
+                if (si.piv_l1[pi] == ld1.b && si.piv_l2[pi] == ld2.b) ||
+                   (si.piv_l1[pi] == ld2.b && si.piv_l2[pi] == ld1.b) {
+                    bk := 1 << si.piv_sh[pi]
+                    if off1 + w1 <= bk && off2 + w2 <= bk { << true }
+                }
+            }
+        }
+    }
+    << false
+}
+
+fn slp_la_mem_width(d int) int {
+    if d == 0 || d == 8 { << 8 }
+    if d < 0 { << 0 - d }
+    << d
+}
+
+// Forwards redundant intra-block `MI_LOAD_PTR`s across provably non-aliasing
+// `MI_STORE_PTR`s (exposing shared butterfly inputs to SLP DAG packing).
+fn slp_la_forward_loads(f $&mir.MFn) bool {
+    nt := f.temps.len
+    nl := f.locals.len
+    if nt == 0 || f.blocks.len == 0 { << false }
+    $has_cand := false
+    for bi in 0:f.blocks.len {
+        $sb := []int{}
+        $so := []int{}
+        $sd := []int{}
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if slp_is_barrier(k) {
+                if sb.len > 0 { sb = []int{}  so = []int{}  sd = []int{} }
+            } else if k == mir.MI_LOAD_PTR && ins.a >= 0 && ins.a < nt && ins.b >= 0 && ins.b < nt {
+                for ci in 0:sb.len {
+                    if sb[ci] == ins.b && so[ci] == ins.c && sd[ci] == ins.d { has_cand = true  <- }
+                }
+                if has_cand { <- }
+                if sb.len >= 32 { has_cand = true  <- }
+                sb.push(ins.b)  so.push(ins.c)  sd.push(ins.d)
+            } else if k == mir.MI_STORE_PTR && ins.a >= 0 && ins.a < nt && slp_is_w8(ins.d) {
+                if sb.len >= 32 { has_cand = true  <- }
+                sb.push(ins.a)  so.push(ins.c)  sd.push(ins.d)
+            }
+            ii = ins.next
+        }
+        if has_cand { <- }
+    }
+    if !has_cand { << false }
+    $def_cnt := []int{}
+    $def_ii := []int{}
+    $addr_taken := []bool{}
+    for _ in 0:nt {
+        def_cnt.push(0)
+        def_ii.push(-1)
+    }
+    for _ in 0:nl { addr_taken.push(false) }
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if opt_defines_all(ins.kind) && ins.a >= 0 && ins.a < nt {
+                def_cnt[ins.a] = def_cnt[ins.a] + 1
+                def_ii[ins.a] = ii
+            }
+            if ins.kind == mir.MI_ADDR && ins.b >= 0 && ins.b < nl {
+                addr_taken[ins.b] = true
+            }
+            ii = ins.next
+        }
+    }
+    prov := slp_compute_non_escaping_addrs(f, &def_cnt, &def_ii)
+    ai := opt_build_alias_info(f, &def_cnt, &def_ii)
+    si := slp_la_build_scaled_info(f, &def_cnt, &def_ii)
+
+    $changed := false
+    for bi in 0:f.blocks.len {
+        $av_base := []int{}
+        $av_off := []int{}
+        $av_d := []int{}
+        $av_val := []int{}
+        $av_alive := []bool{}
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := ~f.instrs[ii]
+            nx := ins.next
+            k := ins.kind
+            if slp_is_barrier(k) {
+                for ci in 0:av_alive.len { av_alive[ci] = false }
+            } else if k == mir.MI_LOAD_PTR && ins.a >= 0 && ins.a < nt && def_cnt[ins.a] == 1 &&
+                      ins.b >= 0 && ins.b < nt && def_cnt[ins.b] == 1 {
+                $hit := -1
+                for ci in 0:av_base.len {
+                    if av_alive[ci] && av_base[ci] == ins.b && av_off[ci] == ins.c && av_d[ci] == ins.d {
+                        hit = av_val[ci]
+                        <-
+                    }
+                }
+                if hit >= 0 && hit != ins.a {
+                    opt_replace_temp(f, ins.a, hit)
+                    f.instrs[ii].kind = mir.MI_NOP
+                    changed = true
+                } else if hit < 0 {
+                    av_base.push(ins.b)
+                    av_off.push(ins.c)
+                    av_d.push(ins.d)
+                    av_val.push(ins.a)
+                    av_alive.push(true)
+                }
+            } else if k == mir.MI_STORE_LOCAL && ins.a >= 0 && ins.a < addr_taken.len && addr_taken[ins.a] {
+                for ci in 0:av_base.len {
+                    if av_alive[ci] {
+                        bp := av_base[ci]
+                        if bp < 0 || bp >= prov.len || prov[bp] < 0 || prov[bp] == ins.a {
+                            av_alive[ci] = false
+                        }
+                    }
+                }
+            } else if k == mir.MI_STORE_PTR && ins.a >= 0 && ins.a < nt {
+                sw := slp_la_mem_width(ins.d)
+                for ci in 0:av_base.len {
+                    if av_alive[ci] {
+                        lw := slp_la_mem_width(av_d[ci])
+                        if slp_mem_may_alias_ex(f, &def_cnt, &def_ii, &prov, &ai, &si, av_base[ci], av_off[ci], lw, ins.a, ins.c, sw) {
+                            av_alive[ci] = false
+                        }
+                    }
+                }
+                // Record stored value only for full 8-byte stores (no narrow truncation ambiguity).
+                if slp_is_w8(ins.d) && def_cnt[ins.a] == 1 && (ins.b <= -2 || (ins.b >= 0 && ins.b < nt && def_cnt[ins.b] == 1)) {
+                    av_base.push(ins.a)
+                    av_off.push(ins.c)
+                    av_d.push(ins.d)
+                    av_val.push(ins.b)
+                    av_alive.push(true)
+                }
+            }
+            ii = nx
+        }
+    }
+    << changed
+}
+
+fn slp_la_pair_score(
+    f &mir.MFn, bi int, def_cnt &[]int, def_blk &[]int, def_ii &[]int,
+    use_cnt &[]int, pos_of &[]int, seg_lo int, seg_hi int, consumed &[]bool,
+    v0 int, v1 int, depth int
+) int {
+    if v0 == v1 { << 4 }
+    if v0 <= -2 && v1 <= -2 { << 1 }
+    if v0 >= 0 && v1 >= 0 && v0 < def_cnt.len && v1 < def_cnt.len &&
+       def_cnt[v0] == 1 && def_cnt[v1] == 1 && def_blk[v0] == bi && def_blk[v1] == bi &&
+       use_cnt[v0] >= 1 && use_cnt[v1] >= 1 {
+        ii0 := def_ii[v0]
+        ii1 := def_ii[v1]
+        if ii0 >= 0 && ii1 >= 0 && ii0 != ii1 && !consumed[ii0] && !consumed[ii1] &&
+           pos_of[ii0] >= seg_lo && pos_of[ii0] <= seg_hi && pos_of[ii1] >= seg_lo && pos_of[ii1] <= seg_hi {
+            ins0 := &f.instrs[ii0]
+            ins1 := &f.instrs[ii1]
+            if ins0.kind == mir.MI_LOAD_PTR && ins1.kind == mir.MI_LOAD_PTR &&
+               slp_is_w8(ins0.d) && slp_is_w8(ins1.d) && ins0.b == ins1.b && ins0.b >= 0 &&
+               (ins1.c == ins0.c + 8 || ins0.c == ins1.c + 8) {
+                if ins1.c == ins0.c + 8 { << 6 }
+                << 4
+            }
+            if ins0.kind == mir.MI_BIN && ins1.kind == mir.MI_BIN && ins0.b == ins1.b && slp_is_vec_bin(ins0.b) {
+                if depth >= 2 { << 3 }
+                s0 := slp_la_pair_score(f, bi, def_cnt, def_blk, def_ii, use_cnt, pos_of, seg_lo, seg_hi, consumed, ins0.c, ins1.c, depth + 1) +
+                      slp_la_pair_score(f, bi, def_cnt, def_blk, def_ii, use_cnt, pos_of, seg_lo, seg_hi, consumed, ins0.d, ins1.d, depth + 1)
+                $best_c := s0
+                if slp_is_comm(ins0.b) && ins0.c != ins0.d && ins1.c != ins1.d {
+                    s1 := slp_la_pair_score(f, bi, def_cnt, def_blk, def_ii, use_cnt, pos_of, seg_lo, seg_hi, consumed, ins0.c, ins1.d, depth + 1) +
+                          slp_la_pair_score(f, bi, def_cnt, def_blk, def_ii, use_cnt, pos_of, seg_lo, seg_hi, consumed, ins0.d, ins1.c, depth + 1)
+                    if s1 > best_c { best_c = s1 }
+                }
+                << 3 + (best_c / 2)
+            }
+        }
+    }
+    << -2
+}
+
+fn slp_la_collect_assoc(
+    f &mir.MFn, bi int, def_cnt &[]int, def_blk &[]int, def_ii &[]int,
+    use_cnt &[]int, pos_of &[]int, seg_lo int, seg_hi int, consumed &[]bool,
+    tree_iis &[]int, op int, v int, is_root bool, leaves $&[]int, internal_iis $&[]int
+) bool {
+    if leaves.len >= 4 { << false }
+    if v >= 0 && v < def_cnt.len && def_cnt[v] == 1 && def_blk[v] == bi &&
+       (is_root || use_cnt[v] == 1) {
+        dii := def_ii[v]
+        if dii >= 0 && !consumed[dii] && pos_of[dii] >= seg_lo && pos_of[dii] <= seg_hi &&
+           !slp_in_int_list(tree_iis, dii) && !slp_in_int_list(internal_iis, dii) {
+            ins := &f.instrs[dii]
+            if ins.kind == mir.MI_BIN && ins.b == op {
+                internal_iis.push(dii)
+                if !slp_la_collect_assoc(f, bi, def_cnt, def_blk, def_ii, use_cnt, pos_of, seg_lo, seg_hi, consumed, tree_iis, op, ins.c, false, leaves, internal_iis) {
+                    << false
+                }
+                if !slp_la_collect_assoc(f, bi, def_cnt, def_blk, def_ii, use_cnt, pos_of, seg_lo, seg_hi, consumed, tree_iis, op, ins.d, false, leaves, internal_iis) {
+                    << false
+                }
+                << true
+            }
+        }
+    }
+    leaves.push(v)
+    << leaves.len <= 4
+}
+
+fn slp_la_try_assoc(
+    f &mir.MFn, bi int, def_cnt &[]int, def_blk &[]int, def_ii &[]int,
+    use_cnt &[]int, pos_of &[]int, seg_lo int, seg_hi int, consumed &[]bool, prov &[]int,
+    nodes $&[]SlpNode, score_out $&[]int, tree_iis $&[]int,
+    v0 int, v1 int, ii0 int, ii1 int, op int, min_beat_sc int, depth int
+) int {
+    $l0 := []int{}
+    $i0 := []int{}
+    if !slp_la_collect_assoc(f, bi, def_cnt, def_blk, def_ii, use_cnt, pos_of, seg_lo, seg_hi, consumed, tree_iis, op, v0, true, $&l0, $&i0) {
+        << -1
+    }
+    m := l0.len
+    if m < 3 || m > 4 || i0.len != m - 1 { << -1 }
+    $l1 := []int{}
+    $i1 := []int{}
+    if !slp_la_collect_assoc(f, bi, def_cnt, def_blk, def_ii, use_cnt, pos_of, seg_lo, seg_hi, consumed, tree_iis, op, v1, true, $&l1, $&i1) {
+        << -1
+    }
+    if l1.len != m || i1.len != m - 1 { << -1 }
+    for k in 0:i1.len {
+        if slp_in_int_list(&i0, i1[k]) { << -1 }
+    }
+
+    $sc_mat := []int{}
+    for a in 0:m {
+        for b in 0:m {
+            sc_mat.push(slp_la_pair_score(f, bi, def_cnt, def_blk, def_ii, use_cnt, pos_of, seg_lo, seg_hi, consumed, l0[a], l1[b], 0))
+        }
+    }
+
+    $best_perm := []int{}
+    for _ in 0:m { best_perm.push(0) }
+    $best_aff := -1000000
+    if m == 3 {
+        for p0 in 0:3 {
+            for p1 in 0:3 {
+                if p1 == p0 { -> }
+                p2 := 3 - p0 - p1
+                aff := sc_mat[0 * 3 + p0] + sc_mat[1 * 3 + p1] + sc_mat[2 * 3 + p2]
+                if aff > best_aff {
+                    best_aff = aff
+                    best_perm[0] = p0
+                    best_perm[1] = p1
+                    best_perm[2] = p2
+                }
+            }
+        }
+    } else {
+        for p0 in 0:4 {
+            for p1 in 0:4 {
+                if p1 == p0 { -> }
+                for p2 in 0:4 {
+                    if p2 == p0 || p2 == p1 { -> }
+                    p3 := 6 - p0 - p1 - p2
+                    aff := sc_mat[0 * 4 + p0] + sc_mat[1 * 4 + p1] + sc_mat[2 * 4 + p2] + sc_mat[3 * 4 + p3]
+                    if aff > best_aff {
+                        best_aff = aff
+                        best_perm[0] = p0
+                        best_perm[1] = p1
+                        best_perm[2] = p2
+                        best_perm[3] = p3
+                    }
+                }
+            }
+        }
+    }
+
+    orig_n := nodes.len
+    orig_t := tree_iis.len
+    $alt_nodes := []SlpNode{}
+    for ni in 0:orig_n { alt_nodes.push(~nodes[ni]) }
+    $alt_trees := []int{}
+    for ti in 0:orig_t { alt_trees.push(tree_iis[ti]) }
+    for k in 0:i0.len { alt_trees.push(i0[k]) }
+    for k in 0:i1.len { alt_trees.push(i1[k]) }
+    $alt_sc := [score_out[0]]
+
+    $leaf_ns := []int{}
+    for k in 0:m {
+        ln := slp_build_dag(f, bi, def_cnt, def_blk, def_ii, use_cnt, pos_of, seg_lo, seg_hi, consumed, prov, $&alt_nodes, $&alt_sc, $&alt_trees, l0[k], l1[best_perm[k]], depth + 1)
+        leaf_ns.push(ln)
+    }
+    $root := -1
+    if m == 3 {
+        n01 := alt_nodes.len
+        alt_nodes.push(SlpNode{kind: SLP_NODE_VBIN, v0: -1, v1: -1, ii0: -1, ii1: -1, op: op, base: -1, off: 0, c0: leaf_ns[0], c1: leaf_ns[1], vreg: -1})
+        root = alt_nodes.len
+        alt_nodes.push(SlpNode{kind: SLP_NODE_VBIN, v0: v0, v1: v1, ii0: ii0, ii1: ii1, op: op, base: -1, off: 0, c0: n01, c1: leaf_ns[2], vreg: -1})
+        alt_sc[0] = alt_sc[0] + 2
+    } else {
+        n01 := alt_nodes.len
+        alt_nodes.push(SlpNode{kind: SLP_NODE_VBIN, v0: -1, v1: -1, ii0: -1, ii1: -1, op: op, base: -1, off: 0, c0: leaf_ns[0], c1: leaf_ns[1], vreg: -1})
+        n23 := alt_nodes.len
+        alt_nodes.push(SlpNode{kind: SLP_NODE_VBIN, v0: -1, v1: -1, ii0: -1, ii1: -1, op: op, base: -1, off: 0, c0: leaf_ns[2], c1: leaf_ns[3], vreg: -1})
+        root = alt_nodes.len
+        alt_nodes.push(SlpNode{kind: SLP_NODE_VBIN, v0: v0, v1: v1, ii0: ii0, ii1: ii1, op: op, base: -1, off: 0, c0: n01, c1: n23, vreg: -1})
+        alt_sc[0] = alt_sc[0] + 3
+    }
+    if alt_sc[0] <= min_beat_sc { << -1 }
+    for ni in orig_n:alt_nodes.len { nodes.push(~alt_nodes[ni]) }
+    for ti in orig_t:alt_trees.len { tree_iis.push(alt_trees[ti]) }
+    score_out[0] = alt_sc[0]
+    << root
+}
+
+// Handles alternating FP `(BIN_FSUB, BIN_FADD)` and `(BIN_FADD, BIN_FSUB)` pairs:
+//   - If right operands `(r0, r1)` are single-use `BIN_FMUL`s in `bi` sharing a
+//     common scalar factor `w`, rewrites `[l0 - w*x0, l1 + w*x1]` (or `[l0 + w*x0, l1 - w*x1]`)
+//     into `FADD(vec(l0, l1), FMUL(NEG_PACK(w), vec(x0, x1)))`, which fuses into a
+//     single `fmla.2d` / `vfmadd231pd` instruction with hoisted `[-w, +w]` / `[+w, -w]`.
+//   - Otherwise, for `(BIN_FSUB, BIN_FADD)`, emits `BIN_V2D_ADDSUB(vec(l0, l1), vec(r0, r1))`.
+fn slp_la_try_addsub(
+    f &mir.MFn, bi int, def_cnt &[]int, def_blk &[]int, def_ii &[]int,
+    use_cnt &[]int, pos_of &[]int, seg_lo int, seg_hi int, consumed &[]bool, prov &[]int,
+    nodes $&[]SlpNode, score_out $&[]int, tree_iis $&[]int,
+    v0 int, v1 int, ii0 int, ii1 int, depth int
+) int {
+    ins0 := &f.instrs[ii0]
+    ins1 := &f.instrs[ii1]
+    is_sub_add := ins0.b == mir.BIN_FSUB && ins1.b == mir.BIN_FADD
+    is_add_sub := ins0.b == mir.BIN_FADD && ins1.b == mir.BIN_FSUB
+    if !is_sub_add && !is_add_sub { << -1 }
+
+    orig_n := nodes.len
+    orig_t := tree_iis.len
+
+    // Case A: right operands are single-use FMULs sharing scalar factor `w`.
+    r0 := ins0.d
+    for fadd_side in 0:2 {
+        $l1 := ins1.c
+        $r1 := ins1.d
+        if is_sub_add && fadd_side == 1 {
+            l1 = ins1.d
+            r1 = ins1.c
+        } else if is_add_sub && fadd_side == 1 {
+            <-
+        }
+        $l0 := ins0.c
+        $try_l0_swap := 1
+        if is_add_sub { try_l0_swap = 2 }
+        for fadd0_side in 0:try_l0_swap {
+            $cur_l0 := l0
+            $cur_r0 := r0
+            if is_add_sub && fadd0_side == 1 {
+                cur_l0 = ins0.d
+                cur_r0 = ins0.c
+            }
+            if cur_r0 >= 0 && r1 >= 0 && cur_r0 < def_cnt.len && r1 < def_cnt.len &&
+               def_cnt[cur_r0] == 1 && def_cnt[r1] == 1 && def_blk[cur_r0] == bi && def_blk[r1] == bi &&
+               use_cnt[cur_r0] == 1 && use_cnt[r1] == 1 {
+                rii0 := def_ii[cur_r0]
+                rii1 := def_ii[r1]
+                if rii0 >= 0 && rii1 >= 0 && rii0 != rii1 && rii0 != ii0 && rii0 != ii1 && rii1 != ii0 && rii1 != ii1 &&
+                   !consumed[rii0] && !consumed[rii1] &&
+                   pos_of[rii0] >= seg_lo && pos_of[rii0] <= seg_hi && pos_of[rii1] >= seg_lo && pos_of[rii1] <= seg_hi &&
+                   !slp_in_int_list(tree_iis, rii0) && !slp_in_int_list(tree_iis, rii1) {
+                    m0 := &f.instrs[rii0]
+                    m1 := &f.instrs[rii1]
+                    if m0.kind == mir.MI_BIN && m1.kind == mir.MI_BIN && m0.b == mir.BIN_FMUL && m1.b == mir.BIN_FMUL {
+                        $w := -1
+                        $x0 := -1
+                        $x1 := -1
+                        if m0.c == m1.c {
+                            w = m0.c  x0 = m0.d  x1 = m1.d
+                        } else if m0.c == m1.d {
+                            w = m0.c  x0 = m0.d  x1 = m1.c
+                        } else if m0.d == m1.c {
+                            w = m0.d  x0 = m0.c  x1 = m1.d
+                        } else if m0.d == m1.d {
+                            w = m0.d  x0 = m0.c  x1 = m1.c
+                        }
+                        if w != -1 {
+                            $fn_nodes := []SlpNode{}
+                            for ni in 0:orig_n { fn_nodes.push(~nodes[ni]) }
+                            $fn_trees := []int{}
+                            for ti in 0:orig_t { fn_trees.push(tree_iis[ti]) }
+                            fn_trees.push(ii0)
+                            fn_trees.push(ii1)
+                            fn_trees.push(rii0)
+                            fn_trees.push(rii1)
+                            $fn_sc := [score_out[0]]
+                            lc := slp_build_dag(f, bi, def_cnt, def_blk, def_ii, use_cnt, pos_of, seg_lo, seg_hi, consumed, prov, $&fn_nodes, $&fn_sc, $&fn_trees, cur_l0, l1, depth + 1)
+                            xc := slp_build_dag(f, bi, def_cnt, def_blk, def_ii, use_cnt, pos_of, seg_lo, seg_hi, consumed, prov, $&fn_nodes, $&fn_sc, $&fn_trees, x0, x1, depth + 1)
+                            // Emit NEG0_PACK (`op = 0` -> `[-w, +w]`, `op = 1` -> `[+w, -w]`), then FMUL, then FADD adjacently for FMA fusion.
+                            $neg_lane := 0
+                            if is_add_sub { neg_lane = 1 }
+                            nw_idx := fn_nodes.len
+                            fn_nodes.push(SlpNode{kind: SLP_NODE_NEG0_PACK, v0: w, v1: w, ii0: -1, ii1: -1, op: neg_lane, base: -1, off: 0, c0: -1, c1: -1, vreg: -1})
+                            mul_idx := fn_nodes.len
+                            fn_nodes.push(SlpNode{kind: SLP_NODE_VBIN, v0: cur_r0, v1: r1, ii0: rii0, ii1: rii1, op: mir.BIN_FMUL, base: -1, off: 0, c0: nw_idx, c1: xc, vreg: -1})
+                            root_idx := fn_nodes.len
+                            fn_nodes.push(SlpNode{kind: SLP_NODE_VBIN, v0: v0, v1: v1, ii0: ii0, ii1: ii1, op: mir.BIN_FADD, base: -1, off: 0, c0: lc, c1: mul_idx, vreg: -1})
+                            fn_sc[0] = fn_sc[0] + 1
+                            for ni in orig_n:fn_nodes.len { nodes.push(~fn_nodes[ni]) }
+                            for ti in orig_t:fn_trees.len { tree_iis.push(fn_trees[ti]) }
+                            score_out[0] = fn_sc[0]
+                            << root_idx
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Case B: direct `(BIN_FSUB, BIN_FADD)` -> `BIN_V2D_ADDSUB`.
+    if !is_sub_add { << -1 }
+    $best_nodes := []SlpNode{}
+    for ni in 0:orig_n { best_nodes.push(~nodes[ni]) }
+    $best_trees := []int{}
+    for ti in 0:orig_t { best_trees.push(tree_iis[ti]) }
+    best_trees.push(ii0)
+    best_trees.push(ii1)
+    $best_sc := [score_out[0]]
+    lc0 := slp_build_dag(f, bi, def_cnt, def_blk, def_ii, use_cnt, pos_of, seg_lo, seg_hi, consumed, prov, $&best_nodes, $&best_sc, $&best_trees, ins0.c, ins1.c, depth + 1)
+    rc0 := slp_build_dag(f, bi, def_cnt, def_blk, def_ii, use_cnt, pos_of, seg_lo, seg_hi, consumed, prov, $&best_nodes, $&best_sc, $&best_trees, ins0.d, ins1.d, depth + 1)
+    $pick_lc := lc0
+    $pick_rc := rc0
+    $win_sc := best_sc[0]
+    $use_alt := false
+    $alt_nodes := []SlpNode{}
+    $alt_trees := []int{}
+    $alt_sc := [score_out[0]]
+    if ins1.c != ins1.d {
+        for ni in 0:orig_n { alt_nodes.push(~nodes[ni]) }
+        for ti in 0:orig_t { alt_trees.push(tree_iis[ti]) }
+        alt_trees.push(ii0)
+        alt_trees.push(ii1)
+        lc1 := slp_build_dag(f, bi, def_cnt, def_blk, def_ii, use_cnt, pos_of, seg_lo, seg_hi, consumed, prov, $&alt_nodes, $&alt_sc, $&alt_trees, ins0.c, ins1.d, depth + 1)
+        rc1 := slp_build_dag(f, bi, def_cnt, def_blk, def_ii, use_cnt, pos_of, seg_lo, seg_hi, consumed, prov, $&alt_nodes, $&alt_sc, $&alt_trees, ins0.d, ins1.c, depth + 1)
+        if alt_sc[0] > best_sc[0] {
+            win_sc = alt_sc[0]
+            use_alt = true
+            pick_lc = lc1
+            pick_rc = rc1
+        }
+    }
+    if use_alt {
+        for ni in orig_n:alt_nodes.len { nodes.push(~alt_nodes[ni]) }
+        for ti in orig_t:alt_trees.len { tree_iis.push(alt_trees[ti]) }
+    } else {
+        for ni in orig_n:best_nodes.len { nodes.push(~best_nodes[ni]) }
+        for ti in orig_t:best_trees.len { tree_iis.push(best_trees[ti]) }
+    }
+    score_out[0] = win_sc
+    idx := nodes.len
+    nodes.push(SlpNode{kind: SLP_NODE_VBIN, v0: v0, v1: v1, ii0: ii0, ii1: ii1, op: mir.BIN_V2D_ADDSUB, base: -1, off: 0, c0: pick_lc, c1: pick_rc, vreg: -1})
+    << idx
+}
+
+// Verifies internal tree temp uses for Seed 1 (adjacent stores at emit_pos = pj):
+// either every internal temp is 100% closed inside `tree_iis ∪ {s_a, s_b}`, OR
+// its remaining reads all reside strictly after `emit_pos` in the same block `bi`
+// (in which case we record `(v, node_idx, lane)` so temporary `MI_VEXTRACT`s keep
+// scalar SSA valid and feed subsequent `SLP_NODE_VREF` rounds!).
+fn slp_la_check_uses_or_ext(
+    f &mir.MFn, bi int, seg_iis &[]int, consumed &[]bool, use_cnt &[]int,
+    nodes &[]SlpNode, tree_iis &[]int, s_a int, s_b int, emit_pos int,
+    ext_v $&[]int, ext_ni $&[]int, ext_lane $&[]int
+) bool {
+    $def_vs := []int{}
+    $def_nis := []int{}
+    $def_lanes := []int{}
+    $in_reads := []int{}
+    for ni in 0:nodes.len {
+        nd := &nodes[ni]
+        if nd.kind != SLP_NODE_VLOAD && nd.kind != SLP_NODE_VBIN { -> }
+        if nd.v0 >= 0 && !slp_in_int_list(&def_vs, nd.v0) {
+            def_vs.push(nd.v0)
+            def_nis.push(ni)
+            def_lanes.push(1)
+            in_reads.push(0)
+        }
+        if nd.v1 >= 0 && !slp_in_int_list(&def_vs, nd.v1) {
+            def_vs.push(nd.v1)
+            def_nis.push(ni)
+            def_lanes.push(2)
+            in_reads.push(0)
+        }
+    }
+    if def_vs.len == 0 { << true }
+    for ti in 0:tree_iis.len {
+        tii := tree_iis[ti]
+        slp_count_reads_in_instr(&f.instrs[tii], &def_vs, $&in_reads)
+    }
+    if s_a >= 0 && !slp_in_int_list(tree_iis, s_a) {
+        slp_count_reads_in_instr(&f.instrs[s_a], &def_vs, $&in_reads)
+    }
+    if s_b >= 0 && s_b != s_a && !slp_in_int_list(tree_iis, s_b) {
+        slp_count_reads_in_instr(&f.instrs[s_b], &def_vs, $&in_reads)
+    }
+    $after_reads := []int{}
+    $has_ext := false
+    for di in 0:def_vs.len {
+        after_reads.push(0)
+        v := def_vs[di]
+        if v >= use_cnt.len || in_reads[di] > use_cnt[v] { << false }
+        if in_reads[di] < use_cnt[v] { has_ext = true }
+    }
+    if !has_ext { << true }
+    for p in (emit_pos + 1):seg_iis.len {
+        mii := seg_iis[p]
+        if consumed[mii] || mii == s_a || mii == s_b || slp_in_int_list(tree_iis, mii) { -> }
+        ins := &f.instrs[mii]
+        slp_count_reads_in_instr(ins, &def_vs, $&after_reads)
+        if ins.kind == mir.MI_CALL || ins.kind == mir.MI_CALL_IND || (ins.kind == mir.MI_ASM && ins.c >= 0) {
+            $ai := ins.c
+            while ai >= 0 {
+                slp_add_read(&def_vs, $&after_reads, f.margs[ai].v)
+                ai = f.margs[ai].next
+            }
+        }
+    }
+    tk := f.blocks[bi].tkind
+    if tk == mir.TKIND_BRANCH || tk == mir.TKIND_RETURN || tk == mir.TKIND_SWITCH {
+        slp_add_read(&def_vs, $&after_reads, f.blocks[bi].ta)
+    }
+    if tk == mir.TKIND_RETURN {
+        slp_add_read(&def_vs, $&after_reads, f.blocks[bi].tb)
+    }
+    for di in 0:def_vs.len {
+        v := def_vs[di]
+        if in_reads[di] + after_reads[di] != use_cnt[v] {
+            << false
+        }
+        if after_reads[di] > 0 {
+            ext_v.push(v)
+            ext_ni.push(def_nis[di])
+            ext_lane.push(def_lanes[di])
+        }
+    }
+    << true
+}
+
+fn slp_la_dce_vextract(f $&mir.MFn) bool {
+    $any_dce := false
+    for _ in 0:2 {
+        nt := f.temps.len
+        $uses := []int{}
+        for _ in 0:nt { uses.push(0) }
+        for bi in 0:f.blocks.len {
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                k := ins.kind
+                if k == mir.MI_COPY || k == mir.MI_STORE_LOCAL || k == mir.MI_LOAD_PTR || k == mir.MI_VOLATILE_LOAD ||
+                   k == mir.MI_CALL_IND || k == mir.MI_VLOAD128 || k == mir.MI_VEXTRACT {
+                    if ins.b >= 0 && ins.b < nt { uses[ins.b] = uses[ins.b] + 1 }
+                } else if k == mir.MI_STORE_PTR || k == mir.MI_VOLATILE_STORE || k == mir.MI_VSTORE128 {
+                    if ins.a >= 0 && ins.a < nt { uses[ins.a] = uses[ins.a] + 1 }
+                    if ins.b >= 0 && ins.b < nt { uses[ins.b] = uses[ins.b] + 1 }
+                } else if k == mir.MI_UN {
+                    if ins.c >= 0 && ins.c < nt { uses[ins.c] = uses[ins.c] + 1 }
+                } else if k == mir.MI_BIN || k == mir.MI_VBIN128 {
+                    if ins.c >= 0 && ins.c < nt { uses[ins.c] = uses[ins.c] + 1 }
+                    if ins.d >= 0 && ins.d < nt { uses[ins.d] = uses[ins.d] + 1 }
+                } else if k == mir.MI_SELECT || k == mir.MI_MADD || k == mir.MI_MSUB {
+                    if ins.b >= 0 && ins.b < nt { uses[ins.b] = uses[ins.b] + 1 }
+                    if ins.c >= 0 && ins.c < nt { uses[ins.c] = uses[ins.c] + 1 }
+                    if ins.d >= 0 && ins.d < nt { uses[ins.d] = uses[ins.d] + 1 }
+                } else if k == mir.MI_VPACK128 {
+                    if ins.b >= 0 && ins.b < nt { uses[ins.b] = uses[ins.b] + 1 }
+                    if ins.d != 0 && ins.c >= 0 && ins.c < nt { uses[ins.c] = uses[ins.c] + 1 }
+                }
+                if k == mir.MI_CALL || k == mir.MI_CALL_IND || (k == mir.MI_ASM && ins.c >= 0) {
+                    $ai := ins.c
+                    while ai >= 0 {
+                        av := f.margs[ai].v
+                        if av >= 0 && av < nt { uses[av] = uses[av] + 1 }
+                        ai = f.margs[ai].next
+                    }
+                }
+                ii = ins.next
+            }
+            tk := f.blocks[bi].tkind
+            if (tk == mir.TKIND_BRANCH || tk == mir.TKIND_RETURN || tk == mir.TKIND_SWITCH) && f.blocks[bi].ta >= 0 && f.blocks[bi].ta < nt {
+                uses[f.blocks[bi].ta] = uses[f.blocks[bi].ta] + 1
+            }
+            if tk == mir.TKIND_RETURN && f.blocks[bi].tb >= 0 && f.blocks[bi].tb < nt {
+                uses[f.blocks[bi].tb] = uses[f.blocks[bi].tb] + 1
+            }
+        }
+        $ch := false
+        for ii in 0:f.instrs.len {
+            ins := &f.instrs[ii]
+            if ins.kind == mir.MI_VEXTRACT && ins.a >= 0 && ins.a < nt && uses[ins.a] == 0 {
+                f.instrs[ii].kind = mir.MI_NOP
+                ch = true
+                any_dce = true
+            }
+        }
+        if !ch { <- }
+    }
+    nt2 := f.temps.len
+    $dc2 := []int{}
+    for _ in 0:nt2 { dc2.push(0) }
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if opt_defines_all(ins.kind) && ins.a >= 0 && ins.a < nt2 {
+                dc2[ins.a] = dc2[ins.a] + 1
+            }
+            ii = ins.next
+        }
+    }
+    for bi in 0:f.blocks.len {
+        $xa := []int{}
+        $xc := []int{}
+        $xdv := []int{}
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := ~f.instrs[ii]
+            nx := ins.next
+            if ins.kind == mir.MI_BIN && ins.b == mir.BIN_XOR && ins.d <= -2 &&
+               ins.a >= 0 && ins.a < nt2 && dc2[ins.a] == 1 &&
+               (ins.c <= -2 || (ins.c >= 0 && ins.c < nt2 && dc2[ins.c] == 1)) {
+                dv := lp_cval(f, ins.d)
+                $found := -1
+                for ki in 0:xa.len {
+                    if xc[ki] == ins.c && xdv[ki] == dv {
+                        found = xa[ki]
+                        <-
+                    }
+                }
+                if found >= 0 && found != ins.a {
+                    opt_replace_temp(f, ins.a, found)
+                    f.instrs[ii].kind = mir.MI_NOP
+                    any_dce = true
+                } else if found < 0 {
+                    xa.push(ins.a)
+                    xc.push(ins.c)
+                    xdv.push(dv)
+                }
+            }
+            ii = nx
+        }
+    }
+    << any_dce
+}
+
+fn slp_la_match_red4(
+    f &mir.MFn, bi int, def_cnt &[]int, def_blk &[]int, def_ii &[]int,
+    use_cnt &[]int, pos_of &[]int, seg_lo int, seg_hi int, consumed &[]bool,
+    c_ii int, out_pair $&[]int
+) bool {
+    cins := &f.instrs[c_ii]
+    if cins.kind != mir.MI_BIN || !slp_is_red_op(cins.b) || cins.c < 0 || cins.d < 0 {
+        << false
+    }
+    rop := cins.b
+    $leaves := []int{}
+    $mids := []int{}
+    for side in 0:2 {
+        $v := cins.c
+        if side == 1 { v = cins.d }
+        if !slp_la_collect_assoc(f, bi, def_cnt, def_blk, def_ii, use_cnt, pos_of, seg_lo, seg_hi, consumed, &[]int{}, rop, v, false, $&leaves, $&mids) {
+            << false
+        }
+    }
+    if leaves.len != 4 || mids.len != 2 || mids[0] == mids[1] { << false }
+    $pair_scores := []int{}
+    for i in 0:4 {
+        for j in 0:4 {
+            if i == j {
+                pair_scores.push(-1000000)
+            } else {
+                pair_scores.push(slp_la_pair_score(f, bi, def_cnt, def_blk, def_ii, use_cnt, pos_of, seg_lo, seg_hi, consumed, leaves[i], leaves[j], 0))
+            }
+        }
+    }
+    $best_s := -1000000
+    $bp0 := 0
+    $bp1 := 1
+    $bq0 := 2
+    $bq1 := 3
+    $a1s := [1, 2, 3]
+    $b0s := [2, 1, 1]
+    $b1s := [3, 3, 2]
+    for pi in 0:3 {
+        u0 := 0
+        u1 := a1s[pi]
+        w0 := b0s[pi]
+        w1 := b1s[pi]
+        $pu0 := u0
+        $pu1 := u1
+        $s_u := pair_scores[u0 * 4 + u1]
+        s_u_rev := pair_scores[u1 * 4 + u0]
+        if s_u_rev > s_u {
+            s_u = s_u_rev
+            pu0 = u1
+            pu1 = u0
+        }
+        $pw0 := w0
+        $pw1 := w1
+        $s_w := pair_scores[w0 * 4 + w1]
+        s_w_rev := pair_scores[w1 * 4 + w0]
+        if s_w_rev > s_w {
+            s_w = s_w_rev
+            pw0 = w1
+            pw1 = w0
+        }
+        tot := s_u + s_w
+        if tot > best_s {
+            best_s = tot
+            bp0 = pu0
+            bp1 = pu1
+            bq0 = pw0
+            bq1 = pw1
+        }
+    }
+    out_pair.push(mids[0])
+    out_pair.push(mids[1])
+    out_pair.push(leaves[bp0])
+    out_pair.push(leaves[bp1])
+    out_pair.push(leaves[bq0])
+    out_pair.push(leaves[bq1])
+    << true
+}
+
+fn slp_la_narrow_i32_load_w(w int) bool {
+    << w == 1 || w == -1 || w == 2 || w == -2 || w == -4
+}
+
+fn slp_is_w4(w int) bool {
+    << w == 4 || w == -4
+}
+
+fn slp_la_vload_i32_mode(w int) int {
+    if w == -1 { << 3 }
+    if w == 1 { << 1 }
+    if w == -2 { << 4 }
+    if w == 2 { << 2 }
+    << 0 // w == -4 (signed 4xi32 = 16 bytes)
+}
+
+fn slp_la_val_fits_i32(f &mir.MFn, def_cnt &[]int, def_ii &[]int, v int, depth int) bool {
+    $cv := 0
+    if slp_la_const_of(f, def_cnt, def_ii, v, $&cv) {
+        << cv >= -2147483648 && cv <= 2147483647
+    }
+    if depth > 4 || v < 0 || v >= def_cnt.len || def_cnt[v] != 1 || def_ii[v] < 0 { << false }
+    dii := def_ii[v]
+    ins := &f.instrs[dii]
+    if ins.kind == mir.MI_COPY {
+        << slp_la_val_fits_i32(f, def_cnt, def_ii, ins.b, depth + 1)
+    }
+    if ins.kind == mir.MI_LOAD_PTR {
+        << slp_la_narrow_i32_load_w(ins.d)
+    }
+    if ins.kind == mir.MI_BIN && ins.b == mir.BIN_AND {
+        $m := -1
+        if slp_la_const_of(f, def_cnt, def_ii, ins.d, $&m) && m >= 0 && m <= 2147483647 { << true }
+        if slp_la_const_of(f, def_cnt, def_ii, ins.c, $&m) && m >= 0 && m <= 2147483647 { << true }
+    }
+    if ins.kind == mir.MI_BIN && ins.b == mir.BIN_SHR {
+        $sh := -1
+        if slp_la_const_of(f, def_cnt, def_ii, ins.d, $&sh) && sh >= 0 && sh <= 31 {
+            << slp_la_val_fits_i32(f, def_cnt, def_ii, ins.c, depth + 1)
+        }
+    }
+    << false
+}
+
+fn slp_la_init_du(
+    f &mir.MFn,
+    def_cnt $&[]int, def_blk $&[]int, def_ii $&[]int,
+    use_cnt $&[]int, pos_of $&[]int, consumed $&[]bool
+) {
+    nt := f.temps.len
+    for _ in 0:nt {
+        def_cnt.push(0)
+        def_blk.push(-1)
+        def_ii.push(-1)
+        use_cnt.push(0)
+    }
+    for _ in 0:f.instrs.len {
+        pos_of.push(-1)
+        consumed.push(false)
+    }
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if opt_defines_all(k) && ins.a >= 0 && ins.a < nt {
+                def_cnt[ins.a] = def_cnt[ins.a] + 1
+                def_blk[ins.a] = bi
+                def_ii[ins.a] = ii
+            }
+            if k == mir.MI_COPY || k == mir.MI_STORE_LOCAL || k == mir.MI_LOAD_PTR || k == mir.MI_VOLATILE_LOAD ||
+               k == mir.MI_CALL_IND || k == mir.MI_VLOAD128 || k == mir.MI_VEXTRACT {
+                if ins.b >= 0 && ins.b < nt { use_cnt[ins.b] = use_cnt[ins.b] + 1 }
+            } else if k == mir.MI_STORE_PTR || k == mir.MI_VOLATILE_STORE || k == mir.MI_VSTORE128 {
+                if ins.a >= 0 && ins.a < nt { use_cnt[ins.a] = use_cnt[ins.a] + 1 }
+                if ins.b >= 0 && ins.b < nt { use_cnt[ins.b] = use_cnt[ins.b] + 1 }
+            } else if k == mir.MI_UN {
+                if ins.c >= 0 && ins.c < nt { use_cnt[ins.c] = use_cnt[ins.c] + 1 }
+            } else if k == mir.MI_BIN || k == mir.MI_VBIN128 {
+                if ins.c >= 0 && ins.c < nt { use_cnt[ins.c] = use_cnt[ins.c] + 1 }
+                if ins.d >= 0 && ins.d < nt { use_cnt[ins.d] = use_cnt[ins.d] + 1 }
+            } else if k == mir.MI_SELECT || k == mir.MI_MADD || k == mir.MI_MSUB {
+                if ins.b >= 0 && ins.b < nt { use_cnt[ins.b] = use_cnt[ins.b] + 1 }
+                if ins.c >= 0 && ins.c < nt { use_cnt[ins.c] = use_cnt[ins.c] + 1 }
+                if ins.d >= 0 && ins.d < nt { use_cnt[ins.d] = use_cnt[ins.d] + 1 }
+            } else if k == mir.MI_VPACK128 {
+                if ins.b >= 0 && ins.b < nt { use_cnt[ins.b] = use_cnt[ins.b] + 1 }
+                if ins.d != 0 && ins.c >= 0 && ins.c < nt { use_cnt[ins.c] = use_cnt[ins.c] + 1 }
+            }
+            if k == mir.MI_CALL || k == mir.MI_CALL_IND || (k == mir.MI_ASM && ins.c >= 0) {
+                $ai := ins.c
+                while ai >= 0 {
+                    av := f.margs[ai].v
+                    if av >= 0 && av < nt { use_cnt[av] = use_cnt[av] + 1 }
+                    ai = f.margs[ai].next
+                }
+            }
+            ii = ins.next
+        }
+        tk := f.blocks[bi].tkind
+        if (tk == mir.TKIND_BRANCH || tk == mir.TKIND_RETURN || tk == mir.TKIND_SWITCH) && f.blocks[bi].ta >= 0 && f.blocks[bi].ta < nt {
+            use_cnt[f.blocks[bi].ta] = use_cnt[f.blocks[bi].ta] + 1
+        }
+    }
+}
+
+// 4-lane narrow-to-`i64` widening MAC/mul-store SLP (`BIN_V2D_SMULL_LO` / `BIN_V2D_SMULL_HI`).
+// Vectorizes 4 consecutive 8-byte stores `store8 [dst + off + 8*k], acc_k +/- (x_k * y_k)`
+// (or `x_k * y_k`) when `y_0..3` are 4 contiguous signed-i32-fitting narrow loads
+// (`u8/i8/u16/i16/i32`), `x_0..3` are either an `i32`-bounded scalar splat or 4
+// contiguous narrow loads, and `dst` is provably disjoint from `y` (and `x`).
+fn slp_la_vec_widening_i64(f $&mir.MFn) bool {
+    nt := f.temps.len
+    if nt == 0 || f.blocks.len == 0 || f.blocks.len > 1500 || f.instrs.len > 25000 {
+        << false
+    }
+    $has_mul := false
+    for ii in 0:f.instrs.len {
+        if f.instrs[ii].kind == mir.MI_BIN && f.instrs[ii].b == mir.BIN_MUL {
+            has_mul = true
+            <-
+        }
+    }
+    if !has_mul { << false }
+    $has_seg4 := false
+    for bi in 0:f.blocks.len {
+        $seg_len := 0
+        $w8_cnt := 0
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if slp_is_barrier(ins.kind) {
+                if seg_len >= 12 && w8_cnt >= 4 { has_seg4 = true  <- }
+                seg_len = 0
+                w8_cnt = 0
+            } else {
+                seg_len += 1
+                if ins.kind == mir.MI_STORE_PTR && slp_is_w8(ins.d) && ins.a >= 0 { w8_cnt += 1 }
+            }
+            ii = ins.next
+        }
+        if seg_len >= 12 && w8_cnt >= 4 { has_seg4 = true }
+        if has_seg4 { <- }
+    }
+    if !has_seg4 { << false }
+
+    $def_cnt := []int{}
+    $def_blk := []int{}
+    $def_ii := []int{}
+    $use_cnt := []int{}
+    $pos_of := []int{}
+    $consumed := []bool{}
+    slp_la_init_du(f, $&def_cnt, $&def_blk, $&def_ii, $&use_cnt, $&pos_of, $&consumed)
+
+    prov := slp_compute_non_escaping_addrs(f, &def_cnt, &def_ii)
+    ai := opt_build_alias_info(f, &def_cnt, &def_ii)
+    si := slp_la_build_scaled_info(f, &def_cnt, &def_ii)
+    $any_changed := false
+
+    for bi in 0:f.blocks.len {
+        $seg_iis := []int{}
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            pos_of[ii] = seg_iis.len
+            seg_iis.push(ii)
+            ii = f.instrs[ii].next
+        }
+        if seg_iis.len < 12 || seg_iis.len > 512 { -> }
+
+        $seg_start := 0
+        while seg_start < seg_iis.len {
+            while seg_start < seg_iis.len && slp_is_barrier(f.instrs[seg_iis[seg_start]].kind) {
+                seg_start += 1
+            }
+            if seg_start >= seg_iis.len { <- }
+            $seg_end := seg_start
+            while seg_end < seg_iis.len && !slp_is_barrier(f.instrs[seg_iis[seg_end]].kind) {
+                seg_end += 1
+            }
+            seg_lo := seg_start
+            seg_hi := seg_end - 1
+            seg_start = seg_end
+            if seg_hi - seg_lo + 1 < 12 { -> }
+
+            $st_list := []int{}
+            for p in seg_lo:(seg_hi + 1) {
+                sii := seg_iis[p]
+                if !consumed[sii] && f.instrs[sii].kind == mir.MI_STORE_PTR && slp_is_w8(f.instrs[sii].d) && f.instrs[sii].a >= 0 {
+                    st_list.push(sii)
+                }
+            }
+            $idx := 0
+            while idx + 3 < st_list.len {
+                s0 := st_list[idx]
+                if consumed[s0] { idx += 1  -> }
+                dst_base := f.instrs[s0].a
+                dst_off := f.instrs[s0].c
+                $sts := [s0]
+                for lane in 1:4 {
+                    want_off := dst_off + lane * 8
+                    for q in (idx + 1):st_list.len {
+                        sq := st_list[q]
+                        if !consumed[sq] && f.instrs[sq].a == dst_base && f.instrs[sq].c == want_off {
+                            sts.push(sq)
+                            <-
+                        }
+                    }
+                }
+                if sts.len != 4 || pos_of[sts[0]] >= pos_of[sts[1]] || pos_of[sts[1]] >= pos_of[sts[2]] || pos_of[sts[2]] >= pos_of[sts[3]] {
+                    idx += 1
+                    ->
+                }
+                // Match MAC (`acc_k +/- mul_k` where `acc_k = load8 [dst_base + dst_off + 8*k]`) or direct `mul_k`.
+                $acc_op := 0 // 0=pure mul, mir.BIN_ADD, mir.BIN_SUB
+                $mul_iis := []int{}
+                $acc_ld_iis := []int{}
+                $add_iis := []int{}
+                $shape_ok := true
+                for lane in 0:4 {
+                    sv := f.instrs[sts[lane]].b
+                    if sv < 0 || sv >= nt || def_cnt[sv] != 1 || def_blk[sv] != bi || use_cnt[sv] != 1 || def_ii[sv] < 0 {
+                        shape_ok = false
+                        <-
+                    }
+                    dii := def_ii[sv]
+                    if consumed[dii] || pos_of[dii] < seg_lo || pos_of[dii] > pos_of[sts[3]] {
+                        shape_ok = false
+                        <-
+                    }
+                    dins := &f.instrs[dii]
+                    if dins.kind == mir.MI_BIN && dins.b == mir.BIN_MUL {
+                        if lane > 0 && acc_op != 0 { shape_ok = false  <- }
+                        acc_op = 0
+                        mul_iis.push(dii)
+                    } else if dins.kind == mir.MI_BIN && (dins.b == mir.BIN_ADD || dins.b == mir.BIN_SUB) {
+                        if lane == 0 { acc_op = dins.b }
+                        else if acc_op != dins.b { shape_ok = false  <- }
+                        $acc_v := -1
+                        $mul_v := -1
+                        if dins.c >= 0 && dins.c < nt && def_cnt[dins.c] == 1 && def_blk[dins.c] == bi && use_cnt[dins.c] == 1 &&
+                           def_ii[dins.c] >= 0 && f.instrs[def_ii[dins.c]].kind == mir.MI_LOAD_PTR &&
+                           slp_is_w8(f.instrs[def_ii[dins.c]].d) && f.instrs[def_ii[dins.c]].b == dst_base &&
+                           f.instrs[def_ii[dins.c]].c == dst_off + lane * 8 {
+                            acc_v = dins.c
+                            mul_v = dins.d
+                        } else if dins.b == mir.BIN_ADD && dins.d >= 0 && dins.d < nt && def_cnt[dins.d] == 1 &&
+                                  def_blk[dins.d] == bi && use_cnt[dins.d] == 1 && def_ii[dins.d] >= 0 &&
+                                  f.instrs[def_ii[dins.d]].kind == mir.MI_LOAD_PTR &&
+                                  slp_is_w8(f.instrs[def_ii[dins.d]].d) && f.instrs[def_ii[dins.d]].b == dst_base &&
+                                  f.instrs[def_ii[dins.d]].c == dst_off + lane * 8 {
+                            acc_v = dins.d
+                            mul_v = dins.c
+                        }
+                        if acc_v < 0 || mul_v < 0 || mul_v >= nt || def_cnt[mul_v] != 1 || def_blk[mul_v] != bi ||
+                           use_cnt[mul_v] != 1 || def_ii[mul_v] < 0 {
+                            shape_ok = false
+                            <-
+                        }
+                        al_ii := def_ii[acc_v]
+                        ml_ii := def_ii[mul_v]
+                        if consumed[al_ii] || consumed[ml_ii] ||
+                           pos_of[al_ii] < seg_lo || pos_of[al_ii] > pos_of[sts[lane]] ||
+                           pos_of[ml_ii] < seg_lo || pos_of[ml_ii] > pos_of[sts[3]] ||
+                           f.instrs[ml_ii].kind != mir.MI_BIN || f.instrs[ml_ii].b != mir.BIN_MUL {
+                            shape_ok = false
+                            <-
+                        }
+                        add_iis.push(dii)
+                        acc_ld_iis.push(al_ii)
+                        mul_iis.push(ml_ii)
+                    } else {
+                        shape_ok = false
+                        <-
+                    }
+                }
+                if !shape_ok { idx += 1  -> }
+
+                // Match `mul_iis[0..3]` operands into `(x, y_vec)` where `y_0..3` are 4 contiguous narrow loads.
+                $matched_xy := false
+                $x_is_splat := false
+                $x_splat_v := -1
+                $x_base := -1
+                $x_off := 0
+                $x_w := 0
+                $x_mask := 0xE4
+                $y_base := -1
+                $y_off := 0
+                $y_w := 0
+                $y_mask := 0xE4
+                $xy_ld_iis := []int{}
+                for swap0 in 0:2 {
+                    if matched_xy { <- }
+                    m0_ii := mul_iis[0]
+                    m0 := &f.instrs[m0_ii]
+                    $cand_y0 := m0.d
+                    $cand_x0 := m0.c
+                    if swap0 == 1 {
+                        cand_y0 = m0.c
+                        cand_x0 = m0.d
+                    }
+                    if cand_y0 < 0 || cand_y0 >= nt || def_cnt[cand_y0] != 1 || def_blk[cand_y0] != bi ||
+                       use_cnt[cand_y0] != 1 || def_ii[cand_y0] < 0 { -> }
+                    ly0_ii := def_ii[cand_y0]
+                    ly0 := &f.instrs[ly0_ii]
+                    if consumed[ly0_ii] || pos_of[ly0_ii] < seg_lo || pos_of[ly0_ii] > pos_of[sts[3]] ||
+                       ly0.kind != mir.MI_LOAD_PTR || ly0.b < 0 || !slp_la_narrow_i32_load_w(ly0.d) { -> }
+                    yw := ly0.d
+                    ystride := slp_la_mem_width(yw)
+                    $y_lds := [ly0_ii]
+                    $xs := [cand_x0]
+                    $all_lanes_ok := true
+                    $ymask_cur := 0xE4
+                    $yoff_cur := ly0.c
+                    if yw == -4 {
+                        // Match any 4-lane permutation in a 16-byte aligned i32 window.
+                        $ys := [cand_y0]
+                        $yb_ok := true
+                        $ym_tmp := 0xE4
+                        for lane in 1:4 {
+                            mk_ii := mul_iis[lane]
+                            mk := &f.instrs[mk_ii]
+                            $found_l := false
+                            for side in 0:2 {
+                                $cy := mk.d
+                                $cx := mk.c
+                                if side == 1 { cy = mk.c  cx = mk.d }
+                                if cy >= 0 && cy < nt && def_cnt[cy] == 1 && def_blk[cy] == bi && use_cnt[cy] == 1 && def_ii[cy] >= 0 {
+                                    lyk_ii := def_ii[cy]
+                                    lyk := &f.instrs[lyk_ii]
+                                    if !consumed[lyk_ii] && pos_of[lyk_ii] >= seg_lo && pos_of[lyk_ii] <= pos_of[sts[3]] &&
+                                       lyk.kind == mir.MI_LOAD_PTR && lyk.b == ly0.b && lyk.d == -4 &&
+                                       !slp_in_int_list(&y_lds, lyk_ii) {
+                                        y_lds.push(lyk_ii)
+                                        ys.push(cy)
+                                        xs.push(cx)
+                                        found_l = true
+                                        <-
+                                    }
+                                }
+                            }
+                            if !found_l { yb_ok = false  <- }
+                        }
+                        if !yb_ok {
+                            all_lanes_ok = false
+                        } else {
+                            $w_lds := []int{}
+                            $wb := -1
+                            $woff := 0
+                            $ww := 0
+                            if !slp_la_match_4x32_window(f, &def_cnt, &def_blk, &def_ii, &pos_of, bi, seg_lo, pos_of[sts[3]], &consumed, &ys, -4, $&wb, $&woff, $&ym_tmp, $&ww, $&w_lds) {
+                                all_lanes_ok = false
+                            } else {
+                                yoff_cur = woff
+                                ymask_cur = ym_tmp
+                            }
+                        }
+                    } else {
+                        for lane in 1:4 {
+                            mk_ii := mul_iis[lane]
+                            mk := &f.instrs[mk_ii]
+                            $found_l := false
+                            for side in 0:2 {
+                                $cy := mk.d
+                                $cx := mk.c
+                                if side == 1 { cy = mk.c  cx = mk.d }
+                                if cy >= 0 && cy < nt && def_cnt[cy] == 1 && def_blk[cy] == bi && use_cnt[cy] == 1 && def_ii[cy] >= 0 {
+                                    lyk_ii := def_ii[cy]
+                                    lyk := &f.instrs[lyk_ii]
+                                    if !consumed[lyk_ii] && pos_of[lyk_ii] >= seg_lo && pos_of[lyk_ii] <= pos_of[sts[3]] &&
+                                       lyk.kind == mir.MI_LOAD_PTR && lyk.b == ly0.b && lyk.d == yw &&
+                                       lyk.c == ly0.c + lane * ystride && !slp_in_int_list(&y_lds, lyk_ii) {
+                                        y_lds.push(lyk_ii)
+                                        xs.push(cx)
+                                        found_l = true
+                                        <-
+                                    }
+                                }
+                            }
+                            if !found_l { all_lanes_ok = false  <- }
+                        }
+                    }
+                    if !all_lanes_ok { -> }
+                    if xs[0] == xs[1] && xs[0] == xs[2] && xs[0] == xs[3] {
+                        if slp_la_val_fits_i32(f, &def_cnt, &def_ii, xs[0], 0) {
+                            matched_xy = true
+                            x_is_splat = true
+                            x_splat_v = xs[0]
+                            y_base = ly0.b
+                            y_off = yoff_cur
+                            y_w = yw
+                            y_mask = ymask_cur
+                            for k in 0:4 { xy_ld_iis.push(y_lds[k]) }
+                        }
+                    } else if xs[0] >= 0 && xs[0] < nt && def_cnt[xs[0]] == 1 && def_blk[xs[0]] == bi &&
+                              use_cnt[xs[0]] == 1 && def_ii[xs[0]] >= 0 {
+                        lx0_ii := def_ii[xs[0]]
+                        lx0 := &f.instrs[lx0_ii]
+                        if !consumed[lx0_ii] && pos_of[lx0_ii] >= seg_lo && pos_of[lx0_ii] <= pos_of[sts[3]] &&
+                           lx0.kind == mir.MI_LOAD_PTR && lx0.b >= 0 && slp_la_narrow_i32_load_w(lx0.d) &&
+                           !slp_in_int_list(&y_lds, lx0_ii) {
+                            xw := lx0.d
+                            xstride := slp_la_mem_width(xw)
+                            $x_lds := [lx0_ii]
+                            $x_ok := true
+                            $xoff_cur := lx0.c
+                            $xmask_cur := 0xE4
+                            if xw == -4 {
+                                $xw_lds := []int{}
+                                $xb := -1
+                                $xwoff := 0
+                                $xww := 0
+                                $xm_tmp := 0xE4
+                                if !slp_la_match_4x32_window(f, &def_cnt, &def_blk, &def_ii, &pos_of, bi, seg_lo, pos_of[sts[3]], &consumed, &xs, -4, $&xb, $&xwoff, $&xm_tmp, $&xww, $&xw_lds) {
+                                    x_ok = false
+                                } else {
+                                    for lane in 0:4 {
+                                        xk := xs[lane]
+                                        if use_cnt[xk] != 1 || slp_in_int_list(&y_lds, xw_lds[lane]) {
+                                            x_ok = false
+                                        }
+                                        for p in 0:lane {
+                                            if xw_lds[p] == xw_lds[lane] { x_ok = false }
+                                        }
+                                    }
+                                    if x_ok {
+                                        x_lds = ~xw_lds
+                                        xoff_cur = xwoff
+                                        xmask_cur = xm_tmp
+                                    }
+                                }
+                            } else {
+                                for lane in 1:4 {
+                                    xk := xs[lane]
+                                    if xk < 0 || xk >= nt || def_cnt[xk] != 1 || def_blk[xk] != bi || use_cnt[xk] != 1 || def_ii[xk] < 0 {
+                                        x_ok = false  <-
+                                    }
+                                    lxk_ii := def_ii[xk]
+                                    lxk := &f.instrs[lxk_ii]
+                                    if consumed[lxk_ii] || pos_of[lxk_ii] < seg_lo || pos_of[lxk_ii] > pos_of[sts[3]] ||
+                                       lxk.kind != mir.MI_LOAD_PTR || lxk.b != lx0.b || lxk.d != xw ||
+                                       lxk.c != lx0.c + lane * xstride || slp_in_int_list(&y_lds, lxk_ii) ||
+                                       slp_in_int_list(&x_lds, lxk_ii) {
+                                        x_ok = false  <-
+                                    }
+                                    x_lds.push(lxk_ii)
+                                }
+                            }
+                            if x_ok {
+                                matched_xy = true
+                                x_is_splat = false
+                                x_base = lx0.b
+                                x_off = xoff_cur
+                                x_w = xw
+                                x_mask = xmask_cur
+                                y_base = ly0.b
+                                y_off = yoff_cur
+                                y_w = yw
+                                y_mask = ymask_cur
+                                for k in 0:4 { xy_ld_iis.push(y_lds[k]) }
+                                for k in 0:4 { xy_ld_iis.push(x_lds[k]) }
+                            }
+                        }
+                    }
+                }
+                if !matched_xy { idx += 1  -> }
+
+                // Collect all tree instructions and verify memory/operand schedule safety to emit_pos = pos_of[sts[3]].
+                emit_pos := pos_of[sts[3]]
+                $kill_iis := []int{}
+                for k in 0:xy_ld_iis.len { kill_iis.push(xy_ld_iis[k]) }
+                for k in 0:mul_iis.len { kill_iis.push(mul_iis[k]) }
+                for k in 0:acc_ld_iis.len { kill_iis.push(acc_ld_iis[k]) }
+                for k in 0:add_iis.len { kill_iis.push(add_iis[k]) }
+                for k in 0:3 { kill_iis.push(sts[k]) }
+
+                $min_p := emit_pos
+                for ki in 0:kill_iis.len {
+                    kp := pos_of[kill_iis[ki]]
+                    if kp < min_p { min_p = kp }
+                }
+                y_span := 4 * slp_la_mem_width(y_w)
+                $sched_ok := !slp_mem_may_alias_ex(f, &def_cnt, &def_ii, &prov, &ai, &si, dst_base, dst_off, 32, y_base, y_off, y_span) &&
+                             slp_ext_operand_safe(f, bi, &def_cnt, &def_blk, &def_ii, &seg_iis, &pos_of, &kill_iis, emit_pos, min_p, emit_pos, dst_base) &&
+                             slp_ext_operand_safe(f, bi, &def_cnt, &def_blk, &def_ii, &seg_iis, &pos_of, &kill_iis, emit_pos, min_p, emit_pos, y_base)
+                if sched_ok && x_is_splat {
+                    sched_ok = slp_ext_operand_safe(f, bi, &def_cnt, &def_blk, &def_ii, &seg_iis, &pos_of, &kill_iis, emit_pos, min_p, emit_pos, x_splat_v)
+                } else if sched_ok {
+                    x_span := 4 * slp_la_mem_width(x_w)
+                    sched_ok = !slp_mem_may_alias_ex(f, &def_cnt, &def_ii, &prov, &ai, &si, dst_base, dst_off, 32, x_base, x_off, x_span) &&
+                               slp_ext_operand_safe(f, bi, &def_cnt, &def_blk, &def_ii, &seg_iis, &pos_of, &kill_iis, emit_pos, min_p, emit_pos, x_base)
+                }
+                if sched_ok {
+                    for p in min_p:emit_pos {
+                        mii := seg_iis[p]
+                        if consumed[mii] || mii == sts[3] || slp_in_int_list(&kill_iis, mii) { -> }
+                        mins := &f.instrs[mii]
+                        if mins.kind == mir.MI_STORE_PTR {
+                            mw := slp_la_mem_width(mins.d)
+                            if slp_mem_may_alias_ex(f, &def_cnt, &def_ii, &prov, &ai, &si, dst_base, dst_off, 32, mins.a, mins.c, mw) ||
+                               slp_mem_may_alias_ex(f, &def_cnt, &def_ii, &prov, &ai, &si, y_base, y_off, y_span, mins.a, mins.c, mw) ||
+                               (!x_is_splat && slp_mem_may_alias_ex(f, &def_cnt, &def_ii, &prov, &ai, &si, x_base, x_off, 4 * slp_la_mem_width(x_w), mins.a, mins.c, mw)) {
+                                sched_ok = false
+                                <-
+                            }
+                        } else if mins.kind == mir.MI_LOAD_PTR {
+                            mw := slp_la_mem_width(mins.d)
+                            if slp_mem_may_alias_ex(f, &def_cnt, &def_ii, &prov, &ai, &si, dst_base, dst_off, 32, mins.b, mins.c, mw) {
+                                sched_ok = false
+                                <-
+                            }
+                        }
+                    }
+                }
+                if !sched_ok { idx += 1  -> }
+
+                // Emit 128-bit widening SMULL_LO / SMULL_HI + paired VLOAD128 / VSTORE128!
+                line := f.instrs[sts[3]].line
+                $vec_ins := []mir.MInstr{}
+                $vy := slp_alloc_vtemp(f)
+                $ld_y := mir.minstr_new(mir.MI_VLOAD128)
+                ld_y.a = vy
+                ld_y.b = y_base
+                ld_y.c = y_off
+                ld_y.d = slp_la_vload_i32_mode(y_w)
+                ld_y.line = line
+                vec_ins.push(ld_y)
+                if y_mask != 0xE4 {
+                    vy_sh := slp_alloc_vtemp(f)
+                    $sh_y := mir.minstr_new(mir.MI_VBIN128)
+                    sh_y.a = vy_sh
+                    sh_y.b = mir.BIN_V32_SHUFFLE
+                    sh_y.c = vy
+                    sh_y.d = mir.alloc_const(f, y_mask)
+                    sh_y.line = line
+                    vec_ins.push(sh_y)
+                    vy = vy_sh
+                }
+
+                $vx := -1
+                if x_is_splat {
+                    vx = slp_alloc_vtemp(f)
+                    $vpx := mir.minstr_new(mir.MI_VPACK128)
+                    vpx.a = vx
+                    vpx.b = x_splat_v
+                    vpx.c = x_splat_v
+                    vpx.d = 2
+                    vpx.line = line
+                    vec_ins.push(vpx)
+                } else {
+                    vx = slp_alloc_vtemp(f)
+                    $ld_x := mir.minstr_new(mir.MI_VLOAD128)
+                    ld_x.a = vx
+                    ld_x.b = x_base
+                    ld_x.c = x_off
+                    ld_x.d = slp_la_vload_i32_mode(x_w)
+                    ld_x.line = line
+                    vec_ins.push(ld_x)
+                    if x_mask != 0xE4 {
+                        vx_sh := slp_alloc_vtemp(f)
+                        $sh_x := mir.minstr_new(mir.MI_VBIN128)
+                        sh_x.a = vx_sh
+                        sh_x.b = mir.BIN_V32_SHUFFLE
+                        sh_x.c = vx
+                        sh_x.d = mir.alloc_const(f, x_mask)
+                        sh_x.line = line
+                        vec_ins.push(sh_x)
+                        vx = vx_sh
+                    }
+                }
+
+                $vacc0 := -1
+                $vacc1 := -1
+                if acc_ld_iis.len == 4 {
+                    // Emit adjacent 128-bit loads so `a64_try_pair_vload128` fuses them into `ldp q, q`.
+                    vacc0 = slp_alloc_vtemp(f)
+                    $la0 := mir.minstr_new(mir.MI_VLOAD128)
+                    la0.a = vacc0
+                    la0.b = dst_base
+                    la0.c = dst_off
+                    la0.d = 0
+                    la0.line = line
+                    vec_ins.push(la0)
+
+                    vacc1 = slp_alloc_vtemp(f)
+                    $la1 := mir.minstr_new(mir.MI_VLOAD128)
+                    la1.a = vacc1
+                    la1.b = dst_base
+                    la1.c = dst_off + 16
+                    la1.d = 0
+                    la1.line = line
+                    vec_ins.push(la1)
+                }
+
+                vp0 := slp_alloc_vtemp(f)
+                $ml0 := mir.minstr_new(mir.MI_VBIN128)
+                ml0.a = vp0
+                ml0.b = mir.BIN_V2D_SMULL_LO
+                ml0.c = vx
+                ml0.d = vy
+                ml0.line = line
+                vec_ins.push(ml0)
+
+                vp1 := slp_alloc_vtemp(f)
+                $ml1 := mir.minstr_new(mir.MI_VBIN128)
+                ml1.a = vp1
+                ml1.b = mir.BIN_V2D_SMULL_HI
+                ml1.c = vx
+                ml1.d = vy
+                ml1.line = line
+                vec_ins.push(ml1)
+
+                $vout0 := vp0
+                $vout1 := vp1
+                if acc_ld_iis.len == 4 {
+                    vout0 = slp_alloc_vtemp(f)
+                    $ad0 := mir.minstr_new(mir.MI_VBIN128)
+                    ad0.a = vout0
+                    ad0.b = acc_op
+                    ad0.c = vacc0
+                    ad0.d = vp0
+                    ad0.line = line
+                    vec_ins.push(ad0)
+
+                    vout1 = slp_alloc_vtemp(f)
+                    $ad1 := mir.minstr_new(mir.MI_VBIN128)
+                    ad1.a = vout1
+                    ad1.b = acc_op
+                    ad1.c = vacc1
+                    ad1.d = vp1
+                    ad1.line = line
+                    vec_ins.push(ad1)
+                }
+
+                // Emit adjacent 128-bit stores so `a64_try_pair_vstore128` fuses them into `stp q, q`.
+                $vs0 := mir.minstr_new(mir.MI_VSTORE128)
+                vs0.a = dst_base
+                vs0.b = vout0
+                vs0.c = dst_off
+                vs0.d = 0
+                vs0.line = line
+                vec_ins.push(vs0)
+
+                $vs1 := mir.minstr_new(mir.MI_VSTORE128)
+                vs1.a = dst_base
+                vs1.b = vout1
+                vs1.c = dst_off + 16
+                vs1.d = 0
+                vs1.line = line
+                vec_ins.push(vs1)
+
+                slp_replace_at(f, bi, sts[3], &vec_ins, &kill_iis, $&consumed)
+                any_changed = true
+                idx += 4
+            }
+        }
+    }
+    << any_changed
+}

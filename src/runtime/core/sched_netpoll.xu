@@ -1,0 +1,1983 @@
+@runtime/core
+// Persistent netpoller for cooperative socket/pipe/fd waiting:
+//   - macOS: kqueue(2) with EV_ONESHOT per direction and EVFILT_USER wakeup
+//   - Linux: epoll(7) with EPOLLONESHOT and eventfd(2) wakeup
+//   - Windows / WASI / bare-metal fallback: host_poll_batch(2) on S_WAIT_HEAD
+//
+// Lock discipline: never nest NP_LOCK and G_SCHED_LOCK.
+
+const NP_KIND = 0
+const NP_FD = 8
+const NP_WAKE_FD = 16
+const NP_LOCK = 24
+const NP_ENTRIES = 32
+const NP_ENTRIES_CAP = 40
+const NP_HEAP = 48
+const NP_HEAP_LEN = 56
+const NP_HEAP_CAP = 64
+const NP_POLL_DEADLINE = 72
+const NP_WAKE_PENDING = 80
+const NP_EVBUF = 88
+const NP_WAIT_COUNT = 128
+const NP_POLLING = 192
+const NP_BLOCKING_WID = 256
+const NP_TIMER_COUNT = 280
+const NP_SIG_FD = 288
+const NP_IOCP_ENTRIES = 320
+const NP_REQ_FREE = 328
+const NP_FP_POST = 336
+const NP_FP_GETEX = 344
+const NP_FP_NTDEV = 352
+const NP_FP_NTCANCEL = 360
+const NP_FP_WSAIOC = 368
+const NP_SIZE = 448
+
+const PE_STRIDE = 32
+const PE_RWAITER = 0
+const PE_WWAITER = 8
+const PE_FLAGS = 16
+const PE_EXTRA_HEAD = 24
+
+const IE_STRIDE = 32
+const IE_BASE_SOCK = 0
+const IE_ACTIVE_REQ = 8
+const IE_ARMED_MASK = 16
+const IE_GEN = 24
+
+const NP_KIND_POLL = 0
+const NP_KIND_KQUEUE = 1
+const NP_KIND_EPOLL = 2
+const NP_KIND_IOCP = 3
+const NP_KIND_XURING = 4
+
+const NP_IOCP_AFD_KEY = 0
+const NP_IOCP_WAKE_KEY = 1
+const NP_IOCTL_AFD_POLL = 0x00012024
+const NP_SIO_BASE_HANDLE = 0x48000022
+const NP_SIO_BSP_HANDLE_POLL = 0x4800001D
+const NP_AFD_RECEIVE = 0x0001
+const NP_AFD_RECEIVE_EXPEDITED = 0x0002
+const NP_AFD_SEND = 0x0004
+const NP_AFD_DISCONNECT = 0x0008
+const NP_AFD_ABORT = 0x0010
+const NP_AFD_LOCAL_CLOSE = 0x0020
+const NP_AFD_ACCEPT = 0x0080
+const NP_AFD_CONNECT_FAIL = 0x0100
+const NP_STATUS_PENDING = 259
+const NP_STATUS_CANCELLED = 3221225760
+const NP_REQ_SIZE = 64
+
+const NP_EVBUF_CAP = 64
+const NP_INIT_ENTRIES = 64
+const NP_INIT_HEAP = 64
+const NP_MAX_FD_TABLE = 1048576
+const NP_MAX_TIMEOUT_MS = 86400000000
+
+const NP_DIR_READ = 1
+const NP_DIR_WRITE = 2
+const NP_DIR_EXTRA = 3
+
+const NP_KEV_ONESHOT = 21
+const NP_KEV_TRIGGER = 16777216
+const NP_EPOLL_ONESHOT = 1073741824
+const NP_EPOLL_CTL_ADD = 1
+const NP_EPOLL_CTL_MOD = 3
+const NP_EEXIST = 17
+const NP_ENOENT = 2
+const NP_EAGAIN = 11
+
+struct NpKev1 {
+    f0 int
+    f1 int
+    f2 int
+    f3 int
+}
+
+struct NpKev2 {
+    a0 int
+    a1 int
+    a2 int
+    a3 int
+    b0 int
+    b1 int
+    b2 int
+    b3 int
+}
+
+struct NpEpEv {
+    f0 int
+    f1 int
+}
+
+// ===== Public / scheduler queries =====
+
+fn netpoll_has_waiters(s int) bool {
+    if atomic_load(c_ptr(s + S_WAIT_COUNT)) > 0 {
+        << true
+    }
+    np := atomic_load(c_ptr(s + S_NETPOLL))
+    << np != 0 && atomic_load(c_ptr(np + NP_WAIT_COUNT)) > 0
+}
+
+fn netpoll_has_mt_sources(s int) bool {
+    << netpoll_has_waiters(s) || (atomic_load(c_ptr(s + S_DRAIN)) == 0 && rt_signal_has_waiters())
+}
+
+fn netpoll_waiter_count(s int) int {
+    $cnt := atomic_load(c_ptr(s + S_WAIT_COUNT))
+    np := atomic_load(c_ptr(s + S_NETPOLL))
+    if np != 0 {
+        cnt += atomic_load(c_ptr(np + NP_WAIT_COUNT))
+    }
+    << cnt
+}
+
+fn netpoll_timer_count(s int) int {
+    np := atomic_load(c_ptr(s + S_NETPOLL))
+    if np == 0 {
+        << 0
+    }
+    << atomic_load(c_ptr(np + NP_TIMER_COUNT))
+}
+
+fn netpoll_has_io_waiters(s int) bool {
+    << netpoll_waiter_count(s) > netpoll_timer_count(s)
+}
+
+fn netpoll_is_polling(s int, mt int) bool {
+    if mt != 0 && atomic_load(c_ptr(mt + MT_POLLING)) != 0 {
+        << true
+    }
+    np := atomic_load(c_ptr(s + S_NETPOLL))
+    << np != 0 && atomic_load(c_ptr(np + NP_POLLING)) != 0
+}
+
+fn netpoll_blocking_wid(s int) int {
+    np := atomic_load(c_ptr(s + S_NETPOLL))
+    if np == 0 {
+        << -1
+    }
+    << atomic_load(c_ptr(np + NP_BLOCKING_WID))
+}
+
+// ===== Initialization & wakeup =====
+
+fn np_fd_slot(kind int, fd int) int {
+    if host_win() && kind == NP_KIND_IOCP {
+        if !win_is_sock(fd) { << -1 }
+        raw := fd - WIN_SOCK_TAG
+        if raw < 0 { << -1 }
+        << raw >> 2
+    }
+    << fd
+}
+
+fn np_iocp_cancel_locked(np int, ie int) {
+    st(ie + IE_GEN, ld(ie + IE_GEN) + 1)
+    req := ld(ie + IE_ACTIVE_REQ)
+    if req == 0 { << }
+    st(ie + IE_ACTIVE_REQ, 0)
+    st(ie + IE_ARMED_MASK, 0)
+    $iosb := [2]int{0, 0}
+    _ := win_callp(ld(np + NP_FP_NTCANCEL), ld(np + NP_WAKE_FD), req, rt_addr($&iosb), 0, 0, 0)
+}
+
+fn np_iocp_req_alloc_locked(np int) int {
+    req := ld(np + NP_REQ_FREE)
+    if req != 0 {
+        st(np + NP_REQ_FREE, ld(req))
+        << req
+    }
+    << alloc(NP_REQ_SIZE)
+}
+
+fn np_iocp_req_free_locked(np int, req int) {
+    st(req, ld(np + NP_REQ_FREE))
+    st(np + NP_REQ_FREE, req)
+}
+
+fn netpoll_destroy(np int) {
+    kind := ld(np + NP_KIND)
+    if host_win() && kind == NP_KIND_IOCP {
+        fd := ld(np + NP_FD)
+        if fd != 0 && fd != WIN_INVALID_HANDLE { _ := win_call(W_CLOSE_HANDLE, fd, 0, 0, 0, 0, 0) }
+        wfd := ld(np + NP_WAKE_FD)
+        if wfd != 0 && wfd != WIN_INVALID_HANDLE { _ := win_call(W_CLOSE_HANDLE, wfd, 0, 0, 0, 0, 0) }
+        ie := ld(np + NP_IOCP_ENTRIES)
+        if ie != 0 {
+            cap := ld(np + NP_ENTRIES_CAP)
+            for slot in 0:cap {
+                req := ld(ie + slot * IE_STRIDE + IE_ACTIVE_REQ)
+                if req != 0 {
+                    free(req)
+                }
+            }
+            free(ie)
+        }
+        $rf := ld(np + NP_REQ_FREE)
+        while rf != 0 {
+            nx := ld(rf)
+            free(rf)
+            rf = nx
+        }
+    } else if (xu_target_os() == OS_MACOS || xu_target_os() == OS_LINUX) && kind != NP_KIND_POLL {
+        fd := ld(np + NP_FD)
+        if fd >= 0 { _ := es_close_fd(fd) }
+        wfd := ld(np + NP_WAKE_FD)
+        if wfd >= 0 { _ := es_close_fd(wfd) }
+    }
+    entries := ld(np + NP_ENTRIES)
+    if entries != 0 { free(entries) }
+    heap := ld(np + NP_HEAP)
+    if heap != 0 { free(heap) }
+    evbuf := ld(np + NP_EVBUF)
+    if evbuf != 0 { free(evbuf) }
+    free(np)
+}
+
+fn np_init_iocp(np int) {
+    fp_ciocp := win_resolve_proc("kernel32.dll", "CreateIoCompletionPort")
+    fp_post := win_resolve_proc("kernel32.dll", "PostQueuedCompletionStatus")
+    fp_getex := win_resolve_proc("kernel32.dll", "GetQueuedCompletionStatusEx")
+    fp_setnotif := win_resolve_proc("kernel32.dll", "SetFileCompletionNotificationModes")
+    fp_ntcreat := win_resolve_proc("ntdll.dll", "NtCreateFile")
+    fp_ntdev := win_resolve_proc("ntdll.dll", "NtDeviceIoControlFile")
+    fp_ntcancel := win_resolve_proc("ntdll.dll", "NtCancelIoFileEx")
+    fp_wsaioc := win_wsa_resolve("WSAIoctl")
+    if fp_ciocp == 0 || fp_post == 0 || fp_getex == 0 || fp_ntcreat == 0 || fp_ntdev == 0 || fp_ntcancel == 0 || fp_wsaioc == 0 {
+        <<
+    }
+    iocp := win_callp(fp_ciocp, -1, 0, 0, 0, 0, 0)
+    if iocp == 0 || iocp == WIN_INVALID_HANDLE {
+        <<
+    }
+    // UTF-16LE "\Device\Afd\XuPoll" (18 chars = 36 bytes + NUL).
+    $wbuf := [5]int{0, 0, 0, 0, 0}
+    wbp := rt_addr($&wbuf)
+    rt_store(wbp + 0, 2, 92)
+    rt_store(wbp + 2, 2, 68)
+    rt_store(wbp + 4, 2, 101)
+    rt_store(wbp + 6, 2, 118)
+    rt_store(wbp + 8, 2, 105)
+    rt_store(wbp + 10, 2, 99)
+    rt_store(wbp + 12, 2, 101)
+    rt_store(wbp + 14, 2, 92)
+    rt_store(wbp + 16, 2, 65)
+    rt_store(wbp + 18, 2, 102)
+    rt_store(wbp + 20, 2, 100)
+    rt_store(wbp + 22, 2, 92)
+    rt_store(wbp + 24, 2, 88)
+    rt_store(wbp + 26, 2, 117)
+    rt_store(wbp + 28, 2, 80)
+    rt_store(wbp + 30, 2, 111)
+    rt_store(wbp + 32, 2, 108)
+    rt_store(wbp + 34, 2, 108)
+    rt_store(wbp + 36, 2, 0)
+
+    $uni := [2]int{0, wbp}
+    unip := rt_addr($&uni)
+    rt_store(unip, 2, 36)
+    rt_store(unip + 2, 2, 38)
+
+    $oa := [6]int{48, 0, unip, 0x40, 0, 0}
+    $iosb := [2]int{0, 0}
+    $afd_h := 0
+    cst := win_callp11(fp_ntcreat, rt_addr($&afd_h), 0x00100000, rt_addr($&oa), rt_addr($&iosb), 0, 0, 3, 1, 0, 0, 0) & 4294967295
+    if cst != 0 || afd_h == 0 || afd_h == WIN_INVALID_HANDLE {
+        _ := win_call(W_CLOSE_HANDLE, iocp, 0, 0, 0, 0, 0)
+        <<
+    }
+    assoc := win_callp(fp_ciocp, afd_h, iocp, NP_IOCP_AFD_KEY, 0, 0, 0)
+    if assoc == 0 {
+        _ := win_call(W_CLOSE_HANDLE, afd_h, 0, 0, 0, 0, 0)
+        _ := win_call(W_CLOSE_HANDLE, iocp, 0, 0, 0, 0, 0)
+        <<
+    }
+    if fp_setnotif != 0 {
+        // Skip setting internal event on handle; keep IOCP packet queuing even on sync success.
+        _ := win_callp(fp_setnotif, afd_h, 2, 0, 0, 0, 0)
+    }
+    st(np + NP_KIND, NP_KIND_IOCP)
+    st(np + NP_FD, iocp)
+    st(np + NP_WAKE_FD, afd_h)
+    st(np + NP_ENTRIES, alloc(NP_INIT_ENTRIES * PE_STRIDE))
+    st(np + NP_IOCP_ENTRIES, alloc(NP_INIT_ENTRIES * IE_STRIDE))
+    st(np + NP_ENTRIES_CAP, NP_INIT_ENTRIES)
+    st(np + NP_HEAP, alloc(NP_INIT_HEAP * 8))
+    st(np + NP_HEAP_CAP, NP_INIT_HEAP)
+    st(np + NP_EVBUF, alloc(NP_EVBUF_CAP * 32))
+    st(np + NP_FP_POST, fp_post)
+    st(np + NP_FP_GETEX, fp_getex)
+    st(np + NP_FP_NTDEV, fp_ntdev)
+    st(np + NP_FP_NTCANCEL, fp_ntcancel)
+    st(np + NP_FP_WSAIOC, fp_wsaioc)
+}
+
+fn netpoll_ensure(s int) int {
+    existing := atomic_load(c_ptr(s + S_NETPOLL))
+    if existing != 0 {
+        << existing
+    }
+    np := alloc(NP_SIZE)
+    st(np + NP_FD, -1)
+    st(np + NP_WAKE_FD, -1)
+    st(np + NP_SIG_FD, -1)
+    atomic_store(c_ptr(np + NP_BLOCKING_WID), -1)
+
+    // Guard native kqueue/epoll/iocp strictly by xu_target_os() so WASI/OS_NONE use poll fallback.
+    os := xu_target_os()
+    if os == OS_MACOS {
+        q := rt_syscall(362, 0, 0, 0, 0, 0, 0)
+        if q >= 0 {
+            _ := rt_syscall(92, q, 2, 1, 0, 0, 0)
+            $kev := NpKev1{f0: 0, f1: 0, f2: 0, f3: 0}
+            ch := rt_addr($&kev)
+            es_kev(ch, 0, -10, 33, 0, -1)
+            r := es_kevent(q, ch, 1, 0, 0, 0)
+            if r >= 0 {
+                st(np + NP_KIND, NP_KIND_KQUEUE)
+                st(np + NP_FD, q)
+                st(np + NP_ENTRIES, alloc(NP_INIT_ENTRIES * PE_STRIDE))
+                st(np + NP_ENTRIES_CAP, NP_INIT_ENTRIES)
+                st(np + NP_HEAP, alloc(NP_INIT_HEAP * 8))
+                st(np + NP_HEAP_CAP, NP_INIT_HEAP)
+                st(np + NP_EVBUF, alloc(NP_EVBUF_CAP * 32))
+            } else {
+                _ := es_close_fd(q)
+            }
+        }
+    } else if os == OS_LINUX {
+        q := rt_syscall(20, 524288, 0, 0, 0, 0, 0)
+        if q >= 0 {
+            w := rt_syscall(19, 0, 526336, 0, 0, 0, 0)
+            if w >= 0 {
+                $evv := NpEpEv{f0: 0, f1: 0}
+                ev := rt_addr($&evv)
+                rt_store(ev, 4, 1)
+                rt_store(ev + ep_data_off(), 8, -1)
+                r := rt_syscall(21, q, NP_EPOLL_CTL_ADD, w, ev, 0, 0)
+                if r >= 0 {
+                    st(np + NP_KIND, NP_KIND_EPOLL)
+                    st(np + NP_FD, q)
+                    st(np + NP_WAKE_FD, w)
+                    st(np + NP_ENTRIES, alloc(NP_INIT_ENTRIES * PE_STRIDE))
+                    st(np + NP_ENTRIES_CAP, NP_INIT_ENTRIES)
+                    st(np + NP_HEAP, alloc(NP_INIT_HEAP * 8))
+                    st(np + NP_HEAP_CAP, NP_INIT_HEAP)
+                    st(np + NP_EVBUF, alloc(NP_EVBUF_CAP * 32))
+                } else {
+                    _ := es_close_fd(q)
+                    _ := es_close_fd(w)
+                }
+            } else {
+                _ := es_close_fd(q)
+            }
+        }
+    } else if os == OS_WINDOWS && !env_set("XU_NO_IOCP") {
+        np_init_iocp(np)
+    } else if os == OS_XUOS {
+        ws_h := xuos_ring_ws_handle()
+        if ws_h >= 0 {
+            st(np + NP_KIND, NP_KIND_XURING)
+            st(np + NP_FD, ws_h)
+            st(np + NP_ENTRIES, alloc(128 * PE_STRIDE))
+            st(np + NP_ENTRIES_CAP, 128)
+            st(np + NP_HEAP, alloc(NP_INIT_HEAP * 8))
+            st(np + NP_HEAP_CAP, NP_INIT_HEAP)
+            st(np + NP_EVBUF, alloc(NP_EVBUF_CAP * 8))
+        }
+    }
+
+    if !atomic_cas(c_ptr(s + S_NETPOLL), 0, np) {
+        netpoll_destroy(np)
+        << atomic_load(c_ptr(s + S_NETPOLL))
+    }
+    << np
+}
+
+fn netpoll_wake(s int) {
+    if !(xu_target_os() == OS_MACOS || xu_target_os() == OS_LINUX || host_win()) { << }
+    np := atomic_load(c_ptr(s + S_NETPOLL))
+    if np == 0 { << }
+    kind := ld(np + NP_KIND)
+    if kind == NP_KIND_POLL { << }
+    if !atomic_cas(c_ptr(np + NP_WAKE_PENDING), 0, 1) {
+        <<
+    }
+    if host_win() && kind == NP_KIND_IOCP {
+        _ := win_callp(ld(np + NP_FP_POST), ld(np + NP_FD), 0, NP_IOCP_WAKE_KEY, 0, 0, 0)
+        <<
+    }
+    if xu_target_os() == OS_MACOS && kind == NP_KIND_KQUEUE {
+        kq := ld(np + NP_FD)
+        $kev := NpKev1{f0: 0, f1: 0, f2: 0, f3: 0}
+        ch := rt_addr($&kev)
+        es_kev(ch, 0, -10, 0, NP_KEV_TRIGGER, -1)
+        while true {
+            r := es_kevent(kq, ch, 1, 0, 0, 0)
+            if r != 0 - EINTR { << }
+        }
+        <<
+    }
+    if xu_target_os() == OS_LINUX {
+        wfd := ld(np + NP_WAKE_FD)
+        $one := 1
+        onep := rt_addr($&one)
+        while true {
+            r := rt_syscall(64, wfd, onep, 8, 0, 0, 0)
+            if r != 0 - EINTR { << }
+        }
+    }
+}
+
+// ===== Indexed timer min-heap (1-based T_TIMER_IDX: 0 = not in heap) =====
+
+fn np_heap_set(heap int, idx int, t int) {
+    rt_store(heap + idx * 8, 8, t)
+    st(t + T_TIMER_IDX, idx + 1)
+}
+
+fn np_heap_sift_up(heap int, start_idx int) {
+    $i := start_idx
+    t := rt_load(heap + i * 8, 8)
+    dl := ld(t + T_WAIT_DEADLINE)
+    while i > 0 {
+        p := (i - 1) / 2
+        pt := rt_load(heap + p * 8, 8)
+        if ld(pt + T_WAIT_DEADLINE) <= dl { <- }
+        np_heap_set(heap, i, pt)
+        i = p
+    }
+    np_heap_set(heap, i, t)
+}
+
+fn np_heap_sift_down(heap int, len int, start_idx int) {
+    $i := start_idx
+    t := rt_load(heap + i * 8, 8)
+    dl := ld(t + T_WAIT_DEADLINE)
+    while true {
+        l := i * 2 + 1
+        if l >= len { <- }
+        $best := l
+        $best_t := rt_load(heap + l * 8, 8)
+        $best_dl := ld(best_t + T_WAIT_DEADLINE)
+        r := l + 1
+        if r < len {
+            rt := rt_load(heap + r * 8, 8)
+            rdl := ld(rt + T_WAIT_DEADLINE)
+            if rdl < best_dl {
+                best = r
+                best_t = rt
+                best_dl = rdl
+            }
+        }
+        if dl <= best_dl { <- }
+        np_heap_set(heap, i, best_t)
+        i = best
+    }
+    np_heap_set(heap, i, t)
+}
+
+fn np_heap_push_locked(np int, t int) {
+    if ld(t + T_WAIT_DEADLINE) <= 0 { << }
+    len := ld(np + NP_HEAP_LEN)
+    cap := ld(np + NP_HEAP_CAP)
+    $heap := ld(np + NP_HEAP)
+    if len >= cap {
+        ncap := max_int(cap * 2, NP_INIT_HEAP)
+        nheap := alloc(ncap * 8)
+        if len > 0 {
+            mem_copy(nheap, heap, len * 8)
+        }
+        if heap != 0 { free(heap) }
+        heap = nheap
+        st(np + NP_HEAP, heap)
+        st(np + NP_HEAP_CAP, ncap)
+    }
+    np_heap_set(heap, len, t)
+    st(np + NP_HEAP_LEN, len + 1)
+    np_heap_sift_up(heap, len)
+}
+
+fn np_heap_remove_locked(np int, t int) {
+    tidx := ld(t + T_TIMER_IDX)
+    if tidx <= 0 { << }
+    idx := tidx - 1
+    st(t + T_TIMER_IDX, 0)
+    len := ld(np + NP_HEAP_LEN)
+    if idx >= len { << }
+    nlen := len - 1
+    st(np + NP_HEAP_LEN, nlen)
+    if idx < nlen {
+        heap := ld(np + NP_HEAP)
+        last := rt_load(heap + nlen * 8, 8)
+        old_dl := ld(t + T_WAIT_DEADLINE)
+        new_dl := ld(last + T_WAIT_DEADLINE)
+        np_heap_set(heap, idx, last)
+        if new_dl < old_dl {
+            np_heap_sift_up(heap, idx)
+        } else if new_dl > old_dl {
+            np_heap_sift_down(heap, nlen, idx)
+        }
+    }
+}
+
+fn np_heap_peek_deadline_locked(np int) int {
+    if ld(np + NP_HEAP_LEN) <= 0 { << 0 }
+    t := rt_load(ld(np + NP_HEAP), 8)
+    << ld(t + T_WAIT_DEADLINE)
+}
+
+fn np_heap_pop_locked(np int) int {
+    len := ld(np + NP_HEAP_LEN)
+    if len <= 0 { << 0 }
+    heap := ld(np + NP_HEAP)
+    top := rt_load(heap, 8)
+    st(top + T_TIMER_IDX, 0)
+    nlen := len - 1
+    st(np + NP_HEAP_LEN, nlen)
+    if nlen > 0 {
+        last := rt_load(heap + nlen * 8, 8)
+        np_heap_set(heap, 0, last)
+        np_heap_sift_down(heap, nlen, 0)
+    }
+    << top
+}
+
+// ===== PollEntry table, task lists & kernel arming =====
+
+fn np_chain_push(t int, out_head $&int, out_tail $&int) {
+    st(t + T_NEXT, 0)
+    if *out_tail == 0 {
+        *out_head = t
+    } else {
+        st(*out_tail + T_NEXT, t)
+    }
+    *out_tail = t
+}
+
+fn np_ensure_fd_cap_locked(np int, slot int) bool {
+    if slot < 0 || slot >= NP_MAX_FD_TABLE {
+        << false
+    }
+    $cap := ld(np + NP_ENTRIES_CAP)
+    if slot < cap {
+        << true
+    }
+    $ncap := max_int(cap, NP_INIT_ENTRIES)
+    while ncap <= slot {
+        ncap = ncap * 2
+    }
+    old_entries := ld(np + NP_ENTRIES)
+    nentries := alloc(ncap * PE_STRIDE)
+    if old_entries != 0 && cap > 0 {
+        mem_copy(nentries, old_entries, cap * PE_STRIDE)
+        free(old_entries)
+    }
+    st(np + NP_ENTRIES, nentries)
+    if host_win() && ld(np + NP_KIND) == NP_KIND_IOCP {
+        old_ie := ld(np + NP_IOCP_ENTRIES)
+        nie := alloc(ncap * IE_STRIDE)
+        if old_ie != 0 && cap > 0 {
+            mem_copy(nie, old_ie, cap * IE_STRIDE)
+            free(old_ie)
+        }
+        st(np + NP_IOCP_ENTRIES, nie)
+    }
+    st(np + NP_ENTRIES_CAP, ncap)
+    << true
+}
+
+fn np_pe_insert_locked(np int, t int, slot int, events int) {
+    pe := ld(np + NP_ENTRIES) + slot * PE_STRIDE
+    want_r := (events & 1) != 0
+    want_w := (events & 4) != 0
+    if want_r && !want_w && ld(pe + PE_RWAITER) == 0 {
+        st(pe + PE_RWAITER, t)
+        st(t + T_WAIT_DIR, NP_DIR_READ)
+        st(t + T_WAIT_NEXT, 0)
+        <<
+    }
+    if want_w && !want_r && ld(pe + PE_WWAITER) == 0 {
+        st(pe + PE_WWAITER, t)
+        st(t + T_WAIT_DIR, NP_DIR_WRITE)
+        st(t + T_WAIT_NEXT, 0)
+        <<
+    }
+    st(t + T_WAIT_NEXT, ld(pe + PE_EXTRA_HEAD))
+    st(pe + PE_EXTRA_HEAD, t)
+    st(t + T_WAIT_DIR, NP_DIR_EXTRA)
+}
+
+fn np_pe_promote_locked(pe int) {
+    $need_r := ld(pe + PE_RWAITER) == 0
+    $need_w := ld(pe + PE_WWAITER) == 0
+    if !need_r && !need_w { << }
+    $prev := 0
+    $cur := ld(pe + PE_EXTRA_HEAD)
+    while cur != 0 && (need_r || need_w) {
+        nx := ld(cur + T_WAIT_NEXT)
+        ev := ld(cur + T_WAIT_EVENTS) & 5
+        if need_r && ev == 1 {
+            if prev == 0 {
+                st(pe + PE_EXTRA_HEAD, nx)
+            } else {
+                st(prev + T_WAIT_NEXT, nx)
+            }
+            st(cur + T_WAIT_NEXT, 0)
+            st(pe + PE_RWAITER, cur)
+            st(cur + T_WAIT_DIR, NP_DIR_READ)
+            need_r = false
+        } else if need_w && ev == 4 {
+            if prev == 0 {
+                st(pe + PE_EXTRA_HEAD, nx)
+            } else {
+                st(prev + T_WAIT_NEXT, nx)
+            }
+            st(cur + T_WAIT_NEXT, 0)
+            st(pe + PE_WWAITER, cur)
+            st(cur + T_WAIT_DIR, NP_DIR_WRITE)
+            need_w = false
+        } else {
+            prev = cur
+        }
+        cur = nx
+    }
+}
+
+fn np_pe_remove_locked(np int, t int) bool {
+    dir := ld(t + T_WAIT_DIR)
+    if dir == 0 { << false }
+    slot := np_fd_slot(ld(np + NP_KIND), ld(t + T_WAIT_FD))
+    if slot < 0 || slot >= ld(np + NP_ENTRIES_CAP) {
+        st(t + T_WAIT_DIR, 0)
+        << false
+    }
+    pe := ld(np + NP_ENTRIES) + slot * PE_STRIDE
+    st(t + T_WAIT_DIR, 0)
+    if dir == NP_DIR_READ {
+        if ld(pe + PE_RWAITER) == t {
+            st(pe + PE_RWAITER, 0)
+        }
+    } else if dir == NP_DIR_WRITE {
+        if ld(pe + PE_WWAITER) == t {
+            st(pe + PE_WWAITER, 0)
+        }
+    } else {
+        $prev := 0
+        $cur := ld(pe + PE_EXTRA_HEAD)
+        while cur != 0 {
+            nx := ld(cur + T_WAIT_NEXT)
+            if cur == t {
+                if prev == 0 {
+                    st(pe + PE_EXTRA_HEAD, nx)
+                } else {
+                    st(prev + T_WAIT_NEXT, nx)
+                }
+                st(t + T_WAIT_NEXT, 0)
+                <-
+            }
+            prev = cur
+            cur = nx
+        }
+    }
+    np_pe_promote_locked(pe)
+    << true
+}
+
+fn np_pe_interest_locked(pe int) int {
+    $mask := 0
+    if ld(pe + PE_RWAITER) != 0 { mask = mask | 1 }
+    if ld(pe + PE_WWAITER) != 0 { mask = mask | 4 }
+    $cur := ld(pe + PE_EXTRA_HEAD)
+    while cur != 0 {
+        mask = mask | ld(cur + T_WAIT_EVENTS)
+        cur = ld(cur + T_WAIT_NEXT)
+    }
+    << mask
+}
+
+fn np_iocp_arm_slot_locked(np int, slot int, raw_fd int, want_mask int) int {
+    if want_mask == 0 { << 0 }
+    ie := ld(np + NP_IOCP_ENTRIES) + slot * IE_STRIDE
+    if ld(ie + IE_ACTIVE_REQ) != 0 {
+        if (ld(ie + IE_ARMED_MASK) & want_mask) == want_mask {
+            << 0
+        }
+        np_iocp_cancel_locked(np, ie)
+    }
+    $base := ld(ie + IE_BASE_SOCK)
+    if base == 0 && raw_fd >= WIN_SOCK_TAG {
+        raw_sock := raw_fd - WIN_SOCK_TAG
+        $out_h := 0
+        $bytes_ret := 0
+        fp_wsaioc := ld(np + NP_FP_WSAIOC)
+        r1 := win_callp11(fp_wsaioc, raw_sock, NP_SIO_BASE_HANDLE, 0, 0, rt_addr($&out_h), 8, rt_addr($&bytes_ret), 0, 0, 0, 0) & 4294967295
+        if r1 == 0 && out_h != 0 && out_h != WIN_INVALID_HANDLE {
+            base = out_h
+        } else {
+            out_h = 0
+            r2 := win_callp11(fp_wsaioc, raw_sock, NP_SIO_BSP_HANDLE_POLL, 0, 0, rt_addr($&out_h), 8, rt_addr($&bytes_ret), 0, 0, 0, 0) & 4294967295
+            if r2 == 0 && out_h != 0 && out_h != WIN_INVALID_HANDLE {
+                base = out_h
+            } else {
+                base = raw_sock
+            }
+        }
+        st(ie + IE_BASE_SOCK, base)
+    }
+    if base == 0 {
+        << 0 - EBADF
+    }
+    $afd_mask := NP_AFD_ABORT | NP_AFD_LOCAL_CLOSE | NP_AFD_CONNECT_FAIL
+    if (want_mask & 1) != 0 {
+        afd_mask = afd_mask | NP_AFD_RECEIVE | NP_AFD_RECEIVE_EXPEDITED | NP_AFD_ACCEPT | NP_AFD_DISCONNECT
+    }
+    if (want_mask & 4) != 0 {
+        afd_mask = afd_mask | NP_AFD_SEND
+    }
+    req := np_iocp_req_alloc_locked(np)
+    rt_store(req, 8, 0)
+    rt_store(req + 8, 8, 0)
+    rt_store(req + 16, 8, 9223372036854775807)
+    rt_store(req + 24, 4, 1)
+    rt_store(req + 28, 4, 0)
+    rt_store(req + 32, 8, base)
+    rt_store(req + 40, 4, afd_mask)
+    rt_store(req + 44, 4, 0)
+    st(req + 48, slot)
+    st(req + 56, ld(ie + IE_GEN))
+
+    nst := win_callp11(ld(np + NP_FP_NTDEV), ld(np + NP_WAKE_FD), 0, 0, req, req, NP_IOCTL_AFD_POLL, req + 16, 32, req + 16, 32, 0) & 4294967295
+    if nst == 0 || nst == NP_STATUS_PENDING {
+        st(ie + IE_ACTIVE_REQ, req)
+        st(ie + IE_ARMED_MASK, want_mask)
+        << 0
+    }
+    np_iocp_req_free_locked(np, req)
+    << 0 - EBADF
+}
+
+fn np_arm_fd_locked(np int, fd int, want_mask int) int {
+    kind := ld(np + NP_KIND)
+    if xu_target_os() == OS_XUOS && kind == NP_KIND_XURING {
+        if fd < 0 { << 0 - EBADF }
+        << 0
+    }
+    if host_win() && kind == NP_KIND_IOCP {
+        slot := np_fd_slot(kind, fd)
+        if slot < 0 || slot >= ld(np + NP_ENTRIES_CAP) {
+            << 0 - EBADF
+        }
+        << np_iocp_arm_slot_locked(np, slot, fd, want_mask)
+    }
+    if xu_target_os() == OS_MACOS && kind == NP_KIND_KQUEUE {
+        kq := ld(np + NP_FD)
+        $kev2 := NpKev2{a0: 0, a1: 0, a2: 0, a3: 0, b0: 0, b1: 0, b2: 0, b3: 0}
+        ch := rt_addr($&kev2)
+        $nch := 0
+        if (want_mask & 1) != 0 {
+            es_kev(ch, fd, -1, NP_KEV_ONESHOT, 0, fd)
+            nch += 1
+        }
+        if (want_mask & 4) != 0 {
+            es_kev(ch + nch * 32, fd, -2, NP_KEV_ONESHOT, 0, fd)
+            nch += 1
+        }
+        if nch == 0 { << 0 }
+        $r := es_kevent(kq, ch, nch, 0, 0, 0)
+        while r == 0 - EINTR {
+            r = es_kevent(kq, ch, nch, 0, 0, 0)
+        }
+        << r
+    }
+    if xu_target_os() == OS_LINUX {
+        ep := ld(np + NP_FD)
+        pe := ld(np + NP_ENTRIES) + fd * PE_STRIDE
+        $ep_events := NP_EPOLL_ONESHOT
+        if (want_mask & 1) != 0 { ep_events = ep_events | 1 }
+        if (want_mask & 4) != 0 { ep_events = ep_events | 4 }
+        if ep_events == NP_EPOLL_ONESHOT { << 0 }
+        $evv := NpEpEv{f0: 0, f1: 0}
+        evp := rt_addr($&evv)
+        rt_store(evp, 4, ep_events)
+        rt_store(evp + ep_data_off(), 8, fd)
+        pflags := ld(pe + PE_FLAGS)
+        $ctl := NP_EPOLL_CTL_ADD
+        if (pflags & 1) != 0 {
+            ctl = NP_EPOLL_CTL_MOD
+        }
+        $r := rt_syscall(21, ep, ctl, fd, evp, 0, 0)
+        if ctl == NP_EPOLL_CTL_ADD && r == 0 - NP_EEXIST {
+            r = rt_syscall(21, ep, NP_EPOLL_CTL_MOD, fd, evp, 0, 0)
+        } else if ctl == NP_EPOLL_CTL_MOD && (r == 0 - NP_ENOENT || r == 0 - EBADF) {
+            r = rt_syscall(21, ep, NP_EPOLL_CTL_ADD, fd, evp, 0, 0)
+        }
+        if r == 0 {
+            st(pe + PE_FLAGS, pflags | 1)
+        }
+        << r
+    }
+    << 0 - EBADF
+}
+
+fn np_wake_all_on_pe_locked(np int, pe int, err_rev int, out_whead $&int, out_wtail $&int) int {
+    $woken := 0
+    rw := ld(pe + PE_RWAITER)
+    if rw != 0 {
+        st(pe + PE_RWAITER, 0)
+        st(rw + T_WAIT_DIR, 0)
+        np_heap_remove_locked(np, rw)
+        st(rw + T_WAIT_REVENTS, err_rev)
+        _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), -1)
+        np_chain_push(rw, out_whead, out_wtail)
+        woken += 1
+    }
+    ww := ld(pe + PE_WWAITER)
+    if ww != 0 {
+        st(pe + PE_WWAITER, 0)
+        st(ww + T_WAIT_DIR, 0)
+        np_heap_remove_locked(np, ww)
+        st(ww + T_WAIT_REVENTS, err_rev)
+        _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), -1)
+        np_chain_push(ww, out_whead, out_wtail)
+        woken += 1
+    }
+    $cur := ld(pe + PE_EXTRA_HEAD)
+    st(pe + PE_EXTRA_HEAD, 0)
+    while cur != 0 {
+        nx := ld(cur + T_WAIT_NEXT)
+        st(cur + T_WAIT_NEXT, 0)
+        st(cur + T_WAIT_DIR, 0)
+        np_heap_remove_locked(np, cur)
+        st(cur + T_WAIT_REVENTS, err_rev)
+        _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), -1)
+        np_chain_push(cur, out_whead, out_wtail)
+        woken += 1
+        cur = nx
+    }
+    << woken
+}
+
+fn np_dispatch_fd_event_locked(np int, slot int, revents int, out_whead $&int, out_wtail $&int) int {
+    if slot < 0 || slot >= ld(np + NP_ENTRIES_CAP) {
+        << 0
+    }
+    pe := ld(np + NP_ENTRIES) + slot * PE_STRIDE
+    wake_all := revents < 0 || (revents & 24) != 0
+    $woken := 0
+
+    rw := ld(pe + PE_RWAITER)
+    if rw != 0 && (wake_all || (revents & 1) != 0) {
+        st(pe + PE_RWAITER, 0)
+        st(rw + T_WAIT_DIR, 0)
+        np_heap_remove_locked(np, rw)
+        if revents < 0 {
+            st(rw + T_WAIT_REVENTS, revents)
+        } else {
+            st(rw + T_WAIT_REVENTS, revents & (ld(rw + T_WAIT_EVENTS) | 24))
+        }
+        _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), -1)
+        np_chain_push(rw, out_whead, out_wtail)
+        woken += 1
+    }
+
+    ww := ld(pe + PE_WWAITER)
+    if ww != 0 && (wake_all || (revents & 4) != 0) {
+        st(pe + PE_WWAITER, 0)
+        st(ww + T_WAIT_DIR, 0)
+        np_heap_remove_locked(np, ww)
+        if revents < 0 {
+            st(ww + T_WAIT_REVENTS, revents)
+        } else {
+            st(ww + T_WAIT_REVENTS, revents & (ld(ww + T_WAIT_EVENTS) | 24))
+        }
+        _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), -1)
+        np_chain_push(ww, out_whead, out_wtail)
+        woken += 1
+    }
+
+    $prev := 0
+    $cur := ld(pe + PE_EXTRA_HEAD)
+    while cur != 0 {
+        nx := ld(cur + T_WAIT_NEXT)
+        ev := ld(cur + T_WAIT_EVENTS)
+        if wake_all || (revents & ev) != 0 {
+            if prev == 0 {
+                st(pe + PE_EXTRA_HEAD, nx)
+            } else {
+                st(prev + T_WAIT_NEXT, nx)
+            }
+            st(cur + T_WAIT_NEXT, 0)
+            st(cur + T_WAIT_DIR, 0)
+            np_heap_remove_locked(np, cur)
+            if revents < 0 {
+                st(cur + T_WAIT_REVENTS, revents)
+            } else {
+                st(cur + T_WAIT_REVENTS, revents & (ev | 24))
+            }
+            _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), -1)
+            np_chain_push(cur, out_whead, out_wtail)
+            woken += 1
+        } else {
+            prev = cur
+        }
+        cur = nx
+    }
+
+    np_pe_promote_locked(pe)
+    rem_mask := np_pe_interest_locked(pe)
+    kind := ld(np + NP_KIND)
+    if rem_mask != 0 && ((xu_target_os() == OS_LINUX && kind == NP_KIND_EPOLL) || (host_win() && kind == NP_KIND_IOCP)) {
+        // EPOLLONESHOT and IOCTL_AFD_POLL disarm the fd after completion; re-arm remaining direction(s).
+        $arm_err := 0
+        if host_win() && kind == NP_KIND_IOCP {
+            arm_err = np_iocp_arm_slot_locked(np, slot, 0, rem_mask)
+        } else {
+            arm_err = np_arm_fd_locked(np, slot, rem_mask)
+        }
+        if arm_err < 0 {
+            woken += np_wake_all_on_pe_locked(np, pe, arm_err, out_whead, out_wtail)
+        }
+    }
+    << woken
+}
+
+fn np_drain_expired_locked(np int, now int, out_whead $&int, out_wtail $&int) int {
+    $woken := 0
+    kind := ld(np + NP_KIND)
+    while ld(np + NP_HEAP_LEN) > 0 {
+        top := rt_load(ld(np + NP_HEAP), 8)
+        if ld(top + T_WAIT_DEADLINE) > now { <- }
+        _ := np_heap_pop_locked(np)
+        tfd := ld(top + T_WAIT_FD)
+        if tfd < 0 {
+            st(top + T_WAIT_REVENTS, 0)
+            _ := atomic_add(c_ptr(np + NP_TIMER_COUNT), -1)
+            _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), -1)
+            np_chain_push(top, out_whead, out_wtail)
+            woken += 1
+        } else if np_pe_remove_locked(np, top) {
+            if host_win() && kind == NP_KIND_IOCP {
+                slot := np_fd_slot(kind, tfd)
+                if slot >= 0 && slot < ld(np + NP_ENTRIES_CAP) {
+                    pe := ld(np + NP_ENTRIES) + slot * PE_STRIDE
+                    if np_pe_interest_locked(pe) == 0 {
+                        ie := ld(np + NP_IOCP_ENTRIES) + slot * IE_STRIDE
+                        np_iocp_cancel_locked(np, ie)
+                    }
+                }
+            }
+            st(top + T_WAIT_REVENTS, 0)
+            _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), -1)
+            np_chain_push(top, out_whead, out_wtail)
+            woken += 1
+        }
+    }
+    << woken
+}
+
+fn np_os_wait(np int, kind int, fd int, evbuf int, max_ev int, timeout_ns int) int {
+    if xu_target_os() == OS_XUOS && kind == NP_KIND_XURING {
+        << xuos_ring_wait_events(np, evbuf, max_ev, timeout_ns)
+    }
+    if host_win() && kind == NP_KIND_IOCP {
+        $dw_ms := 4294967295
+        if timeout_ns == 0 {
+            dw_ms = 0
+        } else if timeout_ns > 0 {
+            dw_ms = min_int((timeout_ns + 999999) / 1000000, 2147483647)
+        }
+        $removed := 0
+        ok := win_callp(ld(np + NP_FP_GETEX), fd, evbuf, max_ev, rt_addr($&removed), dw_ms, 0) & 4294967295
+        if ok == 0 { << 0 }
+        << removed & 4294967295
+    }
+    if xu_target_os() == OS_MACOS && kind == NP_KIND_KQUEUE {
+        $tsv := HostTimespec{sec: 0, nsec: 0}
+        $tsp := 0
+        if timeout_ns >= 0 {
+            tsp = rt_addr($&tsv)
+            if timeout_ns > 0 {
+                tsv.sec = timeout_ns / 1000000000
+                tsv.nsec = timeout_ns % 1000000000
+            }
+        }
+        << es_kevent(fd, 0, 0, evbuf, max_ev, tsp)
+    }
+    if xu_target_os() == OS_LINUX {
+        $ms := -1
+        if timeout_ns == 0 {
+            ms = 0
+        } else if timeout_ns > 0 {
+            ms = min_int((timeout_ns + 999999) / 1000000, 2147483647)
+        }
+        << rt_syscall(22, fd, evbuf, max_ev, ms, 0, 0)
+    }
+    << 0
+}
+
+fn np_ensure_sig_fd_locked(np int) {
+    ev := atomic_load(c_ptr(rt_globals() + G_SIGNAL_EVENT * 8))
+    if ev == 0 { << }
+    sig_fd := ev - 1
+    if sig_fd < 0 || ld(np + NP_SIG_FD) == sig_fd { << }
+    kind := ld(np + NP_KIND)
+    if xu_target_os() == OS_MACOS && kind == NP_KIND_KQUEUE {
+        kq := ld(np + NP_FD)
+        $kev := NpKev1{f0: 0, f1: 0, f2: 0, f3: 0}
+        ch := rt_addr($&kev)
+        es_kev(ch, sig_fd, -1, 5, 0, -2)
+        $r := es_kevent(kq, ch, 1, 0, 0, 0)
+        while r == 0 - EINTR {
+            r = es_kevent(kq, ch, 1, 0, 0, 0)
+        }
+        if r >= 0 {
+            st(np + NP_SIG_FD, sig_fd)
+        }
+        <<
+    }
+    if xu_target_os() == OS_LINUX && kind == NP_KIND_EPOLL {
+        ep := ld(np + NP_FD)
+        $evv := NpEpEv{f0: 0, f1: 0}
+        evp := rt_addr($&evv)
+        rt_store(evp, 4, 1)
+        rt_store(evp + ep_data_off(), 8, -2)
+        r := rt_syscall(21, ep, NP_EPOLL_CTL_ADD, sig_fd, evp, 0, 0)
+        if r == 0 || r == 0 - NP_EEXIST {
+            st(np + NP_SIG_FD, sig_fd)
+        }
+    }
+}
+
+
+// ===== Phase 20: Single-Allocation Raw-Scratch Elastic Tabwriter Engine =====
+
+fn p20_tw_cell_width(sp int, start int, length int) int {
+    if length <= 0 { << 0 }
+    fast64 := xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64
+    m80 := -9187201950435737472
+    end := start + length
+    $i := start
+    $cnt := 0
+    while i < end {
+        if fast64 {
+            while i + 8 <= end {
+                if (rt_load(sp + i, 8) & m80) != 0 { <- }
+                cnt += 8
+                i += 8
+            }
+        }
+        if i >= end { << cnt }
+        b0 := rt_load(sp + i, 1)
+        if b0 < 128 {
+            cnt += 1
+            i += 1
+        } else if b0 < 194 {
+            << -1
+        } else if b0 < 224 {
+            if i + 1 >= end || (rt_load(sp + i + 1, 1) & 192) != 128 { << -1 }
+            cnt += 1
+            i += 2
+        } else if b0 < 240 {
+            if i + 2 >= end { << -1 }
+            b1 := rt_load(sp + i + 1, 1)
+            b2 := rt_load(sp + i + 2, 1)
+            if (b1 & 192) != 128 || (b2 & 192) != 128 || (b0 == 224 && b1 < 160) || (b0 == 237 && b1 >= 160) { << -1 }
+            cnt += 1
+            i += 3
+        } else if b0 < 245 {
+            if i + 3 >= end { << -1 }
+            b1 := rt_load(sp + i + 1, 1)
+            b2 := rt_load(sp + i + 2, 1)
+            b3 := rt_load(sp + i + 3, 1)
+            if (b1 & 192) != 128 || (b2 & 192) != 128 || (b3 & 192) != 128 || (b0 == 240 && b1 < 144) || (b0 == 244 && b1 >= 144) { << -1 }
+            cnt += 1
+            i += 4
+        } else {
+            << -1
+        }
+    }
+    << cnt
+}
+
+fn p20_tw_pad_len(diff int, padchar int, tabwidth int, align_right bool) int {
+    if diff <= 0 { << 0 }
+    if padchar == 9 && !align_right {
+        $tw := tabwidth
+        if tw <= 0 { tw = 8 }
+        << (diff + tw - 1) / tw
+    }
+    << diff
+}
+
+fn p20_tw_write_pad(dp int, wp int, diff int, padchar int, tabwidth int, align_right bool) int {
+    if diff <= 0 { << wp }
+    $ch := padchar & 255
+    $cnt := diff
+    if padchar == 9 {
+        if align_right {
+            ch = 32
+        } else {
+            $tw := tabwidth
+            if tw <= 0 { tw = 8 }
+            cnt = (diff + tw - 1) / tw
+            ch = 9
+        }
+    }
+    for k in 0:cnt {
+        rt_store(dp + wp + k, 1, ch)
+    }
+    << wp + cnt
+}
+
+fn p20_tw_flush_seg(sp int, seg_lo int, seg_hi int, minwidth int, tabwidth int, padding int, padchar int, flags int, out_str $&string) {
+    seg_len := seg_hi - seg_lo
+    if seg_len <= 0 {
+        *out_str = ""
+        <<
+    }
+    $n_tabs := 0
+    $n_nls := 0
+    for k in seg_lo:seg_hi {
+        b := rt_load(sp + k, 1)
+        if b == 9 {
+            n_tabs += 1
+        } else if b == 10 {
+            n_nls += 1
+        }
+    }
+    max_cells := n_tabs + n_nls + 2
+    max_lines := n_nls + 2
+    // Each cell: 4 ints (start, len, width, htab) = 32 bytes; line_start & line_count: 8 bytes each.
+    cbuf := alloc_unzeroed((max_cells << 5) + (max_lines << 4))
+    lstart := cbuf + (max_cells << 5)
+    lcount := lstart + (max_lines << 3)
+
+    $ncells := 0
+    $nlines := 0
+    $cur_start := seg_lo
+    $cur_len := 0
+    $ncur := 0
+    $line_st := 0
+    $last_nl := 0
+    $i := seg_lo
+    while i < seg_hi {
+        c := rt_load(sp + i, 1)
+        if c == 9 {
+            w := p20_tw_cell_width(sp, cur_start, cur_len)
+            cp := cbuf + (ncells << 5)
+            rt_store(cp, 8, cur_start)
+            rt_store(cp + 8, 8, cur_len)
+            rt_store(cp + 16, 8, w)
+            rt_store(cp + 24, 8, 1)
+            ncells += 1
+            i += 1
+            cur_start = i
+            cur_len = 0
+            ncur += 1
+            last_nl = 0
+        } else if c == 10 {
+            w := p20_tw_cell_width(sp, cur_start, cur_len)
+            cp := cbuf + (ncells << 5)
+            rt_store(cp, 8, cur_start)
+            rt_store(cp + 8, 8, cur_len)
+            rt_store(cp + 16, 8, w)
+            rt_store(cp + 24, 8, 0)
+            ncells += 1
+            ncur += 1
+            rt_store(lstart + (nlines << 3), 8, line_st)
+            rt_store(lcount + (nlines << 3), 8, ncur)
+            nlines += 1
+            line_st = ncells
+            ncur = 0
+            i += 1
+            cur_start = i
+            cur_len = 0
+            last_nl = 1
+        } else {
+            cur_len += 1
+            i += 1
+            last_nl = 0
+        }
+    }
+    if cur_len > 0 || ncur > 0 {
+        w := p20_tw_cell_width(sp, cur_start, cur_len)
+        cp := cbuf + (ncells << 5)
+        rt_store(cp, 8, cur_start)
+        rt_store(cp + 8, 8, cur_len)
+        rt_store(cp + 16, 8, w)
+        rt_store(cp + 24, 8, 0)
+        ncells += 1
+        ncur += 1
+        rt_store(lstart + (nlines << 3), 8, line_st)
+        rt_store(lcount + (nlines << 3), 8, ncur)
+        nlines += 1
+    } else if last_nl == 1 {
+        rt_store(lstart + (nlines << 3), 8, line_st)
+        rt_store(lcount + (nlines << 3), 8, 0)
+        nlines += 1
+    }
+
+    $nsoft := 0
+    for li in 0:nlines {
+        st := rt_load(lstart + (li << 3), 8)
+        cnt := rt_load(lcount + (li << 3), 8)
+        $soft := 0
+        $j := 0
+        while j < cnt {
+            if rt_load(cbuf + ((st + j) << 5) + 24, 8) != 0 {
+                soft += 1
+            } else {
+                <-
+            }
+            j += 1
+        }
+        if soft > nsoft { nsoft = soft }
+    }
+
+    align_right := (flags & 4) != 0
+    debug_bar := (flags & 32) != 0
+    $wbuf := 0
+    if nsoft > 0 {
+        wbuf = alloc_unzeroed(nsoft << 3)
+        for col in 0:nsoft {
+            $wd := minwidth
+            for li in 0:nlines {
+                cnt := rt_load(lcount + (li << 3), 8)
+                if col < cnt {
+                    ix := rt_load(lstart + (li << 3), 8) + col
+                    cp := cbuf + (ix << 5)
+                    if rt_load(cp + 24, 8) != 0 {
+                        cw := rt_load(cp + 16, 8) + padding
+                        if cw > wd { wd = cw }
+                    }
+                }
+            }
+            if padchar == 9 && !align_right && wd > 0 {
+                $tw := tabwidth
+                if tw <= 0 { tw = 8 }
+                wd = ((wd + tw - 1) / tw) * tw
+            }
+            rt_store(wbuf + (col << 3), 8, wd)
+        }
+    }
+
+    $out_bytes := 0
+    for li in 0:nlines {
+        st := rt_load(lstart + (li << 3), 8)
+        cnt := rt_load(lcount + (li << 3), 8)
+        for j in 0:cnt {
+            if j > 0 && debug_bar { out_bytes += 1 }
+            cp := cbuf + ((st + j) << 5)
+            clen := rt_load(cp + 8, 8)
+            cw := rt_load(cp + 16, 8)
+            htab := rt_load(cp + 24, 8) != 0
+            if cw != 0 { out_bytes += clen }
+            if htab && j < nsoft {
+                col_w := rt_load(wbuf + (j << 3), 8)
+                out_bytes += p20_tw_pad_len(col_w - cw, padchar, tabwidth, align_right)
+            }
+        }
+        if li + 1 != nlines { out_bytes += 1 }
+    }
+
+    $res := make_string_unzeroed(out_bytes)
+    dp := str_ptr(&res)
+    $wp := 0
+    for li in 0:nlines {
+        st := rt_load(lstart + (li << 3), 8)
+        cnt := rt_load(lcount + (li << 3), 8)
+        for j in 0:cnt {
+            if j > 0 && debug_bar {
+                rt_store(dp + wp, 1, 124)
+                wp += 1
+            }
+            cp := cbuf + ((st + j) << 5)
+            cst := rt_load(cp, 8)
+            clen := rt_load(cp + 8, 8)
+            cw := rt_load(cp + 16, 8)
+            htab := rt_load(cp + 24, 8) != 0
+            if cw == 0 {
+                if htab && j < nsoft {
+                    wp = p20_tw_write_pad(dp, wp, rt_load(wbuf + (j << 3), 8) - cw, padchar, tabwidth, align_right)
+                }
+            } else if !align_right {
+                if clen > 0 {
+                    mem_copy(dp + wp, sp + cst, clen)
+                    wp += clen
+                }
+                if htab && j < nsoft {
+                    wp = p20_tw_write_pad(dp, wp, rt_load(wbuf + (j << 3), 8) - cw, padchar, tabwidth, align_right)
+                }
+            } else {
+                if htab && j < nsoft {
+                    wp = p20_tw_write_pad(dp, wp, rt_load(wbuf + (j << 3), 8) - cw, padchar, tabwidth, align_right)
+                }
+                if clen > 0 {
+                    mem_copy(dp + wp, sp + cst, clen)
+                    wp += clen
+                }
+            }
+        }
+        if li + 1 != nlines {
+            rt_store(dp + wp, 1, 10)
+            wp += 1
+        }
+    }
+    if wbuf != 0 { free_owned(wbuf) }
+    free_owned(cbuf)
+    *out_str = res
+}
+
+pub fn tabwriter_flush_fast(data &string, minwidth int, tabwidth int, padding int, padchar int, flags int) string {
+    n := data.len
+    if n <= 0 { << "" }
+    sp := str_ptr(data)
+    $has_break := false
+    for k in 0:n {
+        b := rt_load(sp + k, 1)
+        if b == 11 || b == 12 {
+            has_break = true
+            <-
+        }
+    }
+    if !has_break {
+        $single := ""
+        p20_tw_flush_seg(sp, 0, n, minwidth, tabwidth, padding, padchar, flags, $&single)
+        << single
+    }
+    $out := ""
+    $seg_start := 0
+    $i := 0
+    while i < n {
+        b := rt_load(sp + i, 1)
+        if b == 11 || b == 12 {
+            if i > seg_start {
+                $seg_out := ""
+                p20_tw_flush_seg(sp, seg_start, i, minwidth, tabwidth, padding, padchar, flags, $&seg_out)
+                str_push_slice($&out, &seg_out, 0, seg_out.len)
+                if rt_load(sp + i - 1, 1) != 10 {
+                    out.push_byte(10)
+                }
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    if seg_start < n {
+        $tail_out := ""
+        p20_tw_flush_seg(sp, seg_start, n, minwidth, tabwidth, padding, padchar, flags, $&tail_out)
+        str_push_slice($&out, &tail_out, 0, tail_out.len)
+    }
+    << out
+}
+
+
+// ===== Phase 20: Direct Raw-Pointer ASCII Tokenizer Fast Path for text/scanner =====
+
+fn p20_scan_is_ident_start(c int) bool {
+    << (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn p20_scan_is_ident_cont(c int) bool {
+    << (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+}
+
+fn p20_scan_is_hex(c int) bool {
+    << (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+}
+
+pub fn scanner_byte_at(s &string, i int) int {
+    << rt_load(str_ptr(s) + i, 1)
+}
+
+pub fn scanner_scan_ascii_fast(src &string, io_pos $&int, io_line $&int, io_col $&int, out_tok $&int, out_text $&string, out_tline $&int, out_tcol $&int) bool {
+    n := src.len
+    sp := str_ptr(src)
+    $pos := *io_pos
+    $line := *io_line
+    $col := *io_col
+
+    while true {
+        while pos < n {
+            b := rt_load(sp + pos, 1)
+            if b == 32 || b == 9 || b == 13 {
+                pos += 1
+                col += 1
+            } else if b == 10 {
+                pos += 1
+                line += 1
+                col = 1
+            } else if b >= 128 {
+                *io_pos = pos
+                *io_line = line
+                *io_col = col
+                << false
+            } else {
+                <-
+            }
+        }
+        *out_tline = line
+        *out_tcol = col
+        if pos >= n {
+            *io_pos = pos
+            *io_line = line
+            *io_col = col
+            *out_tok = -1
+            *out_text = ""
+            << true
+        }
+        c := rt_load(sp + pos, 1)
+        if c >= 128 {
+            *io_pos = pos
+            *io_line = line
+            *io_col = col
+            << false
+        }
+        if p20_scan_is_ident_start(c) {
+            $j := pos + 1
+            while j < n {
+                bj := rt_load(sp + j, 1)
+                if p20_scan_is_ident_cont(bj) {
+                    j += 1
+                } else if bj >= 128 {
+                    *io_pos = pos
+                    *io_line = line
+                    *io_col = col
+                    << false
+                } else {
+                    <-
+                }
+            }
+            *out_text = str_slice_ref(src, pos, j)
+            *out_tok = -2
+            *io_col = col + (j - pos)
+            *io_pos = j
+            *io_line = line
+            << true
+        }
+        if c >= 48 && c <= 57 {
+            start := pos
+            $j := pos + 1
+            if c == 48 && j + 1 < n {
+                nx := rt_load(sp + j, 1)
+                if (nx == 120 || nx == 88) && p20_scan_is_hex(rt_load(sp + j + 1, 1)) {
+                    j += 2
+                    while j < n && p20_scan_is_hex(rt_load(sp + j, 1)) {
+                        j += 1
+                    }
+                    *out_text = str_slice_ref(src, start, j)
+                    *out_tok = -3
+                    *io_col = col + (j - start)
+                    *io_pos = j
+                    *io_line = line
+                    << true
+                }
+            }
+            $kind := -3
+            while j < n {
+                d := rt_load(sp + j, 1)
+                if d < 48 || d > 57 { <- }
+                j += 1
+            }
+            if j + 1 < n && rt_load(sp + j, 1) == 46 {
+                d1 := rt_load(sp + j + 1, 1)
+                if d1 >= 48 && d1 <= 57 {
+                    j += 2
+                    while j < n {
+                        d := rt_load(sp + j, 1)
+                        if d < 48 || d > 57 { <- }
+                        j += 1
+                    }
+                    kind = -4
+                }
+            }
+            if j + 1 < n {
+                ec := rt_load(sp + j, 1)
+                if ec == 101 || ec == 69 {
+                    $ep := j + 1
+                    sg := rt_load(sp + ep, 1)
+                    if sg == 43 || sg == 45 { ep += 1 }
+                    if ep < n {
+                        ed := rt_load(sp + ep, 1)
+                        if ed >= 48 && ed <= 57 {
+                            j = ep + 1
+                            while j < n {
+                                d := rt_load(sp + j, 1)
+                                if d < 48 || d > 57 { <- }
+                                j += 1
+                            }
+                            kind = -4
+                        }
+                    }
+                }
+            }
+            *out_text = str_slice_ref(src, start, j)
+            *out_tok = kind
+            *io_col = col + (j - start)
+            *io_pos = j
+            *io_line = line
+            << true
+        }
+        if c == 34 || c == 39 {
+            $j := pos + 1
+            $ln := line
+            $cl := col + 1
+            $closed := false
+            while j < n {
+                bj := rt_load(sp + j, 1)
+                if bj >= 128 {
+                    *io_pos = pos
+                    *io_line = line
+                    *io_col = col
+                    << false
+                }
+                j += 1
+                if bj == 10 {
+                    ln += 1
+                    cl = 1
+                } else {
+                    cl += 1
+                }
+                if bj == 92 {
+                    if j < n {
+                        bn := rt_load(sp + j, 1)
+                        if bn >= 128 {
+                            *io_pos = pos
+                            *io_line = line
+                            *io_col = col
+                            << false
+                        }
+                        j += 1
+                        if bn == 10 {
+                            ln += 1
+                            cl = 1
+                        } else {
+                            cl += 1
+                        }
+                    }
+                } else if bj == c {
+                    closed = true
+                    <-
+                }
+            }
+            _ := closed
+            *out_text = str_slice_ref(src, pos, j)
+            if c == 34 { *out_tok = -6 } else { *out_tok = -5 }
+            *io_pos = j
+            *io_line = ln
+            *io_col = cl
+            << true
+        }
+        if c == 96 {
+            $j := pos + 1
+            $ln := line
+            $cl := col + 1
+            while j < n {
+                bj := rt_load(sp + j, 1)
+                if bj >= 128 {
+                    *io_pos = pos
+                    *io_line = line
+                    *io_col = col
+                    << false
+                }
+                j += 1
+                if bj == 10 {
+                    ln += 1
+                    cl = 1
+                } else {
+                    cl += 1
+                }
+                if bj == 96 { <- }
+            }
+            *out_text = str_slice_ref(src, pos, j)
+            *out_tok = -7
+            *io_pos = j
+            *io_line = ln
+            *io_col = cl
+            << true
+        }
+        if c == 47 && pos + 1 < n {
+            n1 := rt_load(sp + pos + 1, 1)
+            if n1 == 47 {
+                nl := find_byte_from(sp, n, 10, pos + 2)
+                if nl >= 0 {
+                    pos = nl + 1
+                    line += 1
+                    col = 1
+                    ->
+                }
+                $k := pos + 2
+                while k < n {
+                    if rt_load(sp + k, 1) >= 128 {
+                        *io_pos = pos
+                        *io_line = line
+                        *io_col = col
+                        << false
+                    }
+                    k += 1
+                }
+                *io_col = col + (n - pos)
+                *io_pos = n
+                *io_line = line
+                *out_tline = line
+                *out_tcol = *io_col
+                *out_tok = -1
+                *out_text = ""
+                << true
+            }
+            if n1 == 42 {
+                $j := pos + 2
+                $ln := line
+                $cl := col + 2
+                $closed_bc := false
+                while j < n {
+                    bj := rt_load(sp + j, 1)
+                    if bj >= 128 {
+                        *io_pos = pos
+                        *io_line = line
+                        *io_col = col
+                        << false
+                    }
+                    j += 1
+                    if bj == 10 {
+                        ln += 1
+                        cl = 1
+                    } else {
+                        cl += 1
+                    }
+                    if bj == 42 && j < n && rt_load(sp + j, 1) == 47 {
+                        j += 1
+                        cl += 1
+                        closed_bc = true
+                        <-
+                    }
+                }
+                _ := closed_bc
+                pos = j
+                line = ln
+                col = cl
+                ->
+            }
+        }
+        *out_text = str_slice_ref(src, pos, pos + 1)
+        *out_tok = c
+        *io_pos = pos + 1
+        *io_line = line
+        *io_col = col + 1
+        << true
+    }
+    << false
+}
+
+
+fn rfc4514_is_special(b int) bool {
+    << b == 44 || b == 43 || b == 34 || b == 92 || b == 60 || b == 62 || b == 59
+}
+fn rfc4514_is_escapable(b int) bool {
+    << b == 32 || b == 34 || b == 35 || b == 43 || b == 44 || b == 59 || b == 60 || b == 61 || b == 62 || b == 92
+}
+fn rfc4514_utf8_len(sp int, n int, idx int) int {
+    b0 := rt_load(sp + idx, 1)
+    if b0 < 128 { << 1 }
+    if b0 >= 194 && b0 <= 223 {
+        if idx + 1 >= n { << 0 }
+        if (rt_load(sp + idx + 1, 1) & 192) != 128 { << 0 }
+        << 2
+    }
+    if b0 >= 224 && b0 <= 239 {
+        if idx + 2 >= n { << 0 }
+        b1 := rt_load(sp + idx + 1, 1)
+        b2 := rt_load(sp + idx + 2, 1)
+        if (b1 & 192) != 128 || (b2 & 192) != 128 { << 0 }
+        if (b0 == 224 && b1 < 160) || (b0 == 237 && b1 >= 160) { << 0 }
+        << 3
+    }
+    if b0 >= 240 && b0 <= 244 {
+        if idx + 3 >= n { << 0 }
+        b1 := rt_load(sp + idx + 1, 1)
+        b2 := rt_load(sp + idx + 2, 1)
+        b3 := rt_load(sp + idx + 3, 1)
+        if (b1 & 192) != 128 || (b2 & 192) != 128 || (b3 & 192) != 128 { << 0 }
+        if (b0 == 240 && b1 < 144) || (b0 == 244 && b1 >= 144) { << 0 }
+        << 4
+    }
+    << 0
+}
+fn rfc4514_hex_hi(b int) int {
+    nib := (b >> 4) & 15
+    if nib < 10 { << 48 + nib }
+    << 55 + nib
+}
+fn rfc4514_hex_lo(b int) int {
+    nib := b & 15
+    if nib < 10 { << 48 + nib }
+    << 55 + nib
+}
+fn rfc4514_unhex(c int) int {
+    if c >= 48 && c <= 57 { << c - 48 }
+    if c >= 65 && c <= 70 { << c - 55 }
+    if c >= 97 && c <= 102 { << c - 87 }
+    << -1
+}
+pub fn rfc4514_escape_fast(s &string) string {
+    n := s.len
+    if n == 0 { << "" }
+    sp := desc_ptr(rt_addr(s))
+    $out_len := 0
+    $i := 0
+    while i < n {
+        b := rt_load(sp + i, 1)
+        if (i == 0 && (b == 32 || b == 35)) || (i == n - 1 && b == 32) || rfc4514_is_special(b) {
+            out_len += 2
+            i += 1
+        } else if b < 32 || b == 127 {
+            out_len += 3
+            i += 1
+        } else if b < 128 {
+            out_len += 1
+            i += 1
+        } else {
+            ulen := rfc4514_utf8_len(sp, n, i)
+            if ulen > 0 {
+                out_len += ulen
+                i += ulen
+            } else {
+                out_len += 3
+                i += 1
+            }
+        }
+    }
+    if out_len == n { << str_clone_ref(s) }
+    out := make_string_unzeroed(out_len)
+    dp := desc_ptr(rt_addr(&out))
+    $p := 0
+    i = 0
+    while i < n {
+        b := rt_load(sp + i, 1)
+        if (i == 0 && (b == 32 || b == 35)) || (i == n - 1 && b == 32) || rfc4514_is_special(b) {
+            rt_store(dp + p, 1, 92)
+            rt_store(dp + p + 1, 1, b)
+            p += 2
+            i += 1
+        } else if b < 32 || b == 127 {
+            rt_store(dp + p, 1, 92)
+            rt_store(dp + p + 1, 1, rfc4514_hex_hi(b))
+            rt_store(dp + p + 2, 1, rfc4514_hex_lo(b))
+            p += 3
+            i += 1
+        } else if b < 128 {
+            rt_store(dp + p, 1, b)
+            p += 1
+            i += 1
+        } else {
+            ulen := rfc4514_utf8_len(sp, n, i)
+            if ulen > 0 {
+                mem_copy(dp + p, sp + i, ulen)
+                p += ulen
+                i += ulen
+            } else {
+                rt_store(dp + p, 1, 92)
+                rt_store(dp + p + 1, 1, rfc4514_hex_hi(b))
+                rt_store(dp + p + 2, 1, rfc4514_hex_lo(b))
+                p += 3
+                i += 1
+            }
+        }
+    }
+    << out
+}
+pub fn rfc4514_decode_hex_range(s &string, start int, end int, out_val $&string) int {
+    hlen := end - start
+    if hlen <= 0 || (hlen & 1) != 0 { << 1 }
+    sp := desc_ptr(rt_addr(s))
+    blen := hlen >> 1
+    out := make_string_unzeroed(blen)
+    dp := desc_ptr(rt_addr(&out))
+    $i := 0
+    while i < blen {
+        hi := rfc4514_unhex(rt_load(sp + start + (i << 1), 1))
+        lo := rfc4514_unhex(rt_load(sp + start + (i << 1) + 1, 1))
+        if hi < 0 || lo < 0 { << 2 }
+        rt_store(dp + i, 1, (hi << 4) | lo)
+        i += 1
+    }
+    *out_val = out
+    << 0
+}
+pub fn rfc4514_parse_quoted_raw(s &string, start_after_q int, out_val $&string, out_next $&int, out_sep $&int) int {
+    n := s.len
+    sp := desc_ptr(rt_addr(s))
+    max_len := n - start_after_q
+    $tmp := make_string_unzeroed(max_len)
+    dp := desc_ptr(rt_addr($&tmp))
+    $w := 0
+    $i := start_after_q
+    $closed := false
+    while i < n {
+        b := rt_load(sp + i, 1)
+        if b == 34 {
+            closed = true
+            i += 1
+            <-
+        }
+        if b == 92 {
+            i += 1
+            if i >= n { << 1 }
+            eb := rt_load(sp + i, 1)
+            if rfc4514_is_escapable(eb) {
+                rt_store(dp + w, 1, eb)
+                w += 1
+                i += 1
+            } else if i + 1 < n {
+                hi := rfc4514_unhex(eb)
+                lo := rfc4514_unhex(rt_load(sp + i + 1, 1))
+                if hi < 0 || lo < 0 { << 2 }
+                rt_store(dp + w, 1, (hi << 4) | lo)
+                w += 1
+                i += 2
+            } else {
+                << 2
+            }
+        } else {
+            rt_store(dp + w, 1, b)
+            w += 1
+            i += 1
+        }
+    }
+    if !closed { << 3 }
+    while i < n && rt_load(sp + i, 1) == 32 { i += 1 }
+    $sep := 0
+    if i < n {
+        sb := rt_load(sp + i, 1)
+        if sb != 44 && sb != 43 { << 4 }
+        sep = sb
+        i += 1
+    }
+    *out_val = str_slice_ref(&tmp, 0, w)
+    *out_next = i
+    *out_sep = sep
+    << 0
+}
+pub fn rfc4514_parse_std_raw(s &string, start int, out_val $&string, out_next $&int, out_sep $&int) int {
+    n := s.len
+    sp := desc_ptr(rt_addr(s))
+    $i := start
+    $has_bs := false
+    $last_non_sp := start
+    $sep := 0
+    while i < n {
+        b := rt_load(sp + i, 1)
+        if b == 44 || b == 43 {
+            sep = b
+            i += 1
+            <-
+        }
+        if b == 92 {
+            has_bs = true
+            <-
+        }
+        if b == 34 || b == 60 || b == 62 || b == 59 { << 3 }
+        if b != 32 { last_non_sp = i + 1 }
+        i += 1
+    }
+    if !has_bs {
+        *out_val = str_slice_ref(s, start, last_non_sp)
+        *out_next = i
+        *out_sep = sep
+        << 0
+    }
+    max_len := n - start
+    $tmp := make_string_unzeroed(max_len)
+    dp := desc_ptr(rt_addr($&tmp))
+    $w := 0
+    $keep_len := 0
+    i = start
+    sep = 0
+    while i < n {
+        b := rt_load(sp + i, 1)
+        if b == 44 || b == 43 {
+            sep = b
+            i += 1
+            <-
+        }
+        if b == 92 {
+            i += 1
+            if i >= n { << 1 }
+            eb := rt_load(sp + i, 1)
+            if rfc4514_is_escapable(eb) {
+                rt_store(dp + w, 1, eb)
+                w += 1
+                keep_len = w
+                i += 1
+            } else if i + 1 < n {
+                hi := rfc4514_unhex(eb)
+                lo := rfc4514_unhex(rt_load(sp + i + 1, 1))
+                if hi < 0 || lo < 0 { << 2 }
+                rt_store(dp + w, 1, (hi << 4) | lo)
+                w += 1
+                keep_len = w
+                i += 2
+            } else {
+                << 2
+            }
+        } else {
+            if b == 34 || b == 60 || b == 62 || b == 59 { << 3 }
+            rt_store(dp + w, 1, b)
+            w += 1
+            if b != 32 { keep_len = w }
+            i += 1
+        }
+    }
+    *out_val = str_slice_ref(&tmp, 0, keep_len)
+    *out_next = i
+    *out_sep = sep
+    << 0
+}
+// Phase 28 runtime helpers
+pub fn p28_cb_emit_word_raw(buf $&[]u8, v int, mode int) {
+    bd := rt_addr(buf)
+    cur := desc_len(bd)
+    $nb := mode
+    if nb < 0 { nb = 0 - nb }
+    if cur + nb > rt_load(bd + 16, 8) { desc_reserve(bd, cur + nb, 1) }
+    p := desc_ptr(bd) + cur
+    if mode == 2 {
+        rt_store(p, 1, v & 255)
+        rt_store(p + 1, 1, (v >> 8) & 255)
+    } else if mode == 4 {
+        rt_store(p, 1, v & 255)
+        rt_store(p + 1, 1, (v >> 8) & 255)
+        rt_store(p + 2, 1, (v >> 16) & 255)
+        rt_store(p + 3, 1, (v >> 24) & 255)
+    } else if mode == -4 {
+        rt_store(p, 1, (v >> 24) & 255)
+        rt_store(p + 1, 1, (v >> 16) & 255)
+        rt_store(p + 2, 1, (v >> 8) & 255)
+        rt_store(p + 3, 1, v & 255)
+    } else {
+        for i in 0:8 { rt_store(p + i, 1, (v >> (i * 8)) & 255) }
+    }
+    rt_store(bd + 8, 8, cur + nb)
+}
+pub fn p28_cb_append_u8_raw(buf $&[]u8, src &[]u8) {
+    sd := rt_addr(src)
+    n := desc_len(sd)
+    if n <= 0 { << }
+    bd := rt_addr(buf)
+    cur := desc_len(bd)
+    if cur + n > rt_load(bd + 16, 8) { desc_reserve(bd, cur + n, 1) }
+    mem_copy(desc_ptr(bd) + cur, desc_ptr(sd), n)
+    rt_store(bd + 8, 8, cur + n)
+}
+pub fn p28_cb_append_str_raw(buf $&[]u8, s &string) {
+    sd := rt_addr(s)
+    n := desc_len(sd)
+    if n <= 0 { << }
+    bd := rt_addr(buf)
+    cur := desc_len(bd)
+    if cur + n > rt_load(bd + 16, 8) { desc_reserve(bd, cur + n, 1) }
+    mem_copy(desc_ptr(bd) + cur, desc_ptr(sd), n)
+    rt_store(bd + 8, 8, cur + n)
+}

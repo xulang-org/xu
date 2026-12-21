@@ -1,0 +1,478 @@
+@script/compiler
+
+bc #script/bytecode
+#xu/ast
+#xu/lexer
+#xu/parser
+#xu/token
+#encoding/json
+#crypto/sha256
+#errors
+
+pub const MAX_SOURCE_BYTES = 16384
+pub const MAX_HOST_INTRINSICS = 256
+
+pub struct HostIntrinsic {
+    pub name string
+    pub id int
+    pub argc int
+}
+
+pub struct CompileOptions {
+    pub primary_name string
+    pub arg0_name string
+    pub arg1_name string
+    pub intrinsics []HostIntrinsic
+}
+
+struct Local {
+    name string
+    register int
+    mutable bool
+    active bool
+}
+
+struct Handler {
+    id int
+    name string
+}
+
+struct Compiler {
+    parser parser.Parser
+    label string
+    primary_name string
+    arg0_name string
+    arg1_name string
+    intrinsics []HostIntrinsic
+    fields []bc.Field
+    vectors []bc.VectorSlot
+    signals []bc.Signal
+    handlers []Handler
+    coroutines []Handler
+    in_coroutine bool
+    registers []int
+    constants []f64
+    code []bc.Instruction
+    locals []Local
+    depth int
+}
+
+pub fn default_options() CompileOptions {
+    << CompileOptions{
+        primary_name: bc.DEFAULT_ENTRY_NAME,
+        arg0_name: "arg0",
+        arg1_name: "arg1",
+        intrinsics: []HostIntrinsic{}
+    }
+}
+
+fn is_builtin_math_name(name &string) bool {
+    << *name == "abs" || *name == "sqrt" || *name == "sin" || *name == "cos" ||
+        *name == "floor" || *name == "ceil" || *name == "min" || *name == "max" || *name == "clamp" ||
+        *name == "rand_f64" || *name == "vec_len" || *name == "vec_get" || *name == "vec_set" ||
+        *name == "vec_fill" || *name == "vec_copy" || *name == "vec_dot" ||
+        *name == "vec_sum" || *name == "vec_min" || *name == "vec_max" || *name == "vec_norm"
+}
+
+fn validate_compile_options(options &CompileOptions, primary_name &string) []HostIntrinsic {
+    if !bc.identifier(primary_name) || bc.is_reserved_name(primary_name) || is_builtin_math_name(primary_name) {
+        >> errors.new("XuScript: invalid primary callback name in compile options")
+    }
+    if options.arg0_name.len == 0 || options.arg1_name.len == 0 {
+        >> errors.new("XuScript: invalid primary argument labels in compile options")
+    }
+    if options.intrinsics.len > MAX_HOST_INTRINSICS {
+        >> errors.new("XuScript: host intrinsic table exceeds limit")
+    }
+    $out := []HostIntrinsic{}
+    for i in 0:options.intrinsics.len {
+        item := &options.intrinsics[i]
+        iname := item.name + ""
+        if !bc.identifier(&iname) || bc.is_reserved_name(&iname) || is_builtin_math_name(&iname) || iname == *primary_name {
+            >> errors.new("XuScript: invalid or reserved host intrinsic name: " + iname)
+        }
+        if item.id < 1 || item.id > bc.MAX_HOST_FN_ID || item.argc < 0 || item.argc > bc.MAX_HOST_ARGS {
+            >> errors.new("XuScript: invalid host intrinsic ID/arity for " + iname)
+        }
+        for j in 0:i {
+            if options.intrinsics[j].name == iname {
+                >> errors.new("XuScript: duplicate host intrinsic name: " + iname)
+            }
+        }
+        out.push(HostIntrinsic{name: iname, id: item.id, argc: item.argc})
+    }
+    << out
+}
+
+fn vector_schema(doc &json.Doc, root int, fields &[]bc.Field) []bc.VectorSlot {
+    $vectors := []bc.VectorSlot{}
+    if !doc.has(root, "vectors") { << vectors }
+    list := doc.get(root, "vectors")
+    if !doc.is_list(list) || doc.count(list) > bc.MAX_VECTORS {
+        >> errors.new("XuScript: invalid vector schema")
+    }
+    keys := ["id", "name", "len", "default"]
+    $total_elems := 0
+    for i in 0:doc.count(list) {
+        node := doc.at(list, i)
+        schema_shape(doc, node, &keys) >>>
+        id := doc.as_int(doc.get(node, "id")) >>>
+        vname := doc.as_string(doc.get(node, "name")) >>>
+        vlen := doc.as_int(doc.get(node, "len")) >>>
+        vdef := doc.as_f64(doc.get(node, "default")) >>>
+        if id < 1 || id > 2147483647 || !bc.identifier(&vname) || bc.is_reserved_name(&vname) ||
+            vlen < 1 || vlen > bc.MAX_VECTOR_LEN || !bc.valid_scalar(vdef) {
+            >> errors.new("XuScript: vector schema requires unique IDs/names, length in 1..64, and finite defaults")
+        }
+        total_elems += vlen
+        if total_elems > bc.MAX_TOTAL_VECTOR_ELEMS {
+            >> errors.new("XuScript: combined vector element count exceeds limit")
+        }
+        for f in fields {
+            if f.name == vname { >> errors.new("XuScript: duplicate field/vector name in schema") }
+        }
+        for v in vectors {
+            if v.id == id || v.name == vname { >> errors.new("XuScript: duplicate vector schema") }
+        }
+        vectors.push(bc.VectorSlot{id: id, name: vname, length: vlen, initial: vdef})
+    }
+    << vectors
+}
+
+pub fn compile(source string, metadata string, label string) bc.Module {
+    opts := default_options()
+    << compile_with_options(source, metadata, label, &opts) >>>
+}
+
+pub fn compile_with_options(source string, metadata string, label string, options &CompileOptions) bc.Module {
+    if source.len > MAX_SOURCE_BYTES || metadata.len > MAX_SOURCE_BYTES { >> errors.new("XuScript: source/schema exceeds 16 KiB") }
+    hash := sha256.sum256(source + string_from_byte(0) + metadata)
+    schema := json.parse_max(&metadata, MAX_SOURCE_BYTES)
+    if !schema.ok() { >> errors.new("XuScript schema: " + schema.error()) }
+    root := schema.root()
+    $schema_keys := ["profile", "module", "class", "fields"]
+    if schema.is_dict(root) {
+        if schema.has(root, "vectors") { schema_keys.push("vectors") }
+        if schema.has(root, "entry") { schema_keys.push("entry") }
+        if schema.has(root, "signals") { schema_keys.push("signals") }
+        if schema.has(root, "handlers") { schema_keys.push("handlers") }
+        if schema.has(root, "coroutines") { schema_keys.push("coroutines") }
+    }
+    schema_shape(&schema, root, &schema_keys) >>>
+    profile := schema.as_string(schema.get(root, "profile")) >>>
+    name := schema.as_string(schema.get(root, "module")) >>>
+    class_name := schema.as_string(schema.get(root, "class")) >>>
+    if !bc.valid_profile(&profile) { >> errors.new("XuScript: unsupported source profile") }
+    $primary_name := options.primary_name + ""
+    if schema.has(root, "entry") {
+        primary_name = schema.as_string(schema.get(root, "entry")) >>>
+    }
+    intrinsics := validate_compile_options(options, &primary_name) >>>
+    fields_node := schema.get(root, "fields")
+    if !schema.is_list(fields_node) || schema.count(fields_node) > bc.MAX_FIELDS { >> errors.new("XuScript: invalid field schema") }
+    $fields := []bc.Field{}
+    field_keys := ["id", "name", "type", "default"]
+    for i in 0:schema.count(fields_node) {
+        node := schema.at(fields_node, i)
+        schema_shape(&schema, node, &field_keys) >>>
+        id := schema.as_int(schema.get(node, "id")) >>>
+        field_name := schema.as_string(schema.get(node, "name")) >>>
+        kind := schema.as_string(schema.get(node, "type")) >>>
+        value := schema.as_f64(schema.get(node, "default")) >>>
+        if kind != "f64" || id < 1 || id > 2147483647 || !bc.identifier(&field_name) || !bc.valid_scalar(value) {
+            >> errors.new("XuScript: scalar profile requires unique f64 field IDs/names and finite defaults")
+        }
+        for field in fields { if field.id == id || field.name == field_name { >> errors.new("XuScript: duplicate field schema") } }
+        fields.push(bc.Field{id: id, name: field_name, initial: value})
+    }
+    vectors := vector_schema(&schema, root, &fields) >>>
+    signals := signal_schema(&schema, root) >>>
+    handlers := handler_schema(&schema, root, &primary_name) >>>
+    coroutines := coroutine_schema(&schema, root, &primary_name) >>>
+    if handlers.len + coroutines.len > bc.MAX_HANDLERS {
+        >> errors.new("XuScript: combined handler and coroutine count exceeds limit")
+    }
+    $tokens := []token.Token{}
+    $lex_line := 0
+    $lex_col := 0
+    $lex_msg := ""
+    if !lexer.lex_soft(source, $&tokens, label + "", $&lex_line, $&lex_col, $&lex_msg) {
+        $prefix := ""
+        if label.len > 0 { prefix = label + ":" }
+        >> errors.new(prefix + str(lex_line) + ":" + str(lex_col) + ": error: " + lex_msg)
+    }
+    if tokens.len > 8192 { >> errors.new("XuScript: token budget exceeded") }
+    $parsed := parser.new_parser(tokens)
+    parsed.file_name = label + ""
+    parsed.soft_errors = true
+    parsed.parse_module()
+    if parsed.has_err {
+        $prefix := ""
+        if label.len > 0 { prefix = label + ":" }
+        >> errors.new(prefix + str(parsed.err_line) + ":" + str(parsed.err_col) + ": error: " + parsed.err_msg)
+    }
+    if parsed.prog.nodes.len > 4096 || parsed.imports.len != 0 || parsed.compile_tags.len != 0 || parsed.module_id != name {
+        >> errors.new("XuScript: module mismatch, imports/compile tags or AST budget unsupported")
+    }
+    $compiler := Compiler{
+        parser: parsed,
+        label: label,
+        primary_name: primary_name,
+        arg0_name: options.arg0_name + "",
+        arg1_name: options.arg1_name + "",
+        intrinsics: intrinsics,
+        fields: fields,
+        vectors: vectors,
+        signals: signals,
+        handlers: handlers,
+        coroutines: coroutines,
+        in_coroutine: false,
+        registers: [bc.F64, bc.F64],
+        constants: []f64{},
+        code: []bc.Instruction{},
+        locals: []Local{},
+        depth: 0
+    }
+    $structure := -1
+    $methods := []int{}
+    for declaration in compiler.parser.prog.decls {
+        kind := compiler.parser.prog.nodes[declaration].kind
+        if kind == ast.NK_STRUCT && structure < 0 {
+            structure = declaration
+        } else if kind == ast.NK_FN && methods.len < bc.MAX_FUNCTIONS {
+            methods.push(declaration)
+        } else {
+            >> errors.new(compiler.error(declaration, "profile requires one state struct and at most 17 callbacks"))
+        }
+    }
+    if structure < 0 || methods.len < 1 {
+        >> errors.new("XuScript: missing state struct or " + compiler.primary_name + "/handler callback")
+    }
+    compiler.check_structure(structure, &class_name) >>>
+    $functions := []bc.Function{}
+    $handler_count := 0
+    $coroutine_count := 0
+    for method in methods {
+        compiler.locals = []Local{}
+        compiler.depth = 0
+        info := compiler.check_method(method, &class_name) >>>
+        id := info[0]
+        kind := info[1]
+        method_name := compiler.parser.prog.nodes[method].sval + ""
+        for f in functions { if f.name == method_name { >> errors.new(compiler.error(method, "duplicate callback name")) } }
+        if kind == bc.SIGNAL_FUNCTION {
+            handler_count = handler_count + 1
+        } else if kind == bc.COROUTINE_FUNCTION {
+            coroutine_count = coroutine_count + 1
+        }
+        compiler.in_coroutine = (kind == bc.COROUTINE_FUNCTION)
+        entry := compiler.code.len
+        body := compiler.parser.prog.nodes[method].c
+        $last := body
+        if last < 0 { >> errors.new(compiler.error(method, "empty callback")) }
+        while compiler.parser.prog.nodes[last].next >= 0 { last = compiler.parser.prog.nodes[last].next }
+        if compiler.parser.prog.nodes[last].kind != ast.NK_RETURN { >> errors.new(compiler.error(last, "profile requires an explicit final return")) }
+        compiler.block(body) >>>
+        functions.push(bc.Function{id: id, name: method_name, kind: kind, entry: entry, end: compiler.code.len})
+    }
+    if handler_count != compiler.handlers.len { >> errors.new("XuScript: handler declarations differ from schema") }
+    if coroutine_count != compiler.coroutines.len { >> errors.new("XuScript: coroutine declarations differ from schema") }
+    // Xu does not permit partially moving array fields out of Compiler.
+    $out_fields := []bc.Field{}
+    for field in compiler.fields { out_fields.push(bc.Field{id: field.id, name: field.name + "", initial: field.initial}) }
+    $out_vectors := []bc.VectorSlot{}
+    for vec in compiler.vectors { out_vectors.push(bc.VectorSlot{id: vec.id, name: vec.name + "", length: vec.length, initial: vec.initial}) }
+    $out_registers := []int{}
+    $out_signals := []bc.Signal{}
+    for signal in compiler.signals { out_signals.push(bc.Signal{id: signal.id, name: signal.name + ""}) }
+    for kind in compiler.registers { out_registers.push(kind) }
+    $out_constants := []f64{}
+    for value in compiler.constants { out_constants.push(value) }
+    $out_code := []bc.Instruction{}
+    for instruction in compiler.code { out_code.push(instruction) }
+    << bc.make_module_with_vectors(profile, name, class_name, hash, out_fields, out_vectors, out_signals, functions, out_registers, out_constants, out_code) >>>
+}
+
+fn schema_shape(doc &json.Doc, node int, names &[]string) int {
+    if node < 0 || !doc.is_dict(node) || doc.count(node) != names.len { >> errors.new("XuScript: invalid schema object") }
+    for name in names { if !doc.has(node, name + "") { >> errors.new("XuScript: missing schema property: " + name) } }
+    << 0
+}
+
+fn (compiler &Compiler) error(index int, message string) string {
+    if index < 0 || index >= compiler.parser.prog.nodes.len { << compiler.label + ": error: " + message }
+    << compiler.label + ":" + str(compiler.parser.prog.nodes[index].line) + ":" + str(compiler.parser.prog.nodes[index].col) + ": error: " + message
+}
+
+fn (compiler &Compiler) syntax(index int) ast.Node {
+    source := &compiler.parser.prog.nodes[index]
+    << ast.Node{kind: source.kind, line: source.line, col: source.col, ival: source.ival,
+        sval: source.sval + "", sval2: source.sval2 + "", a: source.a, b: source.b, c: source.c,
+        d: source.d, e: source.e, next: source.next}
+}
+
+fn (compiler &Compiler) field_index(node int) int {
+    field := compiler.syntax(node)
+    if field.kind != ast.NK_FIELD || field.a < 0 || compiler.parser.prog.nodes[field.a].kind != ast.NK_IDENT ||
+        compiler.parser.prog.nodes[field.a].sval != "self" { >> errors.new(compiler.error(node, "only self.field access is supported")) }
+    for i in 0:compiler.fields.len { if compiler.fields[i].name == field.sval { << i } }
+    for i in 0:compiler.vectors.len {
+        if compiler.vectors[i].name == field.sval {
+            >> errors.new(compiler.error(node, "vector slot requires index or vector intrinsic"))
+        }
+    }
+    >> errors.new(compiler.error(node, "unknown state field"))
+}
+
+fn (compiler &Compiler) vector_index(node int) int {
+    field := compiler.syntax(node)
+    if field.kind != ast.NK_FIELD || field.a < 0 || compiler.parser.prog.nodes[field.a].kind != ast.NK_IDENT ||
+        compiler.parser.prog.nodes[field.a].sval != "self" {
+        >> errors.new(compiler.error(node, "expected self.vector slot reference"))
+    }
+    for i in 0:compiler.vectors.len {
+        if compiler.vectors[i].name == field.sval { << i }
+    }
+    >> errors.new(compiler.error(node, "unknown state vector slot"))
+}
+
+fn (compiler &Compiler) local_index(name &string) int {
+    $i := compiler.locals.len
+    while i > 0 {
+        i = i - 1
+        if compiler.locals[i].active && compiler.locals[i].name == *name { << i }
+    }
+    << -1
+}
+
+fn (compiler $&Compiler) allocate(kind int, node int) int {
+    if compiler.registers.len >= bc.MAX_REGISTERS { >> errors.new(compiler.error(node, "register budget exceeded")) }
+    index := compiler.registers.len
+    compiler.registers.push(kind)
+    << index
+}
+
+fn (compiler $&Compiler) emit(op int, dst int, a int, b int, node int) int {
+    if compiler.code.len >= bc.MAX_CODE { >> errors.new(compiler.error(node, "instruction budget exceeded")) }
+    index := compiler.code.len
+    source := compiler.syntax(node)
+    compiler.code.push(bc.Instruction{op: op, dst: dst, a: a, b: b, line: source.line, col: source.col})
+    << index
+}
+
+fn (compiler $&Compiler) check_structure(node int, class_name &string) int {
+    declaration := compiler.syntax(node)
+    if declaration.sval != *class_name || declaration.e >= 0 { >> errors.new(compiler.error(node, "state class mismatch or generics unsupported")) }
+    $field := declaration.a
+    $scalar_count := 0
+    $vec_count := 0
+    $seen := map[string]bool{}
+    while field >= 0 {
+        name := compiler.parser.prog.nodes[field].sval + ""
+        kind := compiler.parser.prog.nodes[field].a
+        if kind < 0 || seen.has(name) {
+            >> errors.new(compiler.error(field, "state declarations must match the f64 field schema"))
+        }
+        tk := compiler.parser.prog.nodes[kind].kind
+        if tk == ast.NT_F64 && compiler.parser.prog.nodes[kind].ival == 0 {
+            $found := false
+            for candidate in compiler.fields { if candidate.name == name { found = true } }
+            if !found {
+                >> errors.new(compiler.error(field, "state declarations must match the f64 field schema"))
+            }
+            seen[name] = true
+            scalar_count += 1
+        } else if tk == ast.NT_ARRAY {
+            arr_len := compiler.parser.prog.nodes[kind].ival
+            elem_ty := compiler.parser.prog.nodes[kind].a
+            $found_vec := false
+            if arr_len >= 1 && arr_len <= bc.MAX_VECTOR_LEN && elem_ty >= 0 &&
+                compiler.parser.prog.nodes[elem_ty].kind == ast.NT_F64 &&
+                compiler.parser.prog.nodes[elem_ty].ival == 0 {
+                for candidate in compiler.vectors {
+                    if candidate.name == name && candidate.length == arr_len {
+                        found_vec = true
+                    }
+                }
+            }
+            if !found_vec {
+                >> errors.new(compiler.error(field, "vector field declarations must match [N]f64 vector schema"))
+            }
+            seen[name] = true
+            vec_count += 1
+        } else {
+            >> errors.new(compiler.error(field, "state declarations must match the f64 field schema"))
+        }
+        field = compiler.parser.prog.nodes[field].next
+    }
+    if scalar_count != compiler.fields.len { >> errors.new(compiler.error(node, "state field count differs from schema")) }
+    if vec_count != compiler.vectors.len { >> errors.new(compiler.error(node, "state vector count differs from schema")) }
+    << 0
+}
+
+fn (compiler $&Compiler) check_method(node int, class_name &string) []int {
+    method := compiler.syntax(node)
+    $id := 0
+    $fn_kind := bc.PRIMARY_FUNCTION
+    $arguments := 2
+    if method.sval != compiler.primary_name {
+        arguments = 1
+        for handler in compiler.handlers {
+            if handler.name == method.sval {
+                id = handler.id
+                fn_kind = bc.SIGNAL_FUNCTION
+            }
+        }
+        if id == 0 {
+            for coro in compiler.coroutines {
+                if coro.name == method.sval {
+                    id = coro.id
+                    fn_kind = bc.COROUTINE_FUNCTION
+                }
+            }
+        }
+        if id == 0 { >> errors.new(compiler.error(node, "callback must be " + compiler.primary_name + ", a declared handler, or a declared coroutine")) }
+    }
+    if method.d < 0 || method.e >= 0 || method.b < 0 || compiler.parser.prog.nodes[method.b].kind != ast.NT_F64 {
+        >> errors.new(compiler.error(node, "callback requires a state receiver, f64 return and no generics"))
+    }
+    receiver := compiler.syntax(method.d)
+    reference := receiver.a
+    if receiver.sval != "self" || reference < 0 || compiler.parser.prog.nodes[reference].kind != ast.NT_REF ||
+        compiler.parser.prog.nodes[reference].ival != 1 || compiler.parser.prog.nodes[reference].sval.len != 0 {
+        >> errors.new(compiler.error(node, "callback needs self \$&State receiver without lifetime annotations"))
+    }
+    target := compiler.parser.prog.nodes[reference].a
+    if target < 0 || compiler.parser.prog.nodes[target].kind != ast.NT_NAMED || compiler.parser.prog.nodes[target].sval != *class_name ||
+        compiler.parser.prog.nodes[target].a >= 0 {
+        >> errors.new(compiler.error(node, "receiver state class mismatch"))
+    }
+    $parameter := method.a
+    $count := 0
+    while parameter >= 0 {
+        type_node := compiler.parser.prog.nodes[parameter].a
+        name := compiler.parser.prog.nodes[parameter].sval + ""
+        if count >= arguments || type_node < 0 || compiler.parser.prog.nodes[type_node].kind != ast.NT_F64 ||
+            compiler.parser.prog.nodes[parameter].ival != 0 || compiler.parser.prog.nodes[parameter].sval2.len != 0 ||
+            bc.is_reserved_name(&name) || compiler.local_index(&name) >= 0 {
+            if id > 0 {
+                if fn_kind == bc.COROUTINE_FUNCTION {
+                    >> errors.new(compiler.error(parameter, "coroutine callback requires one distinct immutable f64 argument"))
+                }
+                >> errors.new(compiler.error(parameter, "signal handler requires one distinct immutable f64 argument"))
+            }
+            >> errors.new(compiler.error(parameter, "callback needs two distinct immutable f64 arguments: " + compiler.arg0_name + ", " + compiler.arg1_name))
+        }
+        compiler.locals.push(Local{name: name, register: count, mutable: false, active: true})
+        count = count + 1
+        parameter = compiler.parser.prog.nodes[parameter].next
+    }
+    if count != arguments {
+        if id == 0 { >> errors.new(compiler.error(node, "callback requires " + compiler.arg0_name + " and " + compiler.arg1_name + " arguments")) }
+        if fn_kind == bc.COROUTINE_FUNCTION {
+            >> errors.new(compiler.error(node, "coroutine callback requires one immutable f64 argument"))
+        }
+        >> errors.new(compiler.error(node, "signal handler requires one immutable f64 argument"))
+    }
+    << [id, fn_kind]
+}

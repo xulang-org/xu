@@ -1,0 +1,1429 @@
+@image/jpeg
+
+core #runtime/core
+
+#errors
+#image
+#image/color
+
+// JPEG decoder supporting baseline (SOF0), extended sequential (SOF1),
+// progressive (SOF2), 8/16-bit DQT, 1/3/4 components (Gray, YCbCr, RGB,
+// CMYK, Adobe YCCK), arbitrary 1..4 subsampling (4:4:4, 4:2:2, 4:4:0, 4:2:0),
+// and DRI/RST0..RST7 restart intervals.
+
+const MAX_PIXELS = 67108864
+
+struct TabSet {
+    t0 Huff
+    t1 Huff
+    t2 Huff
+    t3 Huff
+}
+
+struct SosInfo {
+    ok int
+    ns int
+    ss int
+    se int
+    ah int
+    al int
+}
+
+struct Dec {
+    pos             int
+    cur             int
+    nbits           int
+    width           int
+    height          int
+    ncomp           int
+    hmax            int
+    vmax            int
+    dri             int
+    is_progressive  bool
+    adobe_transform int
+    cid             []int
+    ch              []int
+    cv              []int
+    ctq             []int
+    ctd             []int
+    cta             []int
+    sos_order       []int
+    dcpred          []int
+    qt              []int
+    qt_valid        [4]int
+    dc              TabSet
+    ac              TabSet
+    coefs           []int
+    comp_blk_off    [4]int
+    comp_bw         [4]int
+    comp_bh         [4]int
+    coefs_ready     bool
+    err             string
+}
+
+fn huff_lazy_empty() Huff {
+    << Huff{count: []int{}, symbol: []int{}, first_code: [17]int{}, base_idx: [17]int{}, lut: [512]int{}, max_len: 0, valid: 0}
+}
+
+fn tabs_empty() TabSet {
+    << TabSet{t0: huff_lazy_empty(), t1: huff_lazy_empty(), t2: huff_lazy_empty(), t3: huff_lazy_empty()}
+}
+
+fn (d $&Dec) fail(msg string) {
+    if d.err.len == 0 {
+        d.err = msg + ""
+    }
+}
+
+fn (d $&Dec) read_u8(data &string) int {
+    if d.pos >= data.len {
+        d.fail("jpeg: truncated")
+        << 0
+    }
+    v := core.str_byte_fast(data, d.pos)
+    d.pos += 1
+    << v
+}
+
+fn (d $&Dec) read_u16(data &string) int {
+    hi := d.read_u8(data)
+    lo := d.read_u8(data)
+    << (hi << 8) | lo
+}
+
+fn (d $&Dec) skip(data &string, n int) {
+    if d.pos + n > data.len {
+        d.fail("jpeg: truncated")
+        <<
+    }
+    d.pos += n
+}
+
+fn (d $&Dec) install_huff(tc int, th int, sym_lens &[]int, vals &[]int) {
+    if th < 0 || th > 3 || tc < 0 || tc > 1 {
+        d.fail("jpeg: bad Huffman id")
+        <<
+    }
+    ht := build_huff(sym_lens, vals) >>> (err) {
+        d.fail("jpeg: bad Huffman table")
+        <<
+    }
+    if tc == 0 && th == 0 {
+        d.dc.t0 = ht
+        <<
+    }
+    if tc == 0 && th == 1 {
+        d.dc.t1 = ht
+        <<
+    }
+    if tc == 0 && th == 2 {
+        d.dc.t2 = ht
+        <<
+    }
+    if tc == 0 && th == 3 {
+        d.dc.t3 = ht
+        <<
+    }
+    if tc == 1 && th == 0 {
+        d.ac.t0 = ht
+        <<
+    }
+    if tc == 1 && th == 1 {
+        d.ac.t1 = ht
+        <<
+    }
+    if tc == 1 && th == 2 {
+        d.ac.t2 = ht
+        <<
+    }
+    if tc == 1 && th == 3 {
+        d.ac.t3 = ht
+        <<
+    }
+}
+
+fn (d $&Dec) ensure_qt() {
+    if d.qt.len >= 256 {
+        <<
+    }
+    d.qt = make_ints(256)
+}
+
+fn (d $&Dec) parse_dqt(data &string) {
+    seglen := d.read_u16(data)
+    if d.err.len > 0 { << }
+    if seglen < 2 {
+        d.fail("jpeg: bad DQT length")
+        <<
+    }
+    $left := seglen - 2
+    if d.pos + left > data.len {
+        d.fail("jpeg: truncated DQT")
+        <<
+    }
+    while left > 0 {
+        pq_tq := d.read_u8(data)
+        left -= 1
+        pq := pq_tq >> 4
+        tq := pq_tq & 15
+        if (pq != 0 && pq != 1) || tq > 3 {
+            d.fail("jpeg: DQT precision/id not supported")
+            <<
+        }
+        need_bytes := 64 * (pq + 1)
+        if left < need_bytes {
+            d.fail("jpeg: truncated DQT")
+            <<
+        }
+        d.ensure_qt()
+        d.qt_valid[tq] = 1
+        base := tq * 64
+        for i in 0:64 {
+            $qv := 0
+            if pq == 0 {
+                qv = d.read_u8(data)
+                left -= 1
+            } else {
+                qv = d.read_u16(data)
+                left -= 2
+            }
+            if qv == 0 {
+                d.fail("jpeg: zero quantization value")
+                <<
+            }
+            d.qt[base + i] = qv
+        }
+    }
+}
+
+fn (d $&Dec) parse_dht(data &string) {
+    seglen := d.read_u16(data)
+    if d.err.len > 0 { << }
+    if seglen < 2 {
+        d.fail("jpeg: bad DHT length")
+        <<
+    }
+    $left := seglen - 2
+    if d.pos + left > data.len {
+        d.fail("jpeg: truncated DHT")
+        <<
+    }
+    while left > 0 {
+        tc_th := d.read_u8(data)
+        left -= 1
+        tc := tc_th >> 4
+        th := tc_th & 15
+        if tc > 1 || th > 3 {
+            d.fail("jpeg: DHT class/id not supported")
+            <<
+        }
+        if left < 16 {
+            d.fail("jpeg: truncated DHT")
+            <<
+        }
+        $lengths := [16]int{}
+        $nsym := 0
+        for i in 0:16 {
+            n := d.read_u8(data)
+            left -= 1
+            lengths[i] = n
+            nsym += n
+        }
+        if nsym > 256 {
+            d.fail("jpeg: DHT symbol count exceeds 256")
+            <<
+        }
+        if left < nsym {
+            d.fail("jpeg: truncated DHT values")
+            <<
+        }
+        $vals := make_ints(nsym)
+        for i in 0:nsym {
+            vals[i] = d.read_u8(data)
+            left -= 1
+        }
+        $sym_lens := make_ints(nsym)
+        $k := 0
+        for len in 1:17 {
+            n := lengths[len - 1]
+            for _ in 0:n {
+                sym_lens[k] = len
+                k += 1
+            }
+        }
+        d.install_huff(tc, th, &sym_lens, &vals)
+        if d.err.len > 0 { << }
+    }
+}
+
+fn (d $&Dec) parse_app14(data &string) {
+    seglen := d.read_u16(data)
+    if d.err.len > 0 { << }
+    if seglen < 2 {
+        d.fail("jpeg: bad APP14 length")
+        <<
+    }
+    payload_len := seglen - 2
+    if d.pos + payload_len > data.len {
+        d.fail("jpeg: truncated APP14")
+        <<
+    }
+    if payload_len >= 12 {
+        if core.str_byte_fast(data, d.pos) == 65 && core.str_byte_fast(data, d.pos + 1) == 100 &&
+           core.str_byte_fast(data, d.pos + 2) == 111 && core.str_byte_fast(data, d.pos + 3) == 98 &&
+           core.str_byte_fast(data, d.pos + 4) == 101 {
+            d.adobe_transform = core.str_byte_fast(data, d.pos + 11)
+        }
+    }
+    d.pos += payload_len
+}
+
+fn (d $&Dec) parse_sof(data &string, is_prog bool) {
+    seglen := d.read_u16(data)
+    if seglen < 8 {
+        d.fail("jpeg: bad SOF length")
+        <<
+    }
+    p := d.read_u8(data)
+    d.height = d.read_u16(data)
+    d.width = d.read_u16(data)
+    d.ncomp = d.read_u8(data)
+    d.is_progressive = is_prog
+    if p != 8 {
+        d.fail("jpeg: only 8-bit SOF supported")
+        <<
+    }
+    if d.width < 1 || d.height < 1 {
+        d.fail("jpeg: invalid image size")
+        <<
+    }
+    if d.width > MAX_PIXELS / d.height {
+        d.fail("jpeg: image exceeds max pixel budget")
+        <<
+    }
+    if d.ncomp != 1 && d.ncomp != 3 && d.ncomp != 4 {
+        d.fail("jpeg: only 1, 3, or 4 components supported")
+        <<
+    }
+    if seglen != 8 + 3 * d.ncomp {
+        d.fail("jpeg: SOF length mismatch")
+        <<
+    }
+    d.hmax = 0
+    d.vmax = 0
+    for _ in 0:d.ncomp {
+        id := d.read_u8(data)
+        hv := d.read_u8(data)
+        tq := d.read_u8(data)
+        h := hv >> 4
+        v := hv & 15
+        if h < 1 || v < 1 || h > 4 || v > 4 || tq > 3 {
+            d.fail("jpeg: bad sampling or quant id")
+            <<
+        }
+        d.cid.push(id)
+        d.ch.push(h)
+        d.cv.push(v)
+        d.ctq.push(tq)
+        d.ctd.push(0)
+        d.cta.push(0)
+        d.dcpred.push(0)
+        if h > d.hmax { d.hmax = h }
+        if v > d.vmax { d.vmax = v }
+    }
+}
+
+fn (d $&Dec) parse_sos(data &string) SosInfo {
+    seglen := d.read_u16(data)
+    if seglen < 6 {
+        d.fail("jpeg: bad SOS length")
+        << SosInfo{ok: 0, ns: 0, ss: 0, se: 0, ah: 0, al: 0}
+    }
+    ns := d.read_u8(data)
+    if ns < 1 || ns > d.ncomp {
+        d.fail("jpeg: SOS component count mismatch")
+        << SosInfo{ok: 0, ns: 0, ss: 0, se: 0, ah: 0, al: 0}
+    }
+    if seglen != 6 + 2 * ns {
+        d.fail("jpeg: SOS length mismatch")
+        << SosInfo{ok: 0, ns: 0, ss: 0, se: 0, ah: 0, al: 0}
+    }
+    $seen := [4]int{}
+    d.sos_order = []int{}
+    for _ in 0:ns {
+        id := d.read_u8(data)
+        tdta := d.read_u8(data)
+        td := tdta >> 4
+        ta := tdta & 15
+        $found := 0
+        for c in 0:d.ncomp {
+            if d.cid[c] == id {
+                if seen[c] != 0 {
+                    d.fail("jpeg: duplicate SOS component")
+                    << SosInfo{ok: 0, ns: 0, ss: 0, se: 0, ah: 0, al: 0}
+                }
+                seen[c] = 1
+                d.ctd[c] = td
+                d.cta[c] = ta
+                d.sos_order.push(c)
+                found = 1
+            }
+        }
+        if found == 0 {
+            d.fail("jpeg: SOS unknown component")
+            << SosInfo{ok: 0, ns: 0, ss: 0, se: 0, ah: 0, al: 0}
+        }
+        if td > 3 || ta > 3 {
+            d.fail("jpeg: bad SOS table id")
+            << SosInfo{ok: 0, ns: 0, ss: 0, se: 0, ah: 0, al: 0}
+        }
+    }
+    for c in 0:d.ncomp {
+        tq := d.ctq[c]
+        if d.qt.len < 256 || d.qt_valid[tq] == 0 {
+            d.fail("jpeg: missing DQT")
+            << SosInfo{ok: 0, ns: 0, ss: 0, se: 0, ah: 0, al: 0}
+        }
+    }
+    ss := d.read_u8(data)
+    se := d.read_u8(data)
+    ahal := d.read_u8(data)
+    ah := ahal >> 4
+    al := ahal & 15
+    if ss > se || se > 63 || ah > 13 || al > 13 {
+        d.fail("jpeg: invalid SOS spectral/approximation parameters")
+        << SosInfo{ok: 0, ns: 0, ss: 0, se: 0, ah: 0, al: 0}
+    }
+    if d.is_progressive {
+        if ss == 0 && se != 0 {
+            d.fail("jpeg: progressive DC scan must have Se == 0")
+            << SosInfo{ok: 0, ns: 0, ss: 0, se: 0, ah: 0, al: 0}
+        }
+        if ss > 0 && ns != 1 {
+            d.fail("jpeg: progressive AC scan must have Ns == 1")
+            << SosInfo{ok: 0, ns: 0, ss: 0, se: 0, ah: 0, al: 0}
+        }
+    } else if ss != 0 || se != 63 || ah != 0 || al != 0 {
+        d.fail("jpeg: progressive SOS in baseline image")
+        << SosInfo{ok: 0, ns: 0, ss: 0, se: 0, ah: 0, al: 0}
+    }
+    << SosInfo{ok: 1, ns: ns, ss: ss, se: se, ah: ah, al: al}
+}
+
+fn (d $&Dec) next_scan_byte(data &string) int {
+    if d.pos >= data.len {
+        d.fail("jpeg: unexpected EOF in scan")
+        << 0
+    }
+    v := core.str_byte_fast(data, d.pos)
+    d.pos += 1
+    if v == 255 {
+        if d.pos >= data.len {
+            d.fail("jpeg: truncated stuffed byte")
+            << 0
+        }
+        n := core.str_byte_fast(data, d.pos)
+        d.pos += 1
+        if n == 0 {
+            << 255
+        }
+        d.fail("jpeg: marker in scan")
+        << 0
+    }
+    << v
+}
+
+fn (d $&Dec) fill_fast(data &string) {
+    if d.nbits <= 24 && d.pos + 4 <= data.len {
+        b0 := core.str_byte_fast(data, d.pos)
+        b1 := core.str_byte_fast(data, d.pos + 1)
+        b2 := core.str_byte_fast(data, d.pos + 2)
+        b3 := core.str_byte_fast(data, d.pos + 3)
+        w := (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+        x := w ^ 4294967295
+        if ((x - 0x01010101) & w & 0x80808080) == 0 {
+            if d.nbits > 0 {
+                d.cur = ((d.cur & ((1 << d.nbits) - 1)) << 32) | w
+            } else {
+                d.cur = w
+            }
+            d.nbits += 32
+            d.pos += 4
+            <<
+        }
+    }
+    while d.nbits < 16 && d.pos < data.len {
+        v := core.str_byte_fast(data, d.pos)
+        if v == 255 {
+            if d.pos + 1 < data.len && core.str_byte_fast(data, d.pos + 1) == 0 {
+                d.cur = ((d.cur & ((1 << d.nbits) - 1)) << 8) | 255
+                d.nbits += 8
+                d.pos += 2
+            } else {
+                <-
+            }
+        } else {
+            d.cur = ((d.cur & ((1 << d.nbits) - 1)) << 8) | v
+            d.nbits += 8
+            d.pos += 1
+        }
+    }
+}
+
+fn (d $&Dec) bit1(data &string) int {
+    if d.nbits == 0 {
+        d.fill_fast(data)
+        if d.nbits == 0 {
+            b := d.next_scan_byte(data)
+            if d.err.len > 0 { << 0 }
+            d.cur = b
+            d.nbits = 8
+        }
+    }
+    d.nbits -= 1
+    << (d.cur >> d.nbits) & 1
+}
+
+fn (d $&Dec) bits(data &string, n int) int {
+    if n == 0 { << 0 }
+    if d.nbits < n {
+        d.fill_fast(data)
+        while d.nbits < n {
+            b := d.next_scan_byte(data)
+            if d.err.len > 0 { << 0 }
+            d.cur = ((d.cur & ((1 << d.nbits) - 1)) << 8) | b
+            d.nbits += 8
+        }
+    }
+    d.nbits -= n
+    << (d.cur >> d.nbits) & ((1 << n) - 1)
+}
+
+fn (d &Dec) huff_tbl(is_ac int, id int) &Huff {
+    if is_ac == 0 {
+        if id == 0 { << &d.dc.t0 }
+        if id == 1 { << &d.dc.t1 }
+        if id == 2 { << &d.dc.t2 }
+        << &d.dc.t3
+    }
+    if id == 0 { << &d.ac.t0 }
+    if id == 1 { << &d.ac.t1 }
+    if id == 2 { << &d.ac.t2 }
+    << &d.ac.t3
+}
+
+fn (d &Dec) huff_step(is_ac int, id int, len int, code int) int {
+    h := d.huff_tbl(is_ac, id)
+    cnt := h.count[len]
+    diff := code - h.first_code[len]
+    if diff >= 0 && diff < cnt {
+        << h.symbol[h.base_idx[len] + diff]
+    }
+    << -1
+}
+
+fn (d $&Dec) huff(data &string, is_ac int, id int) int {
+    $valid := 0
+    $max_len := 0
+    if true {
+        h := d.huff_tbl(is_ac, id)
+        valid = h.valid
+        max_len = h.max_len
+    }
+    if valid == 0 || max_len < 1 {
+        d.fail("jpeg: missing Huffman table")
+        << -1
+    }
+    if d.nbits < 9 {
+        d.fill_fast(data)
+    }
+    if d.nbits > 0 {
+        $idx := 0
+        if d.nbits >= 9 {
+            idx = (d.cur >> (d.nbits - 9)) & 511
+        } else {
+            idx = (d.cur << (9 - d.nbits)) & 511
+        }
+        entry := d.huff_tbl(is_ac, id).lut[idx]
+        if entry >= 0 {
+            clen := entry & 15
+            if clen <= d.nbits {
+                d.nbits -= clen
+                << entry >> 4
+            }
+        }
+    }
+    $code := 0
+    $len := 1
+    while len <= max_len {
+        bit := d.bit1(data)
+        if d.err.len > 0 { << -1 }
+        code = (code << 1) | bit
+        sym := d.huff_step(is_ac, id, len, code)
+        if sym >= 0 {
+            << sym
+        }
+        len += 1
+    }
+    d.fail("jpeg: invalid Huffman code")
+    << -1
+}
+
+// Returns >= 0 (uniform 0..255 pixel value) if block is DC-only; -1 if full IDCT was written into blk.
+fn (d $&Dec) decode_block(data &string, ci int, blk $&[]int) int {
+    td := d.ctd[ci]
+    ta := d.cta[ci]
+    tq := d.ctq[ci]
+    t := d.huff(data, 0, td)
+    if d.err.len > 0 { << -1 }
+    $diff := 0
+    if t > 0 {
+        if t > 15 {
+            d.fail("jpeg: bad DC magnitude")
+            << -1
+        }
+        raw_bits := d.bits(data, t)
+        if d.err.len > 0 { << -1 }
+        diff = extend_bits(raw_bits, t)
+    }
+    dc := d.dcpred[ci] + diff
+    d.dcpred[ci] = dc
+    qbase := tq * 64
+    dc0 := dc * d.qt[qbase]
+
+    s0 := d.huff(data, 1, ta)
+    if d.err.len > 0 { << -1 }
+    if s0 == 0 {
+        << clamp8(((dc0 + 4) >> 3) + 128)
+    }
+
+    core.mem_zero(core.png_ints_ptr_off(blk, 0), 512)
+    blk[0] = dc0
+    $has_ac := false
+    $k := 1
+    $s := s0
+    while true {
+        r := s >> 4
+        s2 := s & 15
+        if s2 == 0 {
+            if r == 0 { <- }
+            if r == 15 {
+                k += 16
+                if k > 64 {
+                    d.fail("jpeg: AC ZRL overflow")
+                    << -1
+                }
+            } else {
+                d.fail("jpeg: invalid AC symbol")
+                << -1
+            }
+        } else {
+            k += r
+            if k >= 64 {
+                d.fail("jpeg: AC coefficient overflow")
+                << -1
+            }
+            if s2 > 15 {
+                d.fail("jpeg: bad AC magnitude")
+                << -1
+            }
+            raw_ac := d.bits(data, s2)
+            if d.err.len > 0 { << -1 }
+            v := extend_bits(raw_ac, s2)
+            if v != 0 {
+                blk[JPEG_ZZ[k]] = v * d.qt[qbase + k]
+                has_ac = true
+            }
+            k += 1
+        }
+        if k >= 64 { <- }
+        s = d.huff(data, 1, ta)
+        if d.err.len > 0 { << -1 }
+    }
+    if !has_ac {
+        << clamp8(((dc0 + 4) >> 3) + 128)
+    }
+    idct_block(blk)
+    << -1
+}
+
+fn (d $&Dec) expect_rst(data &string, expected int) {
+    d.cur = 0
+    d.nbits = 0
+    if d.pos >= data.len || core.str_byte_fast(data, d.pos) != 255 {
+        d.fail("jpeg: expected restart marker")
+        <<
+    }
+    while d.pos < data.len && core.str_byte_fast(data, d.pos) == 255 {
+        d.pos += 1
+    }
+    if d.pos >= data.len {
+        d.fail("jpeg: truncated restart marker")
+        <<
+    }
+    m := core.str_byte_fast(data, d.pos)
+    d.pos += 1
+    if m != 208 + expected {
+        d.fail("jpeg: restart marker mismatch")
+        <<
+    }
+    for c in 0:d.ncomp {
+        d.dcpred[c] = 0
+    }
+}
+
+fn ceil_div(a int, b int) int {
+    if b < 1 { << 0 }
+    << (a + b - 1) / b
+}
+
+fn clamp8_shift16(v int) int {
+    if v < 0 { << 0 }
+    r := v >> 16
+    if r > 255 { << 255 }
+    << r
+}
+
+fn fill_dc_to_plane(d &Dec, planes $&string, plane_sz int, ci int, gbx int, gby int, sample int) {
+    ch := d.ch[ci]
+    cv := d.cv[ci]
+    if ch <= 0 || cv <= 0 { << }
+    off := ci * plane_sz
+    if (d.hmax % ch) == 0 && (d.vmax % cv) == 0 {
+        hs := d.hmax / ch
+        vs := d.vmax / cv
+        bw_px := 8 * hs
+        bh_px := 8 * vs
+        x0 := gbx * bw_px
+        y0 := gby * bh_px
+        $x1 := x0 + bw_px
+        if x1 > d.width { x1 = d.width }
+        $y1 := y0 + bh_px
+        if y1 > d.height { y1 = d.height }
+        if x1 <= x0 || y1 <= y0 { << }
+        for dy in y0:y1 {
+            row_off := off + dy * d.width
+            for dx in x0:x1 {
+                core.str_set_byte_owned(planes, row_off + dx, sample)
+            }
+        }
+        <<
+    }
+    for y in 0:8 {
+        sy := gby * 8 + y
+        y0 := (sy * d.vmax) / cv
+        $y1 := ((sy + 1) * d.vmax + cv - 1) / cv
+        if y1 <= y0 { y1 = y0 + 1 }
+        for x in 0:8 {
+            sx := gbx * 8 + x
+            x0 := (sx * d.hmax) / ch
+            $x1 := ((sx + 1) * d.hmax + ch - 1) / ch
+            if x1 <= x0 { x1 = x0 + 1 }
+            for dy in y0:y1 {
+                if dy < d.height {
+                    row_off := off + dy * d.width
+                    for dx in x0:x1 {
+                        if dx < d.width {
+                            core.str_set_byte_owned(planes, row_off + dx, sample)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn write_block_to_plane(d &Dec, planes $&string, plane_sz int, ci int, gbx int, gby int, blk &[]int) {
+    ch := d.ch[ci]
+    cv := d.cv[ci]
+    if ch <= 0 || cv <= 0 { << }
+    off := ci * plane_sz
+    if ch == d.hmax && cv == d.vmax {
+        base_x := gbx * 8
+        base_y := gby * 8
+        if base_x + 8 <= d.width && base_y + 8 <= d.height {
+            for y in 0:8 {
+                row_off := off + (base_y + y) * d.width + base_x
+                b_off := y * 8
+                for x in 0:8 {
+                    core.str_set_byte_owned(planes, row_off + x, clamp8(blk[b_off + x] + 128))
+                }
+            }
+            <<
+        }
+        for y in 0:8 {
+            dy := base_y + y
+            if dy < d.height {
+                row_off := off + dy * d.width
+                b_off := y * 8
+                for x in 0:8 {
+                    dx := base_x + x
+                    if dx < d.width {
+                        core.str_set_byte_owned(planes, row_off + dx, clamp8(blk[b_off + x] + 128))
+                    }
+                }
+            }
+        }
+        <<
+    }
+    if (d.hmax % ch) == 0 && (d.vmax % cv) == 0 {
+        hs := d.hmax / ch
+        vs := d.vmax / cv
+        for y in 0:8 {
+            for x in 0:8 {
+                sample := clamp8(blk[y * 8 + x] + 128)
+                for iy in 0:vs {
+                    dy := gby * 8 * vs + y * vs + iy
+                    if dy < d.height {
+                        row_off := off + dy * d.width
+                        for ix in 0:hs {
+                            dx := gbx * 8 * hs + x * hs + ix
+                            if dx < d.width {
+                                core.str_set_byte_owned(planes, row_off + dx, sample)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        <<
+    }
+    for y in 0:8 {
+        sy := gby * 8 + y
+        y0 := (sy * d.vmax) / cv
+        $y1 := ((sy + 1) * d.vmax + cv - 1) / cv
+        if y1 <= y0 { y1 = y0 + 1 }
+        for x in 0:8 {
+            sx := gbx * 8 + x
+            x0 := (sx * d.hmax) / ch
+            $x1 := ((sx + 1) * d.hmax + ch - 1) / ch
+            if x1 <= x0 { x1 = x0 + 1 }
+            sample := clamp8(blk[y * 8 + x] + 128)
+            for dy in y0:y1 {
+                if dy < d.height {
+                    row_off := off + dy * d.width
+                    for dx in x0:x1 {
+                        if dx < d.width {
+                            core.str_set_byte_owned(planes, row_off + dx, sample)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn planes_to_rgba(d &Dec, planes &string) image.RGBA {
+    plane_sz := d.width * d.height
+    $img := image.new_rgba(image.rect(0, 0, d.width, d.height))
+    if core.jpeg_ycbcr_planes_to_rgba(planes, plane_sz, d.ncomp, d.adobe_transform, $&img.pix) {
+        << img
+    }
+    off1 := plane_sz
+    off2 := 2 * plane_sz
+    off3 := 3 * plane_sz
+    $p := 0
+    if d.adobe_transform == 2 {
+        for i in 0:plane_sz {
+            yy1 := core.str_byte_fast(planes, i) * 65793
+            cb1 := core.str_byte_fast(planes, off1 + i) - 128
+            cr1 := core.str_byte_fast(planes, off2 + i) - 128
+            c_inv := clamp8_shift16(yy1 + 91881 * cr1)
+            m_inv := clamp8_shift16(yy1 - 22554 * cb1 - 46802 * cr1)
+            y_inv := clamp8_shift16(yy1 + 116130 * cb1)
+            k_inv := core.str_byte_fast(planes, off3 + i)
+            rgb := color.cmyk_to_rgb(255 - c_inv, 255 - m_inv, 255 - y_inv, 255 - k_inv)
+            img.pix[p] = rgb.r
+            img.pix[p + 1] = rgb.g
+            img.pix[p + 2] = rgb.b
+            img.pix[p + 3] = 255
+            p += 4
+        }
+        << img
+    }
+    for i in 0:plane_sz {
+        c_inv := core.str_byte_fast(planes, i)
+        m_inv := core.str_byte_fast(planes, off1 + i)
+        y_inv := core.str_byte_fast(planes, off2 + i)
+        k_inv := core.str_byte_fast(planes, off3 + i)
+        rgb := color.cmyk_to_rgb(255 - c_inv, 255 - m_inv, 255 - y_inv, 255 - k_inv)
+        img.pix[p] = rgb.r
+        img.pix[p + 1] = rgb.g
+        img.pix[p + 2] = rgb.b
+        img.pix[p + 3] = 255
+        p += 4
+    }
+    << img
+}
+
+fn (d $&Dec) decode_scan(data &string) image.RGBA {
+    d.cur = 0
+    d.nbits = 0
+    mcu_w := 8 * d.hmax
+    mcu_h := 8 * d.vmax
+    nx := ceil_div(d.width, mcu_w)
+    ny := ceil_div(d.height, mcu_h)
+    plane_sz := d.width * d.height
+    plen := d.ncomp * plane_sz
+    $planes := make_string(plen)
+    $blk := make_ints(64)
+    total_mcus := nx * ny
+    $mcu_cnt := 0
+    $next_rst := 0
+    for my in 0:ny {
+        for mx in 0:nx {
+            for si in 0:d.ncomp {
+                ci := d.sos_order[si]
+                ch := d.ch[ci]
+                cv := d.cv[ci]
+                for by in 0:cv {
+                    for bx in 0:ch {
+                        dc_sample := d.decode_block(data, ci, $&blk)
+                        if d.err.len > 0 {
+                            >> errors.new(d.err + "")
+                        }
+                        gbx := mx * ch + bx
+                        gby := my * cv + by
+                        if dc_sample >= 0 {
+                            fill_dc_to_plane(d, $&planes, plane_sz, ci, gbx, gby, dc_sample)
+                        } else {
+                            write_block_to_plane(d, $&planes, plane_sz, ci, gbx, gby, &blk)
+                        }
+                    }
+                }
+            }
+            mcu_cnt += 1
+            dri := d.dri
+            if dri > 0 && (mcu_cnt % dri) == 0 && mcu_cnt < total_mcus {
+                d.expect_rst(data, next_rst)
+                if d.err.len > 0 {
+                    >> errors.new(d.err + "")
+                }
+                next_rst = (next_rst + 1) & 7
+            }
+        }
+    }
+    << planes_to_rgba(d, &planes)
+}
+
+fn (d $&Dec) ensure_coefs() {
+    if d.coefs_ready { << }
+    mcu_w := 8 * d.hmax
+    mcu_h := 8 * d.vmax
+    nx := ceil_div(d.width, mcu_w)
+    ny := ceil_div(d.height, mcu_h)
+    $total_blks := 0
+    for c in 0:d.ncomp {
+        bw := nx * d.ch[c]
+        bh := ny * d.cv[c]
+        d.comp_blk_off[c] = total_blks * 64
+        d.comp_bw[c] = bw
+        d.comp_bh[c] = bh
+        total_blks += bw * bh
+    }
+    d.coefs = make_ints(total_blks * 64)
+    d.coefs_ready = true
+}
+
+fn (d $&Dec) refine_nonzero(data &string, b_off int, k_start int, k_end int, p1 int, m1 int) {
+    for j in k_start:(k_end + 1) {
+        v := d.coefs[b_off + j]
+        if v != 0 {
+            bit := d.bit1(data)
+            if d.err.len > 0 { << }
+            if bit != 0 && (v & p1) == 0 {
+                if v > 0 {
+                    d.coefs[b_off + j] = v + p1
+                } else {
+                    d.coefs[b_off + j] = v + m1
+                }
+            }
+        }
+    }
+}
+
+fn (d $&Dec) decode_prog_block(data &string, ci int, b_off int, sos &SosInfo, eobrun $&int) {
+    ss := sos.ss
+    se := sos.se
+    ah := sos.ah
+    al := sos.al
+    if ss == 0 {
+        if ah == 0 {
+            t := d.huff(data, 0, d.ctd[ci])
+            if d.err.len > 0 { << }
+            $diff := 0
+            if t > 0 {
+                if t > 15 {
+                    d.fail("jpeg: bad DC magnitude")
+                    <<
+                }
+                raw_bits := d.bits(data, t)
+                if d.err.len > 0 { << }
+                diff = extend_bits(raw_bits, t)
+            }
+            dc := d.dcpred[ci] + diff
+            d.dcpred[ci] = dc
+            d.coefs[b_off] = dc << al
+        } else {
+            bit := d.bit1(data)
+            if d.err.len > 0 { << }
+            if bit != 0 {
+                d.coefs[b_off] = d.coefs[b_off] + (1 << al)
+            }
+        }
+        <<
+    }
+    ta := d.cta[ci]
+    if ah == 0 {
+        if *eobrun > 0 {
+            *eobrun = *eobrun - 1
+            <<
+        }
+        $k := ss
+        while k <= se {
+            s := d.huff(data, 1, ta)
+            if d.err.len > 0 { << }
+            r := s >> 4
+            s2 := s & 15
+            if s2 == 0 {
+                if r == 15 {
+                    k += 16
+                    if k > se + 1 {
+                        d.fail("jpeg: progressive AC ZRL overflow")
+                        <<
+                    }
+                } else {
+                    extra := d.bits(data, r)
+                    if d.err.len > 0 { << }
+                    *eobrun = (1 << r) + extra - 1
+                    <<
+                }
+            } else {
+                k += r
+                if k > se {
+                    d.fail("jpeg: progressive AC coefficient overflow")
+                    <<
+                }
+                if s2 > 15 {
+                    d.fail("jpeg: bad AC magnitude")
+                    <<
+                }
+                raw_ac := d.bits(data, s2)
+                if d.err.len > 0 { << }
+                v := extend_bits(raw_ac, s2)
+                d.coefs[b_off + k] = v << al
+                k += 1
+            }
+        }
+        <<
+    }
+    p1 := 1 << al
+    m1 := 0 - p1
+    if *eobrun > 0 {
+        *eobrun = *eobrun - 1
+        d.refine_nonzero(data, b_off, ss, se, p1, m1)
+        <<
+    }
+    $k := ss
+    while k <= se {
+        s := d.huff(data, 1, ta)
+        if d.err.len > 0 { << }
+        r := s >> 4
+        s2 := s & 15
+        if s2 == 0 {
+            if r < 15 {
+                extra := d.bits(data, r)
+                if d.err.len > 0 { << }
+                *eobrun = (1 << r) + extra - 1
+                d.refine_nonzero(data, b_off, k, se, p1, m1)
+                <<
+            }
+            $zeros := 16
+            while k <= se {
+                v := d.coefs[b_off + k]
+                if v != 0 {
+                    bit := d.bit1(data)
+                    if d.err.len > 0 { << }
+                    if bit != 0 && (v & p1) == 0 {
+                        if v > 0 {
+                            d.coefs[b_off + k] = v + p1
+                        } else {
+                            d.coefs[b_off + k] = v + m1
+                        }
+                    }
+                } else {
+                    zeros -= 1
+                    if zeros == 0 {
+                        k += 1
+                        <-
+                    }
+                }
+                k += 1
+            }
+        } else if s2 == 1 {
+            sign := d.bit1(data)
+            if d.err.len > 0 { << }
+            $new_val := m1
+            if sign == 1 { new_val = p1 }
+            $zeros := r
+            while k <= se {
+                v := d.coefs[b_off + k]
+                if v != 0 {
+                    bit := d.bit1(data)
+                    if d.err.len > 0 { << }
+                    if bit != 0 && (v & p1) == 0 {
+                        if v > 0 {
+                            d.coefs[b_off + k] = v + p1
+                        } else {
+                            d.coefs[b_off + k] = v + m1
+                        }
+                    }
+                } else {
+                    if zeros == 0 {
+                        d.coefs[b_off + k] = new_val
+                        k += 1
+                        <-
+                    }
+                    zeros -= 1
+                }
+                k += 1
+            }
+        } else {
+            d.fail("jpeg: invalid AC refine symbol")
+            <<
+        }
+    }
+}
+
+fn (d $&Dec) decode_progressive_scan(data &string, sos &SosInfo) int {
+    d.ensure_coefs()
+    d.cur = 0
+    d.nbits = 0
+    for c in 0:d.ncomp {
+        d.dcpred[c] = 0
+    }
+    $eobrun := 0
+    $mcu_cnt := 0
+    $next_rst := 0
+    if sos.ns == 1 {
+        ci := d.sos_order[0]
+        abw := ceil_div(d.width * d.ch[ci], 8 * d.hmax)
+        abh := ceil_div(d.height * d.cv[ci], 8 * d.vmax)
+        bw := d.comp_bw[ci]
+        comp_off := d.comp_blk_off[ci]
+        total_blks := abw * abh
+        for by in 0:abh {
+            for bx in 0:abw {
+                b_off := comp_off + (by * bw + bx) * 64
+                d.decode_prog_block(data, ci, b_off, sos, $&eobrun)
+                if d.err.len > 0 {
+                    >> errors.new(d.err + "")
+                }
+                mcu_cnt += 1
+                dri := d.dri
+                if dri > 0 && (mcu_cnt % dri) == 0 && mcu_cnt < total_blks {
+                    d.expect_rst(data, next_rst)
+                    if d.err.len > 0 {
+                        >> errors.new(d.err + "")
+                    }
+                    eobrun = 0
+                    next_rst = (next_rst + 1) & 7
+                }
+            }
+        }
+    } else {
+        nx := ceil_div(d.width, 8 * d.hmax)
+        ny := ceil_div(d.height, 8 * d.vmax)
+        total_mcus := nx * ny
+        for my in 0:ny {
+            for mx in 0:nx {
+                for si in 0:sos.ns {
+                    ci := d.sos_order[si]
+                    ch := d.ch[ci]
+                    cv := d.cv[ci]
+                    bw := d.comp_bw[ci]
+                    comp_off := d.comp_blk_off[ci]
+                    for by in 0:cv {
+                        for bx in 0:ch {
+                            gbx := mx * ch + bx
+                            gby := my * cv + by
+                            b_off := comp_off + (gby * bw + gbx) * 64
+                            d.decode_prog_block(data, ci, b_off, sos, $&eobrun)
+                            if d.err.len > 0 {
+                                >> errors.new(d.err + "")
+                            }
+                        }
+                    }
+                }
+                mcu_cnt += 1
+                dri := d.dri
+                if dri > 0 && (mcu_cnt % dri) == 0 && mcu_cnt < total_mcus {
+                    d.expect_rst(data, next_rst)
+                    if d.err.len > 0 {
+                        >> errors.new(d.err + "")
+                    }
+                    eobrun = 0
+                    next_rst = (next_rst + 1) & 7
+                }
+            }
+        }
+    }
+    d.cur = 0
+    d.nbits = 0
+    << 0
+}
+
+fn (d $&Dec) finalize_progressive() image.RGBA {
+    plane_sz := d.width * d.height
+    $planes := make_string(d.ncomp * plane_sz)
+    $blk := make_ints(64)
+    nx := ceil_div(d.width, 8 * d.hmax)
+    ny := ceil_div(d.height, 8 * d.vmax)
+    for ci in 0:d.ncomp {
+        tq := d.ctq[ci]
+        qbase := tq * 64
+        bw := d.comp_bw[ci]
+        comp_off := d.comp_blk_off[ci]
+        ny_c := ny * d.cv[ci]
+        nx_c := nx * d.ch[ci]
+        for gby in 0:ny_c {
+            for gbx in 0:nx_c {
+                b_off := comp_off + (gby * bw + gbx) * 64
+                dc0 := d.coefs[b_off] * d.qt[qbase]
+                $has_ac := false
+                for k in 1:64 {
+                    if d.coefs[b_off + k] != 0 {
+                        has_ac = true
+                        <-
+                    }
+                }
+                if !has_ac {
+                    fill_dc_to_plane(d, $&planes, plane_sz, ci, gbx, gby, clamp8(((dc0 + 4) >> 3) + 128))
+                } else {
+                    core.mem_zero(core.png_ints_ptr_off(&blk, 0), 512)
+                    blk[0] = dc0
+                    for k in 1:64 {
+                        v := d.coefs[b_off + k]
+                        if v != 0 {
+                            blk[JPEG_ZZ[k]] = v * d.qt[qbase + k]
+                        }
+                    }
+                    idct_block($&blk)
+                    write_block_to_plane(d, $&planes, plane_sz, ci, gbx, gby, &blk)
+                }
+            }
+        }
+    }
+    << planes_to_rgba(d, &planes)
+}
+
+fn new_dec() Dec {
+    << Dec{
+        pos: 0,
+        cur: 0,
+        nbits: 0,
+        width: 0,
+        height: 0,
+        ncomp: 0,
+        hmax: 0,
+        vmax: 0,
+        dri: 0,
+        is_progressive: false,
+        adobe_transform: -1,
+        cid: []int{},
+        ch: []int{},
+        cv: []int{},
+        ctq: []int{},
+        ctd: []int{},
+        cta: []int{},
+        sos_order: []int{},
+        dcpred: []int{},
+        qt: []int{},
+        qt_valid: [4]int{},
+        dc: tabs_empty(),
+        ac: tabs_empty(),
+        coefs: []int{},
+        comp_blk_off: [4]int{},
+        comp_bw: [4]int{},
+        comp_bh: [4]int{},
+        coefs_ready: false,
+        err: ""
+    }
+}
+
+pub fn decode_config(data &string) image.Config {
+    if data.len < 4 {
+        >> errors.new("jpeg: truncated")
+    }
+    $d := new_dec()
+    if d.read_u8(data) != 255 || d.read_u8(data) != 216 {
+        >> errors.new("jpeg: missing SOI")
+    }
+    $saw_sof := 0
+    while true {
+        if d.err.len > 0 {
+            >> errors.new(d.err + "")
+        }
+        if d.pos >= data.len {
+            >> errors.new("jpeg: truncated before SOS")
+        }
+        if core.str_byte_fast(data, d.pos) != 255 {
+            >> errors.new("jpeg: expected marker")
+        }
+        d.pos += 1
+        while d.pos < data.len && core.str_byte_fast(data, d.pos) == 255 {
+            d.pos += 1
+        }
+        if d.pos >= data.len {
+            >> errors.new("jpeg: truncated marker")
+        }
+        m := d.read_u8(data)
+        if m == 217 || m == 218 {
+            <-
+        }
+        if m == 192 || m == 193 || m == 194 {
+            if saw_sof != 0 {
+                >> errors.new("jpeg: duplicate SOF")
+            }
+            d.parse_sof(data, m == 194)
+            if d.err.len > 0 {
+                >> errors.new(d.err + "")
+            }
+            saw_sof = 1
+            ->
+        }
+        if m == 238 {
+            d.parse_app14(data)
+            ->
+        }
+        if m == 219 || m == 196 || m == 221 || (m >= 224 && m <= 239) || m == 254 || m == 204 {
+            seglen := d.read_u16(data)
+            if seglen < 2 {
+                >> errors.new("jpeg: bad segment length")
+            }
+            d.skip(data, seglen - 2)
+            ->
+        }
+        if m >= 195 && m <= 207 {
+            >> errors.new("jpeg: unsupported SOF marker")
+        }
+        >> errors.new("jpeg: unsupported marker")
+    }
+    if saw_sof == 0 {
+        >> errors.new("jpeg: missing SOF")
+    }
+    $cm := "ycbcr"
+    if d.ncomp == 1 {
+        cm = "gray8"
+    } else if d.ncomp == 3 && d.adobe_transform == 0 {
+        cm = "rgb"
+    } else if d.ncomp == 4 {
+        if d.adobe_transform == 2 {
+            cm = "ycck"
+        } else {
+            cm = "cmyk"
+        }
+    }
+    << image.Config{width: d.width, height: d.height, color_model: cm}
+}
+
+pub fn decode(data &string) image.RGBA {
+    if data.len < 4 {
+        >> errors.new("jpeg: truncated")
+    }
+    $d := new_dec()
+    if d.read_u8(data) != 255 || d.read_u8(data) != 216 {
+        >> errors.new("jpeg: missing SOI")
+    }
+    $saw_sof := 0
+    $saw_sos := 0
+    while true {
+        if d.err.len > 0 {
+            >> errors.new(d.err + "")
+        }
+        if d.pos >= data.len {
+            if d.is_progressive && saw_sos > 0 {
+                << d.finalize_progressive()
+            }
+            >> errors.new("jpeg: truncated before EOI")
+        }
+        if core.str_byte_fast(data, d.pos) != 255 {
+            >> errors.new("jpeg: expected marker")
+        }
+        d.pos += 1
+        while d.pos < data.len && core.str_byte_fast(data, d.pos) == 255 {
+            d.pos += 1
+        }
+        if d.pos >= data.len {
+            >> errors.new("jpeg: truncated marker")
+        }
+        m := d.read_u8(data)
+        if m == 216 {
+            d.fail("jpeg: duplicate SOI")
+            >> errors.new(d.err + "")
+        }
+        if m == 217 {
+            if d.is_progressive && saw_sos > 0 {
+                << d.finalize_progressive()
+            }
+            >> errors.new("jpeg: EOI before SOS")
+        }
+        if m == 192 || m == 193 || m == 194 {
+            if saw_sof != 0 {
+                >> errors.new("jpeg: duplicate SOF")
+            }
+            d.parse_sof(data, m == 194)
+            saw_sof = 1
+            ->
+        }
+        if m == 219 {
+            d.parse_dqt(data)
+            ->
+        }
+        if m == 196 {
+            d.parse_dht(data)
+            ->
+        }
+        if m == 238 {
+            d.parse_app14(data)
+            ->
+        }
+        if m == 218 {
+            if saw_sof == 0 {
+                >> errors.new("jpeg: SOS before SOF")
+            }
+            sos := d.parse_sos(data)
+            if sos.ok == 0 {
+                >> errors.new(d.err + "")
+            }
+            saw_sos += 1
+            if !d.is_progressive && sos.ns == d.ncomp {
+                << d.decode_scan(data) >>>
+            }
+            d.is_progressive = true
+            d.decode_progressive_scan(data, &sos) >>>
+            ->
+        }
+        if m == 221 {
+            seglen := d.read_u16(data)
+            if seglen != 4 {
+                >> errors.new("jpeg: bad DRI")
+            }
+            d.dri = d.read_u16(data)
+            ->
+        }
+        if (m >= 224 && m <= 239) || m == 254 || m == 204 {
+            seglen := d.read_u16(data)
+            if seglen < 2 {
+                >> errors.new("jpeg: bad segment length")
+            }
+            d.skip(data, seglen - 2)
+            ->
+        }
+        if m >= 195 && m <= 207 {
+            >> errors.new("jpeg: unsupported SOF marker")
+        }
+        >> errors.new("jpeg: unsupported marker")
+    }
+    >> errors.new("jpeg: no image data")
+}

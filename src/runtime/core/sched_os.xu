@@ -1,0 +1,1999 @@
+@runtime/core
+// OS-thread parking, worker lifecycle, and TID->M lookup for the M:N scheduler.
+
+fn m_slot(mt int, wid int) int {
+    << mt + MT_M_OFF + wid * MT_M_STRIDE
+}
+
+fn mt_tid_hash(tid int) int {
+    << (tid ^ (tid >> 13) ^ (tid >> 27)) & MT_TID_MASK
+}
+
+fn mt_tid_register_locked(mt int, tid int, wid int) {
+    if tid == 0 { << }
+    base := mt + MT_TID_OFF
+    ms := m_slot(mt, wid)
+    $idx := mt_tid_hash(tid)
+    for _ in 0:MT_TID_SLOTS {
+        slot := base + idx * 16
+        cur := ld(slot)
+        if cur == 0 || cur == tid {
+            st(slot + 8, ms)
+            atomic_store(c_ptr(slot), tid)
+            atomic_store(c_ptr(ms + MT_M_TID), tid)
+            <<
+        }
+        idx = (idx + 1) & MT_TID_MASK
+    }
+}
+fn mt_tid_clear_locked(mt int) {
+    mem_zero(mt + MT_TID_OFF, MT_TID_SLOTS * 16)
+}
+// Barrier-free O(1) lookup of the calling OS thread's M record.
+// Returns 0 when the caller is not a registered scheduler M.
+fn current_ms_strict(mt int) int {
+    tid := rt_syscall(SYS_THREAD_ID, 0, 0, 0, 0, 0, 0)
+    if tid == 0 { << 0 }
+    base := mt + MT_TID_OFF
+    $idx := mt_tid_hash(tid)
+    slot0 := base + idx * 16
+    k0 := ld(slot0)
+    if k0 == tid { << ld(slot0 + 8) }
+    if k0 == 0 { << 0 }
+    for _ in 0:MT_TID_SLOTS {
+        idx = (idx + 1) & MT_TID_MASK
+        slot := base + idx * 16
+        k := ld(slot)
+        if k == tid { << ld(slot + 8) }
+        if k == 0 { << 0 }
+    }
+    << 0
+}
+fn current_m_strict(mt int) int {
+    ms := current_ms_strict(mt)
+    if ms == 0 { << -1 }
+    << ld(ms + MT_M_WID)
+}
+fn current_m(mt int) int {
+    w := current_m_strict(mt)
+    if w >= 0 { << w }
+    << 0
+}
+fn rt_mcache_current() int {
+    if !rt_mt_active() { << 0 }
+    s := gword(G_SCHED)
+    if s == 0 { << 0 }
+    mt := ld(s + S_MT_STATE)
+    if mt == 0 { << 0 }
+    << current_ms_strict(mt)
+}
+// Per-M 64 KiB scratch buffer for synchronous I/O on active MT workers.
+fn mt_io_scratch() int {
+    ms := rt_mcache_current()
+    if ms == 0 { << 0 }
+    $p := ld(ms + MT_M_IO_SCRATCH)
+    if p == 0 {
+        p = alloc_unzeroed(65536)
+        st(ms + MT_M_IO_SCRATCH, p)
+    }
+    << p
+}
+
+// Per-M event buffer (2048 bytes) shared across kqueue/epoll waits on MT workers.
+fn mt_es_evbuf() int {
+    ms := rt_mcache_current()
+    if ms == 0 { << 0 }
+    $p := ld(ms + MT_M_ES_EVBUF)
+    if p == 0 {
+        p = alloc_unzeroed(ES_MAX * 32)
+        st(ms + MT_M_ES_EVBUF, p)
+    }
+    << p
+}
+
+fn current_task_mt(s int, mt int) int {
+    if mt == 0 { << ld(s + S_CUR) }
+    $ms := current_ms_strict(mt)
+    if ms == 0 { ms = m_slot(mt, 0) }
+    << atomic_load(c_ptr(ms + MT_M_CUR))
+}
+
+fn mt_ccall1(blk int, fp int, a0 int) int {
+    mem_zero(blk, 200)
+    rt_store(blk, 8, a0)
+    ffi_call(fp, blk)
+    << rt_load(blk + 19 * 8, 8)
+}
+
+fn mt_ccall2(blk int, fp int, a0 int, a1 int) int {
+    mem_zero(blk, 200)
+    rt_store(blk, 8, a0)
+    rt_store(blk + 8, 8, a1)
+    ffi_call(fp, blk)
+    << rt_load(blk + 19 * 8, 8)
+}
+
+fn mt_ccall4(blk int, fp int, a0 int, a1 int, a2 int, a3 int) int {
+    mem_zero(blk, 200)
+    rt_store(blk, 8, a0)
+    rt_store(blk + 8, 8, a1)
+    rt_store(blk + 16, 8, a2)
+    rt_store(blk + 24, 8, a3)
+    ffi_call(fp, blk)
+    rt_store(blk + 16, 8, 0)
+    rt_store(blk + 24, 8, 0)
+    << rt_load(blk + 19 * 8, 8)
+}
+
+// Fast FFI wrappers for pre-zeroed 1/2-arg integer C calls on MT_M_FFI_BLK.
+fn mt_ccall1_fast(blk int, fp int, a0 int) int {
+    rt_store(blk, 8, a0)
+    rt_store(blk + 8, 8, 0)
+    ffi_call(fp, blk)
+    << rt_load(blk + 19 * 8, 8)
+}
+
+fn mt_ccall2_fast(blk int, fp int, a0 int, a1 int) int {
+    rt_store(blk, 8, a0)
+    rt_store(blk + 8, 8, a1)
+    ffi_call(fp, blk)
+    << rt_load(blk + 19 * 8, 8)
+}
+
+fn mt_dlsym_str(blk int, dlsym_fp int, name string) int {
+    c := host_cstr(rt_addr(&name))
+    $deflt := 0
+    if xu_target_os() == OS_MACOS { deflt = -2 }
+    r := mt_ccall2(blk, dlsym_fp, deflt, c)
+    free(c)
+    << r
+}
+
+fn mt_parse_env_procs() int {
+    $k := "XU_PROCS"
+    p := host_env_find(rt_addr(&k))
+    if p == 0 { << 0 }
+    $v := 0
+    $i := 0
+    while true {
+        b := rt_load(p + i, 1)
+        if b == 0 { <- }
+        if b < 48 || b > 57 { << 0 }
+        v = v * 10 + (b - 48)
+        if v > MT_MAX_M { << MT_MAX_M }
+        i += 1
+    }
+    if i == 0 { << 0 }
+    << v
+}
+
+fn mt_linux_ncpu() int {
+    mask := alloc(128)
+    r := rt_syscall(123, 0, 128, mask, 0, 0, 0) // sched_getaffinity (arm64 123, x64 204)
+    $cnt := 0
+    if r > 0 {
+        $nb := r
+        if nb > 128 { nb = 128 }
+        for i in 0:nb {
+            $b := rt_load(mask + i, 1)
+            while b != 0 {
+                cnt += b & 1
+                b = b >> 1
+            }
+        }
+    }
+    free(mask)
+    if cnt < 1 { << 1 }
+    << cnt
+}
+
+fn mt_win_k32(name string) int {
+    k32 := "kernel32.dll"
+    kz := host_cstr(rt_addr(&k32))
+    h := win_call(W_LOAD_LIBRARY, kz, 0, 0, 0, 0, 0)
+    free(kz)
+    if h == 0 { << 0 }
+    nz := host_cstr(rt_addr(&name))
+    f := win_call(W_GET_PROC_ADDRESS, h, nz, 0, 0, 0, 0)
+    free(nz)
+    << f
+}
+
+fn mt_ensure_park_prim(mt int, wid int) {
+    if xu_target_os() != OS_MACOS || ld(mt + MT_PARK_KIND) != MT_PARK_DISPATCH_SEM { << }
+    ms := m_slot(mt, wid)
+    if ld(ms + MT_M_PARK_SEM) != 0 { << }
+    sem := mt_ccall1_fast(ms + MT_M_FFI_BLK, ld(mt + MT_FP_SEM_CREATE), 0)
+    st(ms + MT_M_PARK_SEM, sem)
+}
+
+fn mt_os_unpark_m(mt int, caller_wid int, target_wid int) {
+    tms := m_slot(mt, target_wid)
+    kind := ld(mt + MT_PARK_KIND)
+    if xu_target_os() == OS_MACOS && kind == MT_PARK_DISPATCH_SEM {
+        sem := ld(tms + MT_M_PARK_SEM)
+        if sem != 0 {
+            if caller_wid >= 0 {
+                _ := mt_ccall1_fast(m_slot(mt, caller_wid) + MT_M_FFI_BLK, ld(mt + MT_FP_SEM_SIGNAL), sem)
+            } else {
+                blk := alloc(200)
+                _ := mt_ccall1_fast(blk, ld(mt + MT_FP_SEM_SIGNAL), sem)
+                free(blk)
+            }
+        }
+        <<
+    }
+    if xu_target_os() == OS_LINUX && kind == MT_PARK_FUTEX {
+        atomic_store(c_ptr(tms + MT_M_PARK_STATE), 2)
+        // FUTEX_WAKE_PRIVATE = 129
+        _ := rt_syscall(98, tms + MT_M_PARK_STATE, 129, 1, 0, 0, 0)
+        <<
+    }
+    mu := ld(mt + MT_MU)
+    $cv := ld(mt + MT_CV)
+    if target_wid == 0 { cv = ld(mt + MT_M0_CV) }
+    if xu_target_os() == OS_WINDOWS {
+        _ := win_callp(ld(mt + MT_FP_LOCK), mu, 0, 0, 0, 0, 0)
+        atomic_store(c_ptr(tms + MT_M_PARK_STATE), 2)
+        if target_wid == 0 {
+            _ := win_callp(ld(mt + MT_FP_SIGNAL), cv, 0, 0, 0, 0, 0)
+        } else {
+            // Broadcast shared worker CV so the target wid never misses its wakeup.
+            _ := win_callp(ld(mt + MT_FP_BROADCAST), cv, 0, 0, 0, 0, 0)
+        }
+        _ := win_callp(ld(mt + MT_FP_UNLOCK), mu, 0, 0, 0, 0, 0)
+        <<
+    }
+    $blk := 0
+    $owned := false
+    if caller_wid >= 0 {
+        blk = m_slot(mt, caller_wid) + MT_M_FFI_BLK
+    } else {
+        blk = alloc(200)
+        owned = true
+    }
+    _ := mt_ccall1(blk, ld(mt + MT_FP_LOCK), mu)
+    atomic_store(c_ptr(tms + MT_M_PARK_STATE), 2)
+    if target_wid == 0 {
+        _ := mt_ccall1(blk, ld(mt + MT_FP_SIGNAL), cv)
+    } else {
+        _ := mt_ccall1(blk, ld(mt + MT_FP_BROADCAST), cv)
+    }
+    _ := mt_ccall1(blk, ld(mt + MT_FP_UNLOCK), mu)
+    if owned { free(blk) }
+}
+
+fn mt_idle_abort(mt int, wid int, seq int, m0_seq int) bool {
+    if atomic_load(c_ptr(mt + MT_WAKE_SEQ)) != seq || atomic_load(c_ptr(mt + MT_STOP)) != 0 || atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) > atomic_load(c_ptr(mt + MT_SPINNING)) {
+        << true
+    }
+    if wid == 0 && (atomic_load(c_ptr(mt + MT_M0_WAKE_SEQ)) != m0_seq || (atomic_load(c_ptr(mt + MT_MAIN_READY)) != 0 && atomic_load(c_ptr(mt + MT_DRAIN_WAITER)) == 0)) {
+        << true
+    }
+    << false
+}
+
+fn mt_park_m(mt int, wid int, seq int, m0_seq int, holding_spin bool) bool {
+    // At most 1 spinner when MT_ACTIVE_M <= 1, else 2; excess idle Ms sleep immediately.
+    $keep_spin := holding_spin
+    if !keep_spin {
+        $max_sp := 2
+        if atomic_load(c_ptr(mt + MT_ACTIVE_M)) <= 1 { max_sp = 1 }
+        $acq := false
+        while true {
+            sp := atomic_load(c_ptr(mt + MT_SPINNING))
+            if sp >= max_sp { <- }
+            if atomic_cas(c_ptr(mt + MT_SPINNING), sp, sp + 1) {
+                acq = true
+                <-
+            }
+        }
+        keep_spin = acq
+    }
+    if keep_spin {
+        $spin := 0
+        while spin < 1000 {
+            if atomic_load(c_ptr(mt + MT_WAKE_SEQ)) != seq || atomic_load(c_ptr(mt + MT_STOP)) != 0 || atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) > 0 {
+                << true
+            }
+            if wid == 0 && (atomic_load(c_ptr(mt + MT_M0_WAKE_SEQ)) != m0_seq || (atomic_load(c_ptr(mt + MT_MAIN_READY)) != 0 && atomic_load(c_ptr(mt + MT_DRAIN_WAITER)) == 0)) {
+                << true
+            }
+            rt_syscall(SYS_CPU_PAUSE, 0, 0, 0, 0, 0, 0)
+            spin += 1
+        }
+        _ := atomic_add(c_ptr(mt + MT_SPINNING), -1)
+    }
+    if atomic_load(c_ptr(mt + MT_WAKE_SEQ)) != seq || atomic_load(c_ptr(mt + MT_STOP)) != 0 || atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) > atomic_load(c_ptr(mt + MT_SPINNING)) {
+        << false
+    }
+    if wid == 0 && atomic_load(c_ptr(mt + MT_M0_WAKE_SEQ)) != m0_seq {
+        << false
+    }
+
+    mt_ensure_park_prim(mt, wid)
+    ms := m_slot(mt, wid)
+    atomic_store(c_ptr(ms + MT_M_PARK_STATE), 1)
+    if wid > 0 {
+        st(mt + MT_LAST_IDLE_WID, wid)
+    }
+
+    bit := 1 << wid
+    mask_ptr := c_ptr(mt + MT_IDLE_MASK)
+    while true {
+        cur := atomic_load(mask_ptr)
+        if (cur & bit) != 0 { <- }
+        if atomic_cas(mask_ptr, cur, cur | bit) { <- }
+    }
+
+    // Dekker recheck after publishing our idle bit.
+    if mt_idle_abort(mt, wid, seq, m0_seq) {
+        $claimed := false
+        while true {
+            cur := atomic_load(mask_ptr)
+            if (cur & bit) == 0 {
+                // Another M claimed our bit and is waking us; fall through to consume the wake.
+                claimed = true
+                <-
+            }
+            if atomic_cas(mask_ptr, cur, cur ^ bit) { <- }
+        }
+        if !claimed {
+            atomic_store(c_ptr(ms + MT_M_PARK_STATE), 0)
+            << false
+        }
+    }
+
+    kind := ld(mt + MT_PARK_KIND)
+    if xu_target_os() == OS_MACOS && kind == MT_PARK_DISPATCH_SEM {
+        _ := mt_ccall2_fast(ms + MT_M_FFI_BLK, ld(mt + MT_FP_SEM_WAIT), ld(ms + MT_M_PARK_SEM), -1)
+        atomic_store(c_ptr(ms + MT_M_PARK_STATE), 0)
+        << false
+    }
+    if xu_target_os() == OS_LINUX && kind == MT_PARK_FUTEX {
+        while atomic_load(c_ptr(ms + MT_M_PARK_STATE)) == 1 {
+            // FUTEX_WAIT_PRIVATE = 128 on low 32 bits of MT_M_PARK_STATE.
+            _ := rt_syscall(98, ms + MT_M_PARK_STATE, 128, 1, 0, 0, 0)
+        }
+        atomic_store(c_ptr(ms + MT_M_PARK_STATE), 0)
+        << false
+    }
+
+    mu := ld(mt + MT_MU)
+    $cv := ld(mt + MT_CV)
+    if wid == 0 { cv = ld(mt + MT_M0_CV) }
+    fp_lock := ld(mt + MT_FP_LOCK)
+    fp_unlock := ld(mt + MT_FP_UNLOCK)
+    fp_wait := ld(mt + MT_FP_WAIT)
+    if xu_target_os() == OS_WINDOWS {
+        _ := win_callp(fp_lock, mu, 0, 0, 0, 0, 0)
+        while atomic_load(c_ptr(ms + MT_M_PARK_STATE)) == 1 && !mt_idle_abort(mt, wid, seq, m0_seq) {
+            _ := win_callp(fp_wait, cv, mu, 4294967295, 0, 0, 0)
+        }
+        while true {
+            cur := atomic_load(mask_ptr)
+            if (cur & bit) == 0 { <- }
+            if atomic_cas(mask_ptr, cur, cur ^ bit) { <- }
+        }
+        atomic_store(c_ptr(ms + MT_M_PARK_STATE), 0)
+        _ := win_callp(fp_unlock, mu, 0, 0, 0, 0, 0)
+        << false
+    }
+    blk := ms + MT_M_FFI_BLK
+    _ := mt_ccall1(blk, fp_lock, mu)
+    while atomic_load(c_ptr(ms + MT_M_PARK_STATE)) == 1 && !mt_idle_abort(mt, wid, seq, m0_seq) {
+        _ := mt_ccall2(blk, fp_wait, cv, mu)
+    }
+    while true {
+        cur := atomic_load(mask_ptr)
+        if (cur & bit) == 0 { <- }
+        if atomic_cas(mask_ptr, cur, cur ^ bit) { <- }
+    }
+    atomic_store(c_ptr(ms + MT_M_PARK_STATE), 0)
+    _ := mt_ccall1(blk, fp_unlock, mu)
+    << false
+}
+
+fn mt_wake_m0_if_sleeping(mt int, wid int) {
+    mask_ptr := c_ptr(mt + MT_IDLE_MASK)
+    while true {
+        mask := atomic_load(mask_ptr)
+        if (mask & 1) == 0 { <- }
+        if atomic_cas(mask_ptr, mask, mask ^ 1) {
+            mt_os_unpark_m(mt, wid, 0)
+            <<
+        }
+    }
+    s := gword(G_SCHED)
+    if s != 0 && netpoll_blocking_wid(s) == 0 {
+        netpoll_wake(s)
+    }
+}
+
+fn mt_signal_one_if_sleeping(mt int, wid int) {
+    // Dekker fast-skip: MT_WAKE_SEQ was already incremented before this call,
+    // and every spinning M re-checks MT_WAKE_SEQ after decrementing MT_SPINNING.
+    if atomic_load(c_ptr(mt + MT_SPINNING)) > 0 { << }
+    mask_ptr := c_ptr(mt + MT_IDLE_MASK)
+    while true {
+        mask := atomic_load(mask_ptr)
+        wmask := mask & -2
+        if wmask == 0 { <- }
+        $twid := -1
+        last := ld(mt + MT_LAST_IDLE_WID)
+        if last > 0 && last < MT_MAX_M && (wmask & (1 << last)) != 0 {
+            twid = last
+        } else {
+            $spawned := atomic_load(c_ptr(mt + MT_SPAWNED_M))
+            if spawned > MT_MAX_M { spawned = MT_MAX_M }
+            for w in 1:spawned {
+                if (wmask & (1 << w)) != 0 {
+                    twid = w
+                    <-
+                }
+            }
+            if twid < 0 {
+                for w in 1:MT_MAX_M {
+                    if (wmask & (1 << w)) != 0 {
+                        twid = w
+                        <-
+                    }
+                }
+            }
+        }
+        if twid < 0 { <- }
+        if atomic_cas(mask_ptr, mask, mask ^ (1 << twid)) {
+            mt_os_unpark_m(mt, wid, twid)
+            <<
+        }
+    }
+    s := gword(G_SCHED)
+    if s != 0 {
+        np_w := netpoll_blocking_wid(s)
+        if np_w >= 0 && np_w != wid {
+            netpoll_wake(s)
+            <<
+        }
+    }
+    if wid != 0 && (atomic_load(mask_ptr) & 1) != 0 {
+        _ := atomic_add(c_ptr(mt + MT_M0_WAKE_SEQ), 1)
+        mt_wake_m0_if_sleeping(mt, wid)
+    }
+}
+
+fn mt_broadcast_if_sleeping(mt int, wid int) {
+    mask_ptr := c_ptr(mt + MT_IDLE_MASK)
+    $claimed := 0
+    while true {
+        cur := atomic_load(mask_ptr)
+        if cur == 0 { <- }
+        if atomic_cas(mask_ptr, cur, 0) {
+            claimed = cur
+            <-
+        }
+    }
+    if claimed != 0 {
+        if ld(mt + MT_PARK_KIND) == MT_PARK_PTHREAD {
+            mu := ld(mt + MT_MU)
+            has_w := (claimed & -2) != 0
+            has_m0 := (claimed & 1) != 0
+            if xu_target_os() == OS_WINDOWS {
+                _ := win_callp(ld(mt + MT_FP_LOCK), mu, 0, 0, 0, 0, 0)
+                for b in 0:MT_MAX_M {
+                    if (claimed & (1 << b)) != 0 {
+                        atomic_store(c_ptr(m_slot(mt, b) + MT_M_PARK_STATE), 2)
+                    }
+                }
+                if has_w {
+                    _ := win_callp(ld(mt + MT_FP_BROADCAST), ld(mt + MT_CV), 0, 0, 0, 0, 0)
+                }
+                if has_m0 {
+                    _ := win_callp(ld(mt + MT_FP_SIGNAL), ld(mt + MT_M0_CV), 0, 0, 0, 0, 0)
+                }
+                _ := win_callp(ld(mt + MT_FP_UNLOCK), mu, 0, 0, 0, 0, 0)
+            } else {
+                $blk := 0
+                $owned := false
+                if wid >= 0 {
+                    blk = m_slot(mt, wid) + MT_M_FFI_BLK
+                } else {
+                    blk = alloc(200)
+                    owned = true
+                }
+                _ := mt_ccall1(blk, ld(mt + MT_FP_LOCK), mu)
+                for b in 0:MT_MAX_M {
+                    if (claimed & (1 << b)) != 0 {
+                        atomic_store(c_ptr(m_slot(mt, b) + MT_M_PARK_STATE), 2)
+                    }
+                }
+                if has_w {
+                    _ := mt_ccall1(blk, ld(mt + MT_FP_BROADCAST), ld(mt + MT_CV))
+                }
+                if has_m0 {
+                    _ := mt_ccall1(blk, ld(mt + MT_FP_SIGNAL), ld(mt + MT_M0_CV))
+                }
+                _ := mt_ccall1(blk, ld(mt + MT_FP_UNLOCK), mu)
+                if owned { free(blk) }
+            }
+        } else {
+            for b in 0:MT_MAX_M {
+                if (claimed & (1 << b)) != 0 {
+                    mt_os_unpark_m(mt, wid, b)
+                }
+            }
+        }
+    }
+    s := gword(G_SCHED)
+    if s != 0 && netpoll_blocking_wid(s) >= 0 {
+        netpoll_wake(s)
+    }
+}
+
+fn mt_wake_all(mt int, wid int) {
+    _ := atomic_add(c_ptr(mt + MT_WAKE_SEQ), 1)
+    _ := atomic_add(c_ptr(mt + MT_M0_WAKE_SEQ), 1)
+    mt_broadcast_if_sleeping(mt, wid)
+}
+
+fn mt_spawn_worker(mt int, caller_wid int, spawn_wid int) {
+    ms := m_slot(mt, spawn_wid)
+    st(ms + MT_M_GLOBALS, rt_globals())
+    st(ms + MT_M_WID, spawn_wid)
+    st(ms + MT_M_CUR, 0)
+    st(ms + MT_M_PTHREAD, 0)
+    mem_zero(ms + MT_M_FFI_BLK, 200)
+    atomic_store(c_ptr(ms + MT_M_PARK_STATE), 0)
+    if caller_wid >= 0 {
+        atomic_store(c_ptr(ms + MT_M_SIG_MASK), atomic_load(c_ptr(m_slot(mt, caller_wid) + MT_M_SIG_MASK)))
+    } else {
+        atomic_store(c_ptr(ms + MT_M_SIG_MASK), 0)
+    }
+    backend := ld(mt + MT_BACKEND)
+    if xu_target_os() == OS_LINUX && backend == MT_BACKEND_LINUX_CLONE {
+        stk := map_pages(G0_STACK)
+        st(ms + MT_M_OS_STACK, stk)
+        tls_p := ms + MT_M_TLS_SELF
+        st(tls_p, tls_p)
+        st(ms + MT_M_CTID, 0)
+        // CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID
+        flags := 0x3D0F00
+        tid := rt_syscall(SYS_LINUX_CLONE, flags, stk + G0_STACK, ms + MT_M_CTID, tls_p, ld(mt + MT_THREAD_ENTRY), ms)
+        if tid <= 0 {
+            unmap_pages(stk, G0_STACK)
+            st(ms + MT_M_OS_STACK, 0)
+            st(ms + MT_M_CTID, 0)
+        }
+    } else if host_win() && backend == MT_BACKEND_WIN {
+        // Pass G0_STACK as initial commit size (dwCreationFlags=0 keeps PE 16 MiB reserve)
+        // so Windows worker threads do not eagerly commit PE SizeOfStackCommit (4 MiB) each.
+        h := win_callp(ld(mt + MT_FP_CREATE), 0, G0_STACK, ld(mt + MT_THREAD_ENTRY), ms, 0, 0)
+        st(ms + MT_M_PTHREAD, h)
+    } else {
+        blk := m_slot(mt, caller_wid) + MT_M_FFI_BLK
+        r := mt_ccall4(blk, ld(mt + MT_FP_CREATE), ms + MT_M_PTHREAD, 0, ld(mt + MT_THREAD_ENTRY), ms)
+        if (r & 4294967295) != 0 {
+            st(ms + MT_M_PTHREAD, 0)
+        }
+    }
+    _ := atomic_add(c_ptr(mt + MT_SPAWNING), -1)
+}
+
+pub fn sched_m0_entry() {
+    sched_m_loop(0)
+}
+
+pub fn sched_worker_run(wid int) {
+    s := sched()
+    mt := ld(s + S_MT_STATE)
+    ms := m_slot(mt, wid)
+    signal_sync_linux_mask_m(ms)
+    tid := rt_syscall(SYS_THREAD_ID, 0, 0, 0, 0, 0, 0)
+    spin_lock(G_SCHED_LOCK)
+    mt_tid_register_locked(mt, tid, wid)
+    spin_unlock(G_SCHED_LOCK)
+    signal_sync_linux_mask_m(ms)
+    if atomic_load(c_ptr(mt + MT_STOP)) != 0 {
+        sched_stack_shrink_m_local(s, ms)
+        mcache_flush_all(ms)
+        <<
+    }
+    $g0 := ld(ms + MT_M_G0)
+    if g0 == 0 {
+        g0 = alloc(T_SIZE)
+        st(ms + MT_M_G0, g0)
+    }
+    $rq_buf := ld(ms + MT_M_RQ_BUF)
+    if rq_buf == 0 {
+        rq_buf = alloc(MT_RQ_CAP * 8)
+        atomic_store(c_ptr(ms + MT_M_RQ_BUF), rq_buf)
+    }
+    st(ms + MT_M_RUNNEXT, 0)
+    st(ms + MT_M_RQ_HEAD, 0)
+    st(ms + MT_M_RQ_TAIL, 0)
+    st(ms + MT_M_RAND, 0x1e3779b97f4a7c15 ^ ((wid + 1) * 0x517cc1b727220a95))
+    st(ms + MT_M_TICK, 0)
+    atomic_store(c_ptr(ms + MT_M_CUR), 0)
+    atomic_store(c_ptr(ms + MT_M_PARK_STATE), 0)
+    mt_ensure_park_prim(mt, wid)
+    sched_m_loop(wid)
+    sched_stack_shrink_m_local(s, ms)
+    st(ms + MT_M_RUNNEXT, 0)
+    st(ms + MT_M_RQ_HEAD, 0)
+    st(ms + MT_M_RQ_TAIL, 0)
+    st(ms + MT_M_TICK, 0)
+    atomic_store(c_ptr(ms + MT_M_CUR), 0)
+    atomic_store(c_ptr(ms + MT_M_PARK_STATE), 0)
+    mcache_flush_all(ms)
+}
+
+// Initialize built-in M:N runtime on M0 (while still single-threaded).
+// target_procs <= 0 honors XU_PROCS if set, otherwise online CPU core count.
+fn sched_init_mt_n(s int, target_procs int) int {
+    // Keep sched_worker_run and sched_m0_entry reachable whenever task_start
+    // is lowered so codegen emits __xu_thread_entry and __xu_m0_g0_entry.
+    if ld(s + S_MT_INIT) == -999 {
+        sched_worker_run(0)
+        sched_m0_entry()
+    }
+    os := xu_target_os()
+    arch := xu_target_arch()
+    if (os != OS_MACOS && os != OS_LINUX && os != OS_WINDOWS) || (arch != ARCH_ARM64 && arch != ARCH_X64) {
+        << 1
+    }
+    thread_entry := rt_syscall(SYS_THREAD_ENTRY, 0, 0, 0, 0, 0, 0)
+    m0_entry := rt_syscall(SYS_M0_G0_ENTRY, 0, 0, 0, 0, 0, 0)
+    if thread_entry <= 4096 || m0_entry <= 4096 {
+        << 1
+    }
+
+    $mt := ld(s + S_MT_STATE)
+    $blk := 0
+    $blk_owned := false
+    if mt != 0 {
+        blk = m_slot(mt, 0) + MT_M_FFI_BLK
+        mem_zero(blk, 200)
+    } else if os != OS_WINDOWS {
+        blk = alloc(200)
+        blk_owned = true
+    }
+
+    $dlsym_fp := 0
+    if os == OS_MACOS || os == OS_LINUX {
+        dlsym_fp = ffi_loader(1)
+    }
+    if os == OS_MACOS && dlsym_fp <= 4096 {
+        if blk_owned { free(blk) }
+        << 1
+    }
+
+    $n := target_procs
+    if n <= 0 {
+        env_p := mt_parse_env_procs()
+        if env_p > 0 {
+            n = env_p
+        } else if os == OS_LINUX {
+            n = mt_linux_ncpu()
+        } else if os == OS_WINDOWS {
+            fp_si := mt_win_k32("GetSystemInfo")
+            if fp_si > 4096 {
+                si := alloc(64)
+                _ := win_callp(fp_si, si, 0, 0, 0, 0, 0)
+                n = rt_load(si + 32, 4)
+                free(si)
+            }
+        } else {
+            fp_sysconf := mt_dlsym_str(blk, dlsym_fp, "sysconf")
+            if fp_sysconf > 4096 {
+                // macOS _SC_NPROCESSORS_ONLN = 58
+                n = mt_ccall1(blk, fp_sysconf, 58)
+            }
+        }
+    }
+    if n > MT_MAX_M { n = MT_MAX_M }
+    if n <= 1 {
+        if blk_owned { free(blk) }
+        << 1
+    }
+
+    $backend := MT_BACKEND_PTHREAD
+    $park_kind := MT_PARK_PTHREAD
+    $fp_create := 0
+    $fp_join := 0
+    $fp_mu_lock := 0
+    $fp_mu_unlock := 0
+    $fp_mu_destroy := 0
+    $fp_cv_wait := 0
+    $fp_cv_signal := 0
+    $fp_cv_bcast := 0
+    $fp_cv_destroy := 0
+    $fp_yield := 0
+    $fp_sem_create := 0
+    $fp_sem_wait := 0
+    $fp_sem_signal := 0
+    $mu := 0
+    $cv := 0
+    $m0_cv := 0
+    $owned_sync := 0
+
+    if os == OS_LINUX {
+        park_kind = MT_PARK_FUTEX
+        if dlsym_fp > 4096 {
+            fp_create = mt_dlsym_str(blk, dlsym_fp, "pthread_create")
+            fp_join = mt_dlsym_str(blk, dlsym_fp, "pthread_join")
+            if fp_create <= 4096 || fp_join <= 4096 {
+                dlopen_fp := ffi_loader(0)
+                if dlopen_fp > 4096 {
+                    lp := "libpthread.so.0"
+                    lc := host_cstr(rt_addr(&lp))
+                    _ := mt_ccall2(blk, dlopen_fp, lc, 258)
+                    free(lc)
+                    fp_create = mt_dlsym_str(blk, dlsym_fp, "pthread_create")
+                    fp_join = mt_dlsym_str(blk, dlsym_fp, "pthread_join")
+                }
+            }
+        }
+        if fp_create > 4096 && fp_join > 4096 {
+            backend = MT_BACKEND_PTHREAD
+        } else {
+            backend = MT_BACKEND_LINUX_CLONE
+            fp_create = 0
+            fp_join = 0
+        }
+    } else if os == OS_WINDOWS {
+        backend = MT_BACKEND_WIN
+        park_kind = MT_PARK_PTHREAD
+        fp_create = mt_win_k32("CreateThread")
+        fp_mu_init := mt_win_k32("InitializeSRWLock")
+        fp_mu_lock = mt_win_k32("AcquireSRWLockExclusive")
+        fp_mu_unlock = mt_win_k32("ReleaseSRWLockExclusive")
+        fp_cv_init := mt_win_k32("InitializeConditionVariable")
+        fp_cv_wait = mt_win_k32("SleepConditionVariableSRW")
+        fp_cv_signal = mt_win_k32("WakeConditionVariable")
+        fp_cv_bcast = mt_win_k32("WakeAllConditionVariable")
+        if fp_create <= 4096 || fp_mu_init <= 4096 || fp_mu_lock <= 4096 || fp_mu_unlock <= 4096 || fp_cv_init <= 4096 || fp_cv_wait <= 4096 || fp_cv_signal <= 4096 || fp_cv_bcast <= 4096 {
+            if blk_owned { free(blk) }
+            << 1
+        }
+        mu = alloc(16)
+        cv = alloc(16)
+        m0_cv = alloc(16)
+        _ := win_callp(fp_mu_init, mu, 0, 0, 0, 0, 0)
+        _ := win_callp(fp_cv_init, cv, 0, 0, 0, 0, 0)
+        _ := win_callp(fp_cv_init, m0_cv, 0, 0, 0, 0, 0)
+        owned_sync = 1
+    } else {
+        fp_create = mt_dlsym_str(blk, dlsym_fp, "pthread_create")
+        fp_join = mt_dlsym_str(blk, dlsym_fp, "pthread_join")
+        fp_yield = mt_dlsym_str(blk, dlsym_fp, "sched_yield")
+        if fp_create <= 4096 || fp_join <= 4096 {
+            if blk_owned { free(blk) }
+            << 1
+        }
+        fp_sem_create = mt_dlsym_str(blk, dlsym_fp, "dispatch_semaphore_create")
+        fp_sem_wait = mt_dlsym_str(blk, dlsym_fp, "dispatch_semaphore_wait")
+        fp_sem_signal = mt_dlsym_str(blk, dlsym_fp, "dispatch_semaphore_signal")
+        if fp_sem_create > 4096 && fp_sem_wait > 4096 && fp_sem_signal > 4096 {
+            park_kind = MT_PARK_DISPATCH_SEM
+        } else {
+            fp_sem_create = 0
+            fp_sem_wait = 0
+            fp_sem_signal = 0
+            park_kind = MT_PARK_PTHREAD
+            fp_mu_init := mt_dlsym_str(blk, dlsym_fp, "pthread_mutex_init")
+            fp_mu_lock = mt_dlsym_str(blk, dlsym_fp, "pthread_mutex_lock")
+            fp_mu_unlock = mt_dlsym_str(blk, dlsym_fp, "pthread_mutex_unlock")
+            fp_mu_destroy = mt_dlsym_str(blk, dlsym_fp, "pthread_mutex_destroy")
+            fp_cv_init := mt_dlsym_str(blk, dlsym_fp, "pthread_cond_init")
+            fp_cv_wait = mt_dlsym_str(blk, dlsym_fp, "pthread_cond_wait")
+            fp_cv_signal = mt_dlsym_str(blk, dlsym_fp, "pthread_cond_signal")
+            fp_cv_bcast = mt_dlsym_str(blk, dlsym_fp, "pthread_cond_broadcast")
+            fp_cv_destroy = mt_dlsym_str(blk, dlsym_fp, "pthread_cond_destroy")
+            if fp_mu_init <= 4096 || fp_mu_lock <= 4096 || fp_mu_unlock <= 4096 || fp_mu_destroy <= 4096 || fp_cv_init <= 4096 || fp_cv_wait <= 4096 || fp_cv_signal <= 4096 || fp_cv_bcast <= 4096 || fp_cv_destroy <= 4096 {
+                if blk_owned { free(blk) }
+                << 1
+            }
+            mu = alloc(128)
+            cv = alloc(128)
+            m0_cv = alloc(128)
+            if (mt_ccall2(blk, fp_mu_init, mu, 0) & 4294967295) != 0 {
+                free(m0_cv)
+                free(cv)
+                free(mu)
+                if blk_owned { free(blk) }
+                << 1
+            }
+            if (mt_ccall2(blk, fp_cv_init, cv, 0) & 4294967295) != 0 {
+                _ := mt_ccall1(blk, fp_mu_destroy, mu)
+                free(m0_cv)
+                free(cv)
+                free(mu)
+                if blk_owned { free(blk) }
+                << 1
+            }
+            if (mt_ccall2(blk, fp_cv_init, m0_cv, 0) & 4294967295) != 0 {
+                _ := mt_ccall1(blk, fp_cv_destroy, cv)
+                _ := mt_ccall1(blk, fp_mu_destroy, mu)
+                free(m0_cv)
+                free(cv)
+                free(mu)
+                if blk_owned { free(blk) }
+                << 1
+            }
+            owned_sync = 1
+        }
+    }
+
+    if mt == 0 {
+        if blk_owned { free(blk) }
+        mt = alloc(MT_M_OFF + MT_MAX_M * MT_M_STRIDE)
+        t_main := ld(s + S_CUR)
+        st(mt + MT_MAIN_TASK, t_main)
+        g0 := alloc(T_SIZE)
+        g0_stk := map_pages(G0_STACK)
+        st(g0 + T_STACK, g0_stk)
+        st(g0 + T_X28, rt_globals())
+        st(g0 + T_LR, m0_entry)
+        st(g0 + T_SP, g0_stk + G0_STACK)
+        sched_stack_init_g0_teb(g0, g0_stk, G0_STACK)
+        ms0 := m_slot(mt, 0)
+        st(ms0 + MT_M_GLOBALS, rt_globals())
+        st(ms0 + MT_M_WID, 0)
+        st(ms0 + MT_M_G0, g0)
+        atomic_store(c_ptr(ms0 + MT_M_CUR), t_main)
+        st(s + S_MT_STATE, mt)
+    } else {
+        t_main := ld(s + S_CUR)
+        st(mt + MT_MAIN_TASK, t_main)
+        ms0 := m_slot(mt, 0)
+        if ld(ms0 + MT_M_G0) == 0 {
+            g0 := alloc(T_SIZE)
+            g0_stk := map_pages(G0_STACK)
+            st(g0 + T_STACK, g0_stk)
+            st(g0 + T_X28, rt_globals())
+            st(g0 + T_LR, m0_entry)
+            st(g0 + T_SP, g0_stk + G0_STACK)
+            sched_stack_init_g0_teb(g0, g0_stk, G0_STACK)
+            st(ms0 + MT_M_G0, g0)
+        }
+        atomic_store(c_ptr(ms0 + MT_M_CUR), t_main)
+    }
+
+    ms0 := m_slot(mt, 0)
+    if ld(ms0 + MT_M_RQ_BUF) == 0 {
+        atomic_store(c_ptr(ms0 + MT_M_RQ_BUF), alloc(MT_RQ_CAP * 8))
+    }
+    st(ms0 + MT_M_RUNNEXT, 0)
+    st(ms0 + MT_M_RQ_HEAD, 0)
+    st(ms0 + MT_M_RQ_TAIL, 0)
+    st(ms0 + MT_M_RAND, 0x1e3779b97f4a7c15)
+    st(ms0 + MT_M_TICK, 0)
+    mem_zero(ms0 + MT_M_FFI_BLK, 200)
+    atomic_store(c_ptr(ms0 + MT_M_PARK_STATE), 0)
+    atomic_store(c_ptr(ms0 + MT_M_SIG_MASK), atomic_load(c_ptr(rt_globals() + G_SIGNAL_INTEREST * 8)))
+
+    if os == OS_LINUX {
+        // Ensure M0 has a non-zero hardware TLS pointer (tpidr_el0 / FS_BASE)
+        // on static-PIE Linux binaries while leaving libc's TCB untouched.
+        cur_tls := rt_syscall(SYS_SET_TLS, 0, 0, 0, 0, 0, 0)
+        if cur_tls == 0 {
+            ms0_tls := ms0 + MT_M_TLS_SELF
+            st(ms0_tls, ms0_tls)
+            _ := rt_syscall(SYS_SET_TLS, ms0_tls, 0, 0, 0, 0, 0)
+        }
+    }
+
+    mt_tid_clear_locked(mt)
+    mt_tid_register_locked(mt, rt_syscall(SYS_THREAD_ID, 0, 0, 0, 0, 0, 0), 0)
+
+    st(mt + MT_BACKEND, backend)
+    st(mt + MT_PARK_KIND, park_kind)
+    st(mt + MT_MU, mu)
+    st(mt + MT_CV, cv)
+    st(mt + MT_M0_CV, m0_cv)
+    st(mt + MT_OWNED_SYNC, owned_sync)
+    st(mt + MT_FP_CREATE, fp_create)
+    st(mt + MT_FP_JOIN, fp_join)
+    st(mt + MT_FP_LOCK, fp_mu_lock)
+    st(mt + MT_FP_UNLOCK, fp_mu_unlock)
+    st(mt + MT_FP_WAIT, fp_cv_wait)
+    st(mt + MT_FP_SIGNAL, fp_cv_signal)
+    st(mt + MT_FP_BROADCAST, fp_cv_bcast)
+    st(mt + MT_FP_DESTROY_MU, fp_mu_destroy)
+    st(mt + MT_FP_DESTROY_CV, fp_cv_destroy)
+    st(mt + MT_FP_YIELD, fp_yield)
+    st(mt + MT_FP_SEM_CREATE, fp_sem_create)
+    st(mt + MT_FP_SEM_WAIT, fp_sem_wait)
+    st(mt + MT_FP_SEM_SIGNAL, fp_sem_signal)
+    st(mt + MT_THREAD_ENTRY, thread_entry)
+    st(mt + MT_LAST_IDLE_WID, 0)
+    mt_ensure_park_prim(mt, 0)
+
+    atomic_store(c_ptr(mt + MT_SPAWNED_M), 1)
+    atomic_store(c_ptr(mt + MT_ACTIVE_M), 1)
+    atomic_store(c_ptr(mt + MT_SPAWNING), 0)
+    atomic_store(c_ptr(mt + MT_IDLE_MASK), 0)
+    atomic_store(c_ptr(mt + MT_SPINNING), 0)
+    atomic_store(c_ptr(mt + MT_STOP), 0)
+    atomic_store(c_ptr(mt + MT_DRAIN_WAITER), 0)
+    atomic_store(c_ptr(mt + MT_MAIN_READY), 0)
+    st(mt + MT_BLK_HEAD, 0)
+    st(mt + MT_BLK_TAIL, 0)
+    atomic_store(c_ptr(mt + MT_BLK_COUNT), 0)
+    ew := atomic_load(c_ptr(s + S_EPOCH_WATCHERS))
+    atomic_store(c_ptr(mt + MT_SEL_BLK_COUNT), 0)
+    atomic_store(c_ptr(mt + MT_EPOCH_WAITERS), ew)
+    atomic_store(c_ptr(mt + MT_EPOCH_NEED), ew)
+    atomic_store(c_ptr(mt + MT_TOTAL_RUNNABLE), ld(s + S_RUNQ_LEN))
+    atomic_store(c_ptr(mt + MT_POLLING), 0)
+
+    atomic_store(c_ptr(mt + MT_NPROCS), n)
+    rt_mt_enable()
+    << n
+}
+
+fn sched_maybe_auto_mt(s int) {
+    if ld(s + S_MT_INIT) != 0 { << }
+    st(s + S_MT_INIT, 1)
+    _ := sched_init_mt_n(s, 0)
+}
+
+pub fn sched_set_max_procs(nprocs int) int {
+    s := sched()
+    cur := sched_max_procs()
+    if cur > 1 { << cur }
+    st(s + S_MT_INIT, 1)
+    << sched_init_mt_n(s, nprocs)
+}
+
+pub fn sched_stop_mt_and_join() {
+    s := gword(G_SCHED)
+    if s == 0 { << }
+    mt := sched_m_state()
+    if mt == 0 { << }
+    if current_task_mt(s, mt) != ld(mt + MT_MAIN_TASK) { << }
+    // Drain any in-flight or runnable tasks before stopping workers so exiting
+    // tasks complete task_exit() cleanly and S_NTASKS stays accurate.
+    if atomic_load(c_ptr(s + S_NTASKS)) > 1 && atomic_load(c_ptr(s + S_DRAIN)) == 0 {
+        atomic_store(c_ptr(s + S_DRAIN), 1)
+        netpoll_wake(s)
+        t := ld(mt + MT_MAIN_TASK)
+        m_park_switch(mt, t, PARK_DRAIN, 0)
+        atomic_store(c_ptr(s + S_DRAIN), 0)
+    }
+    while atomic_load(c_ptr(mt + MT_SPAWNING)) > 0 {
+        rt_syscall(SYS_CPU_PAUSE, 0, 0, 0, 0, 0, 0)
+    }
+    atomic_store(c_ptr(mt + MT_STOP), 1)
+    mt_wake_all(mt, 0)
+    spawned := atomic_load(c_ptr(mt + MT_SPAWNED_M))
+    backend := ld(mt + MT_BACKEND)
+    fp_join := ld(mt + MT_FP_JOIN)
+    blk0 := m_slot(mt, 0) + MT_M_FFI_BLK
+    for wid in 1:spawned {
+        ms := m_slot(mt, wid)
+        if xu_target_os() == OS_LINUX && backend == MT_BACKEND_LINUX_CLONE {
+            stk := ld(ms + MT_M_OS_STACK)
+            if stk != 0 {
+                while true {
+                    ctid := atomic_load(c_ptr(ms + MT_M_CTID)) & 4294967295
+                    if ctid == 0 { <- }
+                    // Kernel CLONE_CHILD_CLEARTID uses shared FUTEX_WAKE, so wait with FUTEX_WAIT=0.
+                    _ := rt_syscall(98, ms + MT_M_CTID, 0, ctid, 0, 0, 0)
+                }
+                unmap_pages(stk, G0_STACK)
+                st(ms + MT_M_OS_STACK, 0)
+            }
+        } else if host_win() && backend == MT_BACKEND_WIN {
+            th := ld(ms + MT_M_PTHREAD)
+            if th != 0 {
+                _ := win_call(W_WAIT_FOR_SINGLE_OBJECT, th, 4294967295, 0, 0, 0, 0)
+                _ := win_call(W_CLOSE_HANDLE, th, 0, 0, 0, 0, 0)
+                st(ms + MT_M_PTHREAD, 0)
+            }
+        } else {
+            th := ld(ms + MT_M_PTHREAD)
+            if th != 0 && fp_join > 4096 {
+                _ := mt_ccall2(blk0, fp_join, th, 0)
+                st(ms + MT_M_PTHREAD, 0)
+            }
+        }
+    }
+    $ch_free := 0
+    spin_lock(G_SCHED_LOCK)
+    for w in 0:spawned {
+        ms := m_slot(mt, w)
+        st(ms + MT_M_RUNNEXT, 0)
+        st(ms + MT_M_RQ_HEAD, 0)
+        st(ms + MT_M_RQ_TAIL, 0)
+        st(ms + MT_M_TICK, 0)
+        atomic_store(c_ptr(ms + MT_M_PARK_STATE), 0)
+        sched_flush_m_gfree_locked(s, ms)
+        ch_h := ld(ms + MT_M_CHFREE_HEAD)
+        if ch_h != 0 {
+            $ch_t := ch_h
+            while ld(ch_t) != 0 {
+                ch_t = ld(ch_t)
+            }
+            st(ch_t, ch_free)
+            ch_free = ch_h
+            st(ms + MT_M_CHFREE_HEAD, 0)
+            st(ms + MT_M_CHFREE_CNT, 0)
+        }
+    }
+    spin_unlock(G_SCHED_LOCK)
+    while ch_free != 0 {
+        nx_ch := ld(ch_free)
+        free_owned(ch_free)
+        ch_free = nx_ch
+    }
+    ms0 := m_slot(mt, 0)
+    mcache_flush_all(ms0)
+    rt_mt_disable()
+    atomic_store(c_ptr(mt + MT_NPROCS), 1)
+    atomic_store(c_ptr(mt + MT_SPAWNED_M), 1)
+    atomic_store(c_ptr(mt + MT_STOP), 0)
+    atomic_store(c_ptr(mt + MT_ACTIVE_M), 0)
+    atomic_store(c_ptr(mt + MT_IDLE_MASK), 0)
+    atomic_store(c_ptr(mt + MT_SPINNING), 0)
+    atomic_store(c_ptr(mt + MT_DRAIN_WAITER), 0)
+    atomic_store(c_ptr(mt + MT_MAIN_READY), 0)
+    st(mt + MT_LAST_IDLE_WID, 0)
+    st(mt + MT_BLK_HEAD, 0)
+    st(mt + MT_BLK_TAIL, 0)
+    atomic_store(c_ptr(mt + MT_BLK_COUNT), 0)
+    atomic_store(c_ptr(mt + MT_SEL_BLK_COUNT), 0)
+    atomic_store(c_ptr(mt + MT_EPOCH_WAITERS), 0)
+    atomic_store(c_ptr(mt + MT_EPOCH_NEED), 0)
+    atomic_store(c_ptr(mt + MT_TOTAL_RUNNABLE), 0)
+    st(s + S_NTASKS, 1)
+    st(s + S_HEAD, 0)
+    st(s + S_TAIL, 0)
+    st(s + S_RUNQ_LEN, 0)
+    mt_tid_clear_locked(mt)
+    if ld(mt + MT_OWNED_SYNC) != 0 {
+        mu := ld(mt + MT_MU)
+        cv := ld(mt + MT_CV)
+        m0_cv := ld(mt + MT_M0_CV)
+        if host_win() && backend == MT_BACKEND_WIN {
+            if m0_cv != 0 { free(m0_cv) }
+            if cv != 0 { free(cv) }
+            if mu != 0 { free(mu) }
+        } else {
+            if m0_cv != 0 {
+                _ := mt_ccall1(blk0, ld(mt + MT_FP_DESTROY_CV), m0_cv)
+                free(m0_cv)
+            }
+            if cv != 0 {
+                _ := mt_ccall1(blk0, ld(mt + MT_FP_DESTROY_CV), cv)
+                free(cv)
+            }
+            if mu != 0 {
+                _ := mt_ccall1(blk0, ld(mt + MT_FP_DESTROY_MU), mu)
+                free(mu)
+            }
+        }
+        st(mt + MT_OWNED_SYNC, 0)
+    }
+    st(mt + MT_MU, 0)
+    st(mt + MT_CV, 0)
+    st(mt + MT_M0_CV, 0)
+}
+
+// Legacy hooks retained for backwards compatibility with older callers.
+pub fn sched_prepare_mt() int {
+    << 0
+}
+
+pub fn sched_run_m0_g0() {
+    sched_m_loop(0)
+}
+
+pub fn sched_enable_mt(nprocs int, mu int, cv int, fp_lock int, fp_unlock int, fp_wait int, fp_broadcast int, fp_yield int) int {
+    << sched_set_max_procs(nprocs)
+}
+
+pub fn sched_stop_mt() {
+    sched_stop_mt_and_join()
+}
+
+pub fn sched_finish_stop_mt() {
+}
+
+pub fn sched_max_procs() int {
+    mt := sched_m_state()
+    if mt == 0 { << 1 }
+    << ld(mt + MT_NPROCS)
+}
+
+
+// ===== Phase 20: Zero-Copy .rodata Page Lookups for unicode =====
+
+pub fn unicode_class_mask_raw(r int, idx_tab &string, pages &string) int {
+    if r < 0 || r > 1114111 { << 0 }
+    ip := str_ptr(idx_tab)
+    ix := (r >> 8) << 1
+    pg := ((rt_load(ip + ix, 1) - 32) << 6) | (rt_load(ip + ix + 1, 1) - 32)
+    if pg == 0 { << 0 }
+    pp := str_ptr(pages)
+    off := (pg << 9) + ((r & 255) << 1)
+    << ((rt_load(pp + off, 1) - 32) << 6) | (rt_load(pp + off + 1, 1) - 32)
+}
+
+pub fn unicode_case_delta_raw(r int, idx_tab &string, page_data &string) int {
+    pg := r >> 8
+    if pg < 0 || pg >= 490 { << r }
+    blk := rt_load(str_ptr(idx_tab) + pg, 1) - 32
+    if blk == 0 { << r }
+    dp := str_ptr(page_data)
+    pos := (blk - 1) * 768 + (r & 255) * 3
+    d := ((rt_load(dp + pos, 1) - 32) << 12) | ((rt_load(dp + pos + 1, 1) - 32) << 6) | (rt_load(dp + pos + 2, 1) - 32)
+    << r + d - 131072
+}
+
+
+// ===== Phase 20: 32-Byte SWAR ASCII & Zero-Alloc Cached-CCC Unicode Normalization =====
+
+fn p20_norm_dec6(p int, off int) int {
+    b := rt_load(p + off, 1)
+    if b > 92 { << b - 41 }
+    << b - 40
+}
+
+fn p20_norm_ccc_of(cp int, ccc_ptr int) int {
+    if cp < 768 { << 0 }
+    $lo := 0
+    $hi := 922
+    while lo < hi {
+        m := (lo + hi) >> 1
+        o := m * 5
+        v := (p20_norm_dec6(ccc_ptr, o) << 24) |
+             (p20_norm_dec6(ccc_ptr, o + 1) << 18) |
+             (p20_norm_dec6(ccc_ptr, o + 2) << 12) |
+             (p20_norm_dec6(ccc_ptr, o + 3) << 6) |
+             p20_norm_dec6(ccc_ptr, o + 4)
+        k := v >> 8
+        if cp < k {
+            hi = m
+        } else if cp > k {
+            lo = m + 1
+        } else {
+            << v & 255
+        }
+    }
+    << 0
+}
+
+fn p20_norm_decomp_entry(cp int, didx_ptr int) int {
+    if cp < 160 || cp > 1114111 { << -1 }
+    $lo := 0
+    $hi := 5857
+    while lo < hi {
+        m := (lo + hi) >> 1
+        o := m * 7
+        v := (p20_norm_dec6(didx_ptr, o) << 36) |
+             (p20_norm_dec6(didx_ptr, o + 1) << 30) |
+             (p20_norm_dec6(didx_ptr, o + 2) << 24) |
+             (p20_norm_dec6(didx_ptr, o + 3) << 18) |
+             (p20_norm_dec6(didx_ptr, o + 4) << 12) |
+             (p20_norm_dec6(didx_ptr, o + 5) << 6) |
+             p20_norm_dec6(didx_ptr, o + 6)
+        k := v >> 21
+        if cp < k {
+            hi = m
+        } else if cp > k {
+            lo = m + 1
+        } else {
+            << v
+        }
+    }
+    << -1
+}
+
+fn p20_norm_pool_at(pool_ptr int, idx int) int {
+    o := idx << 2
+    << (p20_norm_dec6(pool_ptr, o) << 18) |
+       (p20_norm_dec6(pool_ptr, o + 1) << 12) |
+       (p20_norm_dec6(pool_ptr, o + 2) << 6) |
+       p20_norm_dec6(pool_ptr, o + 3)
+}
+
+fn p20_norm_comp_lookup(a int, b int, comp_ptr int) int {
+    if a >= 1048576 || b >= 1048576 { << -1 }
+    key := (a << 20) | b
+    $lo := 0
+    $hi := 941
+    while lo < hi {
+        m := (lo + hi) >> 1
+        o := m * 10
+        v := (p20_norm_dec6(comp_ptr, o) << 54) |
+             (p20_norm_dec6(comp_ptr, o + 1) << 48) |
+             (p20_norm_dec6(comp_ptr, o + 2) << 42) |
+             (p20_norm_dec6(comp_ptr, o + 3) << 36) |
+             (p20_norm_dec6(comp_ptr, o + 4) << 30) |
+             (p20_norm_dec6(comp_ptr, o + 5) << 24) |
+             (p20_norm_dec6(comp_ptr, o + 6) << 18) |
+             (p20_norm_dec6(comp_ptr, o + 7) << 12) |
+             (p20_norm_dec6(comp_ptr, o + 8) << 6) |
+             p20_norm_dec6(comp_ptr, o + 9)
+        k := v >> 20
+        if key < k {
+            hi = m
+        } else if key > k {
+            lo = m + 1
+        } else {
+            << v & 1048575
+        }
+    }
+    << -1
+}
+
+pub fn norm_is_ascii_fast(s &string) bool {
+    n := s.len
+    if n <= 0 { << true }
+    sp := str_ptr(s)
+    fast64 := xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64
+    m80 := -9187201950435737472
+    $i := 0
+    if fast64 {
+        while i + 32 <= n {
+            w0 := rt_load(sp + i, 8)
+            w1 := rt_load(sp + i + 8, 8)
+            w2 := rt_load(sp + i + 16, 8)
+            w3 := rt_load(sp + i + 24, 8)
+            if ((w0 | w1 | w2 | w3) & m80) != 0 { << false }
+            i += 32
+        }
+        while i + 8 <= n {
+            if (rt_load(sp + i, 8) & m80) != 0 { << false }
+            i += 8
+        }
+    }
+    while i < n {
+        if rt_load(sp + i, 1) >= 128 { << false }
+        i += 1
+    }
+    << true
+}
+
+fn p20_norm_buf_push(buf_p $&int, len_p $&int, cap_p $&int, owned_p $&bool, packed int) {
+    $len := *len_p
+    $cap := *cap_p
+    $bp := *buf_p
+    if len >= cap {
+        ncap := cap << 1
+        nbuf := alloc_unzeroed(ncap << 3)
+        mem_copy(nbuf, bp, len << 3)
+        if *owned_p { free_owned(bp) }
+        bp = nbuf
+        *buf_p = nbuf
+        *cap_p = ncap
+        *owned_p = true
+    }
+    rt_store(bp + (len << 3), 8, packed)
+    *len_p = len + 1
+}
+
+fn p20_norm_decomp_push(cp int, compat bool, ccc_ptr int, didx_ptr int, pool_ptr int, buf_p $&int, len_p $&int, cap_p $&int, owned_p $&bool) {
+    if cp >= 44032 && cp < 55204 {
+        s_idx := cp - 44032
+        p20_norm_buf_push(buf_p, len_p, cap_p, owned_p, 4352 + s_idx / 588)
+        p20_norm_buf_push(buf_p, len_p, cap_p, owned_p, 4449 + (s_idx % 588) / 28)
+        t := s_idx % 28
+        if t > 0 {
+            p20_norm_buf_push(buf_p, len_p, cap_p, owned_p, 4519 + t)
+        }
+        <<
+    }
+    ent := p20_norm_decomp_entry(cp, didx_ptr)
+    if ent >= 0 {
+        is_compat := (ent >> 20) & 1
+        if compat || is_compat == 0 {
+            dlen := (ent >> 15) & 31
+            doff := ent & 32767
+            for k in 0:dlen {
+                sub := p20_norm_pool_at(pool_ptr, doff + k)
+                p20_norm_decomp_push(sub, compat, ccc_ptr, didx_ptr, pool_ptr, buf_p, len_p, cap_p, owned_p)
+            }
+            <<
+        }
+    }
+    ccc := p20_norm_ccc_of(cp, ccc_ptr)
+    p20_norm_buf_push(buf_p, len_p, cap_p, owned_p, (ccc << 24) | cp)
+}
+
+fn p20_norm_utf8_len(cp int) int {
+    if cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343) { << 3 }
+    if cp < 128 { << 1 }
+    if cp < 2048 { << 2 }
+    if cp < 65536 { << 3 }
+    << 4
+}
+
+fn p20_norm_utf8_put(dp int, wp int, cp_in int) int {
+    $cp := cp_in
+    if cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+        cp = 65533
+    }
+    if cp < 128 {
+        rt_store(dp + wp, 1, cp)
+        << wp + 1
+    }
+    if cp < 2048 {
+        rt_store(dp + wp, 1, 192 | (cp >> 6))
+        rt_store(dp + wp + 1, 1, 128 | (cp & 63))
+        << wp + 2
+    }
+    if cp < 65536 {
+        rt_store(dp + wp, 1, 224 | (cp >> 12))
+        rt_store(dp + wp + 1, 1, 128 | ((cp >> 6) & 63))
+        rt_store(dp + wp + 2, 1, 128 | (cp & 63))
+        << wp + 3
+    }
+    rt_store(dp + wp, 1, 240 | (cp >> 18))
+    rt_store(dp + wp + 1, 1, 128 | ((cp >> 12) & 63))
+    rt_store(dp + wp + 2, 1, 128 | ((cp >> 6) & 63))
+    rt_store(dp + wp + 3, 1, 128 | (cp & 63))
+    << wp + 4
+}
+
+pub fn norm_normalize_fast(s &string, compat bool, compose bool, ccc_tab &string, didx_tab &string, pool_tab &string, comp_tab &string) string {
+    n := s.len
+    if n <= 0 { << "" }
+    sp := str_ptr(s)
+    fast64 := xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64
+    m80 := -9187201950435737472
+    $first_non_ascii := 0
+    if fast64 {
+        while first_non_ascii + 32 <= n {
+            w0 := rt_load(sp + first_non_ascii, 8)
+            w1 := rt_load(sp + first_non_ascii + 8, 8)
+            w2 := rt_load(sp + first_non_ascii + 16, 8)
+            w3 := rt_load(sp + first_non_ascii + 24, 8)
+            if ((w0 | w1 | w2 | w3) & m80) != 0 { <- }
+            first_non_ascii += 32
+        }
+        while first_non_ascii + 8 <= n {
+            if (rt_load(sp + first_non_ascii, 8) & m80) != 0 { <- }
+            first_non_ascii += 8
+        }
+    }
+    while first_non_ascii < n && rt_load(sp + first_non_ascii, 1) < 128 {
+        first_non_ascii += 1
+    }
+    if first_non_ascii >= n {
+        << str_clone_ref(s)
+    }
+
+    // Bytes [0 : prefix_keep) are pure-ASCII starters followed by another ASCII starter, so untouched by NFC/NFD/NFKC/NFKD.
+    $prefix_keep := 0
+    if first_non_ascii > 1 {
+        prefix_keep = first_non_ascii - 1
+    }
+
+    ccc_ptr := str_ptr(ccc_tab)
+    didx_ptr := str_ptr(didx_tab)
+    pool_ptr := str_ptr(pool_tab)
+    comp_ptr := str_ptr(comp_tab)
+
+    $stk := [96]int{}
+    $bp := rt_addr($&stk)
+    $blen := 0
+    $bcap := 96
+    $owned := false
+
+    $i := prefix_keep
+    while i < n {
+        b0 := rt_load(sp + i, 1)
+        if b0 < 128 {
+            p20_norm_buf_push($&bp, $&blen, $&bcap, $&owned, b0)
+            i += 1
+        } else {
+            $w := 0
+            $ec := 0
+            cp := utf8_decode_raw(s, i, $&w, $&ec)
+            if w <= 0 { <- }
+            p20_norm_decomp_push(cp, compat, ccc_ptr, didx_ptr, pool_ptr, $&bp, $&blen, $&bcap, $&owned)
+            i += w
+        }
+    }
+
+    // Reorder non-zero CCC runs using cached CCC in high bits (value >> 24).
+    $ri := 0
+    while ri < blen {
+        if (rt_load(bp + (ri << 3), 8) >> 24) == 0 {
+            ri += 1
+            ->
+        }
+        $rj := ri + 1
+        while rj < blen && (rt_load(bp + (rj << 3), 8) >> 24) > 0 {
+            rj += 1
+        }
+        $rk := ri + 1
+        while rk < rj {
+            kv := rt_load(bp + (rk << 3), 8)
+            kccc := kv >> 24
+            $rm := rk - 1
+            while rm >= ri && (rt_load(bp + (rm << 3), 8) >> 24) > kccc {
+                rt_store(bp + ((rm + 1) << 3), 8, rt_load(bp + (rm << 3), 8))
+                rm -= 1
+            }
+            rt_store(bp + ((rm + 1) << 3), 8, kv)
+            rk += 1
+        }
+        ri = rj
+    }
+
+    // In-place canonical composition when compose == true.
+    $elen := blen
+    if compose && blen > 0 {
+        $widx := 0
+        $starter_idx := -1
+        $last_ccc := 0
+        for ci in 0:blen {
+            pv := rt_load(bp + (ci << 3), 8)
+            ch := pv & 16777215
+            ccc := pv >> 24
+            $composed := false
+            if starter_idx >= 0 && (last_ccc < ccc || last_ccc == 0) {
+                starter := rt_load(bp + (starter_idx << 3), 8) & 16777215
+                if last_ccc == 0 && starter >= 4352 && starter < 4371 && ch >= 4449 && ch < 4470 {
+                    rt_store(bp + (starter_idx << 3), 8, 44032 + ((starter - 4352) * 21 + (ch - 4449)) * 28)
+                    composed = true
+                } else if last_ccc == 0 && starter >= 44032 && starter < 55204 && ((starter - 44032) % 28) == 0 && ch > 4519 && ch < 4547 {
+                    rt_store(bp + (starter_idx << 3), 8, starter + (ch - 4519))
+                    composed = true
+                } else {
+                    comp := p20_norm_comp_lookup(starter, ch, comp_ptr)
+                    if comp >= 0 {
+                        nccc := p20_norm_ccc_of(comp, ccc_ptr)
+                        rt_store(bp + (starter_idx << 3), 8, (nccc << 24) | comp)
+                        composed = true
+                    }
+                }
+            }
+            if !composed {
+                rt_store(bp + (widx << 3), 8, pv)
+                if ccc == 0 {
+                    starter_idx = widx
+                    last_ccc = 0
+                } else {
+                    last_ccc = ccc
+                }
+                widx += 1
+            }
+        }
+        elen = widx
+    }
+
+    $out_bytes := prefix_keep
+    for ei in 0:elen {
+        cp := rt_load(bp + (ei << 3), 8) & 16777215
+        out_bytes += p20_norm_utf8_len(cp)
+    }
+    $out := make_string_unzeroed(out_bytes)
+    dp := str_ptr(&out)
+    if prefix_keep > 0 {
+        mem_copy(dp, sp, prefix_keep)
+    }
+    $wp := prefix_keep
+    for ei in 0:elen {
+        cp := rt_load(bp + (ei << 3), 8) & 16777215
+        wp = p20_norm_utf8_put(dp, wp, cp)
+    }
+    if owned { free_owned(bp) }
+    << out
+}
+
+pub fn norm_is_decomposed_fast(s &string, compat bool, ccc_tab &string, didx_tab &string) bool {
+    n := s.len
+    if n <= 0 { << true }
+    sp := str_ptr(s)
+    fast64 := xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64
+    m80 := -9187201950435737472
+    $i := 0
+    if fast64 {
+        while i + 32 <= n {
+            w0 := rt_load(sp + i, 8)
+            w1 := rt_load(sp + i + 8, 8)
+            w2 := rt_load(sp + i + 16, 8)
+            w3 := rt_load(sp + i + 24, 8)
+            if ((w0 | w1 | w2 | w3) & m80) != 0 { <- }
+            i += 32
+        }
+    }
+    ccc_ptr := str_ptr(ccc_tab)
+    didx_ptr := str_ptr(didx_tab)
+    $prev_ccc := 0
+    while i < n {
+        b0 := rt_load(sp + i, 1)
+        if b0 < 128 {
+            prev_ccc = 0
+            i += 1
+        } else {
+            $w := 0
+            $ec := 0
+            r := utf8_decode_raw(s, i, $&w, $&ec)
+            if w <= 0 { <- }
+            if r >= 44032 && r < 55204 { << false }
+            ent := p20_norm_decomp_entry(r, didx_ptr)
+            if ent >= 0 && (compat || ((ent >> 20) & 1) == 0) {
+                << false
+            }
+            ccc := p20_norm_ccc_of(r, ccc_ptr)
+            if ccc != 0 && ccc < prev_ccc { << false }
+            prev_ccc = ccc
+            i += w
+        }
+    }
+    << true
+}
+
+
+fn wav_u16_ptr(p int, off int) int {
+    << rt_load(p + off, 1) | (rt_load(p + off + 1, 1) << 8)
+}
+fn wav_u32_ptr(p int, off int) int {
+    << rt_load(p + off, 1) | (rt_load(p + off + 1, 1) << 8) | (rt_load(p + off + 2, 1) << 16) | (rt_load(p + off + 3, 1) << 24)
+}
+fn wav_decode_ptr(ptr int, total_len int, out_meta $&[]int, out_samples $&[]i16) int {
+    if total_len < 44 { << 1 }
+    if wav_u32_ptr(ptr, 0) != 0x46464952 || wav_u32_ptr(ptr, 8) != 0x45564157 { << 2 }
+    $pos := 12
+    $has_fmt := false
+    $has_data := false
+    $audio_fmt := 0
+    $channels := 0
+    $sample_rate := 0
+    $bits := 0
+    $data_off := 0
+    $data_size := 0
+    while pos + 8 <= total_len {
+        $chunk_size := wav_u32_ptr(ptr, pos + 4)
+        if chunk_size < 0 { << 3 }
+        payload_off := pos + 8
+        avail := total_len - payload_off
+        if chunk_size > avail { chunk_size = avail }
+        tag := wav_u32_ptr(ptr, pos)
+        if tag == 0x20746d66 {
+            if chunk_size < 16 { << 4 }
+            audio_fmt = wav_u16_ptr(ptr, payload_off)
+            channels = wav_u16_ptr(ptr, payload_off + 2)
+            sample_rate = wav_u32_ptr(ptr, payload_off + 4)
+            bits = wav_u16_ptr(ptr, payload_off + 14)
+            if audio_fmt == 65534 && chunk_size >= 40 { audio_fmt = wav_u16_ptr(ptr, payload_off + 24) }
+            has_fmt = true
+        } else if tag == 0x61746164 {
+            data_off = payload_off
+            data_size = chunk_size
+            has_data = true
+        }
+        $step := chunk_size
+        if (step & 1) == 1 { step += 1 }
+        next_pos := payload_off + step
+        if next_pos <= pos { <- }
+        pos = next_pos
+    }
+    if !has_fmt || !has_data { << 5 }
+    if sample_rate <= 0 || channels <= 0 { << 6 }
+    if data_off < 0 || data_size < 0 || data_off > total_len { << 5 }
+    if desc_len(rt_addr(out_meta)) < 5 { rt_panic(1) }
+    $end := total_len
+    if data_size < total_len - data_off {
+        end = data_off + data_size
+    }
+    span := end - data_off
+    mp := desc_ptr(rt_addr(out_meta))
+    rt_store(mp, 8, sample_rate)
+    rt_store(mp + 8, 8, channels)
+    rt_store(mp + 16, 8, bits)
+    rt_store(mp + 24, 8, data_off)
+    rt_store(mp + 32, 8, end)
+    if audio_fmt == 1 && bits == 16 {
+        ns := span >> 1
+        if ns <= 0 {
+            set_desc(rt_addr(out_samples), 0, 0, 0)
+            << 0
+        }
+        buf := alloc_unzeroed(ns << 1)
+        mem_copy(buf, ptr + data_off, ns << 1)
+        set_desc(rt_addr(out_samples), buf, ns, ns)
+        << 0
+    }
+    if audio_fmt == 1 && bits == 8 {
+        ns := span
+        if ns <= 0 {
+            set_desc(rt_addr(out_samples), 0, 0, 0)
+            << 0
+        }
+        buf := alloc_unzeroed(ns << 1)
+        $i := 0
+        while i < ns {
+            $v := (rt_load(ptr + data_off + i, 1) - 128) << 8
+            if v < -32768 { v = -32768 }
+            if v > 32767 { v = 32767 }
+            rt_store(buf + (i << 1), 2, v)
+            i += 1
+        }
+        set_desc(rt_addr(out_samples), buf, ns, ns)
+        << 0
+    }
+    if audio_fmt == 1 && bits == 24 {
+        ns := span / 3
+        if ns <= 0 {
+            set_desc(rt_addr(out_samples), 0, 0, 0)
+            << 0
+        }
+        buf := alloc_unzeroed(ns << 1)
+        $i := 0
+        $sp := ptr + data_off
+        while i < ns {
+            raw := rt_load(sp + 1, 1) | (rt_load(sp + 2, 1) << 8)
+            rt_store(buf + (i << 1), 2, raw)
+            sp += 3
+            i += 1
+        }
+        set_desc(rt_addr(out_samples), buf, ns, ns)
+        << 0
+    }
+    if audio_fmt == 1 && bits == 32 {
+        ns := span >> 2
+        if ns <= 0 {
+            set_desc(rt_addr(out_samples), 0, 0, 0)
+            << 0
+        }
+        buf := alloc_unzeroed(ns << 1)
+        $i := 0
+        $sp := ptr + data_off
+        while i < ns {
+            raw := rt_load(sp + 2, 1) | (rt_load(sp + 3, 1) << 8)
+            rt_store(buf + (i << 1), 2, raw)
+            sp += 4
+            i += 1
+        }
+        set_desc(rt_addr(out_samples), buf, ns, ns)
+        << 0
+    }
+    if audio_fmt == 3 && bits == 32 { << 10 }
+    << 7
+}
+pub fn wav_decode_u8_raw(data &[]u8, out_meta $&[]int, out_samples $&[]i16) int {
+    << wav_decode_ptr(desc_ptr(rt_addr(data)), data.len, out_meta, out_samples)
+}
+pub fn wav_decode_str_raw(data &string, out_meta $&[]int, out_samples $&[]i16) int {
+    << wav_decode_ptr(desc_ptr(rt_addr(data)), data.len, out_meta, out_samples)
+}
+pub fn wav_u32_str_at(data &string, off int) int {
+    if off < 0 || off > data.len - 4 { rt_panic(2) }
+    << wav_u32_ptr(desc_ptr(rt_addr(data)), off)
+}
+pub fn wav_alloc_i16_unzeroed(n int) []i16 {
+    $out := []i16{}
+    if n <= 0 { << out }
+    buf := alloc_unzeroed(n << 1)
+    set_desc(rt_addr($&out), buf, n, n)
+    << out
+}
+pub fn wav_encode_pcm16_raw(sr int, ch int, samples &[]i16) []u8 {
+    ns := samples.len
+    data_bytes := ns << 1
+    byte_rate := sr * ch * 2
+    block_align := ch * 2
+    riff_size := 36 + data_bytes
+    total := 44 + data_bytes
+    $out := []u8{}
+    buf := alloc_unzeroed(total)
+    rt_store(buf, 4, 0x46464952)      // "RIFF"
+    rt_store(buf + 4, 4, riff_size)
+    rt_store(buf + 8, 4, 0x45564157)  // "WAVE"
+    rt_store(buf + 12, 4, 0x20746d66) // "fmt "
+    rt_store(buf + 16, 4, 16)
+    rt_store(buf + 20, 2, 1)
+    rt_store(buf + 22, 2, ch)
+    rt_store(buf + 24, 4, sr)
+    rt_store(buf + 28, 4, byte_rate)
+    rt_store(buf + 32, 2, block_align)
+    rt_store(buf + 34, 2, 16)
+    rt_store(buf + 36, 4, 0x61746164) // "data"
+    rt_store(buf + 40, 4, data_bytes)
+    if data_bytes > 0 { mem_copy(buf + 44, desc_ptr(rt_addr(samples)), data_bytes) }
+    set_desc(rt_addr($&out), buf, total, total)
+    << out
+}
+pub fn wav_resample_48k_fast(samples &[]i16, ch int) []i16 {
+    $out := []i16{}
+    sp := desc_ptr(rt_addr(samples))
+    if ch == 2 {
+        n := samples.len & (0 - 2)
+        if n <= 0 { << out }
+        buf := alloc_unzeroed(n << 1)
+        mem_copy(buf, sp, n << 1)
+        set_desc(rt_addr($&out), buf, n, n)
+        << out
+    }
+    n1 := samples.len
+    if n1 <= 0 { << out }
+    buf := alloc_unzeroed(n1 << 2)
+    $i := 0
+    while i < n1 {
+        s16 := rt_load(sp + (i << 1), 2)
+        rt_store(buf + (i << 2), 4, s16 | (s16 << 16))
+        i += 1
+    }
+    set_desc(rt_addr($&out), buf, n1 << 1, n1 << 1)
+    << out
+}
+
+
+fn mail_uint_range(sp int, lo int, hi int) int {
+    if hi <= lo { << -1 }
+    $v := 0
+    $i := lo
+    while i < hi {
+        c := rt_load(sp + i, 1)
+        if c < 48 || c > 57 { << -1 }
+        v = v * 10 + (c - 48)
+        if v > 100000 { << -1 }
+        i += 1
+    }
+    << v
+}
+fn mail_month_range(sp int, lo int, hi int) int {
+    if hi - lo != 3 { << -1 }
+    c0 := rt_load(sp + lo, 1) | 32
+    c1 := rt_load(sp + lo + 1, 1) | 32
+    c2 := rt_load(sp + lo + 2, 1) | 32
+    k := (c0 << 16) | (c1 << 8) | c2
+    if k == 0x6a616e { << 1 }
+    if k == 0x666562 { << 2 }
+    if k == 0x6d6172 { << 3 }
+    if k == 0x617072 { << 4 }
+    if k == 0x6d6179 { << 5 }
+    if k == 0x6a756e { << 6 }
+    if k == 0x6a756c { << 7 }
+    if k == 0x617567 { << 8 }
+    if k == 0x736570 { << 9 }
+    if k == 0x6f6374 { << 10 }
+    if k == 0x6e6f76 { << 11 }
+    if k == 0x646563 { << 12 }
+    << -1
+}
+pub fn mail_parse_date_raw(raw &string, out_vals $&[]int, out_zone $&string) int {
+    rn := raw.len
+    rp := desc_ptr(rt_addr(raw))
+    $clean := make_string_unzeroed(rn)
+    cp := desc_ptr(rt_addr($&clean))
+    $clen := 0
+    $depth := 0
+    $i := 0
+    while i < rn {
+        c := rt_load(rp + i, 1)
+        if c == 92 && depth > 0 && i + 1 < rn {
+            i += 2
+            ->
+        }
+        if c == 40 {
+            depth += 1
+        } else if c == 41 {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 {
+            rt_store(cp + clen, 1, c)
+            clen += 1
+        }
+        i += 1
+    }
+    $lo := 0
+    $hi := clen
+    while lo < hi {
+        c := rt_load(cp + lo, 1)
+        if c == 32 || (c >= 9 && c <= 13) { lo += 1 } else { <- }
+    }
+    while hi > lo {
+        c := rt_load(cp + hi - 1, 1)
+        if c == 32 || (c >= 9 && c <= 13) { hi -= 1 } else { <- }
+    }
+    if lo >= hi { << 1 }
+    $p := lo
+    while p < hi {
+        if rt_load(cp + p, 1) == 44 {
+            lo = p + 1
+            while lo < hi {
+                c := rt_load(cp + lo, 1)
+                if c == 32 || (c >= 9 && c <= 13) { lo += 1 } else { <- }
+            }
+            <-
+        }
+        p += 1
+    }
+    $flos := [5]int{0, 0, 0, 0, 0}
+    $fhis := [5]int{0, 0, 0, 0, 0}
+    $nf := 0
+    p = lo
+    while p < hi && nf < 5 {
+        while p < hi {
+            c := rt_load(cp + p, 1)
+            if c == 32 || c == 9 || c == 10 || c == 13 { p += 1 } else { <- }
+        }
+        s0 := p
+        while p < hi {
+            c := rt_load(cp + p, 1)
+            if c == 32 || c == 9 || c == 10 || c == 13 { <- }
+            p += 1
+        }
+        if p > s0 {
+            flos[nf] = s0
+            fhis[nf] = p
+            nf += 1
+        }
+    }
+    if nf < 5 { << 2 }
+    day := mail_uint_range(cp, flos[0], fhis[0])
+    mon := mail_month_range(cp, flos[1], fhis[1])
+    $year := mail_uint_range(cp, flos[2], fhis[2])
+    ylen := fhis[2] - flos[2]
+    if ylen == 2 && year >= 0 {
+        if year < 50 { year += 2000 } else { year += 1900 }
+    } else if ylen != 4 {
+        << 3
+    }
+    $dim := 31
+    if mon == 2 {
+        $leap := false
+        if (year % 4) == 0 {
+            if (year % 100) != 0 { leap = true }
+            else { leap = (year % 400) == 0 }
+        }
+        if leap { dim = 29 } else { dim = 28 }
+    } else if mon == 4 || mon == 6 || mon == 9 || mon == 11 {
+        dim = 30
+    }
+    if mon < 1 || mon > 12 || day < 1 || day > dim { << 4 }
+    $c1 := -1
+    $ti := flos[3]
+    while ti < fhis[3] {
+        if rt_load(cp + ti, 1) == 58 {
+            c1 = ti
+            <-
+        }
+        ti += 1
+    }
+    if c1 <= flos[3] { << 5 }
+    $c2 := -1
+    ti = c1 + 1
+    while ti < fhis[3] {
+        if rt_load(cp + ti, 1) == 58 {
+            c2 = ti
+            <-
+        }
+        ti += 1
+    }
+    hh := mail_uint_range(cp, flos[3], c1)
+    $mm := -1
+    $ss := 0
+    if c2 >= 0 {
+        mm = mail_uint_range(cp, c1 + 1, c2)
+        ss = mail_uint_range(cp, c2 + 1, fhis[3])
+    } else {
+        mm = mail_uint_range(cp, c1 + 1, fhis[3])
+    }
+    if hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 60 { << 5 }
+    zlen := fhis[4] - flos[4]
+    $off_sec := 0
+    $z_ok := false
+    zb0 := rt_load(cp + flos[4], 1)
+    if zlen == 5 && (zb0 == 43 || zb0 == 45) {
+        zh := mail_uint_range(cp, flos[4] + 1, flos[4] + 3)
+        zm := mail_uint_range(cp, flos[4] + 3, flos[4] + 5)
+        if zh >= 0 && zh <= 23 && zm >= 0 && zm <= 59 {
+            off_sec = zh * 3600 + zm * 60
+            if zb0 == 45 { off_sec = 0 - off_sec }
+            z_ok = true
+        }
+    } else if zlen == 1 {
+        if (zb0 & 223) == 90 { z_ok = true }
+    } else if zlen == 2 {
+        if (zb0 & 223) == 85 && (rt_load(cp + flos[4] + 1, 1) & 223) == 84 { z_ok = true }
+    } else if zlen == 3 {
+        u0 := zb0 & 223
+        u1 := rt_load(cp + flos[4] + 1, 1) & 223
+        u2 := rt_load(cp + flos[4] + 2, 1) & 223
+        zk := (u0 << 16) | (u1 << 8) | u2
+        if zk == 0x555443 || zk == 0x474D54 {
+            off_sec = 0
+            z_ok = true
+        } else if zk == 0x455354 {
+            off_sec = 0 - 5 * 3600
+            z_ok = true
+        } else if zk == 0x454454 {
+            off_sec = 0 - 4 * 3600
+            z_ok = true
+        } else if zk == 0x435354 {
+            off_sec = 0 - 6 * 3600
+            z_ok = true
+        } else if zk == 0x434454 {
+            off_sec = 0 - 5 * 3600
+            z_ok = true
+        } else if zk == 0x4D5354 {
+            off_sec = 0 - 7 * 3600
+            z_ok = true
+        } else if zk == 0x4D4454 {
+            off_sec = 0 - 6 * 3600
+            z_ok = true
+        } else if zk == 0x505354 {
+            off_sec = 0 - 8 * 3600
+            z_ok = true
+        } else if zk == 0x504454 {
+            off_sec = 0 - 7 * 3600
+            z_ok = true
+        }
+    }
+    if !z_ok { << 6 }
+    *out_zone = str_slice_ref(&clean, flos[4], fhis[4])
+    if desc_len(rt_addr(out_vals)) < 7 { rt_panic(1) }
+    vp := desc_ptr(rt_addr(out_vals))
+    rt_store(vp, 8, year)
+    rt_store(vp + 8, 8, mon)
+    rt_store(vp + 16, 8, day)
+    rt_store(vp + 24, 8, hh)
+    rt_store(vp + 32, 8, mm)
+    rt_store(vp + 40, 8, ss)
+    rt_store(vp + 48, 8, off_sec)
+    << 0
+}
+// Phase 28 runtime helpers
+pub fn p28_cb_hash_raw(s &string) int {
+    sd := rt_addr(s)
+    n := desc_len(sd)
+    p := desc_ptr(sd)
+    $h := (2166136261 ^ n) & 4294967295
+    $step := 1
+    if n > 1024 { step = n >> 9 }
+    $i := 0
+    while i < n {
+        h = ((h ^ rt_load(p + i, 1)) * 16777619) & 4294967295
+        i += step
+    }
+    if n > 0 { h = ((h ^ rt_load(p + n - 1, 1)) * 16777619) & 4294967295 }
+    << h
+}
+pub fn p28_is_valid_utf8_raw(s &string) bool {
+    sd := rt_addr(s)
+    n := desc_len(sd)
+    p := desc_ptr(sd)
+    $i := 0
+    while i + 4 <= n {
+        if (rt_load(p + i, 1) | rt_load(p + i + 1, 1) | rt_load(p + i + 2, 1) | rt_load(p + i + 3, 1)) < 128 {
+            i += 4
+        } else {
+            <-
+        }
+    }
+    while i < n {
+        b0 := rt_load(p + i, 1)
+        if b0 <= 127 {
+            i += 1
+        } else if b0 >= 194 && b0 <= 223 {
+            if i + 1 >= n { << false }
+            b1 := rt_load(p + i + 1, 1)
+            if b1 < 128 || b1 > 191 { << false }
+            i += 2
+        } else if b0 >= 224 && b0 <= 239 {
+            if i + 2 >= n { << false }
+            b1 := rt_load(p + i + 1, 1)
+            b2 := rt_load(p + i + 2, 1)
+            if b1 < 128 || b1 > 191 || b2 < 128 || b2 > 191 { << false }
+            if (b0 == 224 && b1 < 160) || (b0 == 237 && b1 >= 160) { << false }
+            i += 3
+        } else if b0 >= 240 && b0 <= 244 {
+            if i + 3 >= n { << false }
+            b1 := rt_load(p + i + 1, 1)
+            b2 := rt_load(p + i + 2, 1)
+            b3 := rt_load(p + i + 3, 1)
+            if b1 < 128 || b1 > 191 || b2 < 128 || b2 > 191 || b3 < 128 || b3 > 191 { << false }
+            if (b0 == 240 && b1 < 144) || (b0 == 244 && b1 >= 144) { << false }
+            i += 4
+        } else {
+            << false
+        }
+    }
+    << true
+}

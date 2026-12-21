@@ -1,0 +1,1716 @@
+@main
+// xu-lsp — Language Server Protocol daemon for the Xu programming language.
+// Speaks JSON-RPC 2.0 over stdin/stdout.
+
+#encoding/json
+#xu/format
+#os
+#os/exec
+#io
+#strconv
+#strings
+#errors
+
+const MAX_WORKSPACE_DEPTH = 6
+const MAX_WORKSPACE_FILES = 200
+const MAX_WORKSPACE_SYMBOLS = 100
+
+struct DocCache {
+    uris []string
+    texts []string
+    vers []int
+}
+
+fn (c $&DocCache) set(uri string, text string, ver int) {
+    for i in 0:c.uris.len {
+        if c.uris[i] == uri {
+            c.texts[i] = text
+            c.vers[i] = ver
+            <<
+        }
+    }
+    c.uris.push(uri)
+    c.texts.push(text)
+    c.vers.push(ver)
+}
+
+fn (c &DocCache) get(uri string) string {
+    for i in 0:c.uris.len {
+        if c.uris[i] == uri {
+            << c.texts[i]
+        }
+    }
+    path := uri_to_path(uri)
+    data := read_file(path) >>> (err) {
+        << ""
+    }
+    << data
+}
+
+fn (c $&DocCache) remove(uri string) {
+    $new_uris := []string{}
+    $new_texts := []string{}
+    $new_vers := []int{}
+    for i in 0:c.uris.len {
+        if c.uris[i] != uri {
+            new_uris.push(c.uris[i])
+            new_texts.push(c.texts[i])
+            new_vers.push(c.vers[i])
+        }
+    }
+    c.uris = new_uris
+    c.texts = new_texts
+    c.vers = new_vers
+}
+
+fn uri_to_path(uri string) string {
+    $p := uri
+    if strings.has_prefix(&p, "file://localhost/") {
+        p = p[16:p.len]
+    } else if strings.has_prefix(&p, "file://") {
+        p = p[7:p.len]
+    }
+    p = url_decode(p + "")
+    if xu_target_os() == 2 && p.len >= 3 && p[0] == 47 && p[2] == 58 {
+        p = p[1:p.len]
+    }
+    << p
+}
+
+fn path_to_uri(path string) string {
+    if strings.has_prefix(&path, "file://") {
+        << path
+    }
+    $p := path
+    if xu_target_os() == 2 {
+        $norm := io.buffer()
+        for i in 0:p.len {
+            if p[i] == 92 {
+                norm.write_byte(47)
+            } else {
+                norm.write_byte(p[i])
+            }
+        }
+        n_str := url_encode_path(norm.bytes())
+        if n_str.len > 0 && n_str[0] != 47 {
+            << "file:///" + n_str
+        }
+        << "file://" + n_str
+    }
+    if !strings.has_prefix(&p, "/") {
+        p = "/" + p
+    }
+    << "file://" + url_encode_path(p + "")
+}
+
+fn dir_of(path string) string {
+    $cut := 0 - 1
+    for i in 0:path.len {
+        if path[i] == 47 || path[i] == 92 {
+            cut = i
+        }
+    }
+    if cut == 0 {
+        << path[0:1]
+    }
+    if cut > 0 {
+        << path[0:cut]
+    }
+    << "."
+}
+
+fn find_stdlib_root(xu_bin string) string {
+    env_std := os.getenv("XU_STDLIB_ROOT")
+    if env_std.len > 0 && file_exists(env_std + "") {
+        << env_std
+    }
+    env_root := os.getenv("XU_ROOT")
+    if env_root.len > 0 {
+        cand := env_root + "/src"
+        if file_exists(cand + "") {
+            << cand
+        }
+    }
+    if xu_bin.len > 0 {
+        bin_dir := dir_of(xu_bin + "")
+        root_dir := dir_of(bin_dir + "")
+        cand := root_dir + "/src"
+        if file_exists(cand + "") {
+            << cand
+        }
+    }
+    if file_exists("./src") {
+        << "./src"
+    }
+    << ""
+}
+
+fn list_xu_files(dir string) []string {
+    raw := os.read_dir(dir + "") >>> (err) {
+        << []string{}
+    }
+    lines := strings.split(&raw, "\n")
+    $res := []string{}
+    for i in 0:lines.len {
+        item := strings.trim_space(&lines[i])
+        if strings.has_suffix(&item, ".xu") && !strings.has_prefix(&item, ".xu-lsp-live-") {
+            res.push(item)
+        }
+    }
+    << res
+}
+
+fn resolve_module_file(mod_path string, cur_dir string, stdlib_root string) string {
+    if stdlib_root.len > 0 {
+        c1 := stdlib_root + "/" + mod_path + "/mod.xu"
+        if file_exists(c1 + "") { << c1 }
+        c2 := stdlib_root + "/" + mod_path + ".xu"
+        if file_exists(c2 + "") { << c2 }
+    }
+    if cur_dir.len > 0 {
+        c3 := cur_dir + "/" + mod_path + "/mod.xu"
+        if file_exists(c3 + "") { << c3 }
+        c4 := cur_dir + "/" + mod_path + ".xu"
+        if file_exists(c4 + "") { << c4 }
+    }
+    << ""
+}
+
+struct ImportItem {
+    alias string
+    pkg_path string
+}
+
+fn parse_file_imports(src string) []ImportItem {
+    lines := strings.split(&src, "\n")
+    $items := []ImportItem{}
+    for i in 0:lines.len {
+        line := strings.trim_space(&lines[i])
+        if strings.has_prefix(&line, "#") {
+            $raw := line[1:line.len]
+            as_idx := strings.index_of(&raw, " as ")
+            $alias := ""
+            $pkg_path := ""
+            if as_idx >= 0 {
+                pkg_path = strings.trim_space(&raw[0:as_idx])
+                alias_part := raw[as_idx + 4:raw.len]
+                alias = strings.trim_space(&alias_part)
+            } else {
+                pkg_path = strings.trim_space(&raw)
+                last_slash := strings.last_index(&pkg_path, "/")
+                if last_slash >= 0 {
+                    alias = pkg_path[last_slash + 1:pkg_path.len]
+                } else {
+                    alias = pkg_path + ""
+                }
+            }
+            if alias.len > 0 && pkg_path.len > 0 {
+                items.push(ImportItem{alias: alias, pkg_path: pkg_path})
+            }
+        }
+    }
+    << items
+}
+
+fn join_json_array(items &[]string) string {
+    if items.len == 0 {
+        << "[]"
+    }
+    $out := io.buffer()
+    out.write_str("[")
+    for i in 0:items.len {
+        if i > 0 {
+            out.write_str(",")
+        }
+        out.write_str(items[i])
+    }
+    out.write_str("]")
+    << out.bytes()
+}
+
+fn str_in_list(list &[]string, target string) bool {
+    for i in 0:list.len {
+        if list[i] == target {
+            << true
+        }
+    }
+    << false
+}
+
+fn int_in_list(list &[]int, target int) bool {
+    for i in 0:list.len {
+        if list[i] == target {
+            << true
+        }
+    }
+    << false
+}
+
+fn resolve_pkg_dir(src string, pkg_alias string, cur_dir string, stdlib_root string) string {
+    imports := parse_file_imports(src + "")
+    $pkg_path := pkg_alias + ""
+    for i in 0:imports.len {
+        if imports[i].alias == pkg_alias {
+            pkg_path = imports[i].pkg_path + ""
+        }
+    }
+    if stdlib_root.len > 0 && os.is_dir(stdlib_root + "/" + pkg_path) {
+        << stdlib_root + "/" + pkg_path
+    }
+    if cur_dir.len > 0 && os.is_dir(cur_dir + "/" + pkg_path) {
+        << cur_dir + "/" + pkg_path
+    }
+    << ""
+}
+
+struct MemberAccess {
+    has_member bool
+    pkg string
+    member string
+}
+
+struct SymbolLoc {
+    found bool
+    line int
+    col int
+    hover_md string
+}
+
+fn json_quote_str(s string) string {
+    $out := io.buffer()
+    out.write_str("\"")
+    for i in 0:s.len {
+        c := s[i]
+        if c == 34 {
+            out.write_str("\\\"")
+        } else if c == 92 {
+            out.write_str("\\\\")
+        } else if c == 8 {
+            out.write_str("\\b")
+        } else if c == 12 {
+            out.write_str("\\f")
+        } else if c == 10 {
+            out.write_str("\\n")
+        } else if c == 13 {
+            out.write_str("\\r")
+        } else if c == 9 {
+            out.write_str("\\t")
+        } else if c < 32 {
+            out.write_str("\\u00")
+            out.write_byte(hex_digit((c / 16) % 16))
+            out.write_byte(hex_digit(c % 16))
+        } else {
+            out.write_byte(c)
+        }
+    }
+    out.write_str("\"")
+    << out.bytes()
+}
+
+fn send_raw(payload string) {
+    hdr := "Content-Length: " + str(payload.len) + "\r\n\r\n"
+    full := hdr + payload
+    os_fd_write(1, full) >>> (err) {
+        <<
+    }
+}
+
+fn reply_result(id string, result_json string) {
+    msg := "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + result_json + "}"
+    send_raw(msg)
+}
+
+fn reply_error(id string, code int, message string) {
+    esc_msg := json_quote_str(message)
+    msg := "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":" + str(code) + ",\"message\":" + esc_msg + "}}"
+    send_raw(msg)
+}
+
+fn send_notification(method string, params_json string) {
+    msg := "{\"jsonrpc\":\"2.0\",\"method\":\"" + method + "\",\"params\":" + params_json + "}"
+    send_raw(msg)
+}
+
+fn parse_int_digits(s string) int {
+    $n := 0
+    for i in 0:s.len {
+        c := s[i]
+        if c >= 48 && c <= 57 {
+            n = n * 10 + (c - 48)
+        }
+    }
+    << n
+}
+
+struct LspReader {
+    buf string
+}
+
+fn (r $&LspReader) read_message() string {
+    while true {
+        b_str := r.buf + ""
+        $hdr_end := strings.index_of(&b_str, "\r\n\r\n")
+        $sep_len := 4
+        if hdr_end < 0 {
+            hdr_end = strings.index_of(&b_str, "\n\n")
+            sep_len = 2
+        }
+        if hdr_end >= 0 {
+            hdr := b_str[0:hdr_end]
+            hdr_low := strings.to_lower(&hdr)
+            $content_len := -1
+            cl_idx := strings.index_of(&hdr_low, "content-length:")
+            if cl_idx >= 0 {
+                raw_rest := hdr[cl_idx + 15:hdr.len]
+                rest := strings.trim_space(&raw_rest)
+                $end_num := 0
+                while end_num < rest.len {
+                    c := rest[end_num]
+                    if c >= 48 && c <= 57 {
+                        end_num = end_num + 1
+                    } else {
+                        <-
+                    }
+                }
+                if end_num > 0 && end_num <= 9 {
+                    content_len = parse_int_digits(rest[0:end_num])
+                }
+            }
+            body_start := hdr_end + sep_len
+            if content_len < 0 || content_len > 67108864 {
+                // Discard malformed header so we never spin indefinitely
+                r.buf = b_str[body_start:b_str.len]
+                ->
+            }
+            need_total := body_start + content_len
+            while r.buf.len < need_total {
+                chunk := os_fd_read(0, 4096) >>> (err) {
+                    << ""
+                }
+                if chunk.len == 0 {
+                    << ""
+                }
+                r.buf = r.buf + chunk
+            }
+            cur_str := r.buf + ""
+            body := cur_str[body_start:body_start + content_len]
+            r.buf = cur_str[body_start + content_len:cur_str.len]
+            << body
+        }
+        chunk := os_fd_read(0, 4096) >>> (err) {
+            << ""
+        }
+        if chunk.len == 0 {
+            << ""
+        }
+        r.buf = r.buf + chunk
+    }
+    << ""
+}
+
+fn file_exists(path string) bool {
+    os_stat(path + "") >>> (err) {
+        << false
+    }
+    << true
+}
+
+fn find_xu_compiler() string {
+    // 1. Explicit environment variable XU
+    env_xu := os.getenv("XU")
+    if env_xu.len > 0 && file_exists(env_xu + "") {
+        << env_xu
+    }
+    // 2. Look beside current executable
+    argv := args()
+    if argv.len > 0 {
+        self_path := argv[0]
+        $cut := 0 - 1
+        for i in 0:self_path.len {
+            if self_path[i] == 47 || self_path[i] == 92 {
+                cut = i
+            }
+        }
+        if cut >= 0 {
+            dir := self_path[0:cut]
+            $cand := dir + "/xu"
+            if xu_target_os() == 2 {
+                cand = dir + "\\xu.exe"
+            }
+            if cand.len > 0 && file_exists(cand + "") {
+                << cand
+            }
+        }
+    }
+    // 3. Fallback to ./bin/xu in current working directory
+    $local_bin := "./bin/xu"
+    if xu_target_os() == 2 {
+        local_bin = ".\\bin\\xu.exe"
+    }
+    if file_exists(local_bin + "") {
+        << local_bin
+    }
+    // 4. Look in PATH
+    found := exec.look_path("xu") >>> (err) {
+        << "xu"
+    }
+    << found
+}
+
+fn source_is_library(src string) bool {
+    lines := strings.split(&src, "\n")
+    for i in 0:lines.len {
+        line := strings.trim_space(&lines[i])
+        if line.len == 0 || strings.has_prefix(&line, "//") {
+            ->
+        }
+        if !strings.has_prefix(&line, "@") {
+            << false
+        }
+        if line == "@main" {
+            << false
+        }
+        if line.len > 5 && strings.has_prefix(&line, "@main") && (line[5] == 32 || line[5] == 9) {
+            << false
+        }
+        << true
+    }
+    << false
+}
+
+fn check_document_diags(uri string, cache &DocCache, xu_bin string, intro $&IntrospectSession, force bool) string {
+    path := intro_doc_path(uri + "")
+    raw_out := intro.ensure_loaded(uri + "", cache, xu_bin + "", force)
+    << parse_diagnostics_json_for(raw_out, uri + "", path + "")
+}
+
+fn publish_diags_for(uri string, cache &DocCache, xu_bin string, intro $&IntrospectSession, force bool) {
+    diags_json := check_document_diags(uri + "", cache, xu_bin + "", intro, force)
+    params := "{\"uri\":" + json_quote_str(uri + "") + ",\"diagnostics\":" + diags_json + "}"
+    send_notification("textDocument/publishDiagnostics", params)
+}
+
+fn handle_formatting(uri string, cache &DocCache) string {
+    src := cache.get(uri + "")
+    if src.len == 0 {
+        << "[]"
+    }
+    src_clone := src + ""
+    fname := uri_to_path(uri + "")
+    formatted := format.source_try(src_clone, fname) >>> (err) {
+        << "[]"
+    }
+    if formatted.len == 0 || formatted == src {
+        << "[]"
+    }
+    esc_formatted := json_quote_str(formatted)
+    // Replace whole document (from line 0 col 0 to line 1000000 col 0)
+    << "[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":1000000,\"character\":0}},\"newText\":" + esc_formatted + "}]"
+}
+
+fn is_ident_char(c int) bool {
+    if c >= 97 && c <= 122 { << true } // a-z
+    if c >= 65 && c <= 90 { << true }  // A-Z
+    if c >= 48 && c <= 57 { << true }  // 0-9
+    if c == 95 { << true }             // _
+    << false
+}
+
+fn extract_word_at(line string, col int) string {
+    if line.len == 0 || col < 0 || col > line.len {
+        << ""
+    }
+    if col == line.len || !is_ident_char(line[col]) {
+        if col > 0 && is_ident_char(line[col - 1]) {
+            // Cursor might be right after the word
+            $s := col - 1
+            while s > 0 && is_ident_char(line[s - 1]) {
+                s = s - 1
+            }
+            << line[s:col]
+        }
+        << ""
+    }
+    $start := col
+    while start > 0 && is_ident_char(line[start - 1]) {
+        start = start - 1
+    }
+    $end := col
+    while end < line.len && is_ident_char(line[end]) {
+        end = end + 1
+    }
+    << line[start:end]
+}
+
+fn extract_member_access_at(line string, col int) MemberAccess {
+    if line.len == 0 || col < 0 || col >= line.len {
+        << MemberAccess{has_member: false, pkg: "", member: ""}
+    }
+    word := extract_word_at(line + "", col)
+    if word.len == 0 {
+        << MemberAccess{has_member: false, pkg: "", member: ""}
+    }
+    $start_col := col
+    if start_col >= line.len || !is_ident_char(line[start_col]) {
+        if start_col > 0 && is_ident_char(line[start_col - 1]) {
+            start_col = start_col - 1
+        }
+    }
+    while start_col > 0 && is_ident_char(line[start_col - 1]) {
+        start_col = start_col - 1
+    }
+    end_col := start_col + word.len
+
+    // Case 1: Cursor is on member (e.g. `split` in `strings.split`)
+    if start_col > 0 && line[start_col - 1] == 46 { // '.'
+        pkg := extract_word_at(line + "", start_col - 2)
+        if pkg.len > 0 {
+            << MemberAccess{has_member: true, pkg: pkg, member: word}
+        }
+    }
+
+    // Case 2: Cursor is on package (e.g. `strings` in `strings.split`)
+    if end_col < line.len && line[end_col] == 46 { // '.'
+        mem := extract_word_at(line + "", end_col + 1)
+        if mem.len > 0 {
+            << MemberAccess{has_member: true, pkg: word, member: mem}
+        }
+    }
+
+    << MemberAccess{has_member: false, pkg: "", member: ""}
+}
+
+fn find_symbol_in_lines(lines []string, word string) SymbolLoc {
+    fn_target1 := "fn " + word + "("
+    fn_target2 := "fn " + word + "#"
+    pub_fn_target := "pub fn " + word + "("
+    pub_fn_target2 := "pub fn " + word + "#"
+    struct_target := "struct " + word
+    pub_struct_target := "pub struct " + word
+    enum_target := "enum " + word
+    pub_enum_target := "pub enum " + word
+    const_target := "const " + word
+    pub_const_target := "pub const " + word
+    fn_method_target := " " + word + "("
+
+    for i in 0:lines.len {
+        l := lines[i]
+        trimmed_l := strings.trim_space(&l)
+        if trimmed_l.len == 0 || strings.has_prefix(&trimmed_l, "//") {
+            ->
+        }
+        $def_col := -1
+        idx1 := strings.index_of(&l, fn_target1)
+        idx2 := strings.index_of(&l, fn_target2)
+        idx_pfn := strings.index_of(&l, pub_fn_target)
+        idx_pfn2 := strings.index_of(&l, pub_fn_target2)
+        idx_pst := strings.index_of(&l, pub_struct_target)
+        idx_st := strings.index_of(&l, struct_target)
+        idx_pen := strings.index_of(&l, pub_enum_target)
+        idx_en := strings.index_of(&l, enum_target)
+        idx_pco := strings.index_of(&l, pub_const_target)
+        idx_co := strings.index_of(&l, const_target)
+        if idx1 >= 0 && (idx1 == 0 || !is_ident_char(l[idx1 - 1])) {
+            def_col = idx1 + 3
+        } else if idx2 >= 0 && (idx2 == 0 || !is_ident_char(l[idx2 - 1])) {
+            def_col = idx2 + 3
+        } else if idx_pfn >= 0 && (idx_pfn == 0 || !is_ident_char(l[idx_pfn - 1])) {
+            def_col = idx_pfn + 7
+        } else if idx_pfn2 >= 0 && (idx_pfn2 == 0 || !is_ident_char(l[idx_pfn2 - 1])) {
+            def_col = idx_pfn2 + 7
+        } else if word_match_at(&l, idx_pst, 11, word.len) {
+            def_col = idx_pst + 11
+        } else if word_match_at(&l, idx_st, 7, word.len) {
+            def_col = idx_st + 7
+        } else if word_match_at(&l, idx_pen, 9, word.len) {
+            def_col = idx_pen + 9
+        } else if word_match_at(&l, idx_en, 5, word.len) {
+            def_col = idx_en + 5
+        } else if word_match_at(&l, idx_pco, 10, word.len) {
+            def_col = idx_pco + 10
+        } else if word_match_at(&l, idx_co, 6, word.len) {
+            def_col = idx_co + 6
+        } else if strings.has_prefix(&trimmed_l, "fn (") || strings.has_prefix(&trimmed_l, "pub fn (") {
+            if strings.contains(&l, fn_method_target) {
+                idx_m := strings.index_of(&l, fn_method_target)
+                def_col = idx_m + 1
+            }
+        }
+
+        if def_col >= 0 {
+            $doc_lines := []string{}
+            $k := i - 1
+            while k >= 0 {
+                prev := strings.trim_space(&lines[k])
+                if strings.has_prefix(&prev, "//") {
+                    doc_lines.push(prev)
+                    k = k - 1
+                } else {
+                    <-
+                }
+            }
+            decl_line := strings.trim_space(&l)
+            $md := "```xu\n" + decl_line + "\n```"
+            if doc_lines.len > 0 {
+                md = md + "\n"
+                $idx := doc_lines.len - 1
+                while idx >= 0 {
+                    c_line := doc_lines[idx]
+                    $stripped := ""
+                    if strings.has_prefix(&c_line, "// ") {
+                        stripped = c_line[3:c_line.len]
+                    } else if strings.has_prefix(&c_line, "//") {
+                        stripped = c_line[2:c_line.len]
+                    } else {
+                        stripped = c_line
+                    }
+                    md = md + "\n" + stripped
+                    idx = idx - 1
+                }
+            }
+            << SymbolLoc{found: true, line: i, col: def_col, hover_md: md}
+        }
+    }
+    << SymbolLoc{found: false, line: 0, col: 0, hover_md: ""}
+}
+
+fn is_keyword(w string) bool {
+    raw := "fn struct enum pub const if else for in while match xu select as is int string bool f64 f32 byte u8 i8 i16 u16 i32 u32 u64 c_ptr c_char c_schar c_uchar c_short c_ushort c_int c_uint c_long c_ulong c_longlong c_ulonglong c_size c_ssize c_float c_double c_bool cstr c_void chan map"
+    kws := strings.split(&raw, " ")
+    for i in 0:kws.len {
+        if kws[i] == w {
+            << true
+        }
+    }
+    << false
+}
+
+fn is_valid_ident(w string) bool {
+    if w.len == 0 {
+        << false
+    }
+    c0 := w[0]
+    if c0 >= 48 && c0 <= 57 {
+        << false
+    }
+    for i in 0:w.len {
+        if !is_ident_char(w[i]) {
+            << false
+        }
+    }
+    if is_keyword(w + "") {
+        << false
+    }
+    << true
+}
+
+fn strip_line_comment(line string) string {
+    if line.len == 0 {
+        << ""
+    }
+    trimmed := strings.trim_space(&line)
+    if strings.has_prefix(&trimmed, "//") {
+        << ""
+    }
+    $in_str := false
+    $in_raw := false
+    $escaped := false
+    $cut := line.len
+    for i in 0:line.len {
+        c := line[i]
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if c == 92 {
+                escaped = true
+            } else if c == 34 {
+                in_str = false
+            }
+            ->
+        }
+        if in_raw {
+            if c == 96 {
+                in_raw = false
+            }
+            ->
+        }
+        if c == 34 { // '"'
+            in_str = true
+        } else if c == 96 { // '`'
+            in_raw = true
+        } else if c == 47 && i + 1 < line.len && line[i + 1] == 47 {
+            cut = i
+            <-
+        }
+    }
+    << line[0:cut]
+}
+
+fn advance_code_scan_line(l &string, in_raw $&bool, word &string, skip_dot bool, out_cols $&[]int, out_delta $&int) {
+    $i := 0
+    n := l.len
+    $in_str := false
+    $interp := 0
+    while i < n {
+        c := (*l)[i] & 255
+        if *in_raw {
+            if c == 96 { *in_raw = false }
+            i = i + 1
+            ->
+        }
+        if in_str && interp == 0 {
+            if c == 92 {
+                i = i + 2
+                ->
+            }
+            if c == 34 {
+                in_str = false
+                i = i + 1
+                ->
+            }
+            if c == 36 && i + 1 < n && ((*l)[i + 1] & 255) == 123 {
+                interp = 1
+                i = i + 2
+                ->
+            }
+            i = i + 1
+            ->
+        }
+        if c == 96 {
+            *in_raw = true
+            i = i + 1
+            ->
+        }
+        if c == 34 {
+            in_str = true
+            i = i + 1
+            ->
+        }
+        if c == 39 {
+            if i + 3 < n && ((*l)[i + 1] & 255) == 92 && ((*l)[i + 3] & 255) == 39 {
+                i = i + 4
+                ->
+            }
+            if i + 2 < n && ((*l)[i + 2] & 255) == 39 {
+                i = i + 3
+                ->
+            }
+        }
+        if c == 47 && i + 1 < n && ((*l)[i + 1] & 255) == 47 {
+            <-
+        }
+        if c == 123 {
+            if interp > 0 { interp = interp + 1 } else { *out_delta = *out_delta + 1 }
+            i = i + 1
+            ->
+        }
+        if c == 125 {
+            if interp > 0 { interp = interp - 1 } else { *out_delta = *out_delta - 1 }
+            i = i + 1
+            ->
+        }
+        if is_ident_char(c) {
+            start := i
+            $end_p := i + 1
+            while end_p < n && is_ident_char((*l)[end_p] & 255) {
+                end_p = end_p + 1
+            }
+            if word.len > 0 && end_p - start == word.len && (*l)[start:end_p] == *word {
+                if !skip_dot || start == 0 || ((*l)[start - 1] & 255) != 46 {
+                    out_cols.push(start)
+                }
+            }
+            i = end_p
+            ->
+        }
+        i = i + 1
+    }
+}
+
+fn find_ident_occurrences_in_line(raw_line string, word string) []int {
+    $cols := []int{}
+    $in_raw := false
+    $delta := 0
+    advance_code_scan_line(&raw_line, $&in_raw, &word, false, $&cols, $&delta)
+    << cols
+}
+
+fn handle_definition(uri string, cache &DocCache, xu_bin string, intro $&IntrospectSession, line int, col int) string {
+    src := cache.get(uri + "")
+    if src.len == 0 {
+        << "null"
+    }
+    lines := strings.split(&src, "\n")
+    if line < 0 || line >= lines.len {
+        << "null"
+    }
+    current_line := lines[line]
+    cur_path := uri_to_path(uri + "")
+    cur_dir := dir_of(cur_path + "")
+    stdlib_root := find_stdlib_root(xu_bin + "")
+
+    // Compiler-backed semantic definition via resident `xu introspect`.
+    raw_def := intro.query_definition(uri + "", cache, xu_bin + "", line + 1, col + 1)
+    if strings.has_prefix(&raw_def, "{") {
+        ddoc := json.parse(&raw_def)
+        if ddoc.ok() {
+            dr := ddoc.root()
+            fn_node := ddoc.get(dr, "found")
+            if fn_node >= 0 && ddoc.is_bool(fn_node) && ddoc.text(fn_node) == "true" {
+                tf_node := ddoc.get(dr, "file")
+                tl_node := ddoc.get(dr, "line")
+                tc_node := ddoc.get(dr, "col")
+                if tf_node >= 0 && tl_node >= 0 && tc_node >= 0 {
+                    tfile := ddoc.text(tf_node)
+                    $tl := ddoc.number_int(tl_node)
+                    $tc := ddoc.number_int(tc_node)
+                    if tl > 0 { tl = tl - 1 }
+                    if tc > 0 { tc = tc - 1 }
+                    turi := path_to_uri(tfile)
+                    << "{\"uri\":" + json_quote_str(turi) + ",\"range\":{\"start\":{\"line\":" + str(tl) + ",\"character\":" + str(tc) + "},\"end\":{\"line\":" + str(tl) + ",\"character\":" + str(tc + 1) + "}}}"
+                }
+            }
+        }
+    }
+
+    // Case 1: Import statement `#module/path`
+    trimmed_line := strings.trim_space(&current_line)
+    if strings.has_prefix(&trimmed_line, "#") {
+        $mod_spec := trimmed_line[1:trimmed_line.len]
+        as_idx := strings.index_of(&mod_spec, " as ")
+        if as_idx >= 0 {
+            mod_spec = mod_spec[0:as_idx]
+        }
+        mod_path := strings.trim_space(&mod_spec)
+        if mod_path.len > 0 {
+            target_f := resolve_module_file(mod_path + "", cur_dir + "", stdlib_root + "")
+            if target_f.len > 0 {
+                target_uri := path_to_uri(target_f)
+                << "{\"uri\":" + json_quote_str(target_uri) + ",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}}}"
+            }
+        }
+    }
+
+    // Case 2: Member access `pkg.member`
+    ma := extract_member_access_at(current_line + "", col)
+    if ma.has_member {
+        pkg_dir := resolve_pkg_dir(src + "", ma.pkg + "", cur_dir + "", stdlib_root + "")
+        if pkg_dir.len > 0 {
+            pkg_files := list_xu_files(pkg_dir + "")
+            for pfi in 0:pkg_files.len {
+                f_path := pkg_dir + "/" + pkg_files[pfi]
+                f_content := read_file(f_path + "") >>> (err) {
+                    ->
+                }
+                f_lines := strings.split(&f_content, "\n")
+                loc := find_symbol_in_lines(f_lines, ma.member + "")
+                if loc.found {
+                    target_uri := path_to_uri(f_path)
+                    end_col := loc.col + ma.member.len
+                    << "{\"uri\":" + json_quote_str(target_uri) + ",\"range\":{\"start\":{\"line\":" + str(loc.line) + ",\"character\":" + str(loc.col) + "},\"end\":{\"line\":" + str(loc.line) + ",\"character\":" + str(end_col) + "}}}"
+                }
+            }
+        }
+    }
+
+    word := extract_word_at(current_line, col)
+    if word.len == 0 {
+        << "null"
+    }
+
+    // Case 3: Current file
+    loc_cur := find_symbol_in_lines(lines, word + "")
+    if loc_cur.found {
+        target_uri := uri + ""
+        end_col := loc_cur.col + word.len
+        << "{\"uri\":" + json_quote_str(target_uri) + ",\"range\":{\"start\":{\"line\":" + str(loc_cur.line) + ",\"character\":" + str(loc_cur.col) + "},\"end\":{\"line\":" + str(loc_cur.line) + ",\"character\":" + str(end_col) + "}}}"
+    }
+
+    // Case 4: Sibling files in same package directory
+    sib_files := list_xu_files(cur_dir + "")
+    for sfi in 0:sib_files.len {
+        sf := sib_files[sfi]
+        full_sf := cur_dir + "/" + sf
+        if full_sf != cur_path {
+            sf_content := read_file(full_sf + "") >>> (err) {
+                ->
+            }
+            sf_lines := strings.split(&sf_content, "\n")
+            loc_sib := find_symbol_in_lines(sf_lines, word + "")
+            if loc_sib.found {
+                target_uri := path_to_uri(full_sf)
+                end_col := loc_sib.col + word.len
+                << "{\"uri\":" + json_quote_str(target_uri) + ",\"range\":{\"start\":{\"line\":" + str(loc_sib.line) + ",\"character\":" + str(loc_sib.col) + "},\"end\":{\"line\":" + str(loc_sib.line) + ",\"character\":" + str(end_col) + "}}}"
+            }
+        }
+    }
+
+    << "null"
+}
+
+fn builtin_hover(word string) string {
+    if word == "println" {
+        << "```xu\nfn println(val any)\n```\nPrints value representation to stdout followed by a newline."
+    }
+    if word == "eprintln" {
+        << "```xu\nfn eprintln(val any)\n```\nPrints value representation to stderr followed by a newline."
+    }
+    if word == "print" {
+        << "```xu\nfn print(s string)\n```\nPrints string to stdout without a newline."
+    }
+    if word == "assert" {
+        << "```xu\nfn assert(cond bool, msg string)\n```\nPanics if condition evaluates to false."
+    }
+    if word == "str" {
+        << "```xu\nfn str(val any) string\n```\nConverts integer, float, bool, or byte to string."
+    }
+    if word == "now_ns" {
+        << "```xu\nfn now_ns() int\n```\nReturns current monotonic wall-clock timestamp in nanoseconds."
+    }
+    if word == "args" {
+        << "```xu\nfn args() []string\n```\nReturns command-line arguments slice."
+    }
+    if word == "read_file" {
+        << "```xu\nfn read_file(path string) string // throws\n```\nReads file contents into string; handle errors with `>>> (err) { ... }`."
+    }
+    if word == "write_file" {
+        << "```xu\nfn write_file(path string, data string) int // throws\n```\nWrites data to path; handle errors with `>>> (err) { ... }`."
+    }
+    if word == "read_dir" {
+        << "```xu\nfn read_dir(path string) []string // throws\n```\nReturns directory entries; handle errors with `>>> (err) { ... }`."
+    }
+    if word == "parse_int" {
+        << "```xu\nfn parse_int(s string) int // throws\n```\nParses decimal integer string into int."
+    }
+    if word == "parse_float" {
+        << "```xu\nfn parse_float(s string) f64 // throws\n```\nParses floating point string into f64."
+    }
+    if word == "int" {
+        << "```xu\nprimitive type int\n```\n64-bit signed integer."
+    }
+    if word == "string" {
+        << "```xu\nprimitive type string\n```\nImmutable UTF-8 byte sequence with O(1) length."
+    }
+    if word == "bool" {
+        << "```xu\nprimitive type bool\n```\nBoolean type (`true` or `false`)."
+    }
+    if word == "f64" {
+        << "```xu\nprimitive type f64\n```\n64-bit IEEE 754 double precision floating point."
+    }
+    if word == "byte" || word == "u8" {
+        << "```xu\nprimitive type " + word + "\n```\n8-bit unsigned integer."
+    }
+    if word == "i32" {
+        << "```xu\nprimitive type i32\n```\n32-bit signed integer."
+    }
+    if word == "u32" {
+        << "```xu\nprimitive type u32\n```\n32-bit unsigned integer."
+    }
+    if word == "i8" {
+        << "```xu\nprimitive type i8\n```\n8-bit signed integer."
+    }
+    if word == "i16" {
+        << "```xu\nprimitive type i16\n```\n16-bit signed integer."
+    }
+    if word == "u16" {
+        << "```xu\nprimitive type u16\n```\n16-bit unsigned integer."
+    }
+    if word == "i64" {
+        << "```xu\nprimitive type i64\n```\n64-bit signed integer."
+    }
+    if word == "u64" {
+        << "```xu\nprimitive type u64\n```\n64-bit unsigned integer."
+    }
+    if word == "isize" {
+        << "```xu\nprimitive type isize\n```\nPointer-sized signed integer."
+    }
+    if word == "usize" {
+        << "```xu\nprimitive type usize\n```\nPointer-sized unsigned integer."
+    }
+    if word == "f32" {
+        << "```xu\nprimitive type f32\n```\n32-bit IEEE 754 floating-point number."
+    }
+    if word == "c_ptr" {
+        << "```xu\nprimitive type c_ptr\n```\nOpaque C pointer (`void*`) for C FFI interop."
+    }
+    if word == "c_char" || word == "c_schar" || word == "c_uchar" || word == "c_short" || word == "c_ushort" || word == "c_int" || word == "c_uint" || word == "c_long" || word == "c_ulong" || word == "c_longlong" || word == "c_ulonglong" || word == "c_size" || word == "c_ssize" || word == "c_float" || word == "c_double" || word == "c_bool" || word == "cstr" || word == "c_void" {
+        << "```xu\nC FFI type " + word + "\n```\nTarget-ABI C interop type alias (`#ffi` / `extern \"C\"`)."
+    }
+    if word == "extern" {
+        << "```xu\nextern \"C\" [link \"lib\"] fn name(params...) Ret\n```\nDeclares an external C ABI function or global symbol."
+    }
+    if word == "unsafe" {
+        << "```xu\nunsafe { ... } / unsafe fn name(...) ...\n```\nMarks a block or function permitted to invoke `extern \"C\"` and `unsafe` APIs."
+    }
+    if word == "repr" {
+        << "```xu\n@repr(\"C\") struct Name { ... }\n```\nSelects standard C struct/union memory layout for FFI."
+    }
+    if word == "c_callback" {
+        << "```xu\nc_callback(fn_name) c_ptr\n```\nReturns a C-ABI function pointer (`c_ptr`) invoking the given Xu callback."
+    }
+    if word == "fn" {
+        << "```xu\nfn name(params...) RetType { ... }\n```\nDeclares a function or method."
+    }
+    if word == "struct" {
+        << "```xu\nstruct Name { fields... }\n```\nDeclares a composite struct type (value semantics, zero-GC)."
+    }
+    if word == "enum" {
+        << "```xu\nenum Name { Variants... }\n```\nDeclares an algebraic enumeration type."
+    }
+    if word == "pub" {
+        << "```xu\npub ...\n```\nExports a declaration outside of the current module."
+    }
+    if word == "const" {
+        << "```xu\nconst Name = val\n```\nDeclares a compile-time constant."
+    }
+    if word == "xu" {
+        << "```xu\nxu fn_call()\n```\nSpawns an asynchronous concurrent goroutine."
+    }
+    if word == "select" {
+        << "```xu\nselect { ch <- v { ... } x := <-ch { ... } else { ... } }\n```\nMultiplexes asynchronous channel operations."
+    }
+    if word == "match" {
+        << "```xu\nmatch expr { pat => { ... } }\n```\nPattern matching control flow."
+    }
+    << ""
+}
+
+fn extract_hover_doc_tail(hover_md string) string {
+    if hover_md.len <= 6 {
+        << ""
+    }
+    rest := hover_md[6:hover_md.len]
+    end_idx := strings.index_of(&rest, "\n```")
+    if end_idx < 0 {
+        << ""
+    }
+    after := end_idx + 4
+    if after >= rest.len {
+        << ""
+    }
+    << rest[after:rest.len]
+}
+
+fn handle_hover(uri string, cache &DocCache, xu_bin string, intro $&IntrospectSession, line int, col int) string {
+    src := cache.get(uri + "")
+    if src.len == 0 {
+        << "null"
+    }
+    lines := strings.split(&src, "\n")
+    if line < 0 || line >= lines.len {
+        << "null"
+    }
+    current_line := lines[line]
+    cur_path := uri_to_path(uri + "")
+    cur_dir := dir_of(cur_path + "")
+    stdlib_root := find_stdlib_root(xu_bin + "")
+    word := extract_word_at(current_line + "", col)
+
+    // 0. Compiler-backed semantic hover via resident `xu introspect` (locals, fields, calls).
+    raw_hov := intro.query_hover(uri + "", cache, xu_bin + "", line + 1, col + 1)
+    if strings.has_prefix(&raw_hov, "{") {
+        hdoc := json.parse(&raw_hov)
+        if hdoc.ok() {
+            hr := hdoc.root()
+            fn_node := hdoc.get(hr, "found")
+            md_node := hdoc.get(hr, "markdown")
+            if fn_node >= 0 && hdoc.is_bool(fn_node) && hdoc.text(fn_node) == "true" && md_node >= 0 && hdoc.is_string(md_node) {
+                md_val := hdoc.text(md_node)
+                if md_val.len > 0 {
+                    $out_md := md_val + ""
+                    if word.len > 0 && !strings.has_prefix(&out_md, "```xu\n(local)") && !strings.has_prefix(&out_md, "```xu\n(field)") {
+                        loc_doc := find_symbol_in_lines(~lines, word + "")
+                        if loc_doc.found {
+                            doc_tail := extract_hover_doc_tail(loc_doc.hover_md)
+                            if doc_tail.len > 0 {
+                                out_md = out_md + doc_tail
+                            }
+                        }
+                    }
+                    << "{\"contents\":{\"kind\":\"markdown\",\"value\":" + json_quote_str(out_md) + "}}"
+                }
+            }
+        }
+    }
+
+    // 1. Member access hover first (e.g. strings.split or pkg.str) so builtins don't shadow pkg members
+    ma := extract_member_access_at(current_line + "", col)
+    if ma.has_member {
+        pkg_dir := resolve_pkg_dir(src + "", ma.pkg + "", cur_dir + "", stdlib_root + "")
+        if pkg_dir.len > 0 {
+            pkg_files := list_xu_files(pkg_dir + "")
+            for pfi in 0:pkg_files.len {
+                f_path := pkg_dir + "/" + pkg_files[pfi]
+                f_content := read_file(f_path + "") >>> (err) {
+                    ->
+                }
+                f_lines := strings.split(&f_content, "\n")
+                loc := find_symbol_in_lines(f_lines, ma.member + "")
+                if loc.found && loc.hover_md.len > 0 {
+                    esc := json_quote_str(loc.hover_md)
+                    << "{\"contents\":{\"kind\":\"markdown\",\"value\":" + esc + "}}"
+                }
+            }
+        }
+    }
+
+    // 2. Built-in keywords, primitives and functions
+    if word.len > 0 {
+        b_hover := builtin_hover(word + "")
+        if b_hover.len > 0 {
+            esc := json_quote_str(b_hover)
+            << "{\"contents\":{\"kind\":\"markdown\",\"value\":" + esc + "}}"
+        }
+    }
+
+    if word.len == 0 {
+        << "null"
+    }
+
+    // 3. User-defined symbol in current file
+    loc_cur := find_symbol_in_lines(lines, word + "")
+    if loc_cur.found && loc_cur.hover_md.len > 0 {
+        esc := json_quote_str(loc_cur.hover_md)
+        << "{\"contents\":{\"kind\":\"markdown\",\"value\":" + esc + "}}"
+    }
+
+    // 4. Sibling files in the same directory
+    sib_files := list_xu_files(cur_dir + "")
+    for sfi in 0:sib_files.len {
+        sf := sib_files[sfi]
+        full_sf := cur_dir + "/" + sf
+        if full_sf != cur_path {
+            sf_content := read_file(full_sf + "") >>> (err) {
+                ->
+            }
+            sf_lines := strings.split(&sf_content, "\n")
+            loc_sib := find_symbol_in_lines(sf_lines, word + "")
+            if loc_sib.found && loc_sib.hover_md.len > 0 {
+                esc := json_quote_str(loc_sib.hover_md)
+                << "{\"contents\":{\"kind\":\"markdown\",\"value\":" + esc + "}}"
+            }
+        }
+    }
+
+    << "null"
+}
+
+fn handle_references(uri string, cache &DocCache, line int, col int) string {
+    src := cache.get(uri + "")
+    if src.len == 0 {
+        << "[]"
+    }
+    lines := strings.split(&src, "\n")
+    if line < 0 || line >= lines.len {
+        << "[]"
+    }
+    word := extract_word_at(lines[line], col)
+    if !is_valid_ident(word + "") {
+        << "[]"
+    }
+
+    $items := []string{}
+    target_uri_q := json_quote_str(uri + "")
+
+    // 1. Scan current file
+    for i in 0:lines.len {
+        l := lines[i]
+        cols := find_ident_occurrences_in_line(l + "", word + "")
+        for j in 0:cols.len {
+            c := cols[j]
+            end_c := c + word.len
+            item := "{\"uri\":" + target_uri_q + ",\"range\":{\"start\":{\"line\":" + str(i) + ",\"character\":" + str(c) + "},\"end\":{\"line\":" + str(i) + ",\"character\":" + str(end_c) + "}}}"
+            items.push(item)
+        }
+    }
+
+    // 2. Scan sibling .xu files in same directory
+    cur_path := uri_to_path(uri + "")
+    cur_dir := dir_of(cur_path + "")
+    sib_files := list_xu_files(cur_dir + "")
+    for si in 0:sib_files.len {
+        sf := sib_files[si]
+        full_sf := cur_dir + "/" + sf
+        if full_sf != cur_path {
+            sf_content := read_file(full_sf + "") >>> (err) {
+                ->
+            }
+            sf_uri_q := json_quote_str(path_to_uri(full_sf))
+            sf_lines := strings.split(&sf_content, "\n")
+            for i2 in 0:sf_lines.len {
+                l2 := sf_lines[i2]
+                cols2 := find_ident_occurrences_in_line(l2 + "", word + "")
+                for j2 in 0:cols2.len {
+                    c2 := cols2[j2]
+                    end_c2 := c2 + word.len
+                    item2 := "{\"uri\":" + sf_uri_q + ",\"range\":{\"start\":{\"line\":" + str(i2) + ",\"character\":" + str(c2) + "},\"end\":{\"line\":" + str(i2) + ",\"character\":" + str(end_c2) + "}}}"
+                    items.push(item2)
+                }
+            }
+        }
+    }
+
+    << join_json_array(&items)
+}
+
+fn cursor_word_in_code(lines &[]string, line int, col int, word &string) bool {
+    $in_raw := false
+    $dummy := []int{}
+    $delta := 0
+    empty := ""
+    for i in 0:line {
+        advance_code_scan_line(&lines[i], $&in_raw, &empty, false, $&dummy, $&delta)
+    }
+    $cols := []int{}
+    advance_code_scan_line(&lines[line], $&in_raw, word, false, $&cols, $&delta)
+    for k in 0:cols.len {
+        c := cols[k]
+        if col >= c && col <= c + word.len {
+            << true
+        }
+    }
+    << false
+}
+
+fn collect_fn_spans(lines &[]string, starts $&[]int, ends $&[]int) {
+    $in_raw := false
+    $depth := 0
+    $fn_start := -1
+    $empty_cols := []int{}
+    empty := ""
+    for i in 0:lines.len {
+        prev_depth := depth
+        $delta := 0
+        $tr := strings.trim_space(&lines[i])
+        if prev_depth == 0 && (strings.has_prefix(&tr, "fn ") || strings.has_prefix(&tr, "pub fn ") || strings.has_prefix(&tr, "unsafe fn ") || strings.has_prefix(&tr, "pub unsafe fn ")) {
+            fn_start = i
+        }
+        advance_code_scan_line(&lines[i], $&in_raw, &empty, false, $&empty_cols, $&delta)
+        depth = depth + delta
+        if fn_start >= 0 && depth <= 0 && (delta != 0 || prev_depth > 0) {
+            starts.push(fn_start)
+            ends.push(i)
+            fn_start = -1
+            depth = 0
+        }
+    }
+}
+
+fn header_decl_fn_name(line &string) string {
+    $s := strings.trim_space(line)
+    if strings.has_prefix(&s, "pub ") {
+        tail := s[4:s.len]
+        s = strings.trim_space(&tail)
+    }
+    if strings.has_prefix(&s, "unsafe ") {
+        tail := s[7:s.len]
+        s = strings.trim_space(&tail)
+    }
+    if !strings.has_prefix(&s, "fn ") { << "" }
+    $p := 3
+    while p < s.len && (s[p] & 255) == 32 { p = p + 1 }
+    if p < s.len && (s[p] & 255) == 40 {
+        $par := 1
+        p = p + 1
+        while p < s.len && par > 0 {
+            ch := s[p] & 255
+            if ch == 40 { par = par + 1 } else if ch == 41 { par = par - 1 }
+            p = p + 1
+        }
+        while p < s.len && (s[p] & 255) == 32 { p = p + 1 }
+    }
+    $end_n := p
+    while end_n < s.len && is_ident_char(s[end_n] & 255) { end_n = end_n + 1 }
+    if end_n > p { << s[p:end_n] }
+    << ""
+}
+
+fn is_fn_param_or_local(lines &[]string, fn_start int, fn_end int, word &string) bool {
+    // Check receiver and parameters on fn header line(s) up to '{'.
+    $hdr := ""
+    for i in fn_start:(fn_end + 1) {
+        $cols := []int{}
+        $delta := 0
+        $dummy_raw := false
+        hdr = hdr + " " + lines[i]
+        advance_code_scan_line(&lines[i], $&dummy_raw, word, false, $&cols, $&delta)
+        if delta > 0 { <- }
+    }
+    // Find '(' after receiver/name, and check parameter & receiver first-identifiers.
+    $p := strings.index_of(&hdr, "(")
+    while p >= 0 {
+        // Parse comma-separated items inside (...)
+        $q := p + 1
+        $expect_name := true
+        $par_depth := 0
+        while q < hdr.len {
+            ch := hdr[q] & 255
+            if ch == 40 {
+                par_depth = par_depth + 1
+                q = q + 1
+                ->
+            }
+            if ch == 41 {
+                if par_depth == 0 { <- }
+                par_depth = par_depth - 1
+                q = q + 1
+                ->
+            }
+            if ch == 44 && par_depth == 0 {
+                expect_name = true
+                q = q + 1
+                ->
+            }
+            if expect_name && is_ident_char(ch) {
+                $e := q + 1
+                while e < hdr.len && is_ident_char(hdr[e] & 255) { e = e + 1 }
+                nm := hdr[q:e]
+                if nm == *word { << true }
+                expect_name = false
+                q = e
+                ->
+            }
+            q = q + 1
+        }
+        // Only check second '(' if the first '(' was a method receiver before the fn name.
+        if q + 1 >= hdr.len { <- }
+        rest := hdr[q + 1:hdr.len]
+        rt := strings.trim_space(&rest)
+        $r0 := 0
+        while r0 < rt.len && is_ident_char(rt[r0] & 255) { r0 = r0 + 1 }
+        if r0 > 0 && r0 < rt.len && ((rt[r0] & 255) == 40 || (rt[r0] & 255) == 35) {
+            op_idx := strings.index_of(&rest, "(")
+            if op_idx >= 0 { p = q + 1 + op_idx } else { <- }
+        } else {
+            <-
+        }
+    }
+    // Check local declarations inside [fn_start, fn_end]: `word :=`, `$word :=`, `for word in`, `>>> (word)`.
+    $in_raw := false
+    for i in fn_start:(fn_end + 1) {
+        $cols := []int{}
+        $delta := 0
+        l := &lines[i]
+        advance_code_scan_line(l, $&in_raw, word, true, $&cols, $&delta)
+        for k in 0:cols.len {
+            c := cols[k]
+            $after := c + word.len
+            while after < l.len && ((*l)[after] & 255) == 32 { after = after + 1 }
+            if after + 1 < l.len && ((*l)[after] & 255) == 58 && ((*l)[after + 1] & 255) == 61 {
+                << true
+            }
+            if c >= 4 && (*l)[c - 4:c] == "for " {
+                << true
+            }
+            if c >= 1 && ((*l)[c - 1] & 255) == 40 && after < l.len && ((*l)[after] & 255) == 41 {
+                // `>>> (err)` catch binding
+                if strings.index_of(l, ">>>") >= 0 { << true }
+            }
+        }
+    }
+    << false
+}
+
+fn handle_prepare_rename(uri string, cache &DocCache, line int, col int) string {
+    src := cache.get(uri + "")
+    if src.len == 0 {
+        << "null"
+    }
+    lines := strings.split(&src, "\n")
+    if line < 0 || line >= lines.len {
+        << "null"
+    }
+    current_line := lines[line]
+    word := extract_word_at(current_line + "", col)
+    if !is_valid_ident(word + "") || !cursor_word_in_code(&lines, line, col, &word) {
+        << "null"
+    }
+
+    $start_col := col
+    if start_col >= current_line.len || !is_ident_char(current_line[start_col]) {
+        if start_col > 0 && is_ident_char(current_line[start_col - 1]) {
+            start_col = start_col - 1
+        }
+    }
+    while start_col > 0 && is_ident_char(current_line[start_col - 1]) {
+        start_col = start_col - 1
+    }
+    end_col := start_col + word.len
+    esc_ph := json_quote_str(word)
+    << "{\"range\":{\"start\":{\"line\":" + str(line) + ",\"character\":" + str(start_col) + "},\"end\":{\"line\":" + str(line) + ",\"character\":" + str(end_col) + "}},\"placeholder\":" + esc_ph + "}"
+}
+
+fn handle_rename(uri string, cache &DocCache, line int, col int, new_name string) string {
+    if !is_valid_ident(new_name + "") {
+        << "null"
+    }
+    src := cache.get(uri + "")
+    if src.len == 0 {
+        << "null"
+    }
+    lines := strings.split(&src, "\n")
+    if line < 0 || line >= lines.len {
+        << "null"
+    }
+    word := extract_word_at(lines[line], col)
+    if !is_valid_ident(word + "") || !cursor_word_in_code(&lines, line, col, &word) {
+        << "null"
+    }
+
+    $fn_starts := []int{}
+    $fn_ends := []int{}
+    collect_fn_spans(&lines, $&fn_starts, $&fn_ends)
+    $enc_idx := -1
+    for fi in 0:fn_starts.len {
+        if line >= fn_starts[fi] && line <= fn_ends[fi] {
+            enc_idx = fi
+            <-
+        }
+    }
+    $local_only := false
+    if enc_idx >= 0 {
+        fs_ln := fn_starts[enc_idx]
+        fe_ln := fn_ends[enc_idx]
+        fn_nm := header_decl_fn_name(&lines[fs_ln])
+        if !(line == fs_ln && word == fn_nm) {
+            if is_fn_param_or_local(&lines, fs_ln, fe_ln, &word) {
+                local_only = true
+            }
+        }
+    }
+
+    $edits := []string{}
+    esc_new := json_quote_str(new_name)
+    $in_raw := false
+    $dummy_delta := 0
+    $range_start := 0
+    $range_end := lines.len - 1
+    if local_only {
+        range_start = fn_starts[enc_idx]
+        range_end = fn_ends[enc_idx]
+        $skip_cols := []int{}
+        empty := ""
+        for i0 in 0:range_start {
+            advance_code_scan_line(&lines[i0], $&in_raw, &empty, false, $&skip_cols, $&dummy_delta)
+        }
+    }
+    for i in range_start:(range_end + 1) {
+        $cols := []int{}
+        advance_code_scan_line(&lines[i], $&in_raw, &word, local_only, $&cols, $&dummy_delta)
+        $shadowed := false
+        if !local_only {
+            for fi in 0:fn_starts.len {
+                fs2 := fn_starts[fi]
+                fe2 := fn_ends[fi]
+                if i >= fs2 && i <= fe2 {
+                    fn_nm := header_decl_fn_name(&lines[fs2])
+                    if !(i == fs2 && word == fn_nm) && is_fn_param_or_local(&lines, fs2, fe2, &word) {
+                        shadowed = true
+                    }
+                    <-
+                }
+            }
+        }
+        if shadowed { -> }
+        for j in 0:cols.len {
+            c := cols[j]
+            end_c := c + word.len
+            edit := "{\"range\":{\"start\":{\"line\":" + str(i) + ",\"character\":" + str(c) + "},\"end\":{\"line\":" + str(i) + ",\"character\":" + str(end_c) + "}},\"newText\":" + esc_new + "}"
+            edits.push(edit)
+        }
+    }
+
+    if edits.len == 0 {
+        << "null"
+    }
+    $edits_json := "["
+    for k in 0:edits.len {
+        if k > 0 {
+            edits_json = edits_json + ","
+        }
+        edits_json = edits_json + edits[k]
+    }
+    edits_json = edits_json + "]"
+
+    uri_key := json_quote_str(uri)
+    << "{\"changes\":{" + uri_key + ":" + edits_json + "}}"
+}
+
+fn extract_ident_after(s string, prefix string) string {
+    pre_len := prefix.len
+    idx := strings.index_of(&s, prefix)
+    if idx < 0 {
+        << ""
+    }
+    $start := idx + pre_len
+    while start < s.len && s[start] == 32 {
+        start = start + 1
+    }
+    $end := start
+    while end < s.len && is_ident_char(s[end]) {
+        end = end + 1
+    }
+    if end > start {
+        << s[start:end]
+    }
+    << ""
+}
+
+struct DeclSymbol {
+    name string
+    kind int
+    comp_kind int
+    is_pub bool
+    is_method bool
+    line int
+    col int
+    end_col int
+    line_len int
+    decl_line string
+}
+
+fn find_matching_paren(s string, open_idx int) int {
+    if open_idx < 0 || open_idx >= s.len || s[open_idx] != 40 {
+        << -1
+    }
+    $depth := 0
+    $in_str := false
+    $escaped := false
+    for i in open_idx:s.len {
+        c := s[i]
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if c == 92 {
+                escaped = true
+            } else if c == 34 {
+                in_str = false
+            }
+            ->
+        }
+        if c == 34 {
+            in_str = true
+        } else if c == 40 {
+            depth = depth + 1
+        } else if c == 41 {
+            depth = depth - 1
+            if depth == 0 {
+                << i
+            }
+        }
+    }
+    << -1
+}
+
+fn parse_decl_line(raw_line string, line_idx int) DeclSymbol {
+    trimmed := strings.trim_space(&raw_line)
+    if trimmed.len == 0 || strings.has_prefix(&trimmed, "//") {
+        << DeclSymbol{name: "", kind: 0, comp_kind: 0, is_pub: false, is_method: false, line: line_idx, col: 0, end_col: 0, line_len: raw_line.len, decl_line: ""}
+    }
+    is_pub := strings.has_prefix(&trimmed, "pub ")
+    $rest := trimmed + ""
+    if is_pub {
+        raw_after := trimmed[4:trimmed.len]
+        rest = strings.trim_space(&raw_after)
+    }
+
+    $name := ""
+    $kind := 0
+    $comp_kind := 0
+    $is_method := false
+
+    if strings.has_prefix(&rest, "fn (") {
+        close_recv := find_matching_paren(rest + "", 3)
+        if close_recv >= 0 {
+            $pos := close_recv + 1
+            while pos < rest.len && (rest[pos] == 32 || rest[pos] == 9) {
+                pos = pos + 1
+            }
+            $eid := pos
+            while eid < rest.len && is_ident_char(rest[eid]) {
+                eid = eid + 1
+            }
+            if eid > pos {
+                name = rest[pos:eid]
+                kind = 12
+                comp_kind = 3
+                is_method = true
+            }
+        }
+    } else if strings.has_prefix(&rest, "fn ") {
+        name = extract_ident_after(rest + "", "fn ")
+        kind = 12
+        comp_kind = 3
+    } else if strings.has_prefix(&rest, "struct ") {
+        name = extract_ident_after(rest + "", "struct ")
+        kind = 23
+        comp_kind = 22
+    } else if strings.has_prefix(&rest, "enum ") {
+        name = extract_ident_after(rest + "", "enum ")
+        kind = 10
+        comp_kind = 13
+    } else if strings.has_prefix(&rest, "const ") {
+        name = extract_ident_after(rest + "", "const ")
+        kind = 14
+        comp_kind = 21
+    }
+
+    if name.len == 0 || kind == 0 {
+        << DeclSymbol{name: "", kind: 0, comp_kind: 0, is_pub: is_pub, is_method: false, line: line_idx, col: 0, end_col: 0, line_len: raw_line.len, decl_line: ""}
+    }
+
+    $col := 0
+    if is_method {
+        m_idx := strings.index_of(&raw_line, " " + name + "(")
+        if m_idx >= 0 {
+            col = m_idx + 1
+        }
+    } else {
+        n_idx := strings.index_of(&raw_line, name + "")
+        if n_idx >= 0 {
+            col = n_idx
+        }
+    }
+    name_len := name.len
+    << DeclSymbol{
+        name: name + "",
+        kind: kind,
+        comp_kind: comp_kind,
+        is_pub: is_pub,
+        is_method: is_method,
+        line: line_idx,
+        col: col,
+        end_col: col + name_len,
+        line_len: raw_line.len,
+        decl_line: trimmed + ""
+    }
+}
+
+fn handle_document_symbol(uri string, cache &DocCache) string {
+    src := cache.get(uri + "")
+    if src.len == 0 {
+        << "[]"
+    }
+    lines := strings.split(&src, "\n")
+    $items := []string{}
+
+    for i in 0:lines.len {
+        sym := parse_decl_line(lines[i], i)
+        if sym.kind > 0 && sym.name.len > 0 {
+            name_esc := json_quote_str(sym.name)
+            item := "{\"name\":" + name_esc + ",\"kind\":" + str(sym.kind) + ",\"range\":{\"start\":{\"line\":" + str(i) + ",\"character\":0},\"end\":{\"line\":" + str(i) + ",\"character\":" + str(sym.line_len) + "}},\"selectionRange\":{\"start\":{\"line\":" + str(i) + ",\"character\":" + str(sym.col) + "},\"end\":{\"line\":" + str(i) + ",\"character\":" + str(sym.end_col) + "}}}"
+            items.push(item)
+        }
+    }
+
+    << join_json_array(&items)
+}
+
+fn clean_fn_signature(decl_line string) string {
+    $s := strings.trim_space(&decl_line)
+    if strings.has_suffix(&s, "{") {
+        trimmed := s[0:s.len - 1]
+        s = strings.trim_space(&trimmed)
+    }
+    << s
+}

@@ -1,0 +1,268 @@
+@script/vm
+
+bc #script/bytecode
+#errors
+#math
+
+pub const DEFAULT_TIER1_CALLS = 16
+pub const DEFAULT_TIER1_BACKEDGES = 256
+
+// Tier-1 fused superinstructions (> bc.LAST_OPCODE = 37)
+const T1_ALU_MOVE = 64
+const T1_CONST_ALU = 65
+const T1_CONST_ALU_MOVE = 66
+const T1_LOAD_FIELD_MUL = 67
+const T1_CMP_BRF = 68
+const T1_CONST_CMP_BRF = 69
+
+struct Tier1Fn {
+    compiled bool
+    bb_t1_starts []int
+    bb_t1_ends []int
+    w0 []int
+    w1 []int
+}
+
+fn empty_tier1_fn() Tier1Fn {
+    << Tier1Fn{
+        compiled: false,
+        bb_t1_starts: []int{},
+        bb_t1_ends: []int{},
+        w0: []int{},
+        w1: []int{}
+    }
+}
+
+fn init_tier1_table(fn_count int) []Tier1Fn {
+    $out := []Tier1Fn{}
+    out.reserve(fn_count)
+    for _ in 0:fn_count { out.push(empty_tier1_fn()) }
+    << out
+}
+
+fn pack_t1_ext(sub_op int, tmp1 int, tmp2 int, orig_pc int) int {
+    << (sub_op & 255) | ((tmp1 & 65535) << 8) | ((tmp2 & 65535) << 24) | ((orig_pc & 16383) << 40)
+}
+
+fn t1_sub_op(ext int) int { << ext & 255 }
+fn t1_tmp1(ext int) int { << (ext >> 8) & 65535 }
+fn t1_tmp2(ext int) int { << (ext >> 24) & 65535 }
+fn t1_orig_pc(ext int) int { << (ext >> 40) & 16383 }
+
+fn is_fusable_alu(op int) bool {
+    << op >= bc.ADD && op <= bc.DIVIDE
+}
+
+fn is_fusable_cmp(op int) bool {
+    << op >= bc.EQUAL && op <= bc.GREATER_EQUAL
+}
+
+// Peephole superinstruction compiler within each pre-verified Basic Block.
+// Every fused superinstruction updates BOTH intermediate temporary registers and final destinations,
+// so register state at every BB boundary is 100% bit-identical to Tier-0!
+fn compile_tier1_function(program &bc.Module, fn_idx int) Tier1Fn {
+    plan := program.fn_plan(fn_idx)
+    packed := program.packed_code_slice()
+    bb_n := plan.bb_starts.len
+    $t1_starts := []int{}
+    $t1_ends := []int{}
+    $w0 := []int{}
+    $w1 := []int{}
+    t1_starts.reserve(bb_n)
+    t1_ends.reserve(bb_n)
+
+    for b in 0:bb_n {
+        b_start := plan.bb_starts[b]
+        b_end := plan.bb_ends[b]
+        t1_starts.push(w0.len)
+        $pc := b_start
+        while pc < b_end {
+            ins0 := packed[pc]
+            op0 := bc.inst_op(ins0)
+            rem_in_bb := b_end - pc
+
+            // Pattern A (3->1): CONSTANT rc, c_idx + CMP r_bool, ra, rc + BRANCH_FALSE tbb, r_bool
+            if rem_in_bb == 3 && op0 == bc.CONSTANT {
+                rc := bc.inst_dst(ins0)
+                c_idx := bc.inst_a(ins0)
+                ins1 := packed[pc + 1]
+                op1 := bc.inst_op(ins1)
+                ins2 := packed[pc + 2]
+                op2 := bc.inst_op(ins2)
+                if is_fusable_cmp(op1) && op2 == bc.BRANCH_FALSE &&
+                    bc.inst_b(ins1) == rc && bc.inst_a(ins1) != rc &&
+                    bc.inst_a(ins2) == bc.inst_dst(ins1) {
+                    r_bool := bc.inst_dst(ins1)
+                    ra := bc.inst_a(ins1)
+                    tbb := bc.inst_aux(ins2)
+                    w0.push(bc.pack_inst(T1_CONST_CMP_BRF, r_bool, ra, c_idx, tbb))
+                    w1.push(pack_t1_ext(op1, rc, 0, pc + 1))
+                    pc += 3
+                    ->
+                }
+            }
+
+            // Pattern B (3->1): CONSTANT rc, c_idx + ALU r_tmp, ra, rc + MOVE r_dst, r_tmp
+            if rem_in_bb >= 3 && op0 == bc.CONSTANT {
+                rc := bc.inst_dst(ins0)
+                c_idx := bc.inst_a(ins0)
+                ins1 := packed[pc + 1]
+                op1 := bc.inst_op(ins1)
+                ins2 := packed[pc + 2]
+                op2 := bc.inst_op(ins2)
+                if is_fusable_alu(op1) && op2 == bc.MOVE &&
+                    bc.inst_b(ins1) == rc && bc.inst_a(ins1) != rc &&
+                    bc.inst_a(ins2) == bc.inst_dst(ins1) {
+                    r_tmp := bc.inst_dst(ins1)
+                    r_dst := bc.inst_dst(ins2)
+                    ra := bc.inst_a(ins1)
+                    w0.push(bc.pack_inst(T1_CONST_ALU_MOVE, r_dst, ra, c_idx, 0))
+                    w1.push(pack_t1_ext(op1, rc, r_tmp, pc + 1))
+                    pc += 3
+                    ->
+                }
+            }
+
+            // Pattern C (2->1): CONSTANT rc, c_idx + ALU r_dst, ra, rc
+            if rem_in_bb >= 2 && op0 == bc.CONSTANT {
+                rc := bc.inst_dst(ins0)
+                c_idx := bc.inst_a(ins0)
+                ins1 := packed[pc + 1]
+                op1 := bc.inst_op(ins1)
+                if is_fusable_alu(op1) && bc.inst_b(ins1) == rc && bc.inst_a(ins1) != rc {
+                    r_dst := bc.inst_dst(ins1)
+                    ra := bc.inst_a(ins1)
+                    w0.push(bc.pack_inst(T1_CONST_ALU, r_dst, ra, c_idx, 0))
+                    w1.push(pack_t1_ext(op1, rc, 0, pc + 1))
+                    pc += 2
+                    ->
+                }
+            }
+
+            // Pattern D (2->1): ALU r_tmp, ra, rb + MOVE r_dst, r_tmp
+            if rem_in_bb >= 2 && is_fusable_alu(op0) {
+                ins1 := packed[pc + 1]
+                op1 := bc.inst_op(ins1)
+                r_tmp := bc.inst_dst(ins0)
+                if op1 == bc.MOVE && bc.inst_a(ins1) == r_tmp {
+                    r_dst := bc.inst_dst(ins1)
+                    ra := bc.inst_a(ins0)
+                    rb := bc.inst_b(ins0)
+                    w0.push(bc.pack_inst(T1_ALU_MOVE, r_dst, ra, rb, 0))
+                    w1.push(pack_t1_ext(op0, r_tmp, 0, pc))
+                    pc += 2
+                    ->
+                }
+            }
+
+            // Pattern E (2->1): LOAD_FIELD rf, fidx + MULTIPLY r_dst, ra, rf
+            if rem_in_bb >= 2 && op0 == bc.LOAD_FIELD {
+                rf := bc.inst_dst(ins0)
+                fidx := bc.inst_a(ins0)
+                ins1 := packed[pc + 1]
+                op1 := bc.inst_op(ins1)
+                if op1 == bc.MULTIPLY && bc.inst_b(ins1) == rf && bc.inst_a(ins1) != rf {
+                    r_dst := bc.inst_dst(ins1)
+                    ra := bc.inst_a(ins1)
+                    w0.push(bc.pack_inst(T1_LOAD_FIELD_MUL, r_dst, ra, fidx, 0))
+                    w1.push(pack_t1_ext(bc.MULTIPLY, rf, 0, pc + 1))
+                    pc += 2
+                    ->
+                }
+            }
+
+            // Pattern F (2->1): CMP r_bool, ra, rb + BRANCH_FALSE tbb, r_bool
+            if rem_in_bb == 2 && is_fusable_cmp(op0) {
+                ins1 := packed[pc + 1]
+                if bc.inst_op(ins1) == bc.BRANCH_FALSE && bc.inst_a(ins1) == bc.inst_dst(ins0) {
+                    r_bool := bc.inst_dst(ins0)
+                    ra := bc.inst_a(ins0)
+                    rb := bc.inst_b(ins0)
+                    tbb := bc.inst_aux(ins1)
+                    w0.push(bc.pack_inst(T1_CMP_BRF, r_bool, ra, rb, tbb))
+                    w1.push(pack_t1_ext(op0, 0, 0, pc))
+                    pc += 2
+                    ->
+                }
+            }
+
+            w0.push(ins0)
+            w1.push(pack_t1_ext(op0, 0, 0, pc))
+            pc += 1
+        }
+        t1_ends.push(w0.len)
+    }
+
+    << Tier1Fn{
+        compiled: true,
+        bb_t1_starts: t1_starts,
+        bb_t1_ends: t1_ends,
+        w0: w0,
+        w1: w1
+    }
+}
+
+fn eval_fused_alu(
+    sub_op int,
+    a f64,
+    b f64,
+    program &bc.Module,
+    orig_pc int,
+    tracing bool,
+    trace $&ExecTrace,
+    trap_code $&int,
+    trap_pc $&int
+) f64 {
+    $val := 0.0
+    if sub_op == bc.ADD {
+        val = a + b
+    } else if sub_op == bc.SUBTRACT {
+        val = a - b
+    } else if sub_op == bc.MULTIPLY {
+        val = a * b
+    } else {
+        if b == 0.0 {
+            msg := failure_pc(program, orig_pc, "division by zero")
+            record_trap_fields(program, tracing, trace, trap_code, trap_pc, TRAP_DIVIDE_ZERO, orig_pc, &msg)
+            >> errors.new(msg)
+        }
+        val = a / b
+    }
+    if !(val >= -1000000000.0 && val <= 1000000000.0) {
+        msg := failure_pc(program, orig_pc, "non-finite or out-of-range scalar result")
+        record_trap_fields(program, tracing, trace, trap_code, trap_pc, TRAP_SCALAR_RANGE, orig_pc, &msg)
+        >> errors.new(msg)
+    }
+    << val
+}
+
+fn eval_fused_cmp(sub_op int, a f64, b f64) bool {
+    if sub_op == bc.LESS { << a < b }
+    if sub_op == bc.GREATER { << a > b }
+    if sub_op == bc.LESS_EQUAL { << a <= b }
+    if sub_op == bc.GREATER_EQUAL { << a >= b }
+    if sub_op == bc.EQUAL { << a == b }
+    << a != b
+}
+
+pub fn (instance $&Instance) set_tier1_thresholds(call_threshold int, backedge_threshold int) {
+    instance.tier1_call_threshold = call_threshold
+    instance.tier1_backedge_threshold = backedge_threshold
+}
+
+pub fn (instance &Instance) is_tier1_promoted(fn_index int) bool {
+    if fn_index < 0 || fn_index >= instance.tier1_fns.len { << false }
+    << instance.tier1_fns[fn_index].compiled
+}
+
+pub fn (instance &Instance) hotness_score() int {
+    << instance.total_backedges + instance.calls * 16
+}
+
+pub fn (instance &Instance) tier1_promotions() int {
+    << instance.tier1_promoted_count
+}
+
+pub fn (instance &Instance) tier1_deopts() int {
+    << instance.tier1_deopt_count
+}

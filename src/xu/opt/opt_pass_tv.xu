@@ -1,0 +1,1674 @@
+@xu/opt
+// Single-pass MIR translation & semantic-invariant validator (active under XU_VERIFY_MIR=1).
+//
+// Guards high-risk optimization passes against silent miscompilations:
+//   1. .sret constant & VRP propagation (.sret poisoning, caller self-aliasing,
+//      and whole-CFG path-universal return store lattice verification)
+//   2. Struct-slice & byte-slice bit-width narrowing (constant/expr truncation
+//      overflow, constant byte-offset scaling alignment, and same-base width coherence)
+//   3. Look-ahead SLP vectorization (v128 sort discipline, immediate lane/shift
+//      bounds, and in-block overlapping store->vload128 RAW hazard detection)
+//   4. Loop-invariant code motion (zero speculative division/modulo or panic trap
+//      hoisting out of loops, plus post-pass single-def SSA dominance)
+
+core #runtime/core
+#xu/mir
+#xu/rtabi
+
+const TV_MAX_ERRS = 16
+const TV_LAT_UNREACHED = 0
+const TV_LAT_TOP = 1
+const TV_LAT_CONST = 2
+
+const TV_VAL_UNK = 0
+const TV_VAL_INT = 1
+const TV_VAL_DESC = 2
+const TV_VAL_DATA = 3
+
+const TV_OUT_UNK = 0
+const TV_OUT_RET = 1
+const TV_OUT_PANIC = 2
+
+const TV_BCE_MAX_STEPS = 40
+const TV_BCE_NWIT = 5
+const TV_INT64_MAX = 9223372036854775807
+
+pub struct TvSretSnap {
+    pub fi []int
+    pub bi []int
+    pub ii []int
+    pub dst_a []int
+    pub base_b []int
+    pub off_c []int
+    pub width_d []int
+}
+
+pub struct TvNarrowSnap {
+    pub fn_off []int
+    pub fn_ni []int
+    pub pre_kind []int
+    pub pre_c []int
+    pub pre_d []int
+}
+
+pub struct TvSlpSnap {
+    pub pre_ni int
+    pub blk_store_bytes []int
+    pub blk_has_call []bool
+}
+
+pub struct TvLicmSnap {
+    pub pre_ni int
+    pub pre_blk []int
+    pub pre_in_loop []bool
+}
+
+pub struct TvBceSnap {
+    pub pre_panic_brs int
+    pub p_slice int
+    pub len_off int
+    pub p_idx int
+    pub pre_panics_mask int
+}
+
+pub struct TvBitAlgSnap {
+    pub pre_ni int
+    pub pre_nblocks int
+    pub pre_traps int
+    pub pre_panic_brs int
+}
+
+fn tv_fn_name(f &mir.MFn) string {
+    if f.name.len > 0 { << core.str_clone_ref(&f.name) }
+    << core.str_clone_ref(&f.label)
+}
+
+fn tv_push_err(errs $&[]string, tag string, f &mir.MFn, msg string) {
+    if errs.len >= TV_MAX_ERRS { << }
+    errs.push("[tv:" + tag + "] fn " + tv_fn_name(f) + ": " + msg)
+}
+
+pub fn tv_report_errs(errs &[]string) bool {
+    if errs.len == 0 { << true }
+    for i in 0:errs.len {
+        eprintln("mir-pass-tv: " + errs[i])
+    }
+    << false
+}
+
+fn tv_abs_width(d int) int {
+    if d == 0 || d == 8 || d == -8 { << 8 }
+    if d < 0 { << 0 - d }
+    << d
+}
+
+fn tv_is_narrow_code(d int) bool {
+    << d == 1 || d == -1 || d == 2 || d == -2 || d == 4 || d == -4
+}
+
+fn tv_width_fits_const(nw int, cv int) bool {
+    if nw == 1 { << cv >= 0 && cv <= 255 }
+    if nw == -1 { << cv >= -128 && cv <= 127 }
+    if nw == 2 { << cv >= 0 && cv <= 65535 }
+    if nw == -2 { << cv >= -32768 && cv <= 32767 }
+    if nw == 4 { << cv >= 0 && cv <= 4294967295 }
+    if nw == -4 { << cv >= -2147483648 && cv <= 2147483647 }
+    << true
+}
+
+fn tv_build_single_defs(f &mir.MFn, ndef $&[]int, def_ii $&[]int) {
+    nt := f.temps.len
+    ndef.resize_zero(nt)
+    if nt > 0 {
+        core.p28_sym_init_table_raw(def_ii, nt)
+    }
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if mir.instr_defines_a(ins.kind) && ins.a >= 0 && ins.a < nt {
+                ndef[ins.a] = ndef[ins.a] + 1
+                def_ii[ins.a] = ii
+            }
+            if ins.kind == mir.MI_CALL && ins.b >= 0 && ins.b < nt {
+                ndef[ins.b] = ndef[ins.b] + 1
+                def_ii[ins.b] = ii
+            }
+            ii = ins.next
+        }
+    }
+}
+
+fn tv_peel_copy(f &mir.MFn, ndef &[]int, def_ii &[]int, v0 int) int {
+    $v := v0
+    for _ in 0:8 {
+        if v >= 0 && v < ndef.len && ndef[v] == 1 && def_ii[v] >= 0 {
+            dii := def_ii[v]
+    ins := &f.instrs[dii]
+            if ins.kind == mir.MI_COPY {
+                v = ins.b
+                ->
+            }
+        }
+        <-
+    }
+    << v
+}
+
+fn tv_eval_const_depth(f &mir.MFn, ndef &[]int, def_ii &[]int, op0 int, depth int, ok $&bool) int {
+    v := tv_peel_copy(f, ndef, def_ii, op0)
+    if v <= -2 {
+        ci := 0 - v - 2
+        if ci >= 0 && ci < f.consts.len {
+            *ok = true
+                << f.consts[ci]
+        }
+        *ok = false
+        << 0
+    }
+    if depth <= 0 || v < 0 || v >= ndef.len || ndef[v] != 1 || def_ii[v] < 0 {
+        *ok = false
+        << 0
+    }
+    dii := def_ii[v]
+    ins := &f.instrs[dii]
+    if ins.kind == mir.MI_BIN {
+        $lok := false
+        $rok := false
+        lv := tv_eval_const_depth(f, ndef, def_ii, ins.c, depth - 1, $&lok)
+        rv := tv_eval_const_depth(f, ndef, def_ii, ins.d, depth - 1, $&rok)
+        if lok && rok {
+            if ins.b == mir.BIN_ADD { *ok = true
+                << lv + rv }
+            if ins.b == mir.BIN_SUB { *ok = true
+                << lv - rv }
+            if ins.b == mir.BIN_MUL { *ok = true
+                << lv * rv }
+            if ins.b == mir.BIN_AND { *ok = true
+                << lv & rv }
+            if ins.b == mir.BIN_OR { *ok = true
+                << lv | rv }
+            if ins.b == mir.BIN_XOR { *ok = true
+                << lv ^ rv }
+            if ins.b == mir.BIN_SHL && rv >= 0 && rv < 63 { *ok = true
+                << lv << rv }
+            if ins.b == mir.BIN_SHR && rv >= 0 && rv < 63 { *ok = true
+                << lv >> rv }
+        }
+    }
+    *ok = false
+    << 0
+}
+
+fn tv_resolve_addr_local(f &mir.MFn, ndef &[]int, def_ii &[]int, op0 int) int {
+    $v := op0
+    for _ in 0:8 {
+        v = tv_peel_copy(f, ndef, def_ii, v)
+        if v < 0 || v >= ndef.len || ndef[v] != 1 || def_ii[v] < 0 { << -1 }
+        dii := def_ii[v]
+    ins := &f.instrs[dii]
+        if ins.kind == mir.MI_ADDR { << ins.b }
+        if ins.kind == mir.MI_BIN && (ins.b == mir.BIN_ADD || ins.b == mir.BIN_SUB) {
+            if ins.c >= 0 && ins.d <= -2 {
+                v = ins.c
+                ->
+            }
+            if ins.b == mir.BIN_ADD && ins.d >= 0 && ins.c <= -2 {
+                v = ins.d
+                ->
+            }
+        }
+        << -1
+    }
+    << -1
+}
+
+fn tv_bfs_reachable(f &mir.MFn) []bool {
+    nb := f.blocks.len
+    $reach := []bool{}
+    reach.resize_zero(nb)
+    if nb == 0 { << reach }
+    $q := []int{}
+    reach[0] = true
+    q.push(0)
+    $qh := 0
+    while qh < q.len {
+        bi := q[qh]
+        qh += 1
+        blk := &f.blocks[bi]
+        if blk.tkind == mir.TKIND_JUMP {
+            if blk.ta >= 0 && blk.ta < nb && !reach[blk.ta] {
+                reach[blk.ta] = true
+                q.push(blk.ta)
+            }
+        } else if blk.tkind == mir.TKIND_BRANCH {
+            if blk.tb >= 0 && blk.tb < nb && !reach[blk.tb] {
+                reach[blk.tb] = true
+                q.push(blk.tb)
+            }
+            if blk.tc >= 0 && blk.tc < nb && !reach[blk.tc] {
+                reach[blk.tc] = true
+                q.push(blk.tc)
+            }
+        } else if blk.tkind == mir.TKIND_SWITCH {
+            succs := mir.switch_succs(f, bi)
+            for si in 0:succs.len {
+                st := succs[si]
+                if st >= 0 && st < nb && !reach[st] {
+                    reach[st] = true
+                    q.push(st)
+                }
+            }
+        }
+    }
+    << reach
+}
+
+// ============================================================================
+// 1. .sret Constant Propagation Translation Validator
+// ============================================================================
+
+pub fn tv_snap_sret_unit(unit &mir.Mir) TvSretSnap {
+    $fi_v := []int{}
+    $bi_v := []int{}
+    $ii_v := []int{}
+    $da_v := []int{}
+    $bb_v := []int{}
+    $oc_v := []int{}
+    $wd_v := []int{}
+    for fi in 0:unit.fns.len {
+        f := &unit.fns[fi]
+        if f.is_extern || f.is_naked || f.blocks.len == 0 { -> }
+        for bi in 0:f.blocks.len {
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                if ins.kind == mir.MI_LOAD_PTR && tv_abs_width(ins.d) == 8 {
+                    fi_v.push(fi)
+                    bi_v.push(bi)
+                    ii_v.push(ii)
+                    da_v.push(ins.a)
+                    bb_v.push(ins.b)
+                    oc_v.push(ins.c)
+                    wd_v.push(ins.d)
+                }
+                ii = ins.next
+            }
+        }
+    }
+    << TvSretSnap{
+        fi: fi_v,
+        bi: bi_v,
+        ii: ii_v,
+        dst_a: da_v,
+        base_b: bb_v,
+        off_c: oc_v,
+        width_d: wd_v
+    }
+}
+
+// Whole-CFG forward dataflow proof that callee `g` writes constant `want_val`
+// into `[.sret + want_off]` along EVERY reachable `TKIND_RETURN` path.
+fn tv_prove_callee_sret_const(g &mir.MFn, want_off int, want_val int) bool {
+    if g.is_pub || g.is_weak || g.is_exported || g.is_extern || g.is_naked || g.is_interrupt ||
+       g.blocks.len == 0 || g.nparams < 1 || g.local_names.len == 0 || g.local_names[0] != ".sret" {
+        << false
+    }
+    if want_off < 0 || (want_off & 7) != 0 {
+        << false
+    }
+    for ii in 0:g.instrs.len {
+        k := g.instrs[ii].kind
+        if (k == mir.MI_STORE_LOCAL && g.instrs[ii].a == 0) ||
+           (k == mir.MI_ADDR && g.instrs[ii].b == 0) {
+            << false
+        }
+    }
+
+    nt := g.temps.len
+    nb := g.blocks.len
+    $ndef := []int{}
+    $def_ii := []int{}
+    tv_build_single_defs(g, $&ndef, $&def_ii)
+
+    $is_sret := []bool{}
+    $is_laddr := []bool{}
+    is_sret.resize_zero(nt)
+    is_laddr.resize_zero(nt)
+    for _ in 0:8 {
+        $prog := false
+        for t in 0:nt {
+            if ndef[t] != 1 || def_ii[t] < 0 { -> }
+            dii := def_ii[t]
+            ins := &g.instrs[dii]
+            if ins.kind == mir.MI_LOAD_LOCAL && ins.b == 0 && ins.c == 0 && !is_sret[t] {
+                is_sret[t] = true
+                prog = true
+            } else if ins.kind == mir.MI_ADDR && ins.b >= g.nparams && !is_laddr[t] {
+                is_laddr[t] = true
+                prog = true
+            } else if ins.kind == mir.MI_COPY && ins.b >= 0 && ins.b < nt {
+                if is_sret[ins.b] && !is_sret[t] { is_sret[t] = true  prog = true }
+                if is_laddr[ins.b] && !is_laddr[t] { is_laddr[t] = true  prog = true }
+            } else if ins.kind == mir.MI_BIN && ins.b == mir.BIN_ADD && ins.c >= 0 && ins.c < nt && is_laddr[ins.c] && !is_laddr[t] {
+                is_laddr[t] = true
+                prog = true
+            }
+        }
+        if !prog { <- }
+    }
+
+    reach := tv_bfs_reachable(g)
+    $in_st := []int{}
+    $in_val := []int{}
+    $out_st := []int{}
+    $out_val := []int{}
+    in_st.resize_zero(nb)
+    in_val.resize_zero(nb)
+    out_st.resize_zero(nb)
+    out_val.resize_zero(nb)
+    in_st[0] = TV_LAT_TOP
+
+    $changed := true
+    $iters := 0
+    while changed && iters <= nb * 4 + 8 {
+        changed = false
+        iters += 1
+        for bi in 0:nb {
+            if !reach[bi] || in_st[bi] == TV_LAT_UNREACHED { -> }
+            $cst := in_st[bi]
+            $cval := in_val[bi]
+            $ii := g.blocks[bi].head
+            while ii >= 0 {
+                ins := &g.instrs[ii]
+                k := ins.kind
+                if k == mir.MI_STORE_PTR {
+                    if ins.a >= 0 && ins.a < nt && is_sret[ins.a] {
+                        w := tv_abs_width(ins.d)
+                        if w == 8 && ins.c == want_off {
+                            bv := tv_peel_copy(g, &ndef, &def_ii, ins.b)
+                            if bv <= -2 && (0 - bv - 2) < g.consts.len {
+                                cst = TV_LAT_CONST
+                                cval = g.consts[0 - bv - 2]
+                            } else {
+                                cst = TV_LAT_TOP
+                            }
+                        } else {
+                            // Overlap or dynamic/unaligned store to .sret clobbers lattice
+                            if ins.c < want_off + 8 && ins.c + w > want_off {
+                                cst = TV_LAT_TOP
+                            }
+                        }
+                    } else if !(ins.a >= 0 && ins.a < nt && is_laddr[ins.a]) {
+                        cst = TV_LAT_TOP
+                    }
+                } else if (k == mir.MI_CALL && !mir.mfn_sval_eq(g, ins.sym, rtabi.RT_FREE_OWNED)) ||
+                          k == mir.MI_CALL_IND || k == mir.MI_ASM ||
+                          k == mir.MI_VOLATILE_STORE || k == mir.MI_VSTORE128 {
+                    cst = TV_LAT_TOP
+                }
+                ii = ins.next
+            }
+            if out_st[bi] != cst || (cst == TV_LAT_CONST && out_val[bi] != cval) {
+                out_st[bi] = cst
+                out_val[bi] = cval
+                changed = true
+            }
+            blk := &g.blocks[bi]
+            $succs := []int{}
+            if blk.tkind == mir.TKIND_JUMP {
+                if blk.ta >= 0 && blk.ta < nb { succs.push(blk.ta) }
+            } else if blk.tkind == mir.TKIND_BRANCH {
+                if blk.tb >= 0 && blk.tb < nb { succs.push(blk.tb) }
+                if blk.tc >= 0 && blk.tc < nb && blk.tc != blk.tb { succs.push(blk.tc) }
+            } else if blk.tkind == mir.TKIND_SWITCH {
+                succs = mir.switch_succs(g, bi)
+            }
+            for si in 0:succs.len {
+                sb := succs[si]
+                if sb < 0 || sb >= nb || !reach[sb] { -> }
+                if in_st[sb] == TV_LAT_UNREACHED {
+                    in_st[sb] = cst
+                    in_val[sb] = cval
+                    changed = true
+                } else if in_st[sb] == TV_LAT_CONST {
+                    if cst != TV_LAT_CONST || cval != in_val[sb] {
+                        in_st[sb] = TV_LAT_TOP
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+
+    $ret_cnt := 0
+    for bi in 0:nb {
+        if !reach[bi] || g.blocks[bi].tkind != mir.TKIND_RETURN { -> }
+        ret_cnt += 1
+        if out_st[bi] != TV_LAT_CONST || out_val[bi] != want_val {
+            << false
+        }
+    }
+    << ret_cnt > 0
+}
+
+pub fn tv_verify_sret_unit(
+    unit &mir.Mir,
+    snap &TvSretSnap,
+    sret_ch &[]bool,
+    errs $&[]string
+) bool {
+    nf := unit.fns.len
+    $any_ch := false
+    for fi in 0:sret_ch.len {
+        if sret_ch[fi] {
+            any_ch = true
+            <-
+        }
+    }
+    if !any_ch { << true }
+
+    $lbl_idx := mir.label_index_new(nf + 8)
+    $fn_escaped := []bool{}
+    fn_escaped.resize_zero(nf)
+    for fi in 0:nf {
+        lbl_idx.put(&unit.fns[fi].label, fi)
+    }
+    for fi in 0:nf {
+        f := &unit.fns[fi]
+        for ii in 0:f.instrs.len {
+            if f.instrs[ii].kind == mir.MI_LOAD_FN_ADDR {
+                tfi := lbl_idx.get(mir.mfn_sval_ref(f, f.instrs[ii].sym))
+                if tfi >= 0 { fn_escaped[tfi] = true }
+            }
+        }
+    }
+
+    phase := "sret-const-prop"
+    for fi in 0:nf {
+        if fi < sret_ch.len && sret_ch[fi] {
+            mir.verify_fn(&unit.fns[fi], &phase, errs)
+            if errs.len >= TV_MAX_ERRS { << false }
+        }
+    }
+
+    for si in 0:snap.fi.len {
+        fi := snap.fi[si]
+        if fi < 0 || fi >= nf || !(fi < sret_ch.len && sret_ch[fi]) { -> }
+        f := &unit.fns[fi]
+        bi := snap.bi[si]
+        jj := snap.ii[si]
+        if bi < 0 || bi >= f.blocks.len || jj < 0 || jj >= f.instrs.len { -> }
+        post_ins := &f.instrs[jj]
+        if post_ins.kind != mir.MI_COPY || post_ins.a != snap.dst_a[si] || post_ins.b > -2 {
+            ->
+        }
+        ci := 0 - post_ins.b - 2
+        if ci < 0 || ci >= f.consts.len {
+            tv_push_err(errs, "sret", f, "bb" + str(bi) + " instr " + str(jj) + " folded .sret load has invalid const index")
+            << false
+        }
+        folded_val := f.consts[ci]
+        want_off := snap.off_c[si]
+
+        $ndef := []int{}
+        $def_ii := []int{}
+        tv_build_single_defs(f, $&ndef, $&def_ii)
+        base_peeled := tv_peel_copy(f, &ndef, &def_ii, snap.base_b[si])
+        slot := tv_resolve_addr_local(f, &ndef, &def_ii, base_peeled)
+        if slot < f.nparams || slot >= f.locals.len {
+            tv_push_err(errs, "sret", f, "bb" + str(bi) + " instr " + str(jj) + " folded .sret load on non-local destination slot")
+            << false
+        }
+
+        // Locate the most recent dominating MI_CALL writing `slot` before `jj` in `bi`.
+        $call_ii := -1
+        $clobbered_after := false
+        $cur := f.blocks[bi].head
+        while cur >= 0 && cur != jj {
+            cins := &f.instrs[cur]
+            ck := cins.kind
+            if ck == mir.MI_CALL && cins.c >= 0 && cins.c < f.margs.len {
+                arg0 := tv_peel_copy(f, &ndef, &def_ii, f.margs[cins.c].v)
+                if arg0 == base_peeled && tv_resolve_addr_local(f, &ndef, &def_ii, arg0) == slot {
+                    call_ii = cur
+                    clobbered_after = false
+                } else if call_ii >= 0 {
+                    // Check if a subsequent call takes `slot` by address
+                    $mp := cins.c
+                    while mp >= 0 && mp < f.margs.len {
+                        if tv_resolve_addr_local(f, &ndef, &def_ii, f.margs[mp].v) == slot {
+                            clobbered_after = true
+                            <-
+                        }
+                        mp = f.margs[mp].next
+                    }
+                }
+            } else if call_ii >= 0 {
+                if ck == mir.MI_STORE_LOCAL && cins.a == slot {
+                    clobbered_after = true
+                } else if ck == mir.MI_STORE_PTR {
+                    st_loc := tv_resolve_addr_local(f, &ndef, &def_ii, cins.a)
+                    if st_loc == slot {
+                        w_st := tv_abs_width(cins.d)
+                        if cins.c < want_off + 8 && cins.c + w_st > want_off {
+                            clobbered_after = true
+                        }
+                    } else if st_loc < f.nparams {
+                        clobbered_after = true
+                    }
+                }
+            }
+            cur = cins.next
+        }
+        if cur != jj || call_ii < 0 || clobbered_after {
+            tv_push_err(errs, "sret", f, "bb" + str(bi) + " instr " + str(jj) + " folded .sret load lacks un-clobbered dominating .sret call")
+            << false
+        }
+
+        call_ins := &f.instrs[call_ii]
+        // Anti-poisoning check 1: .sret arg0 must NOT alias any input argument arg1..argN.
+        $ap := f.margs[call_ins.c].next
+        while ap >= 0 && ap < f.margs.len {
+            if tv_resolve_addr_local(f, &ndef, &def_ii, f.margs[ap].v) == slot {
+                tv_push_err(errs, "sret", f, "bb" + str(bi) + " instr " + str(call_ii) + " .sret destination l" + str(slot) + " aliases another call argument")
+                << false
+            }
+            ap = f.margs[ap].next
+        }
+
+        // Anti-poisoning check 2: callee must exist, be unescaped, and satisfy whole-CFG lattice postcondition.
+        callee_fi := lbl_idx.get(mir.mfn_sval_ref(f, call_ins.sym))
+        if callee_fi < 0 || callee_fi == fi || fn_escaped[callee_fi] {
+            tv_push_err(errs, "sret", f, "bb" + str(bi) + " instr " + str(jj) + " folded .sret load from escaped or unknown callee")
+            << false
+        }
+        if !tv_prove_callee_sret_const(&unit.fns[callee_fi], want_off, folded_val) {
+            tv_push_err(
+                errs,
+                "sret",
+                f,
+                "bb" + str(bi) + " instr " + str(jj) + " .sret poisoning: callee " +
+                tv_fn_name(&unit.fns[callee_fi]) + " does not universally store " +
+                str(folded_val) + " at +.sret+" + str(want_off)
+            )
+            << false
+        }
+    }
+    << errs.len == 0
+}
+
+// ============================================================================
+// 2. Bit-Width Narrowing Translation Validator (R58/R59 struct & byte slices)
+// ============================================================================
+
+pub fn tv_snap_narrow_unit(unit &mir.Mir) TvNarrowSnap {
+    $fn_off := []int{}
+    $fn_ni := []int{}
+    $pk := []int{}
+    $pc := []int{}
+    $pd := []int{}
+    for fi in 0:unit.fns.len {
+        f := &unit.fns[fi]
+        fn_off.push(pk.len)
+        ni := f.instrs.len
+        fn_ni.push(ni)
+        for ii in 0:ni {
+            ins := &f.instrs[ii]
+            pk.push(ins.kind)
+            pc.push(ins.c)
+            pd.push(ins.d)
+        }
+    }
+    << TvNarrowSnap{
+        fn_off: fn_off,
+        fn_ni: fn_ni,
+        pre_kind: pk,
+        pre_c: pc,
+        pre_d: pd
+    }
+}
+
+pub fn tv_verify_narrow_unit(
+    unit &mir.Mir,
+    snap &TvNarrowSnap,
+    changed &[]bool,
+    errs $&[]string
+) bool {
+    phase := "slice-narrow"
+    for fi in 0:unit.fns.len {
+        if fi >= changed.len || !changed[fi] { -> }
+        f := &unit.fns[fi]
+        if f.is_extern || f.is_naked || f.blocks.len == 0 { -> }
+        mir.verify_fn(f, &phase, errs)
+        if errs.len >= TV_MAX_ERRS { << false }
+
+        if fi >= snap.fn_off.len { -> }
+        base_off := snap.fn_off[fi]
+        pre_ni := snap.fn_ni[fi]
+        nt := f.temps.len
+        $ndef := []int{}
+        $def_ii := []int{}
+        tv_build_single_defs(f, $&ndef, $&def_ii)
+
+        $base_nw := []int{}
+        base_nw.resize_zero(nt)
+        reach := tv_bfs_reachable(f)
+
+        for bi in 0:f.blocks.len {
+            if !reach[bi] { -> }
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                if ii < pre_ni {
+                    ins := &f.instrs[ii]
+                    pk := snap.pre_kind[base_off + ii]
+                    pc := snap.pre_c[base_off + ii]
+                    pd := snap.pre_d[base_off + ii]
+                    if (ins.kind == mir.MI_LOAD_PTR || ins.kind == mir.MI_STORE_PTR) && ins.kind == pk &&
+                       tv_abs_width(pd) == 8 && ins.d != pd && tv_abs_width(ins.d) != 8 {
+                        nw := ins.d
+                        if !tv_is_narrow_code(nw) {
+                            tv_push_err(errs, "narrow", f, "bb" + str(bi) + " instr " + str(ii) + " narrowed to invalid width code d=" + str(nw))
+                            << false
+                        }
+                        es := tv_abs_width(nw)
+                        if pc >= 0 && (pc & 7) == 0 {
+                            want_c := (pc >> 3) * es
+                            if ins.c != want_c || (ins.c & (es - 1)) != 0 {
+                                tv_push_err(
+                                    errs,
+                                    "narrow",
+                                    f,
+                                    "bb" + str(bi) + " instr " + str(ii) + " misaligned narrowed byte offset c=" +
+                                    str(ins.c) + " (pre_c=" + str(pc) + ", esize=" + str(es) + ")"
+                                )
+                                << false
+                            }
+                        } else if ins.c > 0 && (ins.c & (es - 1)) != 0 {
+                            tv_push_err(errs, "narrow", f, "bb" + str(bi) + " instr " + str(ii) + " unaligned positive narrowed offset c=" + str(ins.c))
+                            << false
+                        }
+                        if ins.kind == mir.MI_STORE_PTR {
+                            $cok := false
+                            cv := tv_eval_const_depth(f, &ndef, &def_ii, ins.b, 4, $&cok)
+                            if cok && !tv_width_fits_const(nw, cv) {
+                                tv_push_err(
+                                    errs,
+                                    "narrow",
+                                    f,
+                                    "bb" + str(bi) + " instr " + str(ii) + " narrowing overflow: constant " +
+                                    str(cv) + " overflows narrowed width code " + str(nw)
+                                )
+                                << false
+                            }
+                        }
+                        $bt := ins.b
+                        if ins.kind == mir.MI_STORE_PTR { bt = ins.a }
+                        bt = tv_peel_copy(f, &ndef, &def_ii, bt)
+                        if bt >= 0 && bt < nt && ndef[bt] == 1 && def_ii[bt] >= 0 && f.instrs[def_ii[bt]].kind != mir.MI_ADDR && ins.c >= 0 {
+                            if base_nw[bt] == 0 {
+                                base_nw[bt] = nw
+                            } else if base_nw[bt] != nw {
+                                tv_push_err(errs, "narrow", f, "bb" + str(bi) + " instr " + str(ii) + " conflicting narrowed widths on base t" + str(bt))
+                                << false
+                            }
+                        }
+                    }
+                }
+                ii = f.instrs[ii].next
+            }
+        }
+
+        // Second pass: ensure no un-narrowed 8-byte positive-offset element load/store remains on a narrowed data temp.
+        for bi in 0:f.blocks.len {
+            if !reach[bi] { -> }
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                ins := &f.instrs[ii]
+                if (ins.kind == mir.MI_LOAD_PTR || ins.kind == mir.MI_STORE_PTR) && ins.c >= 0 {
+                    $bt := ins.b
+                    if ins.kind == mir.MI_STORE_PTR { bt = ins.a }
+                    bt = tv_peel_copy(f, &ndef, &def_ii, bt)
+                    if bt >= 0 && bt < nt && base_nw[bt] != 0 && tv_abs_width(ins.d) != tv_abs_width(base_nw[bt]) {
+                        tv_push_err(
+                            errs,
+                            "narrow",
+                            f,
+                            "bb" + str(bi) + " instr " + str(ii) + " mixed element width d=" + str(ins.d) +
+                            " on narrowed pointer t" + str(bt) + " (expected width " + str(base_nw[bt]) + ")"
+                        )
+                        << false
+                    }
+                }
+                ii = ins.next
+            }
+        }
+    }
+    << errs.len == 0
+}
+
+// ============================================================================
+// 3. Look-Ahead SLP Vectorization Translation Validator
+// ============================================================================
+
+fn tv_vstore128_bytes(d int) int {
+    if d == 1 { << 4 }
+    if d == 2 { << 8 }
+    << 16
+}
+
+fn tv_vload128_bytes(d int) int {
+    if d == 1 || d == 3 { << 4 }
+    if d == 2 || d == 4 { << 8 }
+    << 16
+}
+
+pub fn tv_snap_slp_fn(f &mir.MFn) TvSlpSnap {
+    nb := f.blocks.len
+    $st_bytes := []int{}
+    $has_call := []bool{}
+    st_bytes.resize_zero(nb)
+    has_call.resize_zero(nb)
+    for bi in 0:nb {
+        $sb := 0
+        $hc := false
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind == mir.MI_STORE_PTR {
+                sb += tv_abs_width(ins.d)
+            } else if ins.kind == mir.MI_VSTORE128 {
+                sb += tv_vstore128_bytes(ins.d)
+            } else if ins.kind == mir.MI_CALL || ins.kind == mir.MI_CALL_IND {
+                hc = true
+            }
+            ii = ins.next
+        }
+        st_bytes[bi] = sb
+        has_call[bi] = hc
+    }
+    << TvSlpSnap{
+        pre_ni: f.instrs.len,
+        blk_store_bytes: st_bytes,
+        blk_has_call: has_call
+    }
+}
+
+pub fn tv_verify_slp_fn(f &mir.MFn, snap &TvSlpSnap, slp_changed bool, errs $&[]string) bool {
+    if !slp_changed && f.instrs.len == snap.pre_ni {
+        << true
+    }
+    phase := "slp"
+    mir.verify_fn(f, &phase, errs)
+    if errs.len >= TV_MAX_ERRS { << false }
+
+    $ndef := []int{}
+    $def_ii := []int{}
+    tv_build_single_defs(f, $&ndef, $&def_ii)
+    reach := tv_bfs_reachable(f)
+
+    for bi in 0:f.blocks.len {
+        if !reach[bi] { -> }
+        $post_sb := 0
+        $st_bases := []int{}
+        $st_offs := []int{}
+        $st_widths := []int{}
+
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_STORE_PTR {
+                w := tv_abs_width(ins.d)
+                post_sb += w
+                st_bases.push(tv_peel_copy(f, &ndef, &def_ii, ins.a))
+                st_offs.push(ins.c)
+                st_widths.push(w)
+            } else if k == mir.MI_VSTORE128 {
+                vw := tv_vstore128_bytes(ins.d)
+                post_sb += vw
+                st_bases.push(tv_peel_copy(f, &ndef, &def_ii, ins.a))
+                st_offs.push(ins.c)
+                st_widths.push(vw)
+            } else if k == mir.MI_VBIN128 {
+                op := ins.b
+                if (op >= mir.BIN_V32_SHL_I && op <= mir.BIN_V32_USHR_I) ||
+                   (op >= mir.BIN_V2D_SHL_I && op <= mir.BIN_V2D_USHR_I) ||
+                   op == mir.BIN_V32_SHUFFLE {
+                    if ins.d > -2 {
+                        tv_push_err(errs, "slp", f, "bb" + str(bi) + " instr " + str(ii) + " MI_VBIN128 immediate op missing const ref")
+                        << false
+                    }
+                    ci := 0 - ins.d - 2
+                    if ci < 0 || ci >= f.consts.len {
+                        tv_push_err(errs, "slp", f, "bb" + str(bi) + " instr " + str(ii) + " MI_VBIN128 const ref out of bounds")
+                        << false
+                    }
+                    imm := f.consts[ci]
+                    if op >= mir.BIN_V32_SHL_I && op <= mir.BIN_V32_USHR_I && (imm < 0 || imm > 31) {
+                        tv_push_err(errs, "slp", f, "bb" + str(bi) + " instr " + str(ii) + " 32-bit SIMD shift imm out of [0,31]: " + str(imm))
+                        << false
+                    }
+                    if op >= mir.BIN_V2D_SHL_I && op <= mir.BIN_V2D_USHR_I && (imm < 0 || imm > 63) {
+                        tv_push_err(errs, "slp", f, "bb" + str(bi) + " instr " + str(ii) + " 64-bit SIMD shift imm out of [0,63]: " + str(imm))
+                        << false
+                    }
+                    if op == mir.BIN_V32_SHUFFLE && (imm < 0 || imm > 255) {
+                        tv_push_err(errs, "slp", f, "bb" + str(bi) + " instr " + str(ii) + " BIN_V32_SHUFFLE mask out of [0,255]: " + str(imm))
+                        << false
+                    }
+                }
+            } else if k == mir.MI_VLOAD128 && ii >= snap.pre_ni {
+                // Newly formed SLP wide load: ensure it does not partially overlap a preceding
+                // narrower scalar store on the exact same base pointer in this basic block!
+                vb := tv_peel_copy(f, &ndef, &def_ii, ins.b)
+                vlo := ins.c
+                vw := tv_vload128_bytes(ins.d)
+                vhi := vlo + vw
+                for si in 0:st_bases.len {
+                    if st_bases[si] == vb && st_widths[si] < vw {
+                        slo := st_offs[si]
+                        shi := slo + st_widths[si]
+                        if slo < vhi && shi > vlo {
+                            tv_push_err(
+                                errs,
+                                "slp",
+                                f,
+                                "bb" + str(bi) + " instr " + str(ii) + " SLP MI_VLOAD128 [" + str(vlo) + ".." +
+                                str(vhi) + ") partially overlaps preceding scalar store [" + str(slo) + ".." + str(shi) + ")"
+                            )
+                            << false
+                        }
+                    }
+                }
+            }
+            ii = ins.next
+        }
+
+        if bi < snap.blk_store_bytes.len && !snap.blk_has_call[bi] && post_sb > snap.blk_store_bytes[bi] {
+            tv_push_err(
+                errs,
+                "slp",
+                f,
+                "bb" + str(bi) + " SLP store byte footprint widened from " +
+                str(snap.blk_store_bytes[bi]) + " to " + str(post_sb) + " bytes"
+            )
+            << false
+        }
+    }
+    << errs.len == 0
+}
+
+// ============================================================================
+// 4. Loop-Invariant Code Motion (LICM) Translation Validator
+// ============================================================================
+
+fn tv_compute_loop_blocks(f &mir.MFn) []bool {
+    nb := f.blocks.len
+    $in_lp := []bool{}
+    in_lp.resize_zero(nb)
+    if nb == 0 { << in_lp }
+    lps := mir.find_loops(f, false)
+    for li in 0:lps.len {
+        for bi in 0:lps[li].blocks.len {
+            b := lps[li].blocks[bi]
+            if b >= 0 && b < nb { in_lp[b] = true }
+        }
+    }
+    for b in 0:nb {
+        tk := f.blocks[b].tkind
+        if (tk == mir.TKIND_JUMP && f.blocks[b].ta == b) ||
+           (tk == mir.TKIND_BRANCH && (f.blocks[b].tb == b || f.blocks[b].tc == b)) {
+            in_lp[b] = true
+        }
+    }
+    << in_lp
+}
+
+pub fn tv_snap_licm_fn(f &mir.MFn) TvLicmSnap {
+    ni := f.instrs.len
+    $pblk := []int{}
+    if ni > 0 {
+        core.p28_sym_init_table_raw($&pblk, ni)
+    }
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            if ii < ni { pblk[ii] = bi }
+            ii = f.instrs[ii].next
+        }
+    }
+    << TvLicmSnap{
+        pre_ni: ni,
+        pre_blk: pblk,
+        pre_in_loop: tv_compute_loop_blocks(f)
+    }
+}
+
+fn tv_check_temp_use_dom(
+    f &mir.MFn,
+    dt &DomTree,
+    ndef &[]int,
+    def_blk &[]int,
+    def_ord &[]int,
+    use_b int,
+    use_ord int,
+    v int,
+    errs $&[]string
+) bool {
+    if v < 0 || v >= ndef.len || ndef[v] != 1 { << true }
+    db := def_blk[v]
+    if db < 0 { << true }
+    if db == use_b {
+        if def_ord[v] >= use_ord {
+            tv_push_err(errs, "licm", f, "bb" + str(use_b) + " reads single-def t" + str(v) + " before its definition in same block")
+            << false
+        }
+        << true
+    }
+    if !dt.dominates(db, use_b) {
+        tv_push_err(errs, "licm", f, "bb" + str(use_b) + " reads single-def t" + str(v) + " not dominated by def bb" + str(db))
+        << false
+    }
+    << true
+}
+
+pub fn tv_verify_licm_fn(f &mir.MFn, snap &TvLicmSnap, errs $&[]string) bool {
+    phase := "licm"
+    mir.verify_fn(f, &phase, errs)
+    if errs.len >= TV_MAX_ERRS { << false }
+
+    reach := tv_bfs_reachable(f)
+    post_in_loop := tv_compute_loop_blocks(f)
+
+    // 1. Check every instruction moved out of a loop (`pre_in_loop` -> `!post_in_loop`).
+    for bi in 0:f.blocks.len {
+        if !reach[bi] || post_in_loop[bi] { -> }
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            if ii < snap.pre_ni {
+                ob := snap.pre_blk[ii]
+                if ob >= 0 && ob < snap.pre_in_loop.len && snap.pre_in_loop[ob] && ob != bi {
+                    ins := &f.instrs[ii]
+                    if ins.kind == mir.MI_CALL && is_panic_call(f, ins) {
+                        tv_push_err(errs, "licm", f, "bb" + str(bi) + " instr " + str(ii) + " speculatively hoisted panic/trap call out of loop bb" + str(ob))
+                        << false
+                    }
+                    if ins.kind == mir.MI_BIN && (ins.b == mir.BIN_DIV || ins.b == mir.BIN_MOD) {
+                        $safe_div := false
+                        if ins.d <= -2 {
+                            ci := 0 - ins.d - 2
+                            if ci >= 0 && ci < f.consts.len {
+                                dv := f.consts[ci]
+                                safe_div = dv != 0 && dv != -1
+                            }
+                        }
+                        if !safe_div {
+                            tv_push_err(errs, "licm", f, "bb" + str(bi) + " instr " + str(ii) + " speculatively hoisted trapping div/mod out of loop bb" + str(ob))
+                            << false
+                        }
+                    }
+                }
+            }
+            ii = f.instrs[ii].next
+        }
+    }
+
+    // 2. Verify strict dominance for all single-def temps across reachable blocks.
+    nt := f.temps.len
+    $ndef := []int{}
+    $def_blk := []int{}
+    $def_ord := []int{}
+    ndef.resize_zero(nt)
+    if nt > 0 {
+        core.p28_sym_init_table_raw($&def_blk, nt)
+        core.p28_sym_init_table_raw($&def_ord, nt)
+    }
+    for bi in 0:f.blocks.len {
+        if !reach[bi] { -> }
+        $ord := 0
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if mir.instr_defines_a(ins.kind) && ins.a >= 0 && ins.a < nt {
+                ndef[ins.a] = ndef[ins.a] + 1
+                def_blk[ins.a] = bi
+                def_ord[ins.a] = ord
+            }
+            if ins.kind == mir.MI_CALL && ins.b >= 0 && ins.b < nt {
+                ndef[ins.b] = ndef[ins.b] + 1
+                def_blk[ins.b] = bi
+                def_ord[ins.b] = ord
+            }
+            ord += 1
+            ii = ins.next
+        }
+    }
+    for p in 0:f.nparams {
+        if p < nt { ndef[p] = 2 }
+    }
+
+    dt := dom_tree_build(f)
+    for bi in 0:f.blocks.len {
+        if !reach[bi] { -> }
+        $ord := 0
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_COPY || k == mir.MI_LOAD_PTR || k == mir.MI_VOLATILE_LOAD || k == mir.MI_VLOAD128 || k == mir.MI_VEXTRACT {
+                if !tv_check_temp_use_dom(f, &dt, &ndef, &def_blk, &def_ord, bi, ord, ins.b, errs) { << false }
+            } else if k == mir.MI_STORE_LOCAL {
+                if !tv_check_temp_use_dom(f, &dt, &ndef, &def_blk, &def_ord, bi, ord, ins.b, errs) { << false }
+            } else if k == mir.MI_STORE_PTR || k == mir.MI_VOLATILE_STORE || k == mir.MI_VSTORE128 {
+                if !tv_check_temp_use_dom(f, &dt, &ndef, &def_blk, &def_ord, bi, ord, ins.a, errs) { << false }
+                if !tv_check_temp_use_dom(f, &dt, &ndef, &def_blk, &def_ord, bi, ord, ins.b, errs) { << false }
+            } else if k == mir.MI_BIN || k == mir.MI_VBIN128 {
+                if !tv_check_temp_use_dom(f, &dt, &ndef, &def_blk, &def_ord, bi, ord, ins.c, errs) { << false }
+                if !tv_check_temp_use_dom(f, &dt, &ndef, &def_blk, &def_ord, bi, ord, ins.d, errs) { << false }
+            } else if k == mir.MI_UN {
+                if !tv_check_temp_use_dom(f, &dt, &ndef, &def_blk, &def_ord, bi, ord, ins.c, errs) { << false }
+            } else if k == mir.MI_SELECT || k == mir.MI_MADD || k == mir.MI_MSUB {
+                if !tv_check_temp_use_dom(f, &dt, &ndef, &def_blk, &def_ord, bi, ord, ins.b, errs) { << false }
+                if !tv_check_temp_use_dom(f, &dt, &ndef, &def_blk, &def_ord, bi, ord, ins.c, errs) { << false }
+                if !tv_check_temp_use_dom(f, &dt, &ndef, &def_blk, &def_ord, bi, ord, ins.d, errs) { << false }
+            } else if k == mir.MI_CALL || k == mir.MI_CALL_IND {
+                if k == mir.MI_CALL_IND {
+                    if !tv_check_temp_use_dom(f, &dt, &ndef, &def_blk, &def_ord, bi, ord, ins.b, errs) { << false }
+                }
+                $mp := ins.c
+                while mp >= 0 && mp < f.margs.len {
+                    if !tv_check_temp_use_dom(f, &dt, &ndef, &def_blk, &def_ord, bi, ord, f.margs[mp].v, errs) { << false }
+                    mp = f.margs[mp].next
+                }
+            }
+            ord += 1
+            ii = ins.next
+        }
+        blk := &f.blocks[bi]
+        if blk.tkind == mir.TKIND_BRANCH || blk.tkind == mir.TKIND_SWITCH {
+            if !tv_check_temp_use_dom(f, &dt, &ndef, &def_blk, &def_ord, bi, ord, blk.ta, errs) { << false }
+        } else if blk.tkind == mir.TKIND_RETURN {
+            if blk.ta != -1 {
+                if !tv_check_temp_use_dom(f, &dt, &ndef, &def_blk, &def_ord, bi, ord, blk.ta, errs) { << false }
+            }
+            if blk.tb != -1 {
+                if !tv_check_temp_use_dom(f, &dt, &ndef, &def_blk, &def_ord, bi, ord, blk.tb, errs) { << false }
+            }
+        }
+    }
+    << errs.len == 0
+}
+
+// ============================================================================
+// 5. GVN & VRP Bounds-Check Elimination (BCE) Translation Validator
+// ============================================================================
+
+fn tv_bce_witness_idx(k int) int {
+    if k == 0 { << -1 }
+    if k == 1 { << 0 }
+    if k == 2 { << 1 }
+    if k == 3 { << 4 }
+    << TV_INT64_MAX
+}
+
+fn tv_bce_witness_len(k int) int {
+    if k == 0 { << 1 }
+    if k == 1 { << 0 }
+    if k == 2 { << 1 }
+    if k == 3 { << 4 }
+    << 2
+}
+
+fn tv_is_panic_block(f &mir.MFn, bi int) bool {
+    if bi < 0 || bi >= f.blocks.len { << false }
+    $ii := f.blocks[bi].head
+    while ii >= 0 {
+        if is_panic_call(f, &f.instrs[ii]) { << true }
+        ii = f.instrs[ii].next
+    }
+    << false
+}
+
+fn tv_count_panic_branches(f &mir.MFn) int {
+    nb := f.blocks.len
+    if nb == 0 { << 0 }
+    reach := tv_bfs_reachable(f)
+    $is_p := []bool{}
+    is_p.resize_zero(nb)
+    for bi in 0:nb {
+        if reach[bi] && tv_is_panic_block(f, bi) {
+            is_p[bi] = true
+        }
+    }
+    $cnt := 0
+    for bi in 0:nb {
+        if !reach[bi] { -> }
+        if is_p[bi] {
+            cnt += 1
+        } else if f.blocks[bi].tkind == mir.TKIND_BRANCH {
+            tb := f.blocks[bi].tb
+            tc := f.blocks[bi].tc
+            tb_p := tb >= 0 && tb < nb && is_p[tb]
+            tc_p := tc >= 0 && tc < nb && is_p[tc]
+            if tb_p != tc_p { cnt += 1 }
+        }
+    }
+    << cnt
+}
+
+fn tv_trace_param_load(f &mir.MFn, ndef &[]int, def_ii &[]int, op0 int) int {
+    $v := op0
+    for _ in 0:8 {
+        v = tv_peel_copy(f, ndef, def_ii, v)
+        if v < 0 || v >= ndef.len || ndef[v] != 1 || def_ii[v] < 0 { << -1 }
+        dii := def_ii[v]
+        ins := &f.instrs[dii]
+        if ins.kind == mir.MI_LOAD_LOCAL && ins.c == 0 && ins.b >= 0 && ins.b < f.nparams {
+            << ins.b
+        }
+        if ins.kind == mir.MI_BIN && (ins.b == mir.BIN_ADD || ins.b == mir.BIN_SUB || ins.b == mir.BIN_SHL) {
+            if ins.c >= 0 && ins.d <= -2 {
+                v = ins.c
+                ->
+            }
+            if ins.b == mir.BIN_ADD && ins.d >= 0 && ins.c <= -2 {
+                v = ins.d
+                ->
+            }
+        }
+        << -1
+    }
+    << -1
+}
+
+fn tv_trace_slice_len_param(f &mir.MFn, ndef &[]int, def_ii &[]int, len_op int, out_off $&int) int {
+    v := tv_peel_copy(f, ndef, def_ii, len_op)
+    if v < 0 || v >= ndef.len || ndef[v] != 1 || def_ii[v] < 0 { << -1 }
+    dii := def_ii[v]
+    ins := &f.instrs[dii]
+    if ins.kind != mir.MI_LOAD_PTR || ins.c < 8 || (ins.c & 7) != 0 || tv_abs_width(ins.d) != 8 {
+        << -1
+    }
+    base := tv_peel_copy(f, ndef, def_ii, ins.b)
+    if base < 0 || base >= ndef.len || ndef[base] != 1 || def_ii[base] < 0 { << -1 }
+    bii := def_ii[base]
+    bins := &f.instrs[bii]
+    if (bins.kind == mir.MI_LOAD_LOCAL || bins.kind == mir.MI_ADDR) && bins.c == 0 && bins.b >= 0 && bins.b < f.nparams {
+        *out_off = ins.c
+        << bins.b
+    }
+    << -1
+}
+
+fn tv_discover_bce_roles(f &mir.MFn, out_slice $&int, out_len_off $&int, out_idx $&int) {
+    *out_slice = -1
+    *out_len_off = 8
+    *out_idx = -1
+    $ndef := []int{}
+    $def_ii := []int{}
+    tv_build_single_defs(f, $&ndef, $&def_ii)
+    nb := f.blocks.len
+    for bi in 0:nb {
+        blk := &f.blocks[bi]
+        if blk.tkind != mir.TKIND_BRANCH { -> }
+        tb_p := tv_is_panic_block(f, blk.tb)
+        tc_p := tv_is_panic_block(f, blk.tc)
+        if tb_p == tc_p { -> }
+        ct := tv_peel_copy(f, &ndef, &def_ii, blk.ta)
+        if ct < 0 || ct >= ndef.len || ndef[ct] != 1 || def_ii[ct] < 0 { -> }
+        cii := def_ii[ct]
+        cins := &f.instrs[cii]
+        if cins.kind != mir.MI_BIN { -> }
+        $ge_ii := -1
+        $lt_ii := -1
+        if cins.b == mir.BIN_GE {
+            ge_ii = cii
+        } else if cins.b == mir.BIN_LT {
+            lt_ii = cii
+        } else if cins.b == mir.BIN_OR {
+            c1 := tv_peel_copy(f, &ndef, &def_ii, cins.c)
+            c2 := tv_peel_copy(f, &ndef, &def_ii, cins.d)
+            if c1 >= 0 && c1 < ndef.len && ndef[c1] == 1 && def_ii[c1] >= 0 {
+                d1 := def_ii[c1]
+                if f.instrs[d1].kind == mir.MI_BIN && f.instrs[d1].b == mir.BIN_GE { ge_ii = d1 }
+                if f.instrs[d1].kind == mir.MI_BIN && f.instrs[d1].b == mir.BIN_LT { lt_ii = d1 }
+            }
+            if c2 >= 0 && c2 < ndef.len && ndef[c2] == 1 && def_ii[c2] >= 0 {
+                d2 := def_ii[c2]
+                if f.instrs[d2].kind == mir.MI_BIN && f.instrs[d2].b == mir.BIN_GE { ge_ii = d2 }
+                if f.instrs[d2].kind == mir.MI_BIN && f.instrs[d2].b == mir.BIN_LT { lt_ii = d2 }
+            }
+        }
+        if ge_ii >= 0 {
+            gins := &f.instrs[ge_ii]
+            if *out_idx < 0 {
+                *out_idx = tv_trace_param_load(f, &ndef, &def_ii, gins.c)
+            }
+            if *out_slice < 0 {
+                $loff := 8
+                ps := tv_trace_slice_len_param(f, &ndef, &def_ii, gins.d, $&loff)
+                if ps >= 0 && ps != *out_idx {
+                    *out_slice = ps
+                    *out_len_off = loff
+                }
+            }
+        }
+        if lt_ii >= 0 && *out_idx < 0 {
+            lins := &f.instrs[lt_ii]
+            *out_idx = tv_trace_param_load(f, &ndef, &def_ii, lins.c)
+        }
+        if *out_slice >= 0 && *out_idx >= 0 { <- }
+    }
+}
+
+fn tv_op_kv(f &mir.MFn, tmp_k &[]int, tmp_v &[]int, op int, out_v $&int) int {
+    if op <= -2 {
+        ci := 0 - op - 2
+        if ci >= 0 && ci < f.consts.len {
+            *out_v = f.consts[ci]
+            << TV_VAL_INT
+        }
+        *out_v = 0
+        << TV_VAL_UNK
+    }
+    if op >= 0 && op < tmp_k.len {
+        *out_v = tmp_v[op]
+        << tmp_k[op]
+    }
+    *out_v = 0
+    << TV_VAL_UNK
+}
+
+// Bounded sound concrete MIR evaluator on witness `(w_idx, w_len)`.
+// Returns TV_OUT_PANIC only when execution deterministically hits a panic/trap,
+// TV_OUT_RET only when execution deterministically hits TKIND_RETURN, and
+// TV_OUT_UNK whenever any branch/call/memory depends on unconstrained state.
+fn tv_eval_bce_witness(f &mir.MFn, p_slice int, len_off int, p_idx int, w_idx int, w_len int) int {
+    nb := f.blocks.len
+    if nb == 0 { << TV_OUT_UNK }
+    nl := f.locals.len
+    nt := f.temps.len
+    $loc_k := []int{}
+    $loc_v := []int{}
+    $loc_hlen := []int{}
+    loc_k.resize_zero(nl)
+    loc_v.resize_zero(nl)
+    if nl > 0 {
+        core.p28_sym_init_table_raw($&loc_hlen, nl)
+    }
+    if p_slice >= 0 && p_slice < nl {
+        loc_k[p_slice] = TV_VAL_DESC
+        loc_v[p_slice] = p_slice
+        loc_hlen[p_slice] = w_len
+    }
+    if p_idx >= 0 && p_idx < nl && p_idx != p_slice {
+        loc_k[p_idx] = TV_VAL_INT
+        loc_v[p_idx] = w_idx
+    }
+
+    $tmp_k := []int{}
+    $tmp_v := []int{}
+    tmp_k.resize_zero(nt)
+    tmp_v.resize_zero(nt)
+
+    $cur_b := 0
+    $steps := 0
+    while steps < TV_BCE_MAX_STEPS {
+        if cur_b < 0 || cur_b >= nb { << TV_OUT_UNK }
+        steps += 1
+        $ii := f.blocks[cur_b].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_NOP {
+                // no-op
+            } else if k == mir.MI_COPY {
+                $bv := 0
+                bk := tv_op_kv(f, &tmp_k, &tmp_v, ins.b, $&bv)
+                if ins.a >= 0 && ins.a < nt {
+                    tmp_k[ins.a] = bk
+                    tmp_v[ins.a] = bv
+                }
+            } else if k == mir.MI_ADDR {
+                if ins.a >= 0 && ins.a < nt {
+                    if ins.c == 0 && ins.b >= 0 && ins.b < nl {
+                        tmp_k[ins.a] = TV_VAL_DESC
+                        tmp_v[ins.a] = ins.b
+                    } else {
+                        tmp_k[ins.a] = TV_VAL_UNK
+                    }
+                }
+            } else if k == mir.MI_LOAD_LOCAL {
+                if ins.a >= 0 && ins.a < nt {
+                    if ins.c == 0 && ins.b >= 0 && ins.b < nl {
+                        tmp_k[ins.a] = loc_k[ins.b]
+                        tmp_v[ins.a] = loc_v[ins.b]
+                    } else if ins.c == 1 && ins.b >= 0 && ins.b < nl && loc_hlen[ins.b] >= 0 {
+                        tmp_k[ins.a] = TV_VAL_INT
+                        tmp_v[ins.a] = loc_hlen[ins.b]
+                    } else {
+                        tmp_k[ins.a] = TV_VAL_UNK
+                    }
+                }
+            } else if k == mir.MI_STORE_LOCAL {
+                if ins.a >= 0 && ins.a < nl {
+                    $bv := 0
+                    bk := tv_op_kv(f, &tmp_k, &tmp_v, ins.b, $&bv)
+                    if ins.c == 0 {
+                        loc_k[ins.a] = bk
+                        loc_v[ins.a] = bv
+                    } else if ins.c == 1 {
+                        if bk == TV_VAL_INT { loc_hlen[ins.a] = bv } else { loc_hlen[ins.a] = -1 }
+                    } else {
+                        loc_k[ins.a] = TV_VAL_UNK
+                    }
+                }
+            } else if k == mir.MI_LOAD_PTR {
+                $bv := 0
+                bk := tv_op_kv(f, &tmp_k, &tmp_v, ins.b, $&bv)
+                if ins.a >= 0 && ins.a < nt {
+                    if bk == TV_VAL_DESC && bv == p_slice && ins.c == len_off && tv_abs_width(ins.d) == 8 {
+                        tmp_k[ins.a] = TV_VAL_INT
+                        tmp_v[ins.a] = w_len
+                    } else if bk == TV_VAL_DESC && bv >= 0 && bv < nl && ins.c == 8 && tv_abs_width(ins.d) == 8 && loc_hlen[bv] >= 0 {
+                        tmp_k[ins.a] = TV_VAL_INT
+                        tmp_v[ins.a] = loc_hlen[bv]
+                    } else if bk == TV_VAL_DESC && ins.c == 0 && tv_abs_width(ins.d) == 8 {
+                        tmp_k[ins.a] = TV_VAL_DATA
+                        tmp_v[ins.a] = 0
+                    } else if bk == TV_VAL_DATA {
+                        // Element read yields symbolic value (never fabricated constant).
+                        tmp_k[ins.a] = TV_VAL_UNK
+                    } else {
+                        tmp_k[ins.a] = TV_VAL_UNK
+                    }
+                }
+            } else if k == mir.MI_STORE_PTR {
+                $av := 0
+                ak := tv_op_kv(f, &tmp_k, &tmp_v, ins.a, $&av)
+                if ak == TV_VAL_DESC && av >= 0 && av < nl && av != p_slice {
+                    if ins.c == 8 && tv_abs_width(ins.d) == 8 {
+                        $sv := 0
+                        sk := tv_op_kv(f, &tmp_k, &tmp_v, ins.b, $&sv)
+                        if sk == TV_VAL_INT { loc_hlen[av] = sv } else { loc_hlen[av] = -1 }
+                    }
+                } else if ak != TV_VAL_DATA {
+                    << TV_OUT_UNK
+                }
+            } else if k == mir.MI_BIN {
+                $cv := 0
+                $dv := 0
+                ck := tv_op_kv(f, &tmp_k, &tmp_v, ins.c, $&cv)
+                dk := tv_op_kv(f, &tmp_k, &tmp_v, ins.d, $&dv)
+                $rk := TV_VAL_UNK
+                $rv := 0
+                op := ins.b
+                if (op == mir.BIN_ADD && ((ck == TV_VAL_DATA && dk == TV_VAL_INT) || (ck == TV_VAL_INT && dk == TV_VAL_DATA))) ||
+                   (op == mir.BIN_SUB && ck == TV_VAL_DATA && dk == TV_VAL_INT) {
+                    rk = TV_VAL_DATA
+                } else if ck == TV_VAL_INT && dk == TV_VAL_INT {
+                    rk = TV_VAL_INT
+                    if op == mir.BIN_ADD { rv = cv + dv }
+                    else if op == mir.BIN_SUB { rv = cv - dv }
+                    else if op == mir.BIN_MUL { rv = cv * dv }
+                    else if op == mir.BIN_AND { rv = cv & dv }
+                    else if op == mir.BIN_OR { rv = cv | dv }
+                    else if op == mir.BIN_XOR { rv = cv ^ dv }
+                    else if op == mir.BIN_SHL { rv = cv << (dv & 63) }
+                    else if op == mir.BIN_SHR { rv = cv >> (dv & 63) }
+                    else if op == mir.BIN_EQ { if cv == dv { rv = 1 } }
+                    else if op == mir.BIN_NE { if cv != dv { rv = 1 } }
+                    else if op == mir.BIN_LT { if cv < dv { rv = 1 } }
+                    else if op == mir.BIN_LE { if cv <= dv { rv = 1 } }
+                    else if op == mir.BIN_GT { if cv > dv { rv = 1 } }
+                    else if op == mir.BIN_GE { if cv >= dv { rv = 1 } }
+                    else if op == mir.BIN_DIV || op == mir.BIN_MOD {
+                        int_min := -9223372036854775807 - 1
+                        if dv == 0 || (cv == int_min && dv == -1) { << TV_OUT_PANIC }
+                        if op == mir.BIN_DIV { rv = cv / dv } else { rv = cv % dv }
+                    } else {
+                        rk = TV_VAL_UNK
+                    }
+                }
+                if ins.a >= 0 && ins.a < nt {
+                    tmp_k[ins.a] = rk
+                    tmp_v[ins.a] = rv
+                }
+            } else if k == mir.MI_SELECT {
+                $cond_v := 0
+                cond_k := tv_op_kv(f, &tmp_k, &tmp_v, ins.b, $&cond_v)
+                if ins.a >= 0 && ins.a < nt {
+                    if cond_k == TV_VAL_INT {
+                        $chosen := ins.d
+                        if cond_v != 0 { chosen = ins.c }
+                        $sv := 0
+                        sk := tv_op_kv(f, &tmp_k, &tmp_v, chosen, $&sv)
+                        tmp_k[ins.a] = sk
+                        tmp_v[ins.a] = sv
+                    } else {
+                        tmp_k[ins.a] = TV_VAL_UNK
+                    }
+                }
+            } else if k == mir.MI_CALL {
+                if is_panic_call(f, ins) || mir.mfn_sval_eq(f, ins.sym, rtabi.RT_INTRIN_ASSERT_FAIL) {
+                    << TV_OUT_PANIC
+                }
+                << TV_OUT_UNK
+            } else if k == mir.MI_STR_CONST || k == mir.MI_LOAD_FN_ADDR {
+                if ins.a >= 0 && ins.a < nt { tmp_k[ins.a] = TV_VAL_UNK }
+            } else {
+                << TV_OUT_UNK
+            }
+            ii = ins.next
+        }
+
+        blk := &f.blocks[cur_b]
+        if blk.tkind == mir.TKIND_RETURN {
+            << TV_OUT_RET
+        }
+        if blk.tkind == mir.TKIND_JUMP {
+            cur_b = blk.ta
+        } else if blk.tkind == mir.TKIND_BRANCH {
+            $cv := 0
+            ck := tv_op_kv(f, &tmp_k, &tmp_v, blk.ta, $&cv)
+            if ck != TV_VAL_INT { << TV_OUT_UNK }
+            if cv != 0 { cur_b = blk.tb } else { cur_b = blk.tc }
+        } else {
+            << TV_OUT_UNK
+        }
+    }
+    << TV_OUT_UNK
+}
+
+pub fn tv_snap_gvn_bce_fn(f &mir.MFn) TvBceSnap {
+    if f.is_extern || f.is_naked || f.blocks.len < 2 {
+        << TvBceSnap{pre_panic_brs: 0, p_slice: -1, len_off: 8, p_idx: -1, pre_panics_mask: 0}
+    }
+    pbrs := tv_count_panic_branches(f)
+    if pbrs == 0 {
+        << TvBceSnap{pre_panic_brs: 0, p_slice: -1, len_off: 8, p_idx: -1, pre_panics_mask: 0}
+    }
+    $ps := -1
+    $loff := 8
+    $pi := -1
+    tv_discover_bce_roles(f, $&ps, $&loff, $&pi)
+    $pmask := 0
+    for k in 0:TV_BCE_NWIT {
+        out := tv_eval_bce_witness(f, ps, loff, pi, tv_bce_witness_idx(k), tv_bce_witness_len(k))
+        if out == TV_OUT_PANIC {
+            pmask = pmask | (1 << k)
+        }
+    }
+    << TvBceSnap{
+        pre_panic_brs: pbrs,
+        p_slice: ps,
+        len_off: loff,
+        p_idx: pi,
+        pre_panics_mask: pmask
+    }
+}
+
+pub fn tv_verify_gvn_bce_fn(f &mir.MFn, snap &TvBceSnap, errs $&[]string) bool {
+    if snap.pre_panic_brs <= 0 || snap.pre_panics_mask == 0 {
+        << true
+    }
+    post_brs := tv_count_panic_branches(f)
+    if post_brs >= snap.pre_panic_brs {
+        << true
+    }
+    for k in 0:TV_BCE_NWIT {
+        if (snap.pre_panics_mask & (1 << k)) != 0 {
+            wi := tv_bce_witness_idx(k)
+            wl := tv_bce_witness_len(k)
+            post_out := tv_eval_bce_witness(f, snap.p_slice, snap.len_off, snap.p_idx, wi, wl)
+            if post_out == TV_OUT_RET {
+                tv_push_err(
+                    errs,
+                    "bce",
+                    f,
+                    "unsound bounds-check elimination on witness (idx=" + str(wi) +
+                    ", len=" + str(wl) + "): pre-pass panicked but post-pass returned normally"
+                )
+                << false
+            }
+        }
+    }
+    << errs.len == 0
+}
+
+// ============================================================================
+// 6. Alive2-Style Well-Definedness & Trap-Refinement Validator (opt_bit_algebra)
+// ============================================================================
+
+pub fn tv_instr_may_trap(f &mir.MFn, ins &mir.MInstr) bool {
+    k := ins.kind
+    if k == mir.MI_LOAD_PTR || k == mir.MI_STORE_PTR ||
+       k == mir.MI_VLOAD128 || k == mir.MI_VSTORE128 ||
+       k == mir.MI_VOLATILE_LOAD || k == mir.MI_VOLATILE_STORE ||
+       k == mir.MI_CALL_IND || k == mir.MI_ASM {
+        << true
+    }
+    if k == mir.MI_CALL {
+        << is_panic_call(f, ins) || mir.mfn_sval_eq(f, ins.sym, rtabi.RT_INTRIN_ASSERT_FAIL)
+    }
+    if k == mir.MI_BIN && (ins.b == mir.BIN_DIV || ins.b == mir.BIN_MOD) {
+        << true
+    }
+    << false
+}
+
+fn tv_count_may_trap(f &mir.MFn) int {
+    reach := tv_bfs_reachable(f)
+    $cnt := 0
+    for bi in 0:f.blocks.len {
+        if !reach[bi] { -> }
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            if tv_instr_may_trap(f, &f.instrs[ii]) {
+                cnt += 1
+            }
+            ii = f.instrs[ii].next
+        }
+    }
+    << cnt
+}
+
+pub fn tv_snap_bit_algebra_fn(f &mir.MFn) TvBitAlgSnap {
+    << TvBitAlgSnap{
+        pre_ni: f.instrs.len,
+        pre_nblocks: f.blocks.len,
+        pre_traps: tv_count_may_trap(f),
+        pre_panic_brs: tv_count_panic_branches(f)
+    }
+}
+
+pub fn tv_verify_bit_algebra_fn(f &mir.MFn, snap &TvBitAlgSnap, ba_changed bool, errs $&[]string) bool {
+    if !ba_changed && f.instrs.len == snap.pre_ni {
+        << true
+    }
+    phase := "bitalg"
+    mir.verify_fn(f, &phase, errs)
+    if errs.len >= TV_MAX_ERRS { << false }
+
+    if f.blocks.len != snap.pre_nblocks {
+        tv_push_err(errs, "bitalg", f, "control-flow block count changed from " + str(snap.pre_nblocks) + " to " + str(f.blocks.len))
+        << false
+    }
+    post_traps := tv_count_may_trap(f)
+    if post_traps > snap.pre_traps {
+        tv_push_err(errs, "bitalg", f, "introduced new trapping/UB instruction(s): " + str(snap.pre_traps) + " -> " + str(post_traps))
+        << false
+    }
+    post_pbrs := tv_count_panic_branches(f)
+    if post_pbrs != snap.pre_panic_brs {
+        tv_push_err(errs, "bitalg", f, "panic branch count changed from " + str(snap.pre_panic_brs) + " to " + str(post_pbrs))
+        << false
+    }
+    // Alive2 refinement: newly inserted shift instructions must stay within [0, 63].
+    for ii in snap.pre_ni:f.instrs.len {
+        ins := &f.instrs[ii]
+        if ins.kind == mir.MI_BIN && (ins.b == mir.BIN_SHL || ins.b == mir.BIN_SHR) && ins.d <= -2 {
+            ci := 0 - ins.d - 2
+            if ci >= 0 && ci < f.consts.len {
+                sv := f.consts[ci]
+                if sv < 0 || sv >= 64 {
+                    tv_push_err(errs, "bitalg", f, "instr " + str(ii) + " shift amount out of [0,63] (poison/UB): " + str(sv))
+                    << false
+                }
+            }
+        }
+    }
+    // Single-def SSA dominance verification across newly rewritten instructions.
+    nt := f.temps.len
+    $ndef := []int{}
+    $def_blk := []int{}
+    $def_ord := []int{}
+    ndef.resize_zero(nt)
+    def_blk.resize_zero(nt)
+    def_ord.resize_zero(nt)
+    for i in 0:nt {
+        def_blk[i] = -1
+        def_ord[i] = -1
+    }
+    reach := tv_bfs_reachable(f)
+    for bi in 0:f.blocks.len {
+        if !reach[bi] { -> }
+        $ord := 0
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if mir.instr_defines_a(ins.kind) && ins.a >= 0 && ins.a < nt {
+                ndef[ins.a] = ndef[ins.a] + 1
+                def_blk[ins.a] = bi
+                def_ord[ins.a] = ord
+            }
+            if ins.kind == mir.MI_CALL && ins.b >= 0 && ins.b < nt {
+                ndef[ins.b] = ndef[ins.b] + 1
+                def_blk[ins.b] = bi
+                def_ord[ins.b] = ord
+            }
+            ord += 1
+            ii = ins.next
+        }
+    }
+    for p in 0:f.nparams {
+        if p < nt { ndef[p] = 2 }
+    }
+    dt := dom_tree_build(f)
+    for bi in 0:f.blocks.len {
+        if !reach[bi] { -> }
+        $ord := 0
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ii >= snap.pre_ni && ins.kind == mir.MI_BIN {
+                if !tv_check_temp_use_dom(f, &dt, &ndef, &def_blk, &def_ord, bi, ord, ins.c, errs) { << false }
+                if !tv_check_temp_use_dom(f, &dt, &ndef, &def_blk, &def_ord, bi, ord, ins.d, errs) { << false }
+            }
+            ord += 1
+            ii = ins.next
+        }
+    }
+    << errs.len == 0
+}

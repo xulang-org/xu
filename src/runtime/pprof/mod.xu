@@ -1,0 +1,557 @@
+@runtime/pprof
+
+// Zero-ncall deterministic call-stack, wall-clock span & byte-counter profiler.
+// Produces:
+//   1. Brendan Gregg FlameGraph folded stacks (`main;serve;parse 1420`)
+//   2. Self-contained static SVG FlameGraph documents (no external tools or JS)
+//   3. Structured JSON hotspot profiles sorted by self/inclusive nanoseconds.
+
+core #runtime/core
+#errors
+#html
+#os
+
+const SVG_WIDTH = 960
+const SVG_ROW_HEIGHT = 22
+const SVG_HEADER_HEIGHT = 48
+const HEX_LOWER = "0123456789abcdef"
+
+pub struct FrameStat {
+    pub name string
+    pub calls int
+    pub inclusive_ns int
+    pub self_ns int
+    pub bytes int
+}
+
+pub struct Profiler {
+    active_names []string
+    active_start_ns []int
+    active_child_ns []int
+    folded_keys []string
+    folded_vals []int
+    folded_slots []int
+    fn_names []string
+    fn_calls []int
+    fn_incl_ns []int
+    fn_self_ns []int
+    fn_bytes []int
+    fn_slots []int
+    total_samples int
+}
+
+pub fn new_profiler() Profiler {
+    << Profiler{
+        active_names: []string{},
+        active_start_ns: []int{},
+        active_child_ns: []int{},
+        folded_keys: []string{},
+        folded_vals: []int{},
+        folded_slots: []int{},
+        fn_names: []string{},
+        fn_calls: []int{},
+        fn_incl_ns: []int{},
+        fn_self_ns: []int{},
+        fn_bytes: []int{},
+        fn_slots: []int{},
+        total_samples: 0
+    }
+}
+
+fn rehash_table(keys &[]string, slots $&[]int, new_cap int) {
+    core.p28_sym_init_table_raw(slots, new_cap)
+    mask := new_cap - 1
+    for i in 0:keys.len {
+        kref := &keys[i]
+        $h := core.p28_cb_hash_raw(kref) & mask
+        while slots[h] >= 0 {
+            h = (h + 1) & mask
+        }
+        slots[h] = i
+    }
+}
+
+fn (p $&Profiler) ensure_fn(name &string) int {
+    if p.fn_slots.len == 0 {
+        rehash_table(&p.fn_names, $&p.fn_slots, 32)
+    }
+    mask := p.fn_slots.len - 1
+    $h := core.p28_cb_hash_raw(name) & mask
+    while p.fn_slots[h] >= 0 {
+        idx := p.fn_slots[h]
+        kref := &p.fn_names[idx]
+        if kref.len == name.len && core.p25_view_eq_raw(kref, 0, name, 0, name.len) {
+            << idx
+        }
+        h = (h + 1) & mask
+    }
+    new_id := p.fn_names.len
+    p.fn_names.push(core.str_clone_ref(name))
+    p.fn_calls.push(0)
+    p.fn_incl_ns.push(0)
+    p.fn_self_ns.push(0)
+    p.fn_bytes.push(0)
+    if (new_id + 1) * 2 > p.fn_slots.len {
+        next_cap := p.fn_slots.len * 2
+        rehash_table(&p.fn_names, $&p.fn_slots, next_cap)
+    } else {
+        p.fn_slots[h] = new_id
+    }
+    << new_id
+}
+
+fn (p $&Profiler) add_folded(stack_key &string, weight int) {
+    if weight <= 0 { << }
+    if p.folded_slots.len == 0 {
+        rehash_table(&p.folded_keys, $&p.folded_slots, 32)
+    }
+    mask := p.folded_slots.len - 1
+    $h := core.p28_cb_hash_raw(stack_key) & mask
+    while p.folded_slots[h] >= 0 {
+        idx := p.folded_slots[h]
+        kref := &p.folded_keys[idx]
+        if kref.len == stack_key.len && core.p25_view_eq_raw(kref, 0, stack_key, 0, stack_key.len) {
+            p.folded_vals[idx] = p.folded_vals[idx] + weight
+            p.total_samples = p.total_samples + weight
+            <<
+        }
+        h = (h + 1) & mask
+    }
+    new_id := p.folded_keys.len
+    p.folded_keys.push(core.str_clone_ref(stack_key))
+    p.folded_vals.push(weight)
+    if (new_id + 1) * 2 > p.folded_slots.len {
+        next_cap := p.folded_slots.len * 2
+        rehash_table(&p.folded_keys, $&p.folded_slots, next_cap)
+    } else {
+        p.folded_slots[h] = new_id
+    }
+    p.total_samples = p.total_samples + weight
+}
+
+fn join_stack(frames &[]string) string {
+    n := frames.len
+    if n == 0 { << "" }
+    if n == 1 { << core.str_clone_ref(&frames[0]) }
+    $tot := n - 1
+    for i in 0:n {
+        tot += frames[i].len
+    }
+    $out := ""
+    core.str_reserve($&out, tot)
+    for i in 0:n {
+        if i > 0 { out.push_byte(59) }
+        f := &frames[i]
+        if f.len > 0 {
+            core.str_push_slice($&out, f, 0, f.len)
+        }
+    }
+    << out
+}
+
+// enter begins timing a named region on the current profiler call stack.
+pub fn (p $&Profiler) enter(name string) {
+    p.active_names.push(name)
+    p.active_start_ns.push(now_ns())
+    p.active_child_ns.push(0)
+}
+
+// leave finishes the innermost active region and accumulates self & inclusive time.
+pub fn (p $&Profiler) leave() int {
+    depth := p.active_names.len
+    if depth == 0 {
+        >> errors.new("runtime/pprof: leave() called on empty profiler stack")
+    }
+    top := depth - 1
+    end_t := now_ns()
+    start_t := p.active_start_ns[top]
+    $elapsed := end_t - start_t
+    if elapsed < 1 { elapsed = 1 }
+    child_ns := p.active_child_ns[top]
+    $self_ns := elapsed - child_ns
+    if self_ns < 0 { self_ns = 0 }
+
+    stack_str := join_stack(&p.active_names)
+    p.add_folded(&stack_str, self_ns)
+
+    nm := core.str_clone_ref(&p.active_names[top])
+    fid := p.ensure_fn(&nm)
+    p.fn_calls[fid] = p.fn_calls[fid] + 1
+    p.fn_incl_ns[fid] = p.fn_incl_ns[fid] + elapsed
+    p.fn_self_ns[fid] = p.fn_self_ns[fid] + self_ns
+
+    p.active_names = p.active_names[0:top]
+    p.active_start_ns = p.active_start_ns[0:top]
+    p.active_child_ns = p.active_child_ns[0:top]
+
+    if top > 0 {
+        parent := top - 1
+        p.active_child_ns[parent] = p.active_child_ns[parent] + elapsed
+    }
+    << elapsed
+}
+
+// record_sample manually records a stack trace sample (e.g. microseconds, CPU ticks, or bytes).
+pub fn (p $&Profiler) record_sample(stack &[]string, weight int) {
+    if stack.len == 0 || weight <= 0 { << }
+    skey := join_stack(stack)
+    p.add_folded(&skey, weight)
+    last := stack.len - 1
+    for i in 0:stack.len {
+        fid := p.ensure_fn(&stack[i])
+        p.fn_incl_ns[fid] = p.fn_incl_ns[fid] + weight
+        if i == last {
+            p.fn_calls[fid] = p.fn_calls[fid] + 1
+            p.fn_self_ns[fid] = p.fn_self_ns[fid] + weight
+        }
+    }
+}
+
+// record_bytes attributes throughput or allocation bytes to a named symbol.
+pub fn (p $&Profiler) record_bytes(name string, bytes int) {
+    if bytes <= 0 { << }
+    fid := p.ensure_fn(&name)
+    p.fn_bytes[fid] = p.fn_bytes[fid] + bytes
+}
+
+pub fn (p &Profiler) total_weight() int {
+    << p.total_samples
+}
+
+// hotspots returns per-function statistics sorted by descending self_ns (then inclusive_ns).
+pub fn (p &Profiler) hotspots() []FrameStat {
+    n := p.fn_names.len
+    $out := []FrameStat{}
+    if n == 0 { << out }
+    out.reserve(n)
+    for i in 0:n {
+        out.push(FrameStat{
+            name: core.str_clone_ref(&p.fn_names[i]),
+            calls: p.fn_calls[i],
+            inclusive_ns: p.fn_incl_ns[i],
+            self_ns: p.fn_self_ns[i],
+            bytes: p.fn_bytes[i]
+        })
+    }
+    for i in 1:out.len {
+        $j := i
+        while j > 0 {
+            prev := j - 1
+            ps := out[prev].self_ns
+            pi := out[prev].inclusive_ns
+            cs := out[j].self_ns
+            ci := out[j].inclusive_ns
+            if ps > cs || (ps == cs && pi >= ci) {
+                <-
+            }
+            tmp := out[prev]
+            out[prev] = out[j]
+            out[j] = tmp
+            j = prev
+        }
+    }
+    << out
+}
+
+// to_folded renders standard FlameGraph folded stack lines (`a;b;c 123\n`).
+pub fn (p &Profiler) to_folded() string {
+    n := p.folded_keys.len
+    if n == 0 { << "" }
+    $est := 0
+    for i in 0:n {
+        if p.folded_vals[i] > 0 {
+            est += p.folded_keys[i].len + 16
+        }
+    }
+    if est == 0 { << "" }
+    $out := ""
+    core.str_reserve($&out, est)
+    for i in 0:n {
+        v := p.folded_vals[i]
+        if v > 0 {
+            k := &p.folded_keys[i]
+            if k.len > 0 {
+                core.str_push_slice($&out, k, 0, k.len)
+            }
+            out.push_byte(32)
+            core.str_push_i64_dec_fast($&out, v)
+            out.push_byte(10)
+        }
+    }
+    << out
+}
+
+fn push_json_quoted(out $&string, s &string) {
+    out.push_byte(34)
+    n := s.len
+    $chunk := 0
+    $i := core.scan_json_string_plain(s, 0)
+    if i > n { i = n }
+    while i < n {
+        c := core.str_byte_fast(s, i)
+        if c == 34 || c == 92 || c < 32 {
+            if i > chunk {
+                core.str_push_slice(out, s, chunk, i)
+            }
+            if c == 34 { out.push_str("\\\"") }
+            else if c == 92 { out.push_str("\\\\") }
+            else if c == 10 { out.push_str("\\n") }
+            else if c == 13 { out.push_str("\\r") }
+            else if c == 9 { out.push_str("\\t") }
+            else if c == 8 { out.push_str("\\b") }
+            else if c == 12 { out.push_str("\\f") }
+            else {
+                out.push_str("\\u00")
+                out.push_byte(core.str_byte_fast(&HEX_LOWER, (c >> 4) & 15))
+                out.push_byte(core.str_byte_fast(&HEX_LOWER, c & 15))
+            }
+            i += 1
+            chunk = i
+            i += core.scan_json_string_plain(s, i)
+            if i > n { i = n }
+        } else {
+            i += 1
+        }
+    }
+    if n > chunk {
+        core.str_push_slice(out, s, chunk, n)
+    }
+    out.push_byte(34)
+}
+
+// to_json serializes a structured profile summary with sorted hotspots and folded stacks.
+pub fn (p &Profiler) to_json() string {
+    stats := p.hotspots()
+    $out := ""
+    core.str_reserve($&out, 48 + stats.len * 88)
+    out.push_str("{\"total_weight\":")
+    core.str_push_i64_dec_fast($&out, p.total_samples)
+    out.push_str(",\"hotspots\":[")
+    for i in 0:stats.len {
+        if i > 0 { out.push_byte(44) }
+        s := &stats[i]
+        out.push_str("{\"name\":")
+        push_json_quoted($&out, &s.name)
+        out.push_str(",\"calls\":")
+        core.str_push_i64_dec_fast($&out, s.calls)
+        out.push_str(",\"self_ns\":")
+        core.str_push_i64_dec_fast($&out, s.self_ns)
+        out.push_str(",\"inclusive_ns\":")
+        core.str_push_i64_dec_fast($&out, s.inclusive_ns)
+        out.push_str(",\"bytes\":")
+        core.str_push_i64_dec_fast($&out, s.bytes)
+        out.push_byte(125)
+    }
+    out.push_str("]}")
+    << out
+}
+
+fn push_flame_color_span(out $&string, src &string, lo int, hi int) {
+    $h := 2166136261
+    for i in lo:hi {
+        h = ((h ^ core.str_byte_fast(src, i)) * 16777619) & 2147483647
+    }
+    r := 205 + (h % 45)
+    g := 90 + ((h >> 6) % 115)
+    b := 45 + ((h >> 13) % 55)
+    out.push_str("rgb(")
+    core.str_push_i64_dec_fast(out, r)
+    out.push_byte(44)
+    core.str_push_i64_dec_fast(out, g)
+    out.push_byte(44)
+    core.str_push_i64_dec_fast(out, b)
+    out.push_byte(41)
+}
+
+fn span_needs_html_escape(src &string, lo int, hi int) bool {
+    for i in lo:hi {
+        c := core.str_byte_fast(src, i)
+        if c < 64 && (c == 38 || c == 60 || c == 62 || c == 34 || c == 39) {
+            << true
+        }
+    }
+    << false
+}
+
+fn push_html_span(out $&string, src &string, lo int, hi int) {
+    if lo >= hi { << }
+    if !span_needs_html_escape(src, lo, hi) {
+        core.str_push_slice(out, src, lo, hi)
+        <<
+    }
+    sub := core.str_slice_ref(src, lo, hi)
+    esc := html.escape_string(&sub)
+    core.str_push_slice(out, &esc, 0, esc.len)
+}
+
+// to_svg_flamegraph renders a self-contained SVG FlameGraph document.
+pub fn (p &Profiler) to_svg_flamegraph(title string) string {
+    total := p.total_samples
+    if total <= 0 {
+        << "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 960 80\"><text x=\"24\" y=\"44\">Empty profile</text></svg>"
+    }
+
+    $order := []int{}
+    order.reserve(p.folded_keys.len)
+    for i in 0:p.folded_keys.len {
+        if p.folded_vals[i] > 0 {
+            order.push(i)
+        }
+    }
+    n_stacks := order.len
+    for i in 1:n_stacks {
+        $j := i
+        while j > 0 {
+            prev := j - 1
+            oj := order[j]
+            op := order[prev]
+            if core.p26_str_cmp_fast(&p.folded_keys[oj], &p.folded_keys[op]) >= 0 {
+                <-
+            }
+            tmp := order[prev]
+            order[prev] = order[j]
+            order[j] = tmp
+            j = prev
+        }
+    }
+
+    $st_off := []int{}
+    $st_depth := []int{}
+    $seg_lo := []int{}
+    $seg_hi := []int{}
+    st_off.reserve(n_stacks)
+    st_depth.reserve(n_stacks)
+    seg_lo.reserve(n_stacks * 4)
+    seg_hi.reserve(n_stacks * 4)
+    $max_depth := 1
+    for idx in 0:n_stacks {
+        oi := order[idx]
+        sref := &p.folded_keys[oi]
+        slen := sref.len
+        base_off := seg_lo.len
+        $start := 0
+        for ci in 0:(slen + 1) {
+            if ci == slen || core.str_byte_fast(sref, ci) == 59 {
+                seg_lo.push(start)
+                seg_hi.push(ci)
+                start = ci + 1
+            }
+        }
+        d := seg_lo.len - base_off
+        if d > max_depth { max_depth = d }
+        st_off.push(base_off)
+        st_depth.push(d)
+    }
+
+    svg_h := SVG_HEADER_HEIGHT + (max_depth + 1) * SVG_ROW_HEIGHT + 16
+    plot_w := SVG_WIDTH - 32
+    $svg := ""
+    core.str_reserve($&svg, 384 + n_stacks * max_depth * 96)
+    svg.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ")
+    core.str_push_i64_dec_fast($&svg, SVG_WIDTH)
+    svg.push_byte(32)
+    core.str_push_i64_dec_fast($&svg, svg_h)
+    svg.push_str("\" width=\"100%\">\n<rect width=\"100%\" height=\"100%\" fill=\"#0f1216\"/>\n<text x=\"16\" y=\"30\" fill=\"#f3f4f6\" font-family=\"monospace\" font-size=\"15\">")
+    push_html_span($&svg, &title, 0, title.len)
+    svg.push_str("</text>\n")
+
+    root_y := svg_h - 16 - SVG_ROW_HEIGHT
+    svg.push_str("<rect x=\"16\" y=\"")
+    core.str_push_i64_dec_fast($&svg, root_y)
+    svg.push_str("\" width=\"")
+    core.str_push_i64_dec_fast($&svg, plot_w)
+    svg.push_str("\" height=\"20\" fill=\"#e11d48\" rx=\"2\"/>\n<text x=\"22\" y=\"")
+    core.str_push_i64_dec_fast($&svg, root_y + 14)
+    svg.push_str("\" fill=\"#ffffff\" font-family=\"monospace\" font-size=\"12\">all (")
+    core.str_push_i64_dec_fast($&svg, total)
+    svg.push_str(")</text>\n")
+
+    for level in 0:max_depth {
+        y := root_y - (level + 1) * SVG_ROW_HEIGHT
+        $x_accum := 0
+        $i := 0
+        while i < n_stacks {
+            di := st_depth[i]
+            oi := order[i]
+            if level >= di {
+                x_accum = x_accum + p.folded_vals[oi]
+                i = i + 1
+                ->
+            }
+            key_i := &p.folded_keys[oi]
+            off_i := st_off[i]
+            flo := seg_lo[off_i + level]
+            fhi := seg_hi[off_i + level]
+            $span_w := p.folded_vals[oi]
+            $next_i := i + 1
+            while next_i < n_stacks {
+                if level >= st_depth[next_i] { <- }
+                on := order[next_i]
+                key_n := &p.folded_keys[on]
+                off_n := st_off[next_i]
+                $same_prefix := true
+                for lv in 0:(level + 1) {
+                    li := seg_lo[off_i + lv]
+                    hi := seg_hi[off_i + lv]
+                    ln := seg_lo[off_n + lv]
+                    hn := seg_hi[off_n + lv]
+                    flen := hi - li
+                    if hn - ln != flen || (flen > 0 && !core.p25_view_eq_raw(key_i, li, key_n, ln, flen)) {
+                        same_prefix = false
+                        <-
+                    }
+                }
+                if !same_prefix { <- }
+                span_w = span_w + p.folded_vals[on]
+                next_i = next_i + 1
+            }
+
+            px := 16 + (x_accum * plot_w) / total
+            $pw := (span_w * plot_w) / total
+            if pw < 2 { pw = 2 }
+            svg.push_str("<g><title>")
+            push_html_span($&svg, key_i, flo, fhi)
+            svg.push_str(" (")
+            core.str_push_i64_dec_fast($&svg, span_w)
+            svg.push_str(")</title><rect x=\"")
+            core.str_push_i64_dec_fast($&svg, px)
+            svg.push_str("\" y=\"")
+            core.str_push_i64_dec_fast($&svg, y)
+            svg.push_str("\" width=\"")
+            core.str_push_i64_dec_fast($&svg, pw)
+            svg.push_str("\" height=\"20\" fill=\"")
+            push_flame_color_span($&svg, key_i, flo, fhi)
+            svg.push_str("\" rx=\"2\"/>")
+            if pw >= 44 {
+                svg.push_str("<text x=\"")
+                core.str_push_i64_dec_fast($&svg, px + 5)
+                svg.push_str("\" y=\"")
+                core.str_push_i64_dec_fast($&svg, y + 14)
+                svg.push_str("\" fill=\"#111827\" font-family=\"monospace\" font-size=\"12\">")
+                push_html_span($&svg, key_i, flo, fhi)
+                svg.push_str("</text>")
+            }
+            svg.push_str("</g>\n")
+
+            x_accum = x_accum + span_w
+            i = next_i
+        }
+    }
+
+    svg.push_str("</svg>\n")
+    << svg
+}
+
+pub fn (p &Profiler) write_folded(path string) int {
+    if path.len == 0 {
+        >> errors.new("runtime/pprof: empty output path")
+    }
+    << os.write(path, p.to_folded()) >>>
+}
+
+pub fn (p &Profiler) write_svg(path string, title string) int {
+    if path.len == 0 {
+        >> errors.new("runtime/pprof: empty output path")
+    }
+    << os.write(path, p.to_svg_flamegraph(title)) >>>
+}

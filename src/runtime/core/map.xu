@@ -1,0 +1,1949 @@
+@runtime/core
+// Open-addressed SwissTable map implementation with 1-byte H2 control array,
+// 16-slot (128-bit NEON/SSE2 inline-lowered, 2x64-bit SWAR fallback) group
+// probing, and 128-bit folded-multiply hashing.
+//
+// Map header offsets (M_SIZE = 72):
+//   M_LEN    = 0   number of live entries
+//   M_CAP    = 8   power-of-2 capacity >= 16
+//   M_USED   = 16  non-EMPTY slots (live + deleted)
+//   M_KSTR   = 24  non-zero for string keys ([ptr, len, cap]), 0 for int keys
+//   M_KSIZE  = 32  24 for string keys, 8 for int keys
+//   M_VSIZE  = 40  value byte size
+//   M_STRIDE = 48  ksize + ceil8(vsize) (no per-slot tag header)
+//   M_DATA   = 56  single heap buffer: [cap control bytes][cap * stride slot bytes]
+//   M_SEED   = 64  cached non-zero process hash seed for this map
+//   M_SIZE   = 72
+
+const M_LEN = 0
+const M_CAP = 8
+const M_USED = 16
+const M_KSTR = 24
+const M_KSIZE = 32
+const M_VSIZE = 40
+const M_STRIDE = 48
+const M_DATA = 56
+const M_SEED = 64
+const M_SIZE = 72
+
+const CTRL_EMPTY = 128
+const CTRL_DELETED = 254
+const CTRL_EMPTY_WORD = -9187201950435737472    // 0x8080808080808080
+const CTRL_MASK_PACK = 72624976668147840        // 0x0102040810204080
+const HASH_K0 = -7046029254386353131            // 0x9e3779b97f4a7c15
+const HASH_K1 = -4658895280553007687            // 0xbf58476d1ce4e5b9
+const HASH_K2 = -7723592293110705685            // 0x94d049bb133111eb
+
+fn mword(m int, off int) int {
+    << rt_load(m + off, 8)
+}
+
+fn set_mword(m int, off int, v int) {
+    rt_store(m + off, 8, v)
+}
+
+// 16-bit lane mask (bit k = 1 iff byte[p + k] == (h2 & 255), k in 0..15).
+// Inline-lowered to ARM64 NEON (ldr q0 + dup + cmeq + bitpack) and x86-64 SSE2
+// (movdqu + splat + pcmpeqb + pmovmskb) by codegen/bits.xu; portable 2x64-bit
+// SWAR fallback for Gen1 and non-SIMD targets.
+pub fn map_ctrl_match16(p int, h2 int) int {
+    pat := (h2 & 255) * BYTE_LANES
+    l0 := byte_match_lanes(rt_load(p, 8), pat)
+    l1 := byte_match_lanes(rt_load(p + 8, 8), pat)
+    m0 := ((l0 * CTRL_MASK_PACK) >> 56) & 255
+    m1 := ((l1 * CTRL_MASK_PACK) >> 56) & 255
+    << m0 | (m1 << 8)
+}
+
+// 16-bit lane mask (bit k = 1 iff byte[p + k] == CTRL_EMPTY (0x80)).
+pub fn map_ctrl_empty16(p int) int {
+    w0 := rt_load(p, 8)
+    w1 := rt_load(p + 8, 8)
+    l0 := ((w0 & ((w0 << 1) ^ -1) & CTRL_EMPTY_WORD) >> 7) & BYTE_LANES
+    l1 := ((w1 & ((w1 << 1) ^ -1) & CTRL_EMPTY_WORD) >> 7) & BYTE_LANES
+    m0 := ((l0 * CTRL_MASK_PACK) >> 56) & 255
+    m1 := ((l1 * CTRL_MASK_PACK) >> 56) & 255
+    << m0 | (m1 << 8)
+}
+
+// 16-bit lane mask (bit k = 1 iff byte[p + k] is EMPTY (0x80) or DELETED (0xFE)).
+pub fn map_ctrl_avail16(p int) int {
+    w0 := rt_load(p, 8)
+    w1 := rt_load(p + 8, 8)
+    l0 := ((w0 & CTRL_EMPTY_WORD) >> 7) & BYTE_LANES
+    l1 := ((w1 & CTRL_EMPTY_WORD) >> 7) & BYTE_LANES
+    m0 := ((l0 * CTRL_MASK_PACK) >> 56) & 255
+    m1 := ((l1 * CTRL_MASK_PACK) >> 56) & 255
+    << m0 | (m1 << 8)
+}
+
+// Unsigned 64x64 -> 128-bit folded multiply (lo ^ hi).
+// Inline-lowered to mul+umulh+eor on ARM64 and mulq+xor on x86-64.
+pub fn map_fold_mul(a int, b int) int {
+    mask32 := 4294967295
+    a0 := a & mask32
+    a1 := (a >> 32) & mask32
+    b0 := b & mask32
+    b1 := (b >> 32) & mask32
+    w0 := a0 * b0
+    t := a1 * b0 + ((w0 >> 32) & mask32)
+    w1 := (t & mask32) + a0 * b1
+    hi := a1 * b1 + ((t >> 32) & mask32) + ((w1 >> 32) & mask32)
+    << (a * b) ^ hi
+}
+
+// 7/8 max load factor (SwissTable invariant guarantees >= cap/8 EMPTY slots).
+fn map_live_limit(cap int) int {
+    << cap - (cap >> 3)
+}
+
+fn map_alloc_data(cap int, stride int) int {
+    if cap <= 0 || stride <= 0 || stride > 9223372036854775806 {
+        fatal_no_memory()
+    }
+    denom := stride + 1
+    if denom <= 0 || cap > (9223372036854775807 - 16399) / denom {
+        fatal_no_memory()
+    }
+    data := alloc_unzeroed(cap + cap * stride)
+    $i := 0
+    while i < cap {
+        rt_store(data + i, 8, CTRL_EMPTY_WORD)
+        rt_store(data + i + 8, 8, CTRL_EMPTY_WORD)
+        i += 16
+    }
+    << data
+}
+
+pub fn map_new(kstr int, vsize int, cap int) int {
+    if vsize < 0 || cap < 0 {
+        fatal_no_memory()
+    }
+    $ksize := 8
+    if kstr != 0 {
+        ksize = 24
+    }
+    if vsize > 9223372036854775807 - ksize - 7 {
+        fatal_no_memory()
+    }
+    vwords := (vsize + 7) / 8
+    stride := ksize + vwords * 8
+    max_cap := 4611686018427387904
+    $n := 16
+    while map_live_limit(n) < cap {
+        if n >= max_cap {
+            fatal_no_memory()
+        }
+        n = n * 2
+    }
+    data := map_alloc_data(n, stride)
+    m := alloc(M_SIZE)
+    set_mword(m, M_LEN, 0)
+    set_mword(m, M_CAP, n)
+    set_mword(m, M_USED, 0)
+    set_mword(m, M_KSTR, kstr)
+    set_mword(m, M_KSIZE, ksize)
+    set_mword(m, M_VSIZE, vsize)
+    set_mword(m, M_STRIDE, stride)
+    set_mword(m, M_DATA, data)
+    set_mword(m, M_SEED, map_hash_seed())
+    << m
+}
+
+fn map_hash_seed() int {
+    seed := atomic_load(c_ptr(rt_globals() + G_HASH_SEED * 8))
+    if seed != 0 {
+        << seed
+    }
+    $v := 0
+    vp := rt_addr($&v)
+    $ok := false
+    if host_win() {
+        if win_random(vp, 8) >= 0 {
+            ok = true
+        }
+    } else if host_linux() && !host_wasi() && xu_target_os() != OS_NONE {
+        if rt_syscall(278, vp, 8, 1, 0, 0, 0) == 8 {
+            ok = true
+        }
+    } else if os_code() == OS_MACOS {
+        if rt_syscall(500, vp, 8, 0, 0, 0, 0) == 0 {
+            ok = true
+        }
+    }
+    if !ok {
+        v = host_now_ns() ^ (host_pid() * HASH_K0) ^ rt_globals() ^ vp
+    }
+    v = (v ^ ((v >> 30) & 0x3ffffffff)) * HASH_K1
+    v = (v ^ ((v >> 27) & 0x1fffffffff)) * HASH_K2
+    v = v ^ ((v >> 31) & 0x1ffffffff)
+    if v == 0 {
+        v = HASH_K0
+    }
+    _ := atomic_cas(c_ptr(rt_globals() + G_HASH_SEED * 8), 0, v)
+    << atomic_load(c_ptr(rt_globals() + G_HASH_SEED * 8))
+}
+
+fn map_hash_str_s(p int, n int, seed int) int {
+    if n <= 0 {
+        << map_fold_mul(seed, HASH_K0)
+    }
+    if xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64 {
+        if n <= 8 {
+            $w := 0
+            if n >= 4 {
+                w = rt_load(p, 4) | (rt_load(p + n - 4, 4) << 32)
+            } else {
+                w = rt_load(p, 1) | (rt_load(p + (n >> 1), 1) << 8) | (rt_load(p + n - 1, 1) << 16)
+            }
+            << map_fold_mul(w ^ seed, n ^ HASH_K1)
+        }
+        if n <= 16 {
+            w0 := rt_load(p, 8)
+            w1 := rt_load(p + n - 8, 8)
+            << map_fold_mul(w0 ^ seed ^ HASH_K0, w1 ^ n ^ HASH_K1)
+        }
+        $acc := seed ^ (n * HASH_K0)
+        $i := 0
+        while i + 16 <= n {
+            acc = map_fold_mul(rt_load(p + i, 8) ^ acc, rt_load(p + i + 8, 8) ^ HASH_K1)
+            i += 16
+        }
+        w_last0 := rt_load(p + n - 16, 8)
+        w_last1 := rt_load(p + n - 8, 8)
+        << map_fold_mul(w_last0 ^ acc ^ HASH_K2, w_last1 ^ n ^ HASH_K0)
+    }
+    $h := -3750763034362895579 ^ seed
+    $i := 0
+    while i < n {
+        h = (h ^ rt_load(p + i, 1)) * 1099511628211
+        i += 1
+    }
+    << map_fold_mul(h ^ n, HASH_K0)
+}
+
+fn map_hash_str_raw(p int, n int) int {
+    << map_hash_str_s(p, n, map_hash_seed())
+}
+
+fn map_hash_str(key int) int {
+    if key == 0 {
+        << map_fold_mul(map_hash_seed(), HASH_K0)
+    }
+    << map_hash_str_raw(desc_ptr(key), desc_len(key))
+}
+
+fn map_str_eq_raw(slot int, kptr int, klen int) bool {
+    if desc_len(slot) != klen {
+        << false
+    }
+    if klen == 0 {
+        << true
+    }
+    sptr := desc_ptr(slot)
+    if sptr == kptr {
+        << true
+    }
+    if xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64 {
+        if klen <= 8 {
+            if klen >= 4 {
+                << rt_load(sptr, 4) == rt_load(kptr, 4) &&
+                   rt_load(sptr + klen - 4, 4) == rt_load(kptr + klen - 4, 4)
+            }
+            << rt_load(sptr, 1) == rt_load(kptr, 1) &&
+               rt_load(sptr + (klen >> 1), 1) == rt_load(kptr + (klen >> 1), 1) &&
+               rt_load(sptr + klen - 1, 1) == rt_load(kptr + klen - 1, 1)
+        }
+        if klen <= 16 {
+            << rt_load(sptr, 8) == rt_load(kptr, 8) &&
+               rt_load(sptr + klen - 8, 8) == rt_load(kptr + klen - 8, 8)
+        }
+    }
+    << mem_eq(sptr, kptr, klen)
+}
+
+fn map_hash_int_s(kv int, seed int) int {
+    << map_fold_mul(kv ^ seed, HASH_K1)
+}
+
+fn map_hash_int(kv int) int {
+    << map_hash_int_s(kv, map_hash_seed())
+}
+
+fn map_hash(m int, key int) int {
+    if mword(m, M_KSTR) != 0 {
+        << map_hash_str(key)
+    }
+    << map_hash_int(rt_load(key, 8))
+}
+
+fn map_key_eq(m int, slot int, key int) bool {
+    if mword(m, M_KSTR) != 0 {
+        << str_eq(slot, key)
+    }
+    << rt_load(slot, 8) == rt_load(key, 8)
+}
+
+fn map_find_idx_int(m int, key int) int {
+    cap := mword(m, M_CAP)
+    data := mword(m, M_DATA)
+    stride := mword(m, M_STRIDE)
+    kv := rt_load(key, 8)
+    h := map_hash_int_s(kv, mword(m, M_SEED))
+    h2 := (h >> 57) & 127
+    g_mask := cap - 16
+    $g := h & g_mask
+    $step := 16
+    while true {
+        $matches := map_ctrl_match16(data + g, h2)
+        while matches != 0 {
+            lane := intrin_trailing_zeros(matches)
+            idx := g + lane
+            slot := data + cap + idx * stride
+            if rt_load(slot, 8) == kv {
+                << idx
+            }
+            matches = matches & (matches - 1)
+        }
+        if map_ctrl_empty16(data + g) != 0 {
+            << -1
+        }
+        g = (g + step) & g_mask
+        step += 16
+    }
+    << -1
+}
+
+fn map_find_idx_str(m int, key int) int {
+    cap := mword(m, M_CAP)
+    data := mword(m, M_DATA)
+    stride := mword(m, M_STRIDE)
+    kptr := desc_ptr(key)
+    klen := desc_len(key)
+    h := map_hash_str_s(kptr, klen, mword(m, M_SEED))
+    h2 := (h >> 57) & 127
+    g_mask := cap - 16
+    $g := h & g_mask
+    $step := 16
+    while true {
+        $matches := map_ctrl_match16(data + g, h2)
+        while matches != 0 {
+            lane := intrin_trailing_zeros(matches)
+            idx := g + lane
+            slot := data + cap + idx * stride
+            if map_str_eq_raw(slot, kptr, klen) {
+                << idx
+            }
+            matches = matches & (matches - 1)
+        }
+        if map_ctrl_empty16(data + g) != 0 {
+            << -1
+        }
+        g = (g + step) & g_mask
+        step += 16
+    }
+    << -1
+}
+
+fn map_find_idx(m int, key int) int {
+    if m == 0 {
+        << -1
+    }
+    if mword(m, M_KSTR) == 0 {
+        << map_find_idx_int(m, key)
+    }
+    << map_find_idx_str(m, key)
+}
+
+fn map_find_empty_slot(data int, cap int, h int) int {
+    g_mask := cap - 16
+    $g := h & g_mask
+    $step := 16
+    while true {
+        em := map_ctrl_empty16(data + g)
+        if em != 0 {
+            << g + intrin_trailing_zeros(em)
+        }
+        g = (g + step) & g_mask
+        step += 16
+    }
+    << 0
+}
+
+fn map_rehash(m int, n int) {
+    old_data := mword(m, M_DATA)
+    old_cap := mword(m, M_CAP)
+    stride := mword(m, M_STRIDE)
+    kstr := mword(m, M_KSTR)
+    seed := mword(m, M_SEED)
+    ndata := map_alloc_data(n, stride)
+    $nused := 0
+    $g := 0
+    while g < old_cap {
+        $live_mask := map_ctrl_avail16(old_data + g) ^ 65535
+        while live_mask != 0 {
+            lane := intrin_trailing_zeros(live_mask)
+            oidx := g + lane
+            oslot := old_data + old_cap + oidx * stride
+            $h := 0
+            if kstr != 0 {
+                h = map_hash_str_s(desc_ptr(oslot), desc_len(oslot), seed)
+            } else {
+                h = map_hash_int_s(rt_load(oslot, 8), seed)
+            }
+            nh2 := (h >> 57) & 127
+            nidx := map_find_empty_slot(ndata, n, h)
+            rt_store(ndata + nidx, 1, nh2)
+            dst := ndata + n + nidx * stride
+            if kstr == 0 && stride == 16 {
+                rt_store(dst, 8, rt_load(oslot, 8))
+                rt_store(dst + 8, 8, rt_load(oslot + 8, 8))
+            } else if kstr != 0 && stride == 32 {
+                rt_store(dst, 8, rt_load(oslot, 8))
+                rt_store(dst + 8, 8, rt_load(oslot + 8, 8))
+                rt_store(dst + 16, 8, rt_load(oslot + 16, 8))
+                rt_store(dst + 24, 8, rt_load(oslot + 24, 8))
+            } else {
+                mem_copy(dst, oslot, stride)
+            }
+            nused += 1
+            live_mask = live_mask & (live_mask - 1)
+        }
+        g += 16
+    }
+    set_mword(m, M_CAP, n)
+    set_mword(m, M_USED, nused)
+    set_mword(m, M_DATA, ndata)
+    free_owned(old_data)
+}
+
+fn map_nil_panic() {
+    msg := "panic: assignment to entry in nil map\n"
+    print_desc(2, rt_addr(&msg), false)
+    exit_process(2)
+}
+
+fn map_missing_key() {
+    msg := "map key not found\n"
+    print_desc(2, rt_addr(&msg), false)
+    exit_process(2)
+}
+
+fn map_put_insert_slow(m int, kstr int, kv int, kptr int, klen int, h int, h2 int, first_avail int) int {
+    $cap := mword(m, M_CAP)
+    $data := mword(m, M_DATA)
+    stride := mword(m, M_STRIDE)
+    $ins_idx := first_avail
+    $was_empty := rt_load(data + ins_idx, 1) == CTRL_EMPTY
+    live := mword(m, M_LEN)
+    if was_empty && mword(m, M_USED) >= map_live_limit(cap) {
+        $ncap := cap
+        if live >= map_live_limit(cap) / 2 {
+            ncap = cap * 2
+        }
+        map_rehash(m, ncap)
+        cap = mword(m, M_CAP)
+        data = mword(m, M_DATA)
+        ins_idx = map_find_empty_slot(data, cap, h)
+        was_empty = true
+    }
+
+    rt_store(data + ins_idx, 1, h2)
+    slot := data + cap + ins_idx * stride
+    if kstr != 0 {
+        bytes_new(slot, kptr, klen)
+    } else {
+        rt_store(slot, 8, kv)
+    }
+    set_mword(m, M_LEN, live + 1)
+    if was_empty {
+        set_mword(m, M_USED, mword(m, M_USED) + 1)
+    }
+    if kstr != 0 {
+        << slot + 24
+    }
+    << slot + 8
+}
+
+pub fn map_put_int_val(m int, kv int, existed_out int) int {
+    if m == 0 {
+        map_nil_panic()
+    }
+    cap := mword(m, M_CAP)
+    data := mword(m, M_DATA)
+    stride := mword(m, M_STRIDE)
+    h := map_hash_int_s(kv, mword(m, M_SEED))
+    h2 := (h >> 57) & 127
+    g_mask := cap - 16
+    $g := h & g_mask
+    $step := 16
+    $first_avail := -1
+    while true {
+        gp := data + g
+        $matches := map_ctrl_match16(gp, h2)
+        while matches != 0 {
+            lane := intrin_trailing_zeros(matches)
+            idx := g + lane
+            slot := data + cap + idx * stride
+            if rt_load(slot, 8) == kv {
+                if existed_out != 0 { rt_store(existed_out, 8, 1) }
+                << slot + 8
+            }
+            matches = matches & (matches - 1)
+        }
+        if first_avail < 0 {
+            avail := map_ctrl_avail16(gp)
+            if avail != 0 {
+                first_avail = g + intrin_trailing_zeros(avail)
+            }
+        }
+        if map_ctrl_empty16(gp) != 0 {
+            <-
+        }
+        g = (g + step) & g_mask
+        step += 16
+    }
+    if existed_out != 0 { rt_store(existed_out, 8, 0) }
+    live := mword(m, M_LEN)
+    was_empty := rt_load(data + first_avail, 1) == CTRL_EMPTY
+    used := mword(m, M_USED)
+    if !was_empty || used < cap - (cap >> 3) {
+        rt_store(data + first_avail, 1, h2)
+        slot := data + cap + first_avail * stride
+        rt_store(slot, 8, kv)
+        set_mword(m, M_LEN, live + 1)
+        if was_empty {
+            set_mword(m, M_USED, used + 1)
+        }
+        << slot + 8
+    }
+    << map_put_insert_slow(m, 0, kv, 0, 0, h, h2, first_avail)
+}
+
+pub fn map_put_str_has_direct(m int, key int, existed_out int) int {
+    if m == 0 {
+        map_nil_panic()
+    }
+    cap := mword(m, M_CAP)
+    data := mword(m, M_DATA)
+    stride := mword(m, M_STRIDE)
+    kptr := desc_ptr(key)
+    klen := desc_len(key)
+    h := map_hash_str_s(kptr, klen, mword(m, M_SEED))
+    h2 := (h >> 57) & 127
+    g_mask := cap - 16
+    $g := h & g_mask
+    $step := 16
+    $first_avail := -1
+    while true {
+        gp := data + g
+        $matches := map_ctrl_match16(gp, h2)
+        while matches != 0 {
+            lane := intrin_trailing_zeros(matches)
+            idx := g + lane
+            slot := data + cap + idx * stride
+            if map_str_eq_raw(slot, kptr, klen) {
+                if existed_out != 0 { rt_store(existed_out, 8, 1) }
+                << slot + 24
+            }
+            matches = matches & (matches - 1)
+        }
+        if first_avail < 0 {
+            avail := map_ctrl_avail16(gp)
+            if avail != 0 {
+                first_avail = g + intrin_trailing_zeros(avail)
+            }
+        }
+        if map_ctrl_empty16(gp) != 0 {
+            <-
+        }
+        g = (g + step) & g_mask
+        step += 16
+    }
+    if existed_out != 0 { rt_store(existed_out, 8, 0) }
+    live := mword(m, M_LEN)
+    was_empty := rt_load(data + first_avail, 1) == CTRL_EMPTY
+    used := mword(m, M_USED)
+    if !was_empty || used < cap - (cap >> 3) {
+        rt_store(data + first_avail, 1, h2)
+        slot := data + cap + first_avail * stride
+        bytes_new(slot, kptr, klen)
+        set_mword(m, M_LEN, live + 1)
+        if was_empty {
+            set_mword(m, M_USED, used + 1)
+        }
+        << slot + 24
+    }
+    << map_put_insert_slow(m, 1, 0, kptr, klen, h, h2, first_avail)
+}
+
+fn map_put_int_has(m int, key int, existed_out int) int {
+    << map_put_int_val(m, rt_load(key, 8), existed_out)
+}
+
+fn map_put_str_has(m int, key int, existed_out int) int {
+    << map_put_str_has_direct(m, key, existed_out)
+}
+
+pub fn map_put_has(m int, key int, existed_out int) int {
+    if m == 0 {
+        map_nil_panic()
+    }
+    if mword(m, M_KSTR) == 0 {
+        << map_put_int_val(m, rt_load(key, 8), existed_out)
+    }
+    << map_put_str_has_direct(m, key, existed_out)
+}
+
+pub fn map_put(m int, key int) int {
+    << map_put_has(m, key, 0)
+}
+
+pub fn map_find_val_int_val(m int, kv int) int {
+    if m == 0 {
+        << 0
+    }
+    cap := mword(m, M_CAP)
+    data := mword(m, M_DATA)
+    stride := mword(m, M_STRIDE)
+    h := map_hash_int_s(kv, mword(m, M_SEED))
+    h2 := (h >> 57) & 127
+    g_mask := cap - 16
+    $g := h & g_mask
+    $step := 16
+    while true {
+        gp := data + g
+        $matches := map_ctrl_match16(gp, h2)
+        while matches != 0 {
+            lane := intrin_trailing_zeros(matches)
+            idx := g + lane
+            slot := data + cap + idx * stride
+            if rt_load(slot, 8) == kv {
+                << slot + 8
+            }
+            matches = matches & (matches - 1)
+        }
+        if map_ctrl_empty16(gp) != 0 {
+            << 0
+        }
+        g = (g + step) & g_mask
+        step += 16
+    }
+    << 0
+}
+
+pub fn map_find_val_str_direct(m int, key int) int {
+    if m == 0 {
+        << 0
+    }
+    cap := mword(m, M_CAP)
+    data := mword(m, M_DATA)
+    stride := mword(m, M_STRIDE)
+    kptr := desc_ptr(key)
+    klen := desc_len(key)
+    h := map_hash_str_s(kptr, klen, mword(m, M_SEED))
+    h2 := (h >> 57) & 127
+    g_mask := cap - 16
+    $g := h & g_mask
+    $step := 16
+    while true {
+        gp := data + g
+        $matches := map_ctrl_match16(gp, h2)
+        while matches != 0 {
+            lane := intrin_trailing_zeros(matches)
+            idx := g + lane
+            slot := data + cap + idx * stride
+            if map_str_eq_raw(slot, kptr, klen) {
+                << slot + 24
+            }
+            matches = matches & (matches - 1)
+        }
+        if map_ctrl_empty16(gp) != 0 {
+            << 0
+        }
+        g = (g + step) & g_mask
+        step += 16
+    }
+    << 0
+}
+
+fn map_find_val_int(m int, key int) int {
+    << map_find_val_int_val(m, rt_load(key, 8))
+}
+
+fn map_find_val_str(m int, key int) int {
+    << map_find_val_str_direct(m, key)
+}
+
+pub fn map_find_val(m int, key int) int {
+    if m == 0 {
+        << 0
+    }
+    if mword(m, M_KSTR) == 0 {
+        << map_find_val_int_val(m, rt_load(key, 8))
+    }
+    << map_find_val_str_direct(m, key)
+}
+
+pub fn map_val_ptr_int_val(m int, kv int) int {
+    v := map_find_val_int_val(m, kv)
+    if v == 0 {
+        map_missing_key()
+    }
+    << v
+}
+
+pub fn map_val_ptr_str_direct(m int, key int) int {
+    v := map_find_val_str_direct(m, key)
+    if v == 0 {
+        map_missing_key()
+    }
+    << v
+}
+
+pub fn map_val_ptr(m int, key int) int {
+    v := map_find_val(m, key)
+    if v == 0 {
+        map_missing_key()
+    }
+    << v
+}
+
+pub fn map_has_int_val(m int, kv int) bool {
+    << map_find_val_int_val(m, kv) != 0
+}
+
+pub fn map_has_str_direct(m int, key int) bool {
+    << map_find_val_str_direct(m, key) != 0
+}
+
+pub fn map_has(m int, key int) bool {
+    << map_find_val(m, key) != 0
+}
+
+pub fn map_len(m int) int {
+    if m == 0 {
+        << 0
+    }
+    << mword(m, M_LEN)
+}
+
+fn map_erase_idx(m int, idx int) {
+    cap := mword(m, M_CAP)
+    data := mword(m, M_DATA)
+    if mword(m, M_KSTR) != 0 {
+        slot := data + cap + idx * mword(m, M_STRIDE)
+        str_free(slot)
+    }
+    g := idx & (cap - 16)
+    if map_ctrl_empty16(data + g) != 0 {
+        rt_store(data + idx, 1, CTRL_EMPTY)
+        set_mword(m, M_USED, mword(m, M_USED) - 1)
+    } else {
+        rt_store(data + idx, 1, CTRL_DELETED)
+    }
+    set_mword(m, M_LEN, mword(m, M_LEN) - 1)
+}
+
+pub fn map_delete(m int, key int) {
+    idx := map_find_idx(m, key)
+    if idx < 0 {
+        <<
+    }
+    map_erase_idx(m, idx)
+}
+
+pub fn map_free(m int) {
+    if m == 0 {
+        <<
+    }
+    cap := mword(m, M_CAP)
+    data := mword(m, M_DATA)
+    if mword(m, M_KSTR) != 0 {
+        stride := mword(m, M_STRIDE)
+        $g := 0
+        while g < cap {
+            $live_mask := map_ctrl_avail16(data + g) ^ 65535
+            while live_mask != 0 {
+                lane := intrin_trailing_zeros(live_mask)
+                str_free(data + cap + (g + lane) * stride)
+                live_mask = live_mask & (live_mask - 1)
+            }
+            g += 16
+        }
+    }
+    free_owned(data)
+    free_owned(m)
+}
+
+pub fn map_take(m int, key int, dst int) {
+    idx := map_find_idx(m, key)
+    if idx < 0 {
+        map_missing_key()
+    }
+    cap := mword(m, M_CAP)
+    data := mword(m, M_DATA)
+    stride := mword(m, M_STRIDE)
+    voff := mword(m, M_KSIZE)
+    mem_copy(dst, data + cap + idx * stride + voff, mword(m, M_VSIZE))
+    map_erase_idx(m, idx)
+}
+
+pub fn map_next(m int, i int) int {
+    if m == 0 || i >= mword(m, M_CAP) {
+        << -1
+    }
+    cap := mword(m, M_CAP)
+    data := mword(m, M_DATA)
+    $j := i
+    if j < 0 { j = 0 }
+    while j < cap {
+        g := j & (cap - 16)
+        live_mask := (map_ctrl_avail16(data + g) ^ 65535) & (65535 << (j & 15))
+        if live_mask != 0 {
+            << g + intrin_trailing_zeros(live_mask)
+        }
+        j = g + 16
+    }
+    << -1
+}
+
+pub fn map_key_at(m int, i int) int {
+    << mword(m, M_DATA) + mword(m, M_CAP) + i * mword(m, M_STRIDE)
+}
+
+pub fn map_val_at(m int, i int) int {
+    << mword(m, M_DATA) + mword(m, M_CAP) + i * mword(m, M_STRIDE) + mword(m, M_KSIZE)
+}
+
+fn p24_sa_ls_get(tp int, i int) int {
+    << (rt_load(tp + ((i >> 6) << 3), 8) >> (i & 63)) & 1
+}
+
+fn p24_sa_ls_set1(tp int, i int) {
+    off := (i >> 6) << 3
+    rt_store(tp + off, 8, rt_load(tp + off, 8) | (1 << (i & 63)))
+}
+
+fn p24_sa_is_lms(tp int, i int) bool {
+    if i <= 0 { << false }
+    << p24_sa_ls_get(tp, i) == 1 && p24_sa_ls_get(tp, i - 1) == 0
+}
+
+fn p24_sa_induce(sp int, sap int, tp int, cntp int, bktp int, n int, sigma int) {
+    $sum := 0
+    $i := 0
+    while i < sigma {
+        off := i << 3
+        rt_store(bktp + off, 8, sum)
+        sum += rt_load(cntp + off, 8)
+        i += 1
+    }
+    i = 0
+    while i < n {
+        j := rt_load(sap + (i << 3), 8) - 1
+        if j >= 0 && p24_sa_ls_get(tp, j) == 0 {
+            coff := rt_load(sp + (j << 3), 8) << 3
+            pos := rt_load(bktp + coff, 8)
+            rt_store(sap + (pos << 3), 8, j)
+            rt_store(bktp + coff, 8, pos + 1)
+        }
+        i += 1
+    }
+    sum = 0
+    i = 0
+    while i < sigma {
+        off := i << 3
+        sum += rt_load(cntp + off, 8)
+        rt_store(bktp + off, 8, sum)
+        i += 1
+    }
+    i = n - 1
+    while i >= 0 {
+        j := rt_load(sap + (i << 3), 8) - 1
+        if j >= 0 && p24_sa_ls_get(tp, j) == 1 {
+            coff := rt_load(sp + (j << 3), 8) << 3
+            pos := rt_load(bktp + coff, 8) - 1
+            rt_store(bktp + coff, 8, pos)
+            rt_store(sap + (pos << 3), 8, j)
+        }
+        i -= 1
+    }
+}
+
+pub fn p24_sais_core_raw(s &[]int, sa $&[]int, n int, sigma int) {
+    sp := desc_ptr(rt_addr(s))
+    sap := desc_ptr(rt_addr(sa))
+    $t := make_ints((n + 63) >> 6)
+    tp := desc_ptr(rt_addr($&t))
+    p24_sa_ls_set1(tp, n - 1)
+    if n >= 3 {
+        $i := n - 3
+        $next_is_s := 0
+        $sn := rt_load(sp + ((n - 2) << 3), 8)
+        while i >= 0 {
+            si := rt_load(sp + (i << 3), 8)
+            if si < sn || (si == sn && next_is_s == 1) {
+                p24_sa_ls_set1(tp, i)
+                next_is_s = 1
+            } else {
+                next_is_s = 0
+            }
+            sn = si
+            i -= 1
+        }
+    }
+
+    $cnt := make_ints(sigma)
+    $bkt := make_ints(sigma)
+    cntp := desc_ptr(rt_addr($&cnt))
+    bktp := desc_ptr(rt_addr($&bkt))
+    $i := 0
+    while i < n {
+        coff := rt_load(sp + (i << 3), 8) << 3
+        rt_store(cntp + coff, 8, rt_load(cntp + coff, 8) + 1)
+        rt_store(sap + (i << 3), 8, -1)
+        i += 1
+    }
+
+    $sum := 0
+    i = 0
+    while i < sigma {
+        off := i << 3
+        sum += rt_load(cntp + off, 8)
+        rt_store(bktp + off, 8, sum)
+        i += 1
+    }
+    i = 1
+    while i < n {
+        if p24_sa_is_lms(tp, i) {
+            coff := rt_load(sp + (i << 3), 8) << 3
+            pos := rt_load(bktp + coff, 8) - 1
+            rt_store(bktp + coff, 8, pos)
+            rt_store(sap + (pos << 3), 8, i)
+        }
+        i += 1
+    }
+    p24_sa_induce(sp, sap, tp, cntp, bktp, n, sigma)
+
+    $n1 := 0
+    i = 0
+    while i < n {
+        p := rt_load(sap + (i << 3), 8)
+        if p24_sa_is_lms(tp, p) {
+            rt_store(sap + (n1 << 3), 8, p)
+            n1 += 1
+        }
+        i += 1
+    }
+    i = n1
+    while i < n {
+        rt_store(sap + (i << 3), 8, -1)
+        i += 1
+    }
+
+    $name := 0
+    $prev := -1
+    i = 0
+    while i < n1 {
+        pos := rt_load(sap + (i << 3), 8)
+        $diff := false
+        if prev < 0 {
+            diff = true
+        } else {
+            $d := 0
+            while d < n {
+                pd := pos + d
+                qd := prev + d
+                if rt_load(sp + (pd << 3), 8) != rt_load(sp + (qd << 3), 8) || p24_sa_ls_get(tp, pd) != p24_sa_ls_get(tp, qd) {
+                    diff = true
+                    <-
+                }
+                if d > 0 && (p24_sa_is_lms(tp, pd) || p24_sa_is_lms(tp, qd)) {
+                    <-
+                }
+                d += 1
+            }
+        }
+        if diff {
+            if prev >= 0 { name += 1 }
+            prev = pos
+        }
+        rt_store(sap + ((n1 + (pos >> 1)) << 3), 8, name)
+        i += 1
+    }
+
+    if name + 1 < n1 {
+        $s1 := make_ints(n1)
+        $p1 := make_ints(n1)
+        s1p := desc_ptr(rt_addr($&s1))
+        p1p := desc_ptr(rt_addr($&p1))
+        $k := 0
+        i = n1
+        while i < n {
+            v := rt_load(sap + (i << 3), 8)
+            if v >= 0 {
+                rt_store(s1p + (k << 3), 8, v)
+                k += 1
+            }
+            i += 1
+        }
+        $m := 0
+        i = 1
+        while i < n {
+            if p24_sa_is_lms(tp, i) {
+                rt_store(p1p + (m << 3), 8, i)
+                m += 1
+            }
+            i += 1
+        }
+        $sa1 := make_ints(n1)
+        p24_sais_core_raw(&s1, $&sa1, n1, name + 1)
+        sa1p := desc_ptr(rt_addr($&sa1))
+        i = 0
+        while i < n1 {
+            idx1 := rt_load(sa1p + (i << 3), 8)
+            rt_store(sap + (i << 3), 8, rt_load(p1p + (idx1 << 3), 8))
+            i += 1
+        }
+    }
+
+    sum = 0
+    i = 0
+    while i < sigma {
+        off := i << 3
+        sum += rt_load(cntp + off, 8)
+        rt_store(bktp + off, 8, sum)
+        i += 1
+    }
+    i = n1
+    while i < n {
+        rt_store(sap + (i << 3), 8, -1)
+        i += 1
+    }
+    $idx := n1 - 1
+    while idx >= 0 {
+        j := rt_load(sap + (idx << 3), 8)
+        rt_store(sap + (idx << 3), 8, -1)
+        coff := rt_load(sp + (j << 3), 8) << 3
+        pos := rt_load(bktp + coff, 8) - 1
+        rt_store(bktp + coff, 8, pos)
+        rt_store(sap + (pos << 3), 8, j)
+        idx -= 1
+    }
+    p24_sa_induce(sp, sap, tp, cntp, bktp, n, sigma)
+}
+
+pub fn p24_sa_build_raw(src &string) []int {
+    n := src.len
+    nn := n + 1
+    $s := make_ints(nn)
+    sp := desc_ptr(rt_addr($&s))
+    dp := str_ptr(src)
+    $i := 0
+    while i < n {
+        rt_store(sp + (i << 3), 8, rt_load(dp + i, 1) + 1)
+        i += 1
+    }
+    rt_store(sp + (n << 3), 8, 0)
+    $sa_full := make_ints(nn)
+    p24_sais_core_raw(&s, $&sa_full, nn, 257)
+    $sa := make_ints(n)
+    mem_copy(desc_ptr(rt_addr($&sa)), desc_ptr(rt_addr($&sa_full)) + 8, n << 3)
+    << sa
+}
+
+fn p24_sa_cmp_suf_ptr(dp int, dlen int, off int, qp int, qlen int) int {
+    rem := dlen - off
+    $ml := qlen
+    if rem < ml { ml = rem }
+    $i := 0
+    if xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64 {
+        while i + 8 <= ml && rt_load(dp + off + i, 8) == rt_load(qp + i, 8) {
+            i += 8
+        }
+    }
+    while i < ml {
+        a := rt_load(dp + off + i, 1)
+        b := rt_load(qp + i, 1)
+        if a != b {
+            if a < b { << -1 }
+            << 1
+        }
+        i += 1
+    }
+    if ml < qlen { << -1 }
+    if off + ml < dlen { << 1 }
+    << 0
+}
+
+pub fn p24_sa_lookup_raw(data &string, sa &[]int, q &string, n int) []int {
+    $out := []int{}
+    qlen := q.len
+    nsa := sa.len
+    if qlen == 0 || n == 0 || nsa == 0 { << out }
+    dp := str_ptr(data)
+    dlen := data.len
+    qp := str_ptr(q)
+    sap := desc_ptr(rt_addr(sa))
+
+    $lo := 0
+    $hi := nsa
+    while lo < hi {
+        mid := lo + ((hi - lo) >> 1)
+        off := rt_load(sap + (mid << 3), 8)
+        if p24_sa_cmp_suf_ptr(dp, dlen, off, qp, qlen) < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+
+    $lim := n
+    if lim < 0 { lim = nsa }
+    $j := lo
+    $count := 0
+    while j < nsa && count < lim {
+        off := rt_load(sap + (j << 3), 8)
+        if off + qlen > dlen || !mem_eq(dp + off, qp, qlen) {
+            <-
+        }
+        out.push(off)
+        count += 1
+        j += 1
+    }
+    << out
+}
+
+pub fn p24_img_fill_rgba8_raw(pix $&[]u8, stride int, w int, h int, r int, g int, b int, a int) {
+    if w <= 0 || h <= 0 { << }
+    dp := desc_ptr(rt_addr(pix))
+    plen := pix.len
+    px32 := (r & 255) | ((g & 255) << 8) | ((b & 255) << 16) | ((a & 255) << 24)
+    px64 := px32 | (px32 << 32)
+    fast_u64 := xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64
+    row_bytes := w << 2
+    if stride == row_bytes && stride * h <= plen {
+        total := row_bytes * h
+        $off := 0
+        if fast_u64 {
+            while off + 8 <= total {
+                rt_store(dp + off, 8, px64)
+                off += 8
+            }
+        }
+        while off + 4 <= total {
+            rt_store(dp + off, 1, r)
+            rt_store(dp + off + 1, 1, g)
+            rt_store(dp + off + 2, 1, b)
+            rt_store(dp + off + 3, 1, a)
+            off += 4
+        }
+        <<
+    }
+    $y := 0
+    while y < h {
+        row := y * stride
+        if row >= 0 && row + row_bytes <= plen {
+            rp := dp + row
+            $off := 0
+            if fast_u64 {
+                while off + 8 <= row_bytes {
+                    rt_store(rp + off, 8, px64)
+                    off += 8
+                }
+            }
+            while off + 4 <= row_bytes {
+                rt_store(rp + off, 1, r)
+                rt_store(rp + off + 1, 1, g)
+                rt_store(rp + off + 2, 1, b)
+                rt_store(rp + off + 3, 1, a)
+                off += 4
+            }
+        } else {
+            $x := 0
+            while x < w {
+                i := row + (x << 2)
+                if i >= 0 && i + 3 < plen {
+                    rt_store(dp + i, 1, r)
+                    rt_store(dp + i + 1, 1, g)
+                    rt_store(dp + i + 2, 1, b)
+                    rt_store(dp + i + 3, 1, a)
+                }
+                x += 1
+            }
+        }
+        y += 1
+    }
+}
+
+pub fn p24_img_rgba8_to_rgba_raw(src_pix &[]u8, src_stride int, dst_pix $&[]int, dst_stride int, w int, h int) {
+    if w <= 0 || h <= 0 { << }
+    sp := desc_ptr(rt_addr(src_pix))
+    slen := src_pix.len
+    dp := desc_ptr(rt_addr(dst_pix))
+    dlen := dst_pix.len
+    row_elems := w << 2
+    $y := 0
+    while y < h {
+        srow := y * src_stride
+        drow := y * dst_stride
+        if srow >= 0 && srow + row_elems <= slen && drow >= 0 && drow + row_elems <= dlen {
+            srp := sp + srow
+            drp := dp + (drow << 3)
+            $k := 0
+            while k + 4 <= row_elems {
+                bo := k << 3
+                rt_store(drp + bo, 8, rt_load(srp + k, 1))
+                rt_store(drp + bo + 8, 8, rt_load(srp + k + 1, 1))
+                rt_store(drp + bo + 16, 8, rt_load(srp + k + 2, 1))
+                rt_store(drp + bo + 24, 8, rt_load(srp + k + 3, 1))
+                k += 4
+            }
+        } else {
+            $x := 0
+            while x < w {
+                si := srow + (x << 2)
+                di := drow + (x << 2)
+                if si >= 0 && si + 3 < slen && di >= 0 && di + 3 < dlen {
+                    bo := di << 3
+                    rt_store(dp + bo, 8, rt_load(sp + si, 1))
+                    rt_store(dp + bo + 8, 8, rt_load(sp + si + 1, 1))
+                    rt_store(dp + bo + 16, 8, rt_load(sp + si + 2, 1))
+                    rt_store(dp + bo + 24, 8, rt_load(sp + si + 3, 1))
+                }
+                x += 1
+            }
+        }
+        y += 1
+    }
+}
+
+pub fn p24_img_rgba_to_rgba8_raw(src_pix &[]int, src_stride int, dst_pix $&[]u8, dst_stride int, w int, h int) {
+    if w <= 0 || h <= 0 { << }
+    sp := desc_ptr(rt_addr(src_pix))
+    slen := src_pix.len
+    dp := desc_ptr(rt_addr(dst_pix))
+    dlen := dst_pix.len
+    row_elems := w << 2
+    $y := 0
+    while y < h {
+        srow := y * src_stride
+        drow := y * dst_stride
+        if srow >= 0 && srow + row_elems <= slen && drow >= 0 && drow + row_elems <= dlen {
+            srp := sp + (srow << 3)
+            drp := dp + drow
+            $k := 0
+            while k + 4 <= row_elems {
+                bo := k << 3
+                r0 := rt_load(srp + bo, 8) & 255
+                g0 := rt_load(srp + bo + 8, 8) & 255
+                b0 := rt_load(srp + bo + 16, 8) & 255
+                a0 := rt_load(srp + bo + 24, 8) & 255
+                if xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64 {
+                    rt_store(drp + k, 4, r0 | (g0 << 8) | (b0 << 16) | (a0 << 24))
+                } else {
+                    rt_store(drp + k, 1, r0)
+                    rt_store(drp + k + 1, 1, g0)
+                    rt_store(drp + k + 2, 1, b0)
+                    rt_store(drp + k + 3, 1, a0)
+                }
+                k += 4
+            }
+        } else {
+            $x := 0
+            while x < w {
+                si := srow + (x << 2)
+                di := drow + (x << 2)
+                if si >= 0 && si + 3 < slen && di >= 0 && di + 3 < dlen {
+                    bo := si << 3
+                    rt_store(dp + di, 1, rt_load(sp + bo, 8) & 255)
+                    rt_store(dp + di + 1, 1, rt_load(sp + bo + 8, 8) & 255)
+                    rt_store(dp + di + 2, 1, rt_load(sp + bo + 16, 8) & 255)
+                    rt_store(dp + di + 3, 1, rt_load(sp + bo + 24, 8) & 255)
+                }
+                x += 1
+            }
+        }
+        y += 1
+    }
+}
+
+pub fn p24_img_copy_rows_u8_raw(src_pix &[]u8, si0 int, src_stride int, dst_pix $&[]u8, di0 int, dst_stride int, row_bytes int, h int) {
+    if row_bytes <= 0 || h <= 0 { << }
+    sp := desc_ptr(rt_addr(src_pix))
+    slen := src_pix.len
+    dp := desc_ptr(rt_addr(dst_pix))
+    dlen := dst_pix.len
+    $y := 0
+    while y < h {
+        si := si0 + y * src_stride
+        di := di0 + y * dst_stride
+        if si >= 0 && si + row_bytes <= slen && di >= 0 && di + row_bytes <= dlen {
+            mem_copy(dp + di, sp + si, row_bytes)
+        }
+        y += 1
+    }
+}
+
+pub fn p24_img_copy_rows_int_raw(src_pix &[]int, si0 int, src_stride int, dst_pix $&[]int, di0 int, dst_stride int, row_elems int, h int) {
+    if row_elems <= 0 || h <= 0 { << }
+    sp := desc_ptr(rt_addr(src_pix))
+    slen := src_pix.len
+    dp := desc_ptr(rt_addr(dst_pix))
+    dlen := dst_pix.len
+    row_bytes := row_elems << 3
+    $y := 0
+    while y < h {
+        si := si0 + y * src_stride
+        di := di0 + y * dst_stride
+        if si >= 0 && si + row_elems <= slen && di >= 0 && di + row_elems <= dlen {
+            mem_copy(dp + (di << 3), sp + (si << 3), row_bytes)
+        }
+        y += 1
+    }
+}
+
+fn p25_sort_log_limit(n int) int {
+    $v := n
+    $r := 0
+    while v > 1 {
+        v = v >> 1
+        r += 1
+    }
+    << r + r
+}
+
+fn p25_sort_ins_ints_ptr(ap int, lo int, hi int) {
+    $i := lo + 1
+    while i < hi {
+        v := rt_load(ap + (i << 3), 8)
+        $j := i
+        while j > lo {
+            prev := rt_load(ap + ((j - 1) << 3), 8)
+            if prev <= v { <- }
+            rt_store(ap + (j << 3), 8, prev)
+            j -= 1
+        }
+        rt_store(ap + (j << 3), 8, v)
+        i += 1
+    }
+}
+
+fn p25_sort_sift_ints_ptr(ap int, lo int, hi int, start int) {
+    $root := start
+    while true {
+        $child := lo + ((root - lo) << 1) + 1
+        if child >= hi { << }
+        if child + 1 < hi && rt_load(ap + (child << 3), 8) < rt_load(ap + ((child + 1) << 3), 8) {
+            child += 1
+        }
+        rv := rt_load(ap + (root << 3), 8)
+        cv := rt_load(ap + (child << 3), 8)
+        if rv >= cv { << }
+        rt_store(ap + (root << 3), 8, cv)
+        rt_store(ap + (child << 3), 8, rv)
+        root = child
+    }
+}
+
+fn p25_sort_heap_ints_ptr(ap int, lo int, hi int) {
+    n := hi - lo
+    if n < 2 { << }
+    $start := lo + (n >> 1) - 1
+    while start >= lo {
+        p25_sort_sift_ints_ptr(ap, lo, hi, start)
+        start -= 1
+    }
+    $end := hi - 1
+    while end > lo {
+        v0 := rt_load(ap + (lo << 3), 8)
+        ve := rt_load(ap + (end << 3), 8)
+        rt_store(ap + (lo << 3), 8, ve)
+        rt_store(ap + (end << 3), 8, v0)
+        p25_sort_sift_ints_ptr(ap, lo, end, lo)
+        end -= 1
+    }
+}
+
+fn p25_sort_med3_ptr(ap int, i int, j int, k int) int {
+    vi := rt_load(ap + (i << 3), 8)
+    vj := rt_load(ap + (j << 3), 8)
+    vk := rt_load(ap + (k << 3), 8)
+    if vi < vj {
+        if vj < vk { << j }
+        if vi < vk { << k }
+        << i
+    }
+    if vj > vk { << j }
+    if vi > vk { << k }
+    << i
+}
+
+fn p25_sort_part_ints_ptr(ap int, lo int, hi int) int {
+    n := hi - lo
+    mid := lo + (n >> 1)
+    last := hi - 1
+    $pidx := 0
+    if n > 40 {
+        s := n >> 3
+        l := p25_sort_med3_ptr(ap, lo, lo + s, lo + (s << 1))
+        m := p25_sort_med3_ptr(ap, mid - s, mid, mid + s)
+        r := p25_sort_med3_ptr(ap, last - (s << 1), last - s, last)
+        pidx = p25_sort_med3_ptr(ap, l, m, r)
+    } else {
+        pidx = p25_sort_med3_ptr(ap, lo, mid, last)
+    }
+    v := rt_load(ap + (pidx << 3), 8)
+    rt_store(ap + (pidx << 3), 8, rt_load(ap + (lo << 3), 8))
+    rt_store(ap + (lo << 3), 8, v)
+    $i := lo
+    $j := hi
+    while true {
+        i += 1
+        while i < hi && rt_load(ap + (i << 3), 8) < v {
+            i += 1
+        }
+        j -= 1
+        while j > lo && rt_load(ap + (j << 3), 8) > v {
+            j -= 1
+        }
+        if i >= j {
+            vj := rt_load(ap + (j << 3), 8)
+            rt_store(ap + (lo << 3), 8, vj)
+            rt_store(ap + (j << 3), 8, v)
+            << j
+        }
+        vi := rt_load(ap + (i << 3), 8)
+        vj := rt_load(ap + (j << 3), 8)
+        rt_store(ap + (i << 3), 8, vj)
+        rt_store(ap + (j << 3), 8, vi)
+    }
+    << lo
+}
+
+fn p25_sort_intro_ints_ptr(ap int, lo0 int, hi0 int, depth0 int) {
+    $lo := lo0
+    $hi := hi0
+    $depth := depth0
+    while hi - lo >= 32 {
+        if depth == 0 {
+            p25_sort_heap_ints_ptr(ap, lo, hi)
+            <<
+        }
+        depth -= 1
+        p := p25_sort_part_ints_ptr(ap, lo, hi)
+        if p - lo < hi - p - 1 {
+            if p - lo >= 2 { p25_sort_intro_ints_ptr(ap, lo, p, depth) }
+            lo = p + 1
+        } else {
+            if hi - p - 1 >= 2 { p25_sort_intro_ints_ptr(ap, p + 1, hi, depth) }
+            hi = p
+        }
+    }
+    p25_sort_ins_ints_ptr(ap, lo, hi)
+}
+
+fn p25_sort_radix_ints_ptr(ap int, lo int, hi int, shift int, varying int) {
+    if hi - lo < 128 {
+        p25_sort_intro_ints_ptr(ap, lo, hi, p25_sort_log_limit(hi - lo))
+        <<
+    }
+    $ends := [256]int{}
+    $next := [256]int{}
+    ep := rt_addr($&ends)
+    np := rt_addr($&next)
+    $bias := 0
+    if shift == 56 { bias = 128 }
+    $i := lo
+    while i < hi {
+        b := ((rt_load(ap + (i << 3), 8) >> shift) & 255) ^ bias
+        bo := b << 3
+        rt_store(ep + bo, 8, rt_load(ep + bo, 8) + 1)
+        i += 1
+    }
+    $sum := lo
+    $b := 0
+    while b < 2048 {
+        rt_store(np + b, 8, sum)
+        sum += rt_load(ep + b, 8)
+        rt_store(ep + b, 8, sum)
+        b += 8
+    }
+    b = 0
+    while b < 256 {
+        bo := b << 3
+        $cur := rt_load(np + bo, 8)
+        end := rt_load(ep + bo, 8)
+        while cur < end {
+            $v := rt_load(ap + (cur << 3), 8)
+            $bkt := ((v >> shift) & 255) ^ bias
+            while bkt != b {
+                bko := bkt << 3
+                j := rt_load(np + bko, 8)
+                jo := j << 3
+                t := rt_load(ap + jo, 8)
+                rt_store(ap + jo, 8, v)
+                rt_store(np + bko, 8, j + 1)
+                v = t
+                bkt = ((v >> shift) & 255) ^ bias
+            }
+            rt_store(ap + (cur << 3), 8, v)
+            cur += 1
+        }
+        rt_store(np + bo, 8, end)
+        b += 1
+    }
+    $next_shift := shift - 8
+    while next_shift >= 0 {
+        if ((varying >> next_shift) & 255) != 0 { <- }
+        next_shift -= 8
+    }
+    if next_shift >= 0 {
+        $start := lo
+        b = 0
+        while b < 2048 {
+            end := rt_load(ep + b, 8)
+            if end - start >= 2 {
+                p25_sort_radix_ints_ptr(ap, start, end, next_shift, varying)
+            }
+            start = end
+            b += 8
+        }
+    }
+}
+
+pub fn p25_sort_flip_ints_raw(a $&[]int) {
+    p25_reverse_words8_raw(desc_ptr(rt_addr(a)), a.len)
+}
+
+pub fn p25_sort_is_sorted_ints_raw(a &[]int) bool {
+    n := a.len
+    if n < 2 { << true }
+    ap := desc_ptr(rt_addr(a))
+    $prev := rt_load(ap, 8)
+    $i := 8
+    lim := n << 3
+    while i < lim {
+        cur := rt_load(ap + i, 8)
+        if cur < prev { << false }
+        prev = cur
+        i += 8
+    }
+    << true
+}
+
+pub fn p25_sort_ints_raw(a $&[]int) {
+    n := a.len
+    if n < 2 { << }
+    ap := desc_ptr(rt_addr(a))
+    if n < 128 {
+        p25_sort_intro_ints_ptr(ap, 0, n, p25_sort_log_limit(n))
+        <<
+    }
+    first := rt_load(ap, 8)
+    $prev := first
+    $varying := 0
+    $asc := true
+    $desc := true
+    $i := 8
+    lim := n << 3
+    while i < lim {
+        cur := rt_load(ap + i, 8)
+        varying = varying | (cur ^ first)
+        if cur < prev { asc = false }
+        if cur > prev { desc = false }
+        prev = cur
+        i += 8
+    }
+    if asc || varying == 0 { << }
+    if desc {
+        p25_sort_flip_ints_raw(a)
+        <<
+    }
+    $shift := 56
+    while ((varying >> shift) & 255) == 0 { shift -= 8 }
+    p25_sort_radix_ints_ptr(ap, 0, n, shift, varying)
+}
+
+pub fn p25_sort_stable_ints_raw(a $&[]int) {
+    n := a.len
+    if n < 2 { << }
+    ap := desc_ptr(rt_addr(a))
+    $lo := 0
+    while lo < n {
+        $hi := lo + 16
+        if hi > n { hi = n }
+        p25_sort_ins_ints_ptr(ap, lo, hi)
+        lo = hi
+    }
+    if n <= 16 { << }
+    buf := alloc_unzeroed(n << 3)
+    $width := 16
+    while width < n {
+        $l := 0
+        while l + width < n {
+            mid := l + width
+            $hi := mid + width
+            if hi > n { hi = n }
+            if rt_load(ap + (mid << 3), 8) < rt_load(ap + ((mid - 1) << 3), 8) {
+                mem_copy(buf + (l << 3), ap + (l << 3), (hi - l) << 3)
+                $i := l
+                $j := mid
+                $k := l
+                while i < mid && j < hi {
+                    vi := rt_load(buf + (i << 3), 8)
+                    vj := rt_load(buf + (j << 3), 8)
+                    if vj < vi {
+                        rt_store(ap + (k << 3), 8, vj)
+                        j += 1
+                    } else {
+                        rt_store(ap + (k << 3), 8, vi)
+                        i += 1
+                    }
+                    k += 1
+                }
+                if i < mid {
+                    mem_copy(ap + (k << 3), buf + (i << 3), (mid - i) << 3)
+                }
+            }
+            l = hi
+        }
+        width = width << 1
+    }
+    free(buf)
+}
+
+fn p25_sort_str_lt_desc(da int, db int) bool {
+    al := desc_len(da)
+    bl := desc_len(db)
+    $lim := al
+    if bl < lim { lim = bl }
+    pa := desc_ptr(da)
+    pb := desc_ptr(db)
+    if pa != pb && lim > 0 {
+        $i := 0
+        if xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64 {
+            while i + 8 <= lim && rt_load(pa + i, 8) == rt_load(pb + i, 8) {
+                i += 8
+            }
+        }
+        while i < lim {
+            ca := rt_load(pa + i, 1)
+            cb := rt_load(pb + i, 1)
+            if ca != cb { << ca < cb }
+            i += 1
+        }
+    }
+    << al < bl
+}
+
+pub fn p25_sort_str_lt_ref_raw(a &string, b &string) bool {
+    << p25_sort_str_lt_desc(rt_addr(a), rt_addr(b))
+}
+
+pub fn p25_sort_str_lt_idx_raw(a $&[]string, i int, j int) bool {
+    ap := desc_ptr(rt_addr(a))
+    << p25_sort_str_lt_desc(ap + i * 24, ap + j * 24)
+}
+
+fn p25_sort_swap_desc24(si int, sj int) {
+    w0 := rt_load(si, 8)
+    w1 := rt_load(si + 8, 8)
+    w2 := rt_load(si + 16, 8)
+    rt_store(si, 8, rt_load(sj, 8))
+    rt_store(si + 8, 8, rt_load(sj + 8, 8))
+    rt_store(si + 16, 8, rt_load(sj + 16, 8))
+    rt_store(sj, 8, w0)
+    rt_store(sj + 8, 8, w1)
+    rt_store(sj + 16, 8, w2)
+}
+
+pub fn p25_sort_swap_str_raw(a $&[]string, i int, j int) {
+    if i == j { << }
+    ap := desc_ptr(rt_addr(a))
+    p25_sort_swap_desc24(ap + i * 24, ap + j * 24)
+}
+
+pub fn p25_sort_flip_strs_raw(a $&[]string) {
+    n := a.len
+    ap := desc_ptr(rt_addr(a))
+    $i := 0
+    $j := n - 1
+    while i < j {
+        p25_sort_swap_desc24(ap + i * 24, ap + j * 24)
+        i += 1
+        j -= 1
+    }
+}
+
+fn p25_sort_ins_strs_ptr(ap int, lo int, hi int) {
+    $i := lo + 1
+    while i < hi {
+        si := ap + i * 24
+        w0 := rt_load(si, 8)
+        w1 := rt_load(si + 8, 8)
+        w2 := rt_load(si + 16, 8)
+        $tmp := [3]int{w0, w1, w2}
+        tp := rt_addr($&tmp)
+        $j := i
+        while j > lo {
+            prev := ap + (j - 1) * 24
+            if !p25_sort_str_lt_desc(tp, prev) { <- }
+            dst := ap + j * 24
+            rt_store(dst, 8, rt_load(prev, 8))
+            rt_store(dst + 8, 8, rt_load(prev + 8, 8))
+            rt_store(dst + 16, 8, rt_load(prev + 16, 8))
+            j -= 1
+        }
+        dst := ap + j * 24
+        rt_store(dst, 8, w0)
+        rt_store(dst + 8, 8, w1)
+        rt_store(dst + 16, 8, w2)
+        i += 1
+    }
+}
+
+pub fn p25_sort_stable_strs_raw(a $&[]string) {
+    n := a.len
+    if n < 2 { << }
+    ap := desc_ptr(rt_addr(a))
+    $lo := 0
+    while lo < n {
+        $hi := lo + 16
+        if hi > n { hi = n }
+        p25_sort_ins_strs_ptr(ap, lo, hi)
+        lo = hi
+    }
+    if n <= 16 { << }
+    buf := alloc_unzeroed(n * 24)
+    $width := 16
+    while width < n {
+        $l := 0
+        while l + width < n {
+            mid := l + width
+            $hi := mid + width
+            if hi > n { hi = n }
+            if p25_sort_str_lt_desc(ap + mid * 24, ap + (mid - 1) * 24) {
+                mem_copy(buf + l * 24, ap + l * 24, (hi - l) * 24)
+                $i := l
+                $j := mid
+                $k := l
+                while i < mid && j < hi {
+                    bi := buf + i * 24
+                    bj := buf + j * 24
+                    dk := ap + k * 24
+                    if p25_sort_str_lt_desc(bj, bi) {
+                        rt_store(dk, 8, rt_load(bj, 8))
+                        rt_store(dk + 8, 8, rt_load(bj + 8, 8))
+                        rt_store(dk + 16, 8, rt_load(bj + 16, 8))
+                        j += 1
+                    } else {
+                        rt_store(dk, 8, rt_load(bi, 8))
+                        rt_store(dk + 8, 8, rt_load(bi + 8, 8))
+                        rt_store(dk + 16, 8, rt_load(bi + 16, 8))
+                        i += 1
+                    }
+                    k += 1
+                }
+                if i < mid {
+                    mem_copy(ap + k * 24, buf + i * 24, (mid - i) * 24)
+                }
+            }
+            l = hi
+        }
+        width = width << 1
+    }
+    free(buf)
+}
+
+// ===== Phase 27 general runtime helpers =====
+
+fn p27_strmap_hash_bytes(p int, n int) int {
+    $h := 5381
+    $i := 0
+    if xu_target_arch() == ARCH_ARM64 || xu_target_arch() == ARCH_X64 {
+        while i + 4 <= n {
+            w := rt_load(p + i, 4)
+            h = (h * 1185921 + (w & 255) * 35937 + ((w >> 8) & 255) * 1089 + ((w >> 16) & 255) * 33 + ((w >> 24) & 255)) & 2147483647
+            i += 4
+        }
+    } else {
+        while i + 4 <= n {
+            h = (h * 1185921 + rt_load(p + i, 1) * 35937 + rt_load(p + i + 1, 1) * 1089 + rt_load(p + i + 2, 1) * 33 + rt_load(p + i + 3, 1)) & 2147483647
+            i += 4
+        }
+    }
+    while i < n { h = (((h << 5) + h) + rt_load(p + i, 1)) & 2147483647  i += 1 }
+    << h
+}
+
+pub fn p27_strmap_hash_raw(s &string) int {
+    sd := rt_addr(s)
+    << p27_strmap_hash_bytes(desc_ptr(sd), desc_len(sd))
+}
+
+pub fn p27_strmap_bucket_raw(h int, cap int) int {
+    if cap <= 0 { << 0 }
+    $mixed := ((h ^ (h >> 16)) * 73244475) & 2147483647
+    mixed = ((mixed ^ (mixed >> 16)) * 73244475) & 2147483647
+    res := mixed ^ (mixed >> 16)
+    if (cap & (cap - 1)) == 0 { << res & (cap - 1) }
+    << res % cap
+}
+
+pub fn p27_strmap_find_raw(keys &[]string, used &[]int, cap int, k &string) int {
+    if cap <= 0 { << -1 }
+    kd := rt_addr(k)
+    kn := desc_len(kd)
+    kp := desc_ptr(kd)
+    $i := p27_strmap_bucket_raw(p27_strmap_hash_bytes(kp, kn), cap)
+    start := i
+    up := desc_ptr(rt_addr(used))
+    kb := desc_ptr(rt_addr(keys))
+    is_pow2 := (cap & (cap - 1)) == 0
+    mask := cap - 1
+    while true {
+        u := rt_load(up + i * 8, 8)
+        if u == 0 { << -1 }
+        if u == 1 && map_str_eq_raw(kb + i * 24, kp, kn) { << i }
+        if is_pow2 { i = (i + 1) & mask } else { i = (i + 1) % cap }
+        if i == start { << -1 }
+    }
+    << -1
+}
+
+pub fn p27_strmap_put_raw(keys $&[]string, vals $&[]int, used $&[]int, n_p $&int, cap int, k &string, v int) bool {
+    if cap <= 0 { << false }
+    kd := rt_addr(k)
+    kn := desc_len(kd)
+    kp := desc_ptr(kd)
+    $i := p27_strmap_bucket_raw(p27_strmap_hash_bytes(kp, kn), cap)
+    start := i
+    up := desc_ptr(rt_addr(used))
+    vp := desc_ptr(rt_addr(vals))
+    kb := desc_ptr(rt_addr(keys))
+    is_pow2 := (cap & (cap - 1)) == 0
+    mask := cap - 1
+    while true {
+        u := rt_load(up + i * 8, 8)
+        if u == 0 {
+            slot := kb + i * 24
+            str_free(slot)
+            if kn > 0 { bytes_new(slot, kp, kn) } else { set_desc(slot, 0, 0, 0) }
+            rt_store(vp + i * 8, 8, v)
+            rt_store(up + i * 8, 8, 1)
+            *n_p = *n_p + 1
+            << true
+        }
+        if u == 1 && map_str_eq_raw(kb + i * 24, kp, kn) {
+            rt_store(vp + i * 8, 8, v)
+            << true
+        }
+        if is_pow2 { i = (i + 1) & mask } else { i = (i + 1) % cap }
+        if i == start { << false }
+    }
+    << false
+}
+
+pub fn p27_strmap_grow_raw(keys $&[]string, vals $&[]int, used $&[]int, n_p $&int, cap_p $&int) {
+    old_cap := *cap_p
+    if old_cap <= 0 { << }
+    if old_cap > (9223372036854775807 - 16399) / 48 { fatal_no_memory() }
+    ncap := old_cap * 2
+    if ncap <= 0 { << }
+    new_kb := alloc(ncap * 24)
+    new_vb := alloc(ncap * 8)
+    new_ub := alloc(ncap * 8)
+    kd := rt_addr(keys)
+    vd := rt_addr(vals)
+    ud := rt_addr(used)
+    old_kb := desc_ptr(kd)
+    old_vb := desc_ptr(vd)
+    old_ub := desc_ptr(ud)
+    is_pow2 := (ncap & (ncap - 1)) == 0
+    mask := ncap - 1
+    $new_n := 0
+    for i in 0:old_cap {
+        if rt_load(old_ub + i * 8, 8) == 1 {
+            ks := old_kb + i * 24
+            kp := rt_load(ks, 8)
+            kn := rt_load(ks + 8, 8)
+            $j := p27_strmap_bucket_raw(p27_strmap_hash_bytes(kp, kn), ncap)
+            start := j
+            while true {
+                if rt_load(new_ub + j * 8, 8) == 0 {
+                    dst_s := new_kb + j * 24
+                    rt_store(dst_s, 8, kp)
+                    rt_store(dst_s + 8, 8, kn)
+                    rt_store(dst_s + 16, 8, rt_load(ks + 16, 8))
+                    set_desc(ks, 0, 0, 0)
+                    rt_store(new_vb + j * 8, 8, rt_load(old_vb + i * 8, 8))
+                    rt_store(new_ub + j * 8, 8, 1)
+                    new_n += 1
+                    <-
+                }
+                if is_pow2 { j = (j + 1) & mask } else { j = (j + 1) % ncap }
+                if j == start { <- }
+            }
+        } else {
+            str_free(old_kb + i * 24)
+        }
+    }
+    if rt_load(kd + 16, 8) > 0 { free_owned(old_kb) }
+    if rt_load(vd + 16, 8) > 0 { free_owned(old_vb) }
+    if rt_load(ud + 16, 8) > 0 { free_owned(old_ub) }
+    set_desc(kd, new_kb, ncap, ncap)
+    set_desc(vd, new_vb, ncap, ncap)
+    set_desc(ud, new_ub, ncap, ncap)
+    *cap_p = ncap
+    *n_p = new_n
+}
+
+pub fn p27_tz_offset_at_raw(trans_sec &[]int, trans_off &[]int, before_off int, has_dst int, sec int, use_posix_out $&bool) int {
+    td := rt_addr(trans_sec)
+    od := rt_addr(trans_off)
+    n := desc_len(td)
+    if n <= 0 || n != desc_len(od) {
+        *use_posix_out = true
+        << 0
+    }
+    tp := desc_ptr(td)
+    op := desc_ptr(od)
+    if sec < rt_load(tp, 8) {
+        *use_posix_out = false
+        << before_off
+    }
+    if sec >= rt_load(tp + (n - 1) * 8, 8) {
+        if has_dst == 0 {
+            *use_posix_out = false
+            << rt_load(op + (n - 1) * 8, 8)
+        }
+        *use_posix_out = true
+        << 0
+    }
+    $lo := 0
+    $hi := n
+    while lo + 1 < hi {
+        mid := (lo + hi) >> 1
+        if rt_load(tp + mid * 8, 8) <= sec { lo = mid } else { hi = mid }
+    }
+    *use_posix_out = false
+    << rt_load(op + lo * 8, 8)
+}
+// Phase 28 runtime helpers
+pub fn p28_lex_scan_ident_end(s &string, start int) int {
+    sd := rt_addr(s)
+    n := desc_len(sd)
+    p := desc_ptr(sd)
+    $i := start
+    while i < n {
+        c := rt_load(p + i, 1)
+        if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 {
+            i += 1
+        } else {
+            <-
+        }
+    }
+    << i
+}

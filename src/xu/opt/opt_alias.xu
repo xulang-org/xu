@@ -1,0 +1,736 @@
+@xu/opt
+
+#xu/mir
+#xu/rtabi
+
+// Shared MIR parameter, non-escaping stack local, and fresh entry-block heap
+// allocation alias provenance helper.
+//
+// Consumes MFn.param_excl_mask ($&T), MFn.param_ro_mask (&T), non-escaping
+// stack MI_ADDR locals, and simultaneously-live fresh heap allocations in
+// non-loop entry bb0 to prove static non-aliasing across derived pointers and
+// non-address-taken pointer induction locals (.piv / .pp).
+
+struct OptAliasInfo {
+    param_root []int
+    local_root []int
+    alloc_root []int
+    param_written []bool
+    single_store_loc []int
+}
+
+fn oa_is_scaled_off(f &mir.MFn, def_cnt &[]int, def_ii &[]int, v int, depth int) bool {
+    if v <= -2 { << true }
+    if depth > 4 || v < 0 || v >= def_cnt.len || def_cnt[v] != 1 { << false }
+    ii := def_ii[v]
+    if ii < 0 { << false }
+    ins := &f.instrs[ii]
+    if ins.kind == mir.MI_COPY {
+        << oa_is_scaled_off(f, def_cnt, def_ii, ins.b, depth + 1)
+    }
+    if ins.kind == mir.MI_BIN {
+        if ins.b == mir.BIN_MUL || ins.b == mir.BIN_SHL { << true }
+        if ins.b == mir.BIN_ADD || ins.b == mir.BIN_SUB {
+            << oa_is_scaled_off(f, def_cnt, def_ii, ins.c, depth + 1) &&
+               oa_is_scaled_off(f, def_cnt, def_ii, ins.d, depth + 1)
+        }
+    }
+    << false
+}
+
+fn oa_mark_non_ptr(non_ptr $&[]bool, v int, nt int) {
+    if v >= 0 && v < nt {
+        non_ptr[v] = true
+    }
+}
+
+fn oa_is_zero_op(f &mir.MFn, def_cnt &[]int, def_ii &[]int, v int) bool {
+    if v <= -2 { << lp_cval(f, v) == 0 }
+    if v >= 0 && v < def_cnt.len && def_cnt[v] == 1 && def_ii[v] >= 0 {
+        dii := def_ii[v]
+        ins := &f.instrs[dii]
+        if ins.kind == mir.MI_COPY && ins.b <= -2 {
+            << lp_cval(f, ins.b) == 0
+        }
+    }
+    << false
+}
+
+fn oa_bb0_has_pred(f &mir.MFn) bool {
+    for bi in 0:f.blocks.len {
+        blk := &f.blocks[bi]
+        tk := blk.tkind
+        if tk == mir.TKIND_JUMP {
+            if blk.ta == 0 { << true }
+        } else if tk == mir.TKIND_BRANCH {
+            if blk.tb == 0 || blk.tc == 0 { << true }
+        } else if tk == mir.TKIND_SWITCH {
+            if blk.tb == 0 { << true }
+            sw := blk.tc
+            if sw >= 0 && sw < f.switch_off.len && sw < f.switch_len.len {
+                off := f.switch_off[sw]
+                slen := f.switch_len[sw]
+                for k in 0:slen {
+                    if off + k < f.switch_tgts.len && f.switch_tgts[off + k] == 0 { << true }
+                }
+            }
+        }
+    }
+    << false
+}
+
+fn oa_seed_bb0_allocs(f &mir.MFn, def_cnt &[]int, def_ii &[]int, non_ptr &[]bool, alloc_root $&[]int) {
+    nt := f.temps.len
+    nl := f.locals.len
+    if f.blocks.len == 0 || oa_bb0_has_pred(f) { << }
+
+    // Count how many calls receive MI_ADDR(l) and how many stores write [addr_l + 0] across f.
+    $addr_loc := []int{}
+    for _ in 0:nt { addr_loc.push(-1) }
+    for t in 0:nt {
+        if def_cnt[t] == 1 && def_ii[t] >= 0 {
+            dii := def_ii[t]
+            ins := &f.instrs[dii]
+            if ins.kind == mir.MI_ADDR && ins.b >= f.nparams && ins.b < nl && !non_ptr[t] {
+                addr_loc[t] = ins.b
+            }
+        }
+    }
+    $loc_call_uses := []int{}
+    $loc_ptr0_stores := []int{}
+    $loc_bad_access := []bool{}
+    for _ in 0:nl {
+        loc_call_uses.push(0)
+        loc_ptr0_stores.push(0)
+        loc_bad_access.push(false)
+    }
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_LOAD_LOCAL && ins.b >= 0 && ins.b < nl {
+                loc_bad_access[ins.b] = true
+            } else if k == mir.MI_STORE_LOCAL {
+                if ins.a >= 0 && ins.a < nl { loc_bad_access[ins.a] = true }
+                if ins.b >= 0 && ins.b < nt && addr_loc[ins.b] >= 0 {
+                    loc_bad_access[addr_loc[ins.b]] = true
+                }
+            } else if k == mir.MI_STORE_PTR {
+                if ins.b >= 0 && ins.b < nt && addr_loc[ins.b] >= 0 {
+                    loc_bad_access[addr_loc[ins.b]] = true
+                }
+                if ins.a >= 0 && ins.a < nt && addr_loc[ins.a] >= 0 {
+                    l := addr_loc[ins.a]
+                    if (ins.d != 0 && ins.d != 8) || (ins.c != 0 && ins.c != 8 && ins.c != 16) {
+                        loc_bad_access[l] = true
+                    } else if ins.c == 0 {
+                        loc_ptr0_stores[l] = loc_ptr0_stores[l] + 1
+                    }
+                }
+            } else if k == mir.MI_VLOAD128 {
+                if ins.b >= 0 && ins.b < nt && addr_loc[ins.b] >= 0 {
+                    loc_bad_access[addr_loc[ins.b]] = true
+                }
+            } else if k == mir.MI_VSTORE128 {
+                if ins.a >= 0 && ins.a < nt && addr_loc[ins.a] >= 0 {
+                    loc_bad_access[addr_loc[ins.a]] = true
+                }
+            } else if k == mir.MI_BIN {
+                if ins.c >= 0 && ins.c < nt && addr_loc[ins.c] >= 0 {
+                    loc_bad_access[addr_loc[ins.c]] = true
+                }
+                if ins.d >= 0 && ins.d < nt && addr_loc[ins.d] >= 0 {
+                    loc_bad_access[addr_loc[ins.d]] = true
+                }
+            } else if k == mir.MI_COPY {
+                if ins.b >= 0 && ins.b < nt && addr_loc[ins.b] >= 0 {
+                    loc_bad_access[addr_loc[ins.b]] = true
+                }
+            } else if k == mir.MI_SELECT {
+                if ins.c >= 0 && ins.c < nt && addr_loc[ins.c] >= 0 { loc_bad_access[addr_loc[ins.c]] = true }
+                if ins.d >= 0 && ins.d < nt && addr_loc[ins.d] >= 0 { loc_bad_access[addr_loc[ins.d]] = true }
+            } else if k == mir.MI_CALL || k == mir.MI_CALL_IND || (k == mir.MI_ASM && ins.c >= 0) {
+                $a := ins.c
+                while a >= 0 && a < f.margs.len {
+                    av := f.margs[a].v
+                    if av >= 0 && av < nt && addr_loc[av] >= 0 {
+                        loc_call_uses[addr_loc[av]] = loc_call_uses[addr_loc[av]] + 1
+                    }
+                    a = f.margs[a].next
+                }
+            }
+            ii = ins.next
+        }
+    }
+
+    // Scan bb0 for the contiguous fresh-allocation window (zero frees between allocations).
+    $zeroed_in_bb0 := []bool{}
+    $reserved_id := []int{}
+    for _ in 0:nl {
+        zeroed_in_bb0.push(false)
+        reserved_id.push(-1)
+    }
+    $cand_t := []int{}
+    $cand_id := []int{}
+    $next_id := 0
+    $in_window := false
+    $ii := f.blocks[0].head
+    while ii >= 0 {
+        ins := &f.instrs[ii]
+        k := ins.kind
+        if k == mir.MI_STORE_PTR && (ins.d == 0 || ins.d == 8) && ins.c == 0 &&
+           ins.a >= 0 && ins.a < nt && addr_loc[ins.a] >= 0 {
+            l := addr_loc[ins.a]
+            if oa_is_zero_op(f, def_cnt, def_ii, ins.b) && reserved_id[l] < 0 {
+                zeroed_in_bb0[l] = true
+            } else {
+                $st_aid := -1
+                for ci in 0:cand_t.len {
+                    if cand_t[ci] == ins.b {
+                        st_aid = cand_id[ci]
+                        <-
+                    }
+                }
+                if st_aid >= 0 && l >= f.nparams && reserved_id[l] < 0 &&
+                   !loc_bad_access[l] && loc_call_uses[l] == 0 &&
+                   ((zeroed_in_bb0[l] && loc_ptr0_stores[l] == 2) || (!zeroed_in_bb0[l] && loc_ptr0_stores[l] == 1)) {
+                    reserved_id[l] = st_aid
+                }
+                zeroed_in_bb0[l] = false
+            }
+        } else if k == mir.MI_CALL {
+            is_alloc := mir.mfn_sval_eq(f, ins.sym, rtabi.RT_ALLOC) ||
+                        mir.mfn_sval_eq(f, ins.sym, rtabi.RT_ALLOC_UNZEROED)
+            is_res := mir.mfn_sval_eq(f, ins.sym, rtabi.RT_DESC_RESERVE)
+            if is_alloc {
+                in_window = true
+                if ins.a >= 0 && ins.a < nt && def_cnt[ins.a] == 1 {
+                    cand_t.push(ins.a)
+                    cand_id.push(next_id)
+                    next_id += 1
+                }
+            } else if is_res {
+                $arg0 := -1
+                if ins.c >= 0 && ins.c < f.margs.len { arg0 = f.margs[ins.c].v }
+                $l := -1
+                if arg0 >= 0 && arg0 < nt { l = addr_loc[arg0] }
+                if l >= f.nparams && zeroed_in_bb0[l] && reserved_id[l] < 0 &&
+                   !loc_bad_access[l] && loc_call_uses[l] == 1 && loc_ptr0_stores[l] == 1 {
+                    in_window = true
+                    reserved_id[l] = next_id
+                    next_id += 1
+                } else if in_window {
+                    // A reserve on an already-non-zero or unknown descriptor could free its old buffer: stop window.
+                    <-
+                }
+            } else if in_window {
+                // Unknown call after window started: stop window so all collected allocations were simultaneously live here.
+                <-
+            }
+        } else if (k == mir.MI_CALL_IND || k == mir.MI_ASM) && in_window {
+            <-
+        } else if k == mir.MI_LOAD_PTR && (ins.d == 0 || ins.d == 8) && ins.c == 0 &&
+                  ins.b >= 0 && ins.b < nt && addr_loc[ins.b] >= 0 {
+            l := addr_loc[ins.b]
+            if reserved_id[l] >= 0 && ins.a >= 0 && ins.a < nt && def_cnt[ins.a] == 1 {
+                cand_t.push(ins.a)
+                cand_id.push(reserved_id[l])
+            }
+        }
+        ii = ins.next
+    }
+    if next_id < 2 { << }
+    // Also permit loads of [addr_l + 0] outside bb0 for reserved descriptors whose [addr_l + 0] is never overwritten.
+    for t in 0:nt {
+        if def_cnt[t] == 1 && def_ii[t] >= 0 {
+            dii := def_ii[t]
+            ins := &f.instrs[dii]
+            if ins.kind == mir.MI_LOAD_PTR && (ins.d == 0 || ins.d == 8) && ins.c == 0 &&
+               ins.b >= 0 && ins.b < nt && addr_loc[ins.b] >= 0 {
+                l := addr_loc[ins.b]
+                if reserved_id[l] >= 0 && dii > 0 {
+                    // Only safe if not in bb0 before desc_reserve; bb0 loads were already added in order above.
+                    $in_bb0 := false
+                    $b0i := f.blocks[0].head
+                    while b0i >= 0 {
+                        if b0i == dii {
+                            in_bb0 = true
+                            <-
+                        }
+                        b0i = f.instrs[b0i].next
+                    }
+                    if !in_bb0 {
+                        alloc_root[t] = reserved_id[l]
+                    }
+                }
+            }
+        }
+    }
+    for ci in 0:cand_t.len {
+        alloc_root[cand_t[ci]] = cand_id[ci]
+    }
+}
+
+fn oa_propagate_ptr_roots(f &mir.MFn, def_cnt &[]int, def_ii &[]int, non_ptr &[]bool, direct_param &[]int, allow_any_add $&[]bool, roots $&[]int, track_loc_ivs bool) {
+    nt := f.temps.len
+    nl := f.locals.len
+    $taken := []bool{}
+    for _ in 0:nl { taken.push(false) }
+    if track_loc_ivs {
+        for bi in 0:f.blocks.len {
+            $ii := f.blocks[bi].head
+            while ii >= 0 {
+                if f.instrs[ii].kind == mir.MI_ADDR && f.instrs[ii].b >= 0 && f.instrs[ii].b < nl {
+                    taken[f.instrs[ii].b] = true
+                }
+                ii = f.instrs[ii].next
+            }
+        }
+    }
+
+    for _ in 0:6 {
+        $ch := false
+        for t in 0:nt {
+            if roots[t] >= 0 || non_ptr[t] || def_cnt[t] != 1 || def_ii[t] < 0 { -> }
+            dii := def_ii[t]
+            ins := &f.instrs[dii]
+            if ins.kind == mir.MI_COPY && ins.b >= 0 && ins.b < nt && roots[ins.b] >= 0 {
+                roots[t] = roots[ins.b]
+                if allow_any_add.len == nt { allow_any_add[t] = allow_any_add[ins.b] }
+                ch = true
+            } else if ins.kind == mir.MI_BIN && ins.b == mir.BIN_ADD {
+                $rc := -1
+                $rd := -1
+                if ins.c >= 0 && ins.c < nt { rc = roots[ins.c] }
+                if ins.d >= 0 && ins.d < nt { rd = roots[ins.d] }
+                c_dir := direct_param.len == nt && ins.c >= 0 && ins.c < nt && direct_param[ins.c] >= 0
+                d_dir := direct_param.len == nt && ins.d >= 0 && ins.d < nt && direct_param[ins.d] >= 0
+                c_any := allow_any_add.len != nt || (ins.c >= 0 && ins.c < nt && allow_any_add[ins.c])
+                d_any := allow_any_add.len != nt || (ins.d >= 0 && ins.d < nt && allow_any_add[ins.d])
+                if rc >= 0 && rd < 0 && !c_dir && (oa_is_scaled_off(f, def_cnt, def_ii, ins.d, 0) || (c_any && (ins.d <= -2 || (ins.d < nt && non_ptr[ins.d])))) {
+                    roots[t] = rc
+                    if allow_any_add.len == nt { allow_any_add[t] = allow_any_add[ins.c] }
+                    ch = true
+                } else if rd >= 0 && rc < 0 && !d_dir && (oa_is_scaled_off(f, def_cnt, def_ii, ins.c, 0) || (d_any && (ins.c <= -2 || (ins.c < nt && non_ptr[ins.c])))) {
+                    roots[t] = rd
+                    if allow_any_add.len == nt { allow_any_add[t] = allow_any_add[ins.d] }
+                    ch = true
+                }
+            } else if ins.kind == mir.MI_BIN && ins.b == mir.BIN_SUB {
+                c_dir := direct_param.len == nt && ins.c >= 0 && ins.c < nt && direct_param[ins.c] >= 0
+                if ins.c >= 0 && ins.c < nt && roots[ins.c] >= 0 && !c_dir &&
+                   (ins.d < 0 || (ins.d < nt && roots[ins.d] < 0)) &&
+                   oa_is_scaled_off(f, def_cnt, def_ii, ins.d, 0) {
+                    roots[t] = roots[ins.c]
+                    if allow_any_add.len == nt { allow_any_add[t] = allow_any_add[ins.c] }
+                    ch = true
+                }
+            } else if ins.kind == mir.MI_SELECT {
+                if ins.c >= 0 && ins.c < nt && ins.d >= 0 && ins.d < nt &&
+                   roots[ins.c] >= 0 && roots[ins.c] == roots[ins.d] {
+                    roots[t] = roots[ins.c]
+                    if allow_any_add.len == nt { allow_any_add[t] = allow_any_add[ins.c] && allow_any_add[ins.d] }
+                    ch = true
+                }
+            }
+        }
+        if track_loc_ivs {
+            // Propagate roots across non-address-taken 1-slot pointer induction locals (.piv / .pp).
+            $loc_root := []int{}
+            for l in 0:nl {
+                if l >= f.nparams && l < f.locals_nslots.len && f.locals_nslots[l] == 1 && !taken[l] {
+                    loc_root.push(-1)
+                } else {
+                    loc_root.push(-2)
+                }
+            }
+            for bi in 0:f.blocks.len {
+                $ii := f.blocks[bi].head
+                while ii >= 0 {
+                    ins := &f.instrs[ii]
+                    if ins.kind == mir.MI_STORE_LOCAL && ins.a >= f.nparams && ins.a < nl && loc_root[ins.a] != -2 {
+                        l := ins.a
+                        if ins.c != 0 || ins.b < 0 || ins.b >= nt {
+                            loc_root[l] = -2
+                        } else if roots[ins.b] >= 0 {
+                            r := roots[ins.b]
+                            if loc_root[l] == -1 { loc_root[l] = r }
+                            else if loc_root[l] != r { loc_root[l] = -2 }
+                        } else {
+                            // Allow self-step `add/sub(load(l), offset)` inside loops.
+                            $is_self := false
+                            if def_cnt[ins.b] == 1 && def_ii[ins.b] >= 0 {
+                                bii := def_ii[ins.b]
+                                bins := &f.instrs[bii]
+                                if bins.kind == mir.MI_BIN && (bins.b == mir.BIN_ADD || bins.b == mir.BIN_SUB) {
+                                    if bins.c >= 0 && bins.c < nt && def_cnt[bins.c] == 1 && def_ii[bins.c] >= 0 &&
+                                       f.instrs[def_ii[bins.c]].kind == mir.MI_LOAD_LOCAL && f.instrs[def_ii[bins.c]].b == l &&
+                                       f.instrs[def_ii[bins.c]].c == 0 &&
+                                       (oa_is_scaled_off(f, def_cnt, def_ii, bins.d, 0) || bins.d <= -2) {
+                                        is_self = true
+                                    } else if bins.b == mir.BIN_ADD && bins.d >= 0 && bins.d < nt && def_cnt[bins.d] == 1 && def_ii[bins.d] >= 0 &&
+                                              f.instrs[def_ii[bins.d]].kind == mir.MI_LOAD_LOCAL && f.instrs[def_ii[bins.d]].b == l &&
+                                              f.instrs[def_ii[bins.d]].c == 0 &&
+                                              (oa_is_scaled_off(f, def_cnt, def_ii, bins.c, 0) || bins.c <= -2) {
+                                        is_self = true
+                                    }
+                                }
+                            }
+                            if !is_self { loc_root[l] = -2 }
+                        }
+                    }
+                    ii = ins.next
+                }
+            }
+            for t in 0:nt {
+                if roots[t] >= 0 || non_ptr[t] || def_cnt[t] != 1 || def_ii[t] < 0 { -> }
+                dii := def_ii[t]
+                ins := &f.instrs[dii]
+                if ins.kind == mir.MI_LOAD_LOCAL && ins.c == 0 && ins.b >= f.nparams && ins.b < nl && loc_root[ins.b] >= 0 {
+                    roots[t] = loc_root[ins.b]
+                    if allow_any_add.len == nt { allow_any_add[t] = true }
+                    ch = true
+                }
+            }
+        }
+        if !ch { <- }
+    }
+}
+
+fn opt_build_alias_info(f &mir.MFn, def_cnt &[]int, def_ii &[]int) OptAliasInfo {
+    nt := f.temps.len
+    nl := f.locals.len
+    $param_root := []int{}
+    $local_root := []int{}
+    $alloc_root := []int{}
+    $param_written := []bool{}
+    for _ in 0:nt {
+        param_root.push(-1)
+        local_root.push(-1)
+        alloc_root.push(-1)
+    }
+    for _ in 0:nl {
+        param_written.push(false)
+    }
+    if nt == 0 || f.blocks.len == 0 {
+        << OptAliasInfo{param_root: ~param_root, local_root: ~local_root, alloc_root: ~alloc_root, param_written: ~param_written, single_store_loc: []int{}}
+    }
+
+    $local_esc := []bool{}
+    $single_store_loc := []int{}
+    $non_ptr := []bool{}
+    $has_len_sib := []bool{}
+    $direct_param := []int{}
+    $is_sdesc_buf := []bool{}
+    for _ in 0:nl {
+        local_esc.push(false)
+        single_store_loc.push(-1)
+        has_len_sib.push(false)
+    }
+    for _ in 0:nt {
+        non_ptr.push(false)
+        direct_param.push(-1)
+        is_sdesc_buf.push(false)
+    }
+
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_STORE_LOCAL {
+                if ins.a >= 0 && ins.a < nl { param_written[ins.a] = true }
+            } else if k == mir.MI_ADDR {
+                if ins.b >= 0 && ins.b < nl { param_written[ins.b] = true }
+            } else if k == mir.MI_STORE_PTR {
+                oa_mark_non_ptr($&non_ptr, ins.b, nt)
+            } else if k == mir.MI_VOLATILE_LOAD {
+                oa_mark_non_ptr($&non_ptr, ins.b, nt)
+            } else if k == mir.MI_VOLATILE_STORE {
+                oa_mark_non_ptr($&non_ptr, ins.a, nt)
+                oa_mark_non_ptr($&non_ptr, ins.b, nt)
+            } else if k == mir.MI_UN {
+                oa_mark_non_ptr($&non_ptr, ins.c, nt)
+            } else if k == mir.MI_BIN {
+                if ins.b != mir.BIN_ADD && ins.b != mir.BIN_SUB {
+                    oa_mark_non_ptr($&non_ptr, ins.c, nt)
+                    oa_mark_non_ptr($&non_ptr, ins.d, nt)
+                } else if ins.b == mir.BIN_SUB {
+                    oa_mark_non_ptr($&non_ptr, ins.d, nt)
+                }
+            } else if k == mir.MI_SELECT {
+                oa_mark_non_ptr($&non_ptr, ins.b, nt)
+            } else if k == mir.MI_CALL_IND {
+                oa_mark_non_ptr($&non_ptr, ins.b, nt)
+                $a := ins.c
+                while a >= 0 && a < f.margs.len {
+                    oa_mark_non_ptr($&non_ptr, f.margs[a].v, nt)
+                    a = f.margs[a].next
+                }
+            } else if k == mir.MI_ASM && ins.c >= 0 {
+                $a := ins.c
+                while a >= 0 && a < f.margs.len {
+                    oa_mark_non_ptr($&non_ptr, f.margs[a].v, nt)
+                    a = f.margs[a].next
+                }
+            }
+            ii = ins.next
+        }
+        tk := f.blocks[bi].tkind
+        if (tk == mir.TKIND_BRANCH || tk == mir.TKIND_RETURN || tk == mir.TKIND_SWITCH) &&
+           f.blocks[bi].ta >= 0 && f.blocks[bi].ta < nt {
+            oa_mark_non_ptr($&non_ptr, f.blocks[bi].ta, nt)
+        }
+    }
+
+    // Seed and propagate fresh non-loop bb0 heap allocations (`alloc_root`, k == 3).
+    oa_seed_bb0_allocs(f, def_cnt, def_ii, &non_ptr, $&alloc_root)
+    $empty_dir := []int{}
+    $empty_any := []bool{}
+    oa_propagate_ptr_roots(f, def_cnt, def_ii, &non_ptr, &empty_dir, $&empty_any, $&alloc_root, true)
+
+    // Track non-escaping stack MI_ADDR locals (allowing single non-addr-taken pointer IV local init).
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            k := ins.kind
+            if k == mir.MI_CALL || k == mir.MI_CALL_IND || (k == mir.MI_ASM && ins.c >= 0) {
+                if k == mir.MI_CALL_IND && ins.b >= 0 && ins.b < nt && def_ii[ins.b] >= 0 && f.instrs[def_ii[ins.b]].kind == mir.MI_ADDR {
+                    l := f.instrs[def_ii[ins.b]].b
+                    if l >= 0 && l < nl { local_esc[l] = true }
+                }
+                $a := ins.c
+                while a >= 0 && a < f.margs.len {
+                    av := f.margs[a].v
+                    if av >= 0 && av < nt && def_ii[av] >= 0 && f.instrs[def_ii[av]].kind == mir.MI_ADDR {
+                        l := f.instrs[def_ii[av]].b
+                        if l >= 0 && l < nl { local_esc[l] = true }
+                    }
+                    a = f.margs[a].next
+                }
+            }
+            ii = ins.next
+        }
+    }
+    for t in 0:nt {
+        if def_cnt[t] == 1 && def_ii[t] >= 0 {
+            dii := def_ii[t]
+            ins := &f.instrs[dii]
+            if ins.kind == mir.MI_ADDR && ins.b >= 0 && ins.b < nl {
+                if non_ptr[t] {
+                    local_esc[ins.b] = true
+                } else if !local_esc[ins.b] {
+                    local_root[t] = ins.b
+                }
+            }
+        }
+    }
+    for _ in 0:4 {
+        $ch := false
+        for t in 0:nt {
+            if local_root[t] >= 0 || def_cnt[t] != 1 || non_ptr[t] || def_ii[t] < 0 { -> }
+            dii := def_ii[t]
+            ins := &f.instrs[dii]
+            if ins.kind == mir.MI_COPY && ins.b >= 0 && ins.b < nt && local_root[ins.b] >= 0 {
+                local_root[t] = local_root[ins.b]
+                ch = true
+            } else if ins.kind == mir.MI_BIN && (ins.b == mir.BIN_ADD || ins.b == mir.BIN_SUB) {
+                if ins.c >= 0 && ins.c < nt && local_root[ins.c] >= 0 && oa_is_scaled_off(f, def_cnt, def_ii, ins.d, 0) {
+                    local_root[t] = local_root[ins.c]
+                    ch = true
+                } else if ins.b == mir.BIN_ADD && ins.d >= 0 && ins.d < nt && local_root[ins.d] >= 0 && oa_is_scaled_off(f, def_cnt, def_ii, ins.c, 0) {
+                    local_root[t] = local_root[ins.d]
+                    ch = true
+                }
+            }
+        }
+        if !ch { <- }
+    }
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind == mir.MI_STORE_LOCAL && ins.b >= 0 && ins.b < nt && local_root[ins.b] >= 0 {
+                lr := local_root[ins.b]
+                if single_store_loc[lr] == -1 && ins.a >= f.nparams && ins.a < nl && ins.c == 0 {
+                    single_store_loc[lr] = ins.a
+                } else if single_store_loc[lr] != ins.a {
+                    single_store_loc[lr] = -2
+                }
+            } else if ins.kind == mir.MI_CALL && ins.c >= 0 {
+                $a := ins.c
+                while a >= 0 && a < f.margs.len {
+                    av := f.margs[a].v
+                    if av >= 0 && av < nt && local_root[av] >= 0 {
+                        local_esc[local_root[av]] = true
+                    }
+                    a = f.margs[a].next
+                }
+            }
+            ii = ins.next
+        }
+    }
+    for t in 0:nt {
+        lr := local_root[t]
+        if lr >= 0 && (local_esc[lr] || single_store_loc[lr] == -2) {
+            local_root[t] = -1
+        }
+    }
+
+    if f.param_excl_mask == 0 && f.param_ro_mask == 0 {
+        << OptAliasInfo{param_root: ~param_root, local_root: ~local_root, alloc_root: ~alloc_root, param_written: ~param_written, single_store_loc: ~single_store_loc}
+    }
+
+    // 1. Seed direct safe ref param addresses and propagate constant offsets.
+    for t in 0:nt {
+        if def_cnt[t] != 1 || def_ii[t] < 0 { -> }
+        dii := def_ii[t]
+        ins := &f.instrs[dii]
+        if ins.kind == mir.MI_LOAD_LOCAL && ins.c == 0 && ins.b >= 0 && ins.b < f.nparams &&
+           mir.mfn_param_is_safe_ref(f, ins.b) && !param_written[ins.b] {
+            direct_param[t] = ins.b
+            param_root[t] = ins.b
+        }
+    }
+    for _ in 0:3 {
+        $ch := false
+        for t in 0:nt {
+            if direct_param[t] >= 0 || def_cnt[t] != 1 || def_ii[t] < 0 { -> }
+            dii := def_ii[t]
+            ins := &f.instrs[dii]
+            if ins.kind == mir.MI_COPY && ins.b >= 0 && ins.b < nt && direct_param[ins.b] >= 0 {
+                direct_param[t] = direct_param[ins.b]
+                param_root[t] = direct_param[ins.b]
+                ch = true
+            } else if ins.kind == mir.MI_BIN && (ins.b == mir.BIN_ADD || ins.b == mir.BIN_SUB) {
+                if ins.c >= 0 && ins.c < nt && direct_param[ins.c] >= 0 && ins.d <= -2 {
+                    direct_param[t] = direct_param[ins.c]
+                    param_root[t] = direct_param[ins.c]
+                    ch = true
+                } else if ins.b == mir.BIN_ADD && ins.d >= 0 && ins.d < nt && direct_param[ins.d] >= 0 && ins.c <= -2 {
+                    direct_param[t] = direct_param[ins.d]
+                    param_root[t] = direct_param[ins.d]
+                    ch = true
+                }
+            }
+        }
+        if !ch { <- }
+    }
+
+    // Identify safe ref params that have a sibling length load at +8 (slice/string header).
+    for bi in 0:f.blocks.len {
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind == mir.MI_LOAD_PTR && (ins.d == 0 || ins.d == 8) && ins.c == 8 &&
+               ins.b >= 0 && ins.b < nt && direct_param[ins.b] >= 0 {
+                p := direct_param[ins.b]
+                if p >= 0 && p < nl { has_len_sib[p] = true }
+            }
+            ii = ins.next
+        }
+    }
+
+    // 2. Seed buffer pointers loaded from safe ref params (not tainted by non_ptr uses).
+    for t in 0:nt {
+        if param_root[t] >= 0 || non_ptr[t] || def_cnt[t] != 1 || def_ii[t] < 0 { -> }
+        dii := def_ii[t]
+        ins := &f.instrs[dii]
+        if ins.kind == mir.MI_LOAD_PTR && (ins.d == 0 || ins.d == 8) &&
+           ins.c >= 0 && (ins.c & 7) == 0 && ins.c <= 512 &&
+           ins.b >= 0 && ins.b < nt && direct_param[ins.b] >= 0 {
+            p := direct_param[ins.b]
+            param_root[t] = p
+            if ins.c == 0 && p >= 0 && p < nl && has_len_sib[p] {
+                is_sdesc_buf[t] = true
+            }
+        }
+    }
+
+    // 3. Propagate buffer pointer provenance through pointer arithmetic, selects, and .piv locals.
+    oa_propagate_ptr_roots(f, def_cnt, def_ii, &non_ptr, &direct_param, $&is_sdesc_buf, $&param_root, true)
+
+    << OptAliasInfo{param_root: ~param_root, local_root: ~local_root, alloc_root: ~alloc_root, param_written: ~param_written, single_store_loc: ~single_store_loc}
+}
+
+fn opt_alias_temp_root(ai &OptAliasInfo, t int, out_k $&int, out_id $&int) {
+    *out_k = 0
+    *out_id = -1
+    if t < 0 { << }
+    if t < ai.local_root.len && ai.local_root[t] >= 0 {
+        *out_k = 1
+        *out_id = ai.local_root[t]
+        <<
+    }
+    if t < ai.param_root.len && ai.param_root[t] >= 0 {
+        *out_k = 2
+        *out_id = ai.param_root[t]
+        <<
+    }
+    if t < ai.alloc_root.len && ai.alloc_root[t] >= 0 {
+        *out_k = 3
+        *out_id = ai.alloc_root[t]
+        <<
+    }
+}
+
+fn opt_alias_roots_disjoint(f &mir.MFn, k1 int, id1 int, k2 int, id2 int) bool {
+    if k1 == 0 || k2 == 0 { << false }
+    if k1 != k2 { << true }
+    if k1 == 1 || k1 == 3 { << id1 != id2 }
+    << mir.mfn_params_disjoint(f, id1, id2)
+}
+
+fn opt_alias_temps_disjoint(f &mir.MFn, ai &OptAliasInfo, t1 int, t2 int) bool {
+    $k1 := 0
+    $id1 := -1
+    $k2 := 0
+    $id2 := -1
+    opt_alias_temp_root(ai, t1, $&k1, $&id1)
+    opt_alias_temp_root(ai, t2, $&k2, $&id2)
+    << opt_alias_roots_disjoint(f, k1, id1, k2, id2)
+}
+
+fn opt_alias_fwd_loc_root(f &mir.MFn, lp &mir.LoopInfo, addr_taken &[]bool, ai &OptAliasInfo, loc int, out_kind $&int, out_id $&int) {
+    *out_kind = 0
+    *out_id = -1
+    if loc < f.nparams || loc >= addr_taken.len || addr_taken[loc] { << }
+    $init_v := -1
+    $cnt := 0
+    $outside_load := false
+    for bi in 0:f.blocks.len {
+        if in_loop(lp, bi) { -> }
+        $ii := f.blocks[bi].head
+        while ii >= 0 {
+            ins := &f.instrs[ii]
+            if ins.kind == mir.MI_STORE_LOCAL && ins.a == loc && ins.c == 0 {
+                init_v = ins.b
+                cnt += 1
+                if cnt > 1 { << }
+            } else if ins.kind == mir.MI_LOAD_LOCAL && ins.b == loc {
+                outside_load = true
+            }
+            ii = ins.next
+        }
+    }
+    if cnt != 1 || init_v < 0 { << }
+    if init_v < ai.param_root.len && ai.param_root[init_v] >= 0 {
+        *out_kind = 2
+        *out_id = ai.param_root[init_v]
+        <<
+    }
+    if init_v < ai.alloc_root.len && ai.alloc_root[init_v] >= 0 {
+        *out_kind = 3
+        *out_id = ai.alloc_root[init_v]
+        <<
+    }
+    if !outside_load && init_v < ai.local_root.len && ai.local_root[init_v] >= 0 {
+        lr := ai.local_root[init_v]
+        if lr >= f.nparams && lr < ai.single_store_loc.len && ai.single_store_loc[lr] == loc {
+            *out_kind = 1
+            *out_id = lr
+        }
+    }
+}

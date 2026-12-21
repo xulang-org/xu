@@ -1,0 +1,653 @@
+@script/bytecode
+
+#crypto/sha256
+#errors
+#math
+#strings
+
+pub const FORMAT_V2 = 2
+const V2_FLAG_HAS_FRAMES = 1
+const V2_FLAG_HAS_LINES = 2
+const V2_FLAG_AGENT_PROFILE = 4
+
+// 8-byte binary magic: "XUSBC\x02\x00\x00"
+pub fn magic_v2() string {
+    $sb := strings.new_byte_builder(8)
+    sb.write_str("XUSBC")
+    sb.write_byte(2)
+    sb.write_byte(0)
+    sb.write_byte(0)
+    << sb.to_string()
+}
+
+pub fn is_v2_magic(raw &string) bool {
+    if raw.len < 8 { << false }
+    << ((*raw)[0] & 255) == 88 && ((*raw)[1] & 255) == 85 && ((*raw)[2] & 255) == 83 &&
+        ((*raw)[3] & 255) == 66 && ((*raw)[4] & 255) == 67 && ((*raw)[5] & 255) == 2 &&
+        ((*raw)[6] & 255) == 0 && ((*raw)[7] & 255) == 0
+}
+
+fn put_u8(sb $&strings.ByteBuilder, v int) {
+    sb.write_byte(v & 255)
+}
+
+fn put_u16(sb $&strings.ByteBuilder, v int) {
+    sb.write_byte(v & 255)
+    sb.write_byte((v >> 8) & 255)
+}
+
+fn put_u32(sb $&strings.ByteBuilder, v int) {
+    sb.write_byte(v & 255)
+    sb.write_byte((v >> 8) & 255)
+    sb.write_byte((v >> 16) & 255)
+    sb.write_byte((v >> 24) & 255)
+}
+
+fn put_f64(sb $&strings.ByteBuilder, val f64) {
+    // Normalize -0.0 to +0.0 for canonical deterministic encoding & hashing.
+    $v := val
+    if v == 0.0 { v = 0.0 }
+    bits := math.float64_bits(v)
+    for k in 0:8 {
+        sb.write_byte((bits >> (k * 8)) & 255)
+    }
+}
+
+fn hex_nibble(c int) int {
+    if c >= 48 && c <= 57 { << c - 48 }
+    if c >= 97 && c <= 102 { << c - 87 }
+    << -1
+}
+
+fn put_hex32(sb $&strings.ByteBuilder, hex_str &string) int {
+    if hex_str.len != 64 { >> errors.new("XuScript: invalid 64-char source hash") }
+    for i in 0:32 {
+        hi := hex_nibble((*hex_str)[i * 2] & 255)
+        lo := hex_nibble((*hex_str)[i * 2 + 1] & 255)
+        if hi < 0 || lo < 0 { >> errors.new("XuScript: invalid hex in source hash") }
+        sb.write_byte((hi << 4) | lo)
+    }
+    << 0
+}
+
+fn read_hex32(raw &string, pos $&int) string {
+    if *pos + 32 > raw.len { >> errors.new("XuScript v2: truncated source hash") }
+    digits := "0123456789abcdef"
+    $sb := strings.new_byte_builder(64)
+    for i in 0:32 {
+        b := ((*raw)[*pos + i]) & 255
+        sb.write_byte(digits[(b >> 4) & 15])
+        sb.write_byte(digits[b & 15])
+    }
+    *pos = *pos + 32
+    << sb.to_string()
+}
+
+fn get_u8(raw &string, pos $&int) int {
+    if *pos + 1 > raw.len { >> errors.new("XuScript v2: unexpected EOF reading u8") }
+    v := ((*raw)[*pos]) & 255
+    *pos = *pos + 1
+    << v
+}
+
+fn get_u16(raw &string, pos $&int) int {
+    if *pos + 2 > raw.len { >> errors.new("XuScript v2: unexpected EOF reading u16") }
+    p := *pos
+    v := (((*raw)[p]) & 255) | ((((*raw)[p + 1]) & 255) << 8)
+    *pos = p + 2
+    << v
+}
+
+fn get_u32(raw &string, pos $&int) int {
+    if *pos + 4 > raw.len { >> errors.new("XuScript v2: unexpected EOF reading u32") }
+    p := *pos
+    v := (((*raw)[p]) & 255) |
+        ((((*raw)[p + 1]) & 255) << 8) |
+        ((((*raw)[p + 2]) & 255) << 16) |
+        ((((*raw)[p + 3]) & 255) << 24)
+    *pos = p + 4
+    << v
+}
+
+fn get_f64(raw &string, pos $&int) f64 {
+    if *pos + 8 > raw.len { >> errors.new("XuScript v2: unexpected EOF reading f64") }
+    p := *pos
+    $low63 := 0
+    for k in 0:7 {
+        low63 = low63 | ((((*raw)[p + k]) & 255) << (k * 8))
+    }
+    b7 := ((*raw)[p + 7]) & 255
+    low63 = low63 | ((b7 & 127) << 56)
+    *pos = p + 8
+    pos_val := math.float64_from_bits(low63)
+    if (b7 & 128) != 0 {
+        << -pos_val
+    }
+    << pos_val
+}
+
+fn intern_str(pool $&[]string, s &string) int {
+    for i in 0:pool.len {
+        if pool[i] == *s { << i }
+    }
+    idx := pool.len
+    pool.push(*s + "")
+    << idx
+}
+
+fn pool_at(pool &[]string, idx int) string {
+    if idx < 0 || idx >= pool.len {
+        >> errors.new("XuScript v2: constant string pool index out of range")
+    }
+    << pool[idx] + ""
+}
+
+// Encodes module into compact XUSCRIPT-2 binary container with constant string pool,
+// IEEE-754 f64 pool, 32-byte register bitmap, compact method/field/vector/signal tables,
+// 6-byte packed instruction stream, StackMap BB entry frame bitmaps, and RLE LineNumberTable.
+pub fn (program &Module) encode_v2() string {
+    if program.code.len < 1 || program.code.len > MAX_CODE {
+        >> errors.new("XuScript: cannot encode an empty/oversized program")
+    }
+    $pool := []string{}
+    mod_idx := intern_str($&pool, &program.name)
+    cls_idx := intern_str($&pool, &program.class_name)
+    $field_sidx := []int{}
+    for i in 0:program.fields.len {
+        field_sidx.push(intern_str($&pool, &program.fields[i].name))
+    }
+    $vec_sidx := []int{}
+    for i in 0:program.vectors.len {
+        vec_sidx.push(intern_str($&pool, &program.vectors[i].name))
+    }
+    $sig_sidx := []int{}
+    for i in 0:program.signals.len {
+        sig_sidx.push(intern_str($&pool, &program.signals[i].name))
+    }
+    $fn_sidx := []int{}
+    for i in 0:program.functions.len {
+        fn_sidx.push(intern_str($&pool, &program.functions[i].name))
+    }
+
+    $flags := V2_FLAG_HAS_FRAMES | V2_FLAG_HAS_LINES
+    if program.profile == PROFILE_AGENT_V2 {
+        flags = flags | V2_FLAG_AGENT_PROFILE
+    }
+
+    $sb := strings.new_byte_builder(512 + program.code.len * 8)
+    // 1. 8-byte Magic + 8-byte Fixed Header + 32-byte Raw SHA-256 Source Hash (48 bytes total)
+    sb.write_str("XUSBC")
+    put_u8($&sb, 2)
+    put_u8($&sb, 0)
+    put_u8($&sb, 0)
+    put_u16($&sb, FORMAT_V2)
+    put_u16($&sb, API)
+    put_u16($&sb, flags)
+    put_u16($&sb, program.registers.len)
+    put_hex32($&sb, &program.source_hash) >>>
+
+    // 2. Section Counts (14 bytes) + Module/Class String Pool refs (4 bytes)
+    put_u16($&sb, pool.len)
+    put_u16($&sb, program.constants.len)
+    put_u16($&sb, program.fields.len)
+    put_u16($&sb, program.vectors.len)
+    put_u16($&sb, program.signals.len)
+    put_u16($&sb, program.functions.len)
+    put_u16($&sb, program.code.len)
+    put_u16($&sb, mod_idx)
+    put_u16($&sb, cls_idx)
+
+    // 3. UTF-8 Constant String Pool
+    for i in 0:pool.len {
+        s := &pool[i]
+        put_u16($&sb, s.len)
+        sb.write_str(*s)
+    }
+
+    // 4. IEEE-754 f64 Constant Pool
+    for i in 0:program.constants.len {
+        put_f64($&sb, program.constants[i])
+    }
+
+    // 5. Register Type Bitmap (1 bit per register: 0 = F64, 1 = BOOL; max 32 bytes)
+    reg_bytes := (program.registers.len + 7) / 8
+    for b in 0:reg_bytes {
+        $mask := 0
+        for bit in 0:8 {
+            r := b * 8 + bit
+            if r < program.registers.len && program.registers[r] == BOOL {
+                mask = mask | (1 << bit)
+            }
+        }
+        put_u8($&sb, mask)
+    }
+
+    // 6. Field Table (14 bytes/field)
+    for i in 0:program.fields.len {
+        f := &program.fields[i]
+        put_u32($&sb, f.id)
+        put_u16($&sb, field_sidx[i])
+        put_f64($&sb, f.initial)
+    }
+
+    // 7. Bounded Vector Table (16 bytes/vector)
+    for i in 0:program.vectors.len {
+        v := &program.vectors[i]
+        put_u32($&sb, v.id)
+        put_u16($&sb, vec_sidx[i])
+        put_u16($&sb, v.length)
+        put_f64($&sb, v.initial)
+    }
+
+    // 8. Signal Table (6 bytes/signal)
+    for i in 0:program.signals.len {
+        s := &program.signals[i]
+        put_u32($&sb, s.id)
+        put_u16($&sb, sig_sidx[i])
+    }
+
+    // 9. Compact Method Table (12 bytes/function)
+    for i in 0:program.functions.len {
+        fn_item := &program.functions[i]
+        $fn_flags := 0
+        if i < program.fn_plans.len && program.fn_plans[i].verified_clean {
+            fn_flags = fn_flags | 1
+        }
+        put_u32($&sb, fn_item.id)
+        put_u16($&sb, fn_sidx[i])
+        put_u8($&sb, fn_item.kind)
+        put_u8($&sb, fn_flags)
+        put_u16($&sb, fn_item.entry)
+        put_u16($&sb, fn_item.end)
+    }
+
+    // 10. Packed Code Stream (6 bytes/instruction: op:u8, b:u8, dst:u16, a:u16)
+    for pc in 0:program.code.len {
+        ins := program.code[pc]
+        put_u8($&sb, ins.op)
+        put_u8($&sb, ins.b)
+        put_u16($&sb, ins.dst)
+        put_u16($&sb, ins.a)
+    }
+
+    // 11. StackMap Frame Table (enables O(N) single-pass load-time verification without fixed-point solver!)
+    $total_bbs := 0
+    for i in 0:program.fn_plans.len {
+        total_bbs += program.fn_plans[i].bb_starts.len
+    }
+    put_u16($&sb, total_bbs)
+    for i in 0:program.fn_plans.len {
+        plan := &program.fn_plans[i]
+        for b in 0:plan.bb_starts.len {
+            put_u16($&sb, plan.bb_starts[b])
+            $rflag := 0
+            if plan.bb_reach[b] { rflag = 1 }
+            put_u8($&sb, rflag)
+            fbase := b * FRAME_WORDS
+            for byte_i in 0:reg_bytes {
+                $fmask := 0
+                for bit in 0:8 {
+                    r := byte_i * 8 + bit
+                    if r < program.registers.len && frame_get(&plan.bb_frames, fbase, r) {
+                        fmask = fmask | (1 << bit)
+                    }
+                }
+                put_u8($&sb, fmask)
+            }
+        }
+    }
+
+    // 12. Cold RLE LineNumberTable (8 bytes per run: run_len:u16, line:u32, col:u16)
+    $runs_start := []int{}
+    $runs_len := []int{}
+    $pc := 0
+    while pc < program.code.len {
+        line0 := program.code[pc].line
+        col0 := program.code[pc].col
+        $rlen := 1
+        while pc + rlen < program.code.len &&
+            program.code[pc + rlen].line == line0 &&
+            program.code[pc + rlen].col == col0 {
+            rlen += 1
+        }
+        runs_start.push(pc)
+        runs_len.push(rlen)
+        pc += rlen
+    }
+    put_u16($&sb, runs_start.len)
+    for r in 0:runs_start.len {
+        idx0 := runs_start[r]
+        put_u16($&sb, runs_len[r])
+        put_u32($&sb, program.code[idx0].line)
+        put_u16($&sb, program.code[idx0].col)
+    }
+
+    out := sb.to_string()
+    if out.len > MAX_BYTES {
+        >> errors.new("XuScript: encoded v2 module exceeds byte limit")
+    }
+    << out
+}
+
+pub fn (program &Module) encode_binary() string {
+    << program.encode_v2() >>>
+}
+
+// Canonical SHA-256 fingerprint independent of whether module was loaded from v1 JSON,
+// legacy Nexus magic, or v2 binary container (normalizes profile bit so v1/v2 roundtrips match).
+fn (program &Module) compute_canonical_fingerprint() string {
+    $sb := strings.new_byte_builder(256 + program.code.len * 10)
+    sb.write_str("XUSFP2:")
+    put_u16($&sb, program.name.len)
+    sb.write_str(program.name)
+    put_u16($&sb, program.class_name.len)
+    sb.write_str(program.class_name)
+    sb.write_str(program.source_hash)
+    put_u16($&sb, program.fields.len)
+    for i in 0:program.fields.len {
+        f := &program.fields[i]
+        put_u32($&sb, f.id)
+        put_u16($&sb, f.name.len)
+        sb.write_str(f.name)
+        put_f64($&sb, f.initial)
+    }
+    put_u16($&sb, program.vectors.len)
+    for i in 0:program.vectors.len {
+        v := &program.vectors[i]
+        put_u32($&sb, v.id)
+        put_u16($&sb, v.name.len)
+        sb.write_str(v.name)
+        put_u16($&sb, v.length)
+        put_f64($&sb, v.initial)
+    }
+    put_u16($&sb, program.signals.len)
+    for i in 0:program.signals.len {
+        s := &program.signals[i]
+        put_u32($&sb, s.id)
+        put_u16($&sb, s.name.len)
+        sb.write_str(s.name)
+    }
+    put_u16($&sb, program.functions.len)
+    for i in 0:program.functions.len {
+        fn_item := &program.functions[i]
+        put_u32($&sb, fn_item.id)
+        put_u16($&sb, fn_item.name.len)
+        sb.write_str(fn_item.name)
+        put_u8($&sb, fn_item.kind)
+        put_u16($&sb, fn_item.entry)
+        put_u16($&sb, fn_item.end)
+    }
+    put_u16($&sb, program.registers.len)
+    for r in 0:program.registers.len {
+        put_u8($&sb, program.registers[r])
+    }
+    put_u16($&sb, program.constants.len)
+    for c in 0:program.constants.len {
+        put_f64($&sb, program.constants[c])
+    }
+    put_u16($&sb, program.code.len)
+    for pc in 0:program.code.len {
+        ins := program.code[pc]
+        put_u8($&sb, ins.op)
+        put_u16($&sb, ins.dst)
+        put_u16($&sb, ins.a)
+        put_u8($&sb, ins.b)
+        put_u32($&sb, ins.line)
+        put_u16($&sb, ins.col)
+    }
+    << sha256.sum256(sb.to_string())
+}
+
+pub fn decode_v2(raw &string) Module {
+    if raw.len > MAX_BYTES || !is_v2_magic(raw) {
+        >> errors.new("XuScript v2: invalid binary magic or size")
+    }
+    $pos := 8
+    fmt_v := get_u16(raw, $&pos) >>>
+    api_v := get_u16(raw, $&pos) >>>
+    flags := get_u16(raw, $&pos) >>>
+    reg_count := get_u16(raw, $&pos) >>>
+    max_flags := V2_FLAG_HAS_FRAMES | V2_FLAG_HAS_LINES | V2_FLAG_AGENT_PROFILE
+    if fmt_v != FORMAT_V2 || api_v != API || flags < 0 || flags > max_flags {
+        >> errors.new("XuScript v2: incompatible format/API/flags (fmt=" + str(fmt_v) + " api=" + str(api_v) + " flags=" + str(flags) + ")")
+    }
+    if reg_count < 2 || reg_count > MAX_REGISTERS {
+        >> errors.new("XuScript v2: register count out of limits")
+    }
+    source_hash := read_hex32(raw, $&pos) >>>
+
+    str_count := get_u16(raw, $&pos) >>>
+    const_count := get_u16(raw, $&pos) >>>
+    field_count := get_u16(raw, $&pos) >>>
+    vec_count := get_u16(raw, $&pos) >>>
+    sig_count := get_u16(raw, $&pos) >>>
+    fn_count := get_u16(raw, $&pos) >>>
+    code_count := get_u16(raw, $&pos) >>>
+    mod_idx := get_u16(raw, $&pos) >>>
+    cls_idx := get_u16(raw, $&pos) >>>
+
+    if str_count > 512 || const_count > MAX_REGISTERS || field_count > MAX_FIELDS ||
+        vec_count > MAX_VECTORS || sig_count > MAX_SIGNALS ||
+        fn_count < 1 || fn_count > MAX_FUNCTIONS || code_count < 1 || code_count > MAX_CODE {
+        >> errors.new("XuScript v2: section table limit exceeded")
+    }
+
+    $pool := []string{}
+    pool.reserve(str_count)
+    for _ in 0:str_count {
+        slen := get_u16(raw, $&pos) >>>
+        if slen > 256 || pos + slen > raw.len {
+            >> errors.new("XuScript v2: invalid string entry in constant pool")
+        }
+        s := (*raw)[pos:(pos + slen)] + ""
+        pos += slen
+        pool.push(s)
+    }
+
+    name := pool_at(&pool, mod_idx) >>>
+    class_name := pool_at(&pool, cls_idx) >>>
+
+    $constants := []f64{}
+    constants.reserve(const_count)
+    for _ in 0:const_count {
+        constants.push(get_f64(raw, $&pos) >>>)
+    }
+
+    reg_bytes := (reg_count + 7) / 8
+    $registers := []int{}
+    registers.reserve(reg_count)
+    for b in 0:reg_bytes {
+        mask := get_u8(raw, $&pos) >>>
+        for bit in 0:8 {
+            r := b * 8 + bit
+            if r < reg_count {
+                if ((mask >> bit) & 1) != 0 {
+                    registers.push(BOOL)
+                } else {
+                    registers.push(F64)
+                }
+            } else if ((mask >> bit) & 1) != 0 {
+                >> errors.new("XuScript v2: nonzero padding bit in register bitmap")
+            }
+        }
+    }
+
+    $fields := []Field{}
+    fields.reserve(field_count)
+    for _ in 0:field_count {
+        fid := get_u32(raw, $&pos) >>>
+        fsi := get_u16(raw, $&pos) >>>
+        finit := get_f64(raw, $&pos) >>>
+        fname := pool_at(&pool, fsi) >>>
+        fields.push(Field{id: fid, name: fname, initial: finit})
+    }
+
+    $vectors := []VectorSlot{}
+    vectors.reserve(vec_count)
+    for _ in 0:vec_count {
+        vid := get_u32(raw, $&pos) >>>
+        vsi := get_u16(raw, $&pos) >>>
+        vlen := get_u16(raw, $&pos) >>>
+        vinit := get_f64(raw, $&pos) >>>
+        vname := pool_at(&pool, vsi) >>>
+        vectors.push(VectorSlot{id: vid, name: vname, length: vlen, initial: vinit})
+    }
+
+    $signals := []Signal{}
+    signals.reserve(sig_count)
+    for _ in 0:sig_count {
+        sid := get_u32(raw, $&pos) >>>
+        ssi := get_u16(raw, $&pos) >>>
+        sname := pool_at(&pool, ssi) >>>
+        signals.push(Signal{id: sid, name: sname})
+    }
+
+    $functions := []Function{}
+    $declared_clean := []bool{}
+    functions.reserve(fn_count)
+    declared_clean.reserve(fn_count)
+    for _ in 0:fn_count {
+        fn_id := get_u32(raw, $&pos) >>>
+        fnsi := get_u16(raw, $&pos) >>>
+        kind := get_u8(raw, $&pos) >>>
+        fn_flags := get_u8(raw, $&pos) >>>
+        if fn_flags < 0 || fn_flags > 1 {
+            >> errors.new("XuScript v2: unsupported function flags")
+        }
+        entry := get_u16(raw, $&pos) >>>
+        end := get_u16(raw, $&pos) >>>
+        fname := pool_at(&pool, fnsi) >>>
+        functions.push(Function{id: fn_id, name: fname, kind: kind, entry: entry, end: end})
+        declared_clean.push((fn_flags & 1) != 0)
+    }
+
+    $ops := []int{}
+    $bs := []int{}
+    $dsts := []int{}
+    $as_arr := []int{}
+    ops.reserve(code_count)
+    bs.reserve(code_count)
+    dsts.reserve(code_count)
+    as_arr.reserve(code_count)
+    for _ in 0:code_count {
+        ops.push(get_u8(raw, $&pos) >>>)
+        bs.push(get_u8(raw, $&pos) >>>)
+        dsts.push(get_u16(raw, $&pos) >>>)
+        as_arr.push(get_u16(raw, $&pos) >>>)
+    }
+
+    $has_frames := false
+    $sup_bb_starts := []int{}
+    $sup_bb_reach := []bool{}
+    $sup_bb_frames := []int{}
+    if (flags & V2_FLAG_HAS_FRAMES) != 0 {
+        has_frames = true
+        total_bbs := get_u16(raw, $&pos) >>>
+        if total_bbs < fn_count || total_bbs > code_count {
+            >> errors.new("XuScript v2: invalid StackMap basic block count")
+        }
+        sup_bb_starts.reserve(total_bbs)
+        sup_bb_reach.reserve(total_bbs)
+        sup_bb_frames.reserve(total_bbs * FRAME_WORDS)
+        for _ in 0:total_bbs {
+            bstart := get_u16(raw, $&pos) >>>
+            rflag := get_u8(raw, $&pos) >>>
+            if rflag != 0 && rflag != 1 {
+                >> errors.new("XuScript v2: invalid StackMap reachability flag")
+            }
+            sup_bb_starts.push(bstart)
+            sup_bb_reach.push(rflag == 1)
+            $fwords := [0, 0, 0, 0, 0]
+            for byte_i in 0:reg_bytes {
+                fmask := get_u8(raw, $&pos) >>>
+                for bit in 0:8 {
+                    r := byte_i * 8 + bit
+                    if ((fmask >> bit) & 1) != 0 {
+                        if r >= reg_count {
+                            >> errors.new("XuScript v2: nonzero padding bit in StackMap frame")
+                        }
+                        frame_set($&fwords, 0, r)
+                    }
+                }
+            }
+            for k in 0:FRAME_WORDS { sup_bb_frames.push(fwords[k]) }
+        }
+    }
+
+    $lines := []int{}
+    $cols := []int{}
+    lines.reserve(code_count)
+    cols.reserve(code_count)
+    if (flags & V2_FLAG_HAS_LINES) != 0 {
+        run_count := get_u16(raw, $&pos) >>>
+        if run_count < 1 || run_count > code_count {
+            >> errors.new("XuScript v2: invalid LineNumberTable run count")
+        }
+        for _ in 0:run_count {
+            rlen := get_u16(raw, $&pos) >>>
+            ln := get_u32(raw, $&pos) >>>
+            cl := get_u16(raw, $&pos) >>>
+            if rlen < 1 || lines.len + rlen > code_count {
+                >> errors.new("XuScript v2: invalid LineNumberTable run length")
+            }
+            for _ in 0:rlen {
+                lines.push(ln)
+                cols.push(cl)
+            }
+        }
+        if lines.len != code_count {
+            >> errors.new("XuScript v2: LineNumberTable length mismatch")
+        }
+    } else {
+        for _ in 0:code_count {
+            lines.push(1)
+            cols.push(1)
+        }
+    }
+
+    if pos != raw.len {
+        >> errors.new("XuScript v2: trailing bytes after binary sections")
+    }
+
+    $code := []Instruction{}
+    code.reserve(code_count)
+    for i in 0:code_count {
+        code.push(Instruction{
+            op: ops[i],
+            dst: dsts[i],
+            a: as_arr[i],
+            b: bs[i],
+            line: lines[i],
+            col: cols[i]
+        })
+    }
+
+    $prof := PROFILE
+    if (flags & V2_FLAG_AGENT_PROFILE) != 0 {
+        prof = PROFILE_AGENT_V2
+    }
+
+    mod := make_module_internal(
+        prof,
+        name,
+        class_name,
+        source_hash,
+        fields,
+        vectors,
+        signals,
+        functions,
+        registers,
+        constants,
+        code,
+        has_frames,
+        &sup_bb_starts,
+        &sup_bb_reach,
+        &sup_bb_frames
+    ) >>>
+    for fi in 0:fn_count {
+        if declared_clean[fi] && !mod.fn_plans[fi].verified_clean {
+            >> errors.new("XuScript v2: function claims verified_clean but failed single-pass StackMap check")
+        }
+    }
+    << mod
+}

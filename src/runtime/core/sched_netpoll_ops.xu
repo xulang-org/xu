@@ -1,0 +1,1977 @@
+@runtime/core
+
+
+fn np_process_events_locked(np int, kind int, wfd int, evbuf int, n int, out_whead $&int, out_wtail $&int, out_sig_ready $&bool) int {
+    $woken := 0
+    if xu_target_os() == OS_XUOS && kind == NP_KIND_XURING {
+        for i in 0:n {
+            vfd := rt_load(evbuf + i * 8, 8)
+            if vfd >= 0 {
+                woken += np_dispatch_fd_event_locked(np, vfd, 1 | 4, out_whead, out_wtail)
+            }
+        }
+        << woken
+    }
+    if host_win() && kind == NP_KIND_IOCP {
+        cap := ld(np + NP_ENTRIES_CAP)
+        for i in 0:n {
+            e := evbuf + i * 32
+            key := rt_load(e, 8)
+            req := rt_load(e + 8, 8)
+            if key == NP_IOCP_WAKE_KEY {
+                atomic_store(c_ptr(np + NP_WAKE_PENDING), 0)
+            } else if req != 0 {
+                slot := ld(req + 48)
+                gen := ld(req + 56)
+                iosb_st := rt_load(req, 4)
+                num_h := rt_load(req + 24, 4)
+                afd_ev := rt_load(req + 40, 4)
+                np_iocp_req_free_locked(np, req)
+                if slot >= 0 && slot < cap {
+                    ie := ld(np + NP_IOCP_ENTRIES) + slot * IE_STRIDE
+                    if ld(ie + IE_ACTIVE_REQ) == req {
+                        st(ie + IE_ACTIVE_REQ, 0)
+                        st(ie + IE_ARMED_MASK, 0)
+                    }
+                    if gen == ld(ie + IE_GEN) && iosb_st != NP_STATUS_CANCELLED {
+                        $revents := 0
+                        if (iosb_st & 2147483648) != 0 || (afd_ev & NP_AFD_LOCAL_CLOSE) != 0 {
+                            revents = 0 - EBADF
+                        } else if num_h > 0 {
+                            if (afd_ev & (NP_AFD_RECEIVE | NP_AFD_RECEIVE_EXPEDITED | NP_AFD_ACCEPT)) != 0 {
+                                revents = revents | 1
+                            }
+                            if (afd_ev & NP_AFD_SEND) != 0 {
+                                revents = revents | 4
+                            }
+                            if (afd_ev & NP_AFD_DISCONNECT) != 0 {
+                                revents = revents | 1 | 16
+                            }
+                            if (afd_ev & NP_AFD_ABORT) != 0 {
+                                revents = revents | 1 | 4 | 8 | 16
+                            }
+                            if (afd_ev & NP_AFD_CONNECT_FAIL) != 0 {
+                                revents = revents | 4 | 8
+                            }
+                            if revents == 0 && afd_ev != 0 {
+                                revents = 8
+                            }
+                        }
+                        if revents != 0 {
+                            woken += np_dispatch_fd_event_locked(np, slot, revents, out_whead, out_wtail)
+                        }
+                    }
+                }
+            }
+        }
+        << woken
+    }
+    if xu_target_os() == OS_MACOS && kind == NP_KIND_KQUEUE {
+        for i in 0:n {
+            e := evbuf + i * 32
+            udata := rt_load(e + 24, 8)
+            filter_lo := rt_load(e + 8, 1)
+            if filter_lo == 246 || udata == -1 {
+                atomic_store(c_ptr(np + NP_WAKE_PENDING), 0)
+            } else if udata == -2 {
+                *out_sig_ready = true
+            } else {
+                hi := rt_load(e + 11, 1)
+                $revents := 0
+                if (hi & 64) != 0 {
+                    kerr := rt_load(e + 16, 8)
+                    if kerr == EBADF {
+                        revents = 0 - EBADF
+                    } else {
+                        revents = 8
+                    }
+                } else {
+                    if filter_lo == 255 {
+                        revents = 1
+                    } else if filter_lo == 254 {
+                        revents = 4
+                    }
+                    if (hi & 128) != 0 {
+                        revents = revents | 16
+                    }
+                }
+                woken += np_dispatch_fd_event_locked(np, udata, revents, out_whead, out_wtail)
+            }
+        }
+        << woken
+    }
+    if xu_target_os() == OS_LINUX {
+        esz := ep_event_size()
+        doff := ep_data_off()
+        for i in 0:n {
+            e := evbuf + i * esz
+            tok := rt_load(e + doff, 8)
+            if tok == -1 {
+                $drain := 0
+                _ := rt_syscall(63, wfd, rt_addr($&drain), 8, 0, 0, 0)
+                atomic_store(c_ptr(np + NP_WAKE_PENDING), 0)
+            } else if tok == -2 {
+                *out_sig_ready = true
+            } else {
+                kbits := rt_load(e, 4)
+                $revents := kbits & 29
+                if (kbits & 8192) != 0 { revents = revents | 16 }
+                if (kbits & 2) != 0 { revents = revents | 1 }
+                if revents == 0 && kbits != 0 {
+                    revents = 8
+                }
+                woken += np_dispatch_fd_event_locked(np, tok, revents, out_whead, out_wtail)
+            }
+        }
+    }
+    << woken
+}
+
+fn np_wake_list_mt(s int, mt int, wid int, whead int) {
+    $cur := whead
+    while cur != 0 {
+        nx := ld(cur + T_NEXT)
+        st(cur + T_NEXT, 0)
+        local_push(s, mt, wid, cur, false)
+        cur = nx
+    }
+    chan_notify_epoch_mt(s, mt, wid)
+    mt_maybe_spawn_worker(s, mt, wid)
+}
+
+fn np_wake_list_st(s int, whead int) {
+    $cur := whead
+    while cur != 0 {
+        nx := ld(cur + T_NEXT)
+        st(cur + T_NEXT, 0)
+        queue_push(s, cur)
+        cur = nx
+    }
+    progress()
+}
+
+// ===== Netpoll park / poll / close entry points =====
+
+fn np_use_poll_fallback(np int) bool {
+    if xu_target_os() == OS_MACOS || xu_target_os() == OS_LINUX {
+        << false
+    }
+    if xu_target_os() == OS_XUOS {
+        << ld(np + NP_KIND) == NP_KIND_POLL
+    }
+    if host_win() {
+        << ld(np + NP_KIND) == NP_KIND_POLL
+    }
+    << true
+}
+
+fn netpoll_park_waiter_mt(s int, mt int, wid int, t int) {
+    np := netpoll_ensure(s)
+    if np_use_poll_fallback(np) {
+        spin_lock(G_SCHED_LOCK)
+        if ld(t + T_WAIT_FD) < 0 {
+            _ := atomic_add(c_ptr(np + NP_TIMER_COUNT), 1)
+        }
+        waiter_add(s, t, ld(t + T_WAIT_FD), ld(t + T_WAIT_EVENTS), ld(t + T_WAIT_DEADLINE))
+        if atomic_load(c_ptr(s + S_DRAIN)) != 0 && atomic_load(c_ptr(mt + MT_SEL_BLK_COUNT)) > 0 {
+            progress_locked(s, mt)
+            spin_unlock(G_SCHED_LOCK)
+            mt_wake_all(mt, wid)
+            <<
+        }
+        spin_unlock(G_SCHED_LOCK)
+        <<
+    }
+
+    fd := ld(t + T_WAIT_FD)
+    events := ld(t + T_WAIT_EVENTS)
+    deadline := ld(t + T_WAIT_DEADLINE)
+    $arm_err := 0
+    $need_wake := false
+
+    slot := np_fd_slot(ld(np + NP_KIND), fd)
+    spin_lock_addr(np + NP_LOCK)
+    if fd < 0 {
+        if deadline > 0 {
+            np_heap_push_locked(np, t)
+        }
+        _ := atomic_add(c_ptr(np + NP_TIMER_COUNT), 1)
+        _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), 1)
+        if atomic_load(c_ptr(np + NP_BLOCKING_WID)) >= 0 && deadline > 0 {
+            cur_dl := ld(np + NP_POLL_DEADLINE)
+            if cur_dl == 0 || deadline < cur_dl {
+                need_wake = true
+            }
+        }
+    } else if !np_ensure_fd_cap_locked(np, slot) {
+        arm_err = 0 - EBADF
+    } else {
+        np_pe_insert_locked(np, t, slot, events)
+        pe := ld(np + NP_ENTRIES) + slot * PE_STRIDE
+        want_mask := np_pe_interest_locked(pe)
+        arm_err = np_arm_fd_locked(np, fd, want_mask)
+        if arm_err < 0 {
+            _ := np_pe_remove_locked(np, t)
+        } else {
+            if deadline > 0 {
+                np_heap_push_locked(np, t)
+            }
+            _ := atomic_add(c_ptr(np + NP_WAIT_COUNT), 1)
+            if atomic_load(c_ptr(np + NP_BLOCKING_WID)) >= 0 && deadline > 0 {
+                cur_dl := ld(np + NP_POLL_DEADLINE)
+                if cur_dl == 0 || deadline < cur_dl {
+                    need_wake = true
+                }
+            }
+        }
+    }
+    spin_unlock_addr(np + NP_LOCK)
+
+    if arm_err < 0 {
+        st(t + T_WAIT_REVENTS, arm_err)
+        local_push(s, mt, wid, t, false)
+    } else if need_wake {
+        netpoll_wake(s)
+    }
+    if atomic_load(c_ptr(s + S_DRAIN)) != 0 && atomic_load(c_ptr(mt + MT_SEL_BLK_COUNT)) > 0 {
+        progress()
+    }
+}
+
+fn netpoll_poll_mt(s int, mt int, wid int, blocking bool) bool {
+    np := netpoll_ensure(s)
+    if np_use_poll_fallback(np) {
+        << sched_poll_waiters_mt_fallback(s, mt, wid, blocking)
+    }
+    $has_sig := atomic_load(c_ptr(s + S_DRAIN)) == 0 && rt_signal_has_waiters()
+    if (atomic_load(c_ptr(np + NP_WAIT_COUNT)) <= 0 && !has_sig) || atomic_load(c_ptr(np + NP_POLLING)) != 0 {
+        << false
+    }
+
+    $whead := 0
+    $wtail := 0
+    $woken := 0
+
+    spin_lock_addr(np + NP_LOCK)
+    has_sig = atomic_load(c_ptr(s + S_DRAIN)) == 0 && rt_signal_has_waiters()
+    if (atomic_load(c_ptr(np + NP_WAIT_COUNT)) <= 0 && !has_sig) || atomic_load(c_ptr(np + NP_POLLING)) != 0 {
+        spin_unlock_addr(np + NP_LOCK)
+        << false
+    }
+    atomic_store(c_ptr(np + NP_POLLING), 1)
+    $now := host_now_ns()
+    woken = np_drain_expired_locked(np, now, $&whead, $&wtail)
+    if woken > 0 {
+        atomic_store(c_ptr(np + NP_POLLING), 0)
+        spin_unlock_addr(np + NP_LOCK)
+        np_wake_list_mt(s, mt, wid, whead)
+        << true
+    }
+    has_sig = atomic_load(c_ptr(s + S_DRAIN)) == 0 && rt_signal_has_waiters()
+    if atomic_load(c_ptr(np + NP_WAIT_COUNT)) <= 0 && !has_sig {
+        atomic_store(c_ptr(np + NP_POLLING), 0)
+        spin_unlock_addr(np + NP_LOCK)
+        << false
+    }
+    np_ensure_sig_fd_locked(np)
+
+    min_dl := np_heap_peek_deadline_locked(np)
+    $timeout_ns := 0
+    if blocking {
+        st(np + NP_POLL_DEADLINE, min_dl)
+        atomic_store(c_ptr(np + NP_BLOCKING_WID), wid)
+        if atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) > 0 || atomic_load(c_ptr(mt + MT_STOP)) != 0 || (wid == 0 && atomic_load(c_ptr(mt + MT_MAIN_READY)) != 0 && atomic_load(c_ptr(mt + MT_DRAIN_WAITER)) == 0) || (atomic_load(c_ptr(np + NP_WAIT_COUNT)) <= 0 && atomic_load(c_ptr(s + S_DRAIN)) != 0) {
+            atomic_store(c_ptr(np + NP_BLOCKING_WID), -1)
+            st(np + NP_POLL_DEADLINE, 0)
+            timeout_ns = 0
+        } else if min_dl > 0 {
+            rem := min_dl - now
+            if rem <= 0 {
+                atomic_store(c_ptr(np + NP_BLOCKING_WID), -1)
+                st(np + NP_POLL_DEADLINE, 0)
+                timeout_ns = 0
+            } else {
+                timeout_ns = rem
+            }
+        } else {
+            timeout_ns = -1
+        }
+    }
+    evbuf := ld(np + NP_EVBUF)
+    kind := ld(np + NP_KIND)
+    kq_or_ep := ld(np + NP_FD)
+    wfd := ld(np + NP_WAKE_FD)
+    if blocking && host_win() && kind == NP_KIND_IOCP && has_sig && (timeout_ns < 0 || timeout_ns > 5000000) {
+        timeout_ns = 5000000
+    }
+    spin_unlock_addr(np + NP_LOCK)
+
+    n := np_os_wait(np, kind, kq_or_ep, evbuf, NP_EVBUF_CAP, timeout_ns)
+
+    $sig_ready := host_win() && kind == NP_KIND_IOCP && has_sig
+    spin_lock_addr(np + NP_LOCK)
+    atomic_store(c_ptr(np + NP_BLOCKING_WID), -1)
+    st(np + NP_POLL_DEADLINE, 0)
+    if n > 0 {
+        woken += np_process_events_locked(np, kind, wfd, evbuf, n, $&whead, $&wtail, $&sig_ready)
+    }
+    now = host_now_ns()
+    woken += np_drain_expired_locked(np, now, $&whead, $&wtail)
+    if !sig_ready {
+        atomic_store(c_ptr(np + NP_POLLING), 0)
+    }
+    spin_unlock_addr(np + NP_LOCK)
+
+    $sig_woke := false
+    if sig_ready {
+        sig_woke = rt_signal_poll(0)
+        atomic_store(c_ptr(np + NP_POLLING), 0)
+    }
+    if woken > 0 {
+        np_wake_list_mt(s, mt, wid, whead)
+    }
+    << woken > 0 || sig_woke
+}
+
+fn netpoll_poll_st(s int, blocking bool) {
+    np := netpoll_ensure(s)
+    if np_use_poll_fallback(np) {
+        sched_poll_waiters_st_fallback(s, blocking)
+        <<
+    }
+    kind := ld(np + NP_KIND)
+    kq_or_ep := ld(np + NP_FD)
+    wfd := ld(np + NP_WAKE_FD)
+    evbuf := ld(np + NP_EVBUF)
+
+    while true {
+        if ld(np + NP_WAIT_COUNT) <= 0 {
+            <<
+        }
+        np_ensure_sig_fd_locked(np)
+        $whead := 0
+        $wtail := 0
+        $woken := 0
+        $now := host_now_ns()
+        woken = np_drain_expired_locked(np, now, $&whead, $&wtail)
+        if woken > 0 {
+            np_wake_list_st(s, whead)
+            <<
+        }
+        min_dl := np_heap_peek_deadline_locked(np)
+        $timeout_ns := 0
+        if blocking {
+            if min_dl > 0 {
+                rem := min_dl - now
+                if rem <= 0 {
+                    timeout_ns = 0
+                } else {
+                    timeout_ns = rem
+                }
+            } else {
+                timeout_ns = -1
+            }
+        }
+        n := np_os_wait(np, kind, kq_or_ep, evbuf, NP_EVBUF_CAP, timeout_ns)
+        rt_signal_poll(0)
+        if n > 0 {
+            $sig_ready := false
+            woken += np_process_events_locked(np, kind, wfd, evbuf, n, $&whead, $&wtail, $&sig_ready)
+        }
+        now = host_now_ns()
+        woken += np_drain_expired_locked(np, now, $&whead, $&wtail)
+        if woken > 0 {
+            np_wake_list_st(s, whead)
+            <<
+        }
+        if !blocking || ld(np + NP_WAIT_COUNT) <= 0 {
+            <<
+        }
+    }
+}
+
+fn np_fallback_fd_close(s int, fd int) {
+    if atomic_load(c_ptr(s + S_WAIT_COUNT)) <= 0 { << }
+    mt := sched_m_state()
+    if mt != 0 {
+        wid := current_m_strict(mt)
+        $woken := 0
+        spin_lock(G_SCHED_LOCK)
+        $new_head := 0
+        $new_tail := 0
+        $new_cnt := 0
+        $cur := ld(s + S_WAIT_HEAD)
+        while cur != 0 {
+            nx := ld(cur + T_WAIT_NEXT)
+            st(cur + T_WAIT_NEXT, 0)
+            if ld(cur + T_WAIT_FD) == fd {
+                st(cur + T_WAIT_REVENTS, 0 - EBADF)
+                enqueue_runnable_locked(s, mt, cur)
+                woken += 1
+            } else {
+                if new_tail == 0 {
+                    new_head = cur
+                } else {
+                    st(new_tail + T_WAIT_NEXT, cur)
+                }
+                new_tail = cur
+                new_cnt += 1
+            }
+            cur = nx
+        }
+        st(s + S_WAIT_HEAD, new_head)
+        st(s + S_WAIT_TAIL, new_tail)
+        atomic_store(c_ptr(s + S_WAIT_COUNT), new_cnt)
+        if woken > 0 {
+            progress_locked(s, mt)
+        }
+        spin_unlock(G_SCHED_LOCK)
+        if woken > 0 {
+            mt_wake_all(mt, wid)
+        }
+        <<
+    }
+    $new_head := 0
+    $new_tail := 0
+    $new_cnt := 0
+    $woken := 0
+    $cur := ld(s + S_WAIT_HEAD)
+    while cur != 0 {
+        nx := ld(cur + T_WAIT_NEXT)
+        st(cur + T_WAIT_NEXT, 0)
+        if ld(cur + T_WAIT_FD) == fd {
+            st(cur + T_WAIT_REVENTS, 0 - EBADF)
+            queue_push(s, cur)
+            woken += 1
+        } else {
+            if new_tail == 0 {
+                new_head = cur
+            } else {
+                st(new_tail + T_WAIT_NEXT, cur)
+            }
+            new_tail = cur
+            new_cnt += 1
+        }
+        cur = nx
+    }
+    st(s + S_WAIT_HEAD, new_head)
+    st(s + S_WAIT_TAIL, new_tail)
+    st(s + S_WAIT_COUNT, new_cnt)
+    if woken > 0 {
+        progress()
+    }
+}
+
+fn netpoll_fd_close(fd int) {
+    if !host_fd_in_range(fd) { << }
+    s := gword(G_SCHED)
+    if s == 0 { << }
+    np := atomic_load(c_ptr(s + S_NETPOLL))
+    if np == 0 { << }
+    if np_use_poll_fallback(np) {
+        np_fallback_fd_close(s, fd)
+        <<
+    }
+
+    $whead := 0
+    $wtail := 0
+    kind := ld(np + NP_KIND)
+    slot := np_fd_slot(kind, fd)
+    spin_lock_addr(np + NP_LOCK)
+    if slot >= 0 && slot < ld(np + NP_ENTRIES_CAP) {
+        pe := ld(np + NP_ENTRIES) + slot * PE_STRIDE
+        // Reset epoll/IOCP registration state without touching kqueue/epoll; cancel AFD poll if IOCP.
+        st(pe + PE_FLAGS, 0)
+        if host_win() && kind == NP_KIND_IOCP {
+            ie := ld(np + NP_IOCP_ENTRIES) + slot * IE_STRIDE
+            st(ie + IE_BASE_SOCK, 0)
+            np_iocp_cancel_locked(np, ie)
+        }
+        _ := np_wake_all_on_pe_locked(np, pe, 0 - EBADF, $&whead, $&wtail)
+    }
+    spin_unlock_addr(np + NP_LOCK)
+
+    if whead != 0 {
+        mt := sched_m_state()
+        if mt != 0 {
+            wid := current_m_strict(mt)
+            np_wake_list_mt(s, mt, wid, whead)
+            if atomic_load(c_ptr(np + NP_BLOCKING_WID)) >= 0 {
+                netpoll_wake(s)
+            }
+        } else {
+            np_wake_list_st(s, whead)
+        }
+    }
+}
+
+// ===== Fallback poll(2) implementation =====
+
+fn waiter_add(s int, t int, fd int, events int, deadline int) {
+    st(t + T_WAIT_FD, fd)
+    st(t + T_WAIT_EVENTS, events)
+    st(t + T_WAIT_REVENTS, 0)
+    st(t + T_WAIT_DEADLINE, deadline)
+    st(t + T_WAIT_NEXT, 0)
+    tail := ld(s + S_WAIT_TAIL)
+    if tail == 0 {
+        st(s + S_WAIT_HEAD, t)
+    } else {
+        st(tail + T_WAIT_NEXT, t)
+    }
+    st(s + S_WAIT_TAIL, t)
+    atomic_store(c_ptr(s + S_WAIT_COUNT), ld(s + S_WAIT_COUNT) + 1)
+}
+
+fn sched_poll_waiters_mt_fallback(s int, mt int, wid int, blocking bool) bool {
+    $res := false
+    spin_lock(G_SCHED_LOCK)
+    cnt := atomic_load(c_ptr(s + S_WAIT_COUNT))
+    has_sig := atomic_load(c_ptr(s + S_DRAIN)) == 0 && rt_signal_has_waiters()
+    if (cnt <= 0 && !has_sig) || atomic_load(c_ptr(mt + MT_POLLING)) != 0 {
+        spin_unlock(G_SCHED_LOCK)
+        << false
+    }
+    atomic_store(c_ptr(mt + MT_POLLING), 1)
+    $cap := ld(s + S_POLL_CAP)
+    $pfd := ld(s + S_POLL_PFD)
+    $tasks := ld(s + S_POLL_TASKS)
+    if cnt > cap {
+        ncap := max_int(cnt, 32)
+        if pfd != 0 { free(pfd) }
+        if tasks != 0 { free(tasks) }
+        pfd = alloc(ncap * 8)
+        tasks = alloc(ncap * 8)
+        st(s + S_POLL_PFD, pfd)
+        st(s + S_POLL_TASKS, tasks)
+        st(s + S_POLL_CAP, ncap)
+    }
+    $curr := ld(s + S_WAIT_HEAD)
+    $i := 0
+    $poll_cnt := 0
+    $timer_head := 0
+    $timer_tail := 0
+    $earliest_deadline := 0
+    $now := host_now_ns()
+    while curr != 0 && i < cnt {
+        nx := ld(curr + T_WAIT_NEXT)
+        fd := ld(curr + T_WAIT_FD)
+        events := ld(curr + T_WAIT_EVENTS)
+        deadline := ld(curr + T_WAIT_DEADLINE)
+        if fd < 0 {
+            st(curr + T_WAIT_NEXT, 0)
+            if timer_tail == 0 {
+                timer_head = curr
+            } else {
+                st(timer_tail + T_WAIT_NEXT, curr)
+            }
+            timer_tail = curr
+        } else {
+            rt_store(pfd + poll_cnt * 8, 8, fd | ((events & 65535) << 32))
+            rt_store(tasks + poll_cnt * 8, 8, curr)
+            poll_cnt += 1
+        }
+        if deadline > 0 {
+            if earliest_deadline == 0 || deadline < earliest_deadline {
+                earliest_deadline = deadline
+            }
+        }
+        curr = nx
+        i += 1
+    }
+    st(s + S_WAIT_HEAD, 0)
+    st(s + S_WAIT_TAIL, 0)
+    atomic_store(c_ptr(s + S_WAIT_COUNT), 0)
+    if poll_cnt == 0 && timer_head == 0 {
+        if has_sig {
+            spin_unlock(G_SCHED_LOCK)
+            $sig_wait := 0
+            if blocking { sig_wait = 5 }
+            sig_woke := rt_signal_poll(sig_wait)
+            atomic_store(c_ptr(mt + MT_POLLING), 0)
+            << sig_woke
+        }
+        atomic_store(c_ptr(mt + MT_POLLING), 0)
+        spin_unlock(G_SCHED_LOCK)
+        << false
+    }
+    $timeout_ms := 0
+    if blocking {
+        if earliest_deadline > 0 {
+            rem_ns := earliest_deadline - now
+            if rem_ns <= 0 {
+                timeout_ms = 0
+            } else {
+                timeout_ms = min_int((rem_ns + 999999) / 1000000, 2147483647)
+            }
+        } else {
+            timeout_ms = -1
+        }
+        // Fallback poll(2) cannot be woken by netpoll_wake, so keep bounded 5ms clamp.
+        if atomic_load(c_ptr(mt + MT_ACTIVE_M)) > 0 || wid > 0 || atomic_load(c_ptr(s + S_DRAIN)) != 0 {
+            if timeout_ms < 0 || timeout_ms > 5 { timeout_ms = 5 }
+        }
+    }
+    spin_unlock(G_SCHED_LOCK)
+    $r := 0
+    if poll_cnt > 0 {
+        r = host_poll_batch(pfd, tasks, poll_cnt, timeout_ms)
+    } else if blocking && timeout_ms > 0 {
+        host_sleep_os(timeout_ms * 1000000)
+    }
+    $sig_woke := false
+    if rt_signal_has_waiters() {
+        sig_woke = rt_signal_poll(0)
+    }
+    spin_lock(G_SCHED_LOCK)
+    atomic_store(c_ptr(mt + MT_POLLING), 0)
+    np := atomic_load(c_ptr(s + S_NETPOLL))
+    if r < 0 && r != 0 - EINTR {
+        for j in 0:poll_cnt {
+            t := rt_load(tasks + j * 8, 8)
+            st(t + T_WAIT_REVENTS, r)
+            enqueue_runnable_locked(s, mt, t)
+        }
+        $tc := timer_head
+        while tc != 0 {
+            tnx := ld(tc + T_WAIT_NEXT)
+            st(tc + T_WAIT_NEXT, 0)
+            st(tc + T_WAIT_REVENTS, 0)
+            if np != 0 { _ := atomic_add(c_ptr(np + NP_TIMER_COUNT), -1) }
+            enqueue_runnable_locked(s, mt, tc)
+            tc = tnx
+        }
+        progress_locked(s, mt)
+        spin_unlock(G_SCHED_LOCK)
+        mt_wake_all(mt, wid)
+        << true
+    }
+    now = host_now_ns()
+    $woken := 0
+    for j in 0:poll_cnt {
+        t := rt_load(tasks + j * 8, 8)
+        pollfd := rt_load(pfd + j * 8, 8)
+        revents := (pollfd >> 48) & 65535
+        deadline := ld(t + T_WAIT_DEADLINE)
+        $ready := -1
+        if (revents & 32) != 0 {
+            ready = 0 - EBADF
+        } else if revents != 0 {
+            ready = revents
+        } else if deadline > 0 && now >= deadline {
+            ready = 0
+        }
+        if ready != -1 {
+            st(t + T_WAIT_REVENTS, ready)
+            enqueue_runnable_locked(s, mt, t)
+            woken += 1
+        } else {
+            st(t + T_WAIT_NEXT, 0)
+            waiter_add(s, t, ld(t + T_WAIT_FD), ld(t + T_WAIT_EVENTS), deadline)
+        }
+    }
+    $tc := timer_head
+    while tc != 0 {
+        tnx := ld(tc + T_WAIT_NEXT)
+        st(tc + T_WAIT_NEXT, 0)
+        deadline := ld(tc + T_WAIT_DEADLINE)
+        if deadline <= 0 || now >= deadline {
+            st(tc + T_WAIT_REVENTS, 0)
+            if np != 0 { _ := atomic_add(c_ptr(np + NP_TIMER_COUNT), -1) }
+            enqueue_runnable_locked(s, mt, tc)
+            woken += 1
+        } else {
+            waiter_add(s, tc, -1, 0, deadline)
+        }
+        tc = tnx
+    }
+    if woken > 0 {
+        progress_locked(s, mt)
+        res = true
+    }
+    spin_unlock(G_SCHED_LOCK)
+    if res {
+        mt_wake_all(mt, wid)
+    }
+    << res || sig_woke
+}
+
+fn sched_poll_waiters_st_fallback(s int, blocking bool) {
+    while true {
+        cnt := ld(s + S_WAIT_COUNT)
+        if cnt <= 0 {
+            <<
+        }
+        $cap := ld(s + S_POLL_CAP)
+        $pfd := ld(s + S_POLL_PFD)
+        $tasks := ld(s + S_POLL_TASKS)
+        if cnt > cap {
+            ncap := max_int(cnt, 32)
+            if pfd != 0 { free(pfd) }
+            if tasks != 0 { free(tasks) }
+            pfd = alloc(ncap * 8)
+            tasks = alloc(ncap * 8)
+            st(s + S_POLL_PFD, pfd)
+            st(s + S_POLL_TASKS, tasks)
+            st(s + S_POLL_CAP, ncap)
+        }
+        $curr := ld(s + S_WAIT_HEAD)
+        $i := 0
+        $earliest_deadline := 0
+        $now := host_now_ns()
+
+        while curr != 0 && i < cnt {
+            fd := ld(curr + T_WAIT_FD)
+            events := ld(curr + T_WAIT_EVENTS)
+            deadline := ld(curr + T_WAIT_DEADLINE)
+
+            rt_store(pfd + i * 8, 8, fd | ((events & 65535) << 32))
+            rt_store(tasks + i * 8, 8, curr)
+
+            if deadline > 0 {
+                if earliest_deadline == 0 || deadline < earliest_deadline {
+                    earliest_deadline = deadline
+                }
+            }
+            curr = ld(curr + T_WAIT_NEXT)
+            i += 1
+        }
+        actual_cnt := i
+        if actual_cnt == 0 {
+            <<
+        }
+
+        $timeout_ms := 0
+        if blocking {
+            if earliest_deadline > 0 {
+                rem_ns := earliest_deadline - now
+                if rem_ns <= 0 {
+                    timeout_ms = 0
+                } else {
+                    timeout_ms = min_int((rem_ns + 999999) / 1000000, 2147483647)
+                }
+            } else {
+                timeout_ms = -1
+            }
+        }
+
+        r := host_poll_batch(pfd, tasks, actual_cnt, timeout_ms)
+        rt_signal_poll(0)
+
+        if r < 0 && r != 0 - EINTR {
+            for j in 0:actual_cnt {
+                t := rt_load(tasks + j * 8, 8)
+                st(t + T_WAIT_REVENTS, r)
+                st(t + T_WAIT_NEXT, 0)
+                queue_push(s, t)
+            }
+            st(s + S_WAIT_HEAD, 0)
+            st(s + S_WAIT_TAIL, 0)
+            st(s + S_WAIT_COUNT, 0)
+            <<
+        }
+
+        now = host_now_ns()
+        $new_head := 0
+        $new_tail := 0
+        $new_count := 0
+        $woken := 0
+
+        for j in 0:actual_cnt {
+            t := rt_load(tasks + j * 8, 8)
+            pollfd := rt_load(pfd + j * 8, 8)
+            revents := (pollfd >> 48) & 65535
+            deadline := ld(t + T_WAIT_DEADLINE)
+            $ready := -1
+
+            if (revents & 32) != 0 {
+                ready = 0 - EBADF
+            } else if revents != 0 {
+                ready = revents
+            } else if deadline > 0 && now >= deadline {
+                ready = 0
+            }
+
+            if ready != -1 {
+                st(t + T_WAIT_REVENTS, ready)
+                st(t + T_WAIT_NEXT, 0)
+                queue_push(s, t)
+                woken += 1
+            } else {
+                st(t + T_WAIT_NEXT, 0)
+                if new_tail == 0 {
+                    new_head = t
+                } else {
+                    st(new_tail + T_WAIT_NEXT, t)
+                }
+                new_tail = t
+                new_count += 1
+            }
+        }
+
+        st(s + S_WAIT_HEAD, new_head)
+        st(s + S_WAIT_TAIL, new_tail)
+        st(s + S_WAIT_COUNT, new_count)
+
+        if woken > 0 {
+            task_io_progress()
+            <<
+        }
+        if !blocking || new_count == 0 {
+            <<
+        }
+    }
+}
+
+// ===== Task I/O wait & yield entry points =====
+
+fn np_park_st(np int, t int, fd int, events int, deadline int) int {
+    slot := np_fd_slot(ld(np + NP_KIND), fd)
+    if !np_ensure_fd_cap_locked(np, slot) {
+        << 0 - EBADF
+    }
+    np_pe_insert_locked(np, t, slot, events)
+    pe := ld(np + NP_ENTRIES) + slot * PE_STRIDE
+    want_mask := np_pe_interest_locked(pe)
+    arm_err := np_arm_fd_locked(np, fd, want_mask)
+    if arm_err < 0 {
+        _ := np_pe_remove_locked(np, t)
+        << arm_err
+    }
+    if deadline > 0 {
+        np_heap_push_locked(np, t)
+    }
+    st(np + NP_WAIT_COUNT, ld(np + NP_WAIT_COUNT) + 1)
+    << 0
+}
+
+fn task_poll_wait_inner(fd int, events int, timeout_ms int, probe_first bool) int {
+    if !host_fd_in_range(fd) {
+        << 0 - EBADF
+    }
+    if probe_first {
+        r := host_poll_ms(fd, events, 0)
+        if r != 0 {
+            if r > 0 { task_io_progress() }
+            << r
+        }
+    }
+    if timeout_ms == 0 {
+        << 0
+    }
+    s := sched()
+    if !task_others() {
+        << host_poll_ms(fd, events, timeout_ms)
+    }
+
+    $deadline := 0
+    if timeout_ms > 0 {
+        $ms := timeout_ms
+        if ms > NP_MAX_TIMEOUT_MS { ms = NP_MAX_TIMEOUT_MS }
+        deadline = host_now_ns() + ms * 1000000
+    }
+
+    mt := sched_m_state()
+    if host_win() && !win_is_sock(fd) && ld(netpoll_ensure(s) + NP_KIND) == NP_KIND_IOCP {
+        while true {
+            $step_ms := 1
+            if deadline > 0 {
+                rem := deadline - host_now_ns()
+                if rem <= 0 { << 0 }
+            }
+            if mt != 0 {
+                task_wait_timer_mt(0, host_now_ns() + step_ms * 1000000)
+            } else {
+                host_sleep_ns(step_ms * 1000000)
+            }
+            rr := win_poll(fd, events, 0)
+            if rr != 0 {
+                if rr > 0 { task_io_progress() }
+                << rr
+            }
+        }
+    }
+    if mt != 0 {
+        t := current_task_mt(s, mt)
+        st(t + T_WAIT_FD, fd)
+        st(t + T_WAIT_EVENTS, events)
+        st(t + T_WAIT_REVENTS, 0)
+        st(t + T_WAIT_DEADLINE, deadline)
+        m_park_switch(mt, t, PARK_WAIT_IO, 0)
+        rev := ld(t + T_WAIT_REVENTS)
+        if rev > 0 { task_io_progress() }
+        << rev
+    }
+
+    t := ld(s + S_CUR)
+    np := netpoll_ensure(s)
+    if np_use_poll_fallback(np) {
+        waiter_add(s, t, fd, events, deadline)
+        $nx := sched_pop_next(s)
+        if nx == 0 {
+            sched_poll_waiters_st_fallback(s, true)
+            nx = sched_pop_next(s)
+        }
+        if nx != 0 {
+            switch_to(t, nx)
+        }
+        rev := ld(t + T_WAIT_REVENTS)
+        if rev > 0 { task_io_progress() }
+        << rev
+    }
+
+    st(t + T_WAIT_FD, fd)
+    st(t + T_WAIT_EVENTS, events)
+    st(t + T_WAIT_REVENTS, 0)
+    st(t + T_WAIT_DEADLINE, deadline)
+    arm_err := np_park_st(np, t, fd, events, deadline)
+    if arm_err < 0 {
+        << arm_err
+    }
+
+    $nx := sched_pop_next(s)
+    while nx == 0 {
+        netpoll_poll_st(s, true)
+        nx = sched_pop_next(s)
+        if nx == 0 && !netpoll_has_waiters(s) {
+            <-
+        }
+    }
+    if nx != 0 {
+        switch_to(t, nx)
+    }
+
+    rev := ld(t + T_WAIT_REVENTS)
+    if rev > 0 {
+        task_io_progress()
+    }
+    << rev
+}
+
+pub fn task_poll_wait(fd int, events int, timeout_ms int) int {
+    << task_poll_wait_inner(fd, events, timeout_ms, true)
+}
+
+fn task_poll_wait_direct(fd int, events int, timeout_ms int) int {
+    << task_poll_wait_inner(fd, events, timeout_ms, false)
+}
+
+fn task_wait_timer_mt(done int, deadline int) {
+    s := sched()
+    mt := sched_m_state()
+    if mt == 0 { << }
+    t := current_task_mt(s, mt)
+    if t == 0 { << }
+    if atomic_load(c_ptr(s + S_DRAIN)) != 0 && t != ld(mt + MT_MAIN_TASK) {
+        bep := atomic_load(c_ptr(s + S_EPOCH))
+        m_park_switch(mt, t, PARK_DRAIN_YIELD, bep)
+        <<
+    }
+    if done != 0 && chan_ready(done) { << }
+    now := host_now_ns()
+    $eff_dl := deadline
+    if done != 0 {
+        slice_dl := now + 1000000
+        if eff_dl <= 0 || slice_dl < eff_dl {
+            eff_dl = slice_dl
+        }
+    }
+    if eff_dl <= now { << }
+    st(t + T_WAIT_FD, -1)
+    st(t + T_WAIT_EVENTS, 0)
+    st(t + T_WAIT_REVENTS, 0)
+    st(t + T_WAIT_DEADLINE, eff_dl)
+    m_park_switch(mt, t, PARK_WAIT_IO, 0)
+}
+
+fn task_io_yield_kind(from_es bool) bool {
+    s := sched()
+    mt := sched_m_state()
+    if mt != 0 {
+        if from_es && atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) == 0 &&
+           atomic_load(c_ptr(mt + MT_MAIN_READY)) == 0 &&
+           atomic_load(c_ptr(s + S_DRAIN)) == 0 {
+            << true
+        }
+        epoch := atomic_load(c_ptr(s + S_EPOCH))
+        task_yield()
+        if atomic_load(c_ptr(s + S_EPOCH)) != epoch {
+            << false
+        }
+        if from_es && atomic_load(c_ptr(s + S_DRAIN)) != 0 &&
+           atomic_load(c_ptr(mt + MT_TOTAL_RUNNABLE)) == 0 &&
+           !netpoll_has_waiters(s) &&
+           !netpoll_is_polling(s, mt) &&
+           atomic_load(c_ptr(mt + MT_ACTIVE_M)) <= atomic_load(c_ptr(s + S_ES_DEPTH)) {
+            task_es_leave()
+            task_block()
+            task_es_enter()
+            << false
+        }
+        << true
+    }
+    if ld(s + S_IO_PROBE) != 0 {
+        task_yield()
+        << false
+    }
+    if !from_es && ld(s + S_ES_DEPTH) > 0 {
+        task_yield()
+        << false
+    }
+    st(s + S_IO_PROBE, 1)
+    epoch := ld(s + S_EPOCH)
+    task_yield()
+    st(s + S_IO_PROBE, 0)
+    if ld(s + S_EPOCH) != epoch {
+        st(s + S_IO_IDLE, 0)
+        << false
+    }
+    idle := ld(s + S_IO_IDLE) + 1
+    st(s + S_IO_IDLE, idle)
+    << idle >= 2
+}
+
+fn task_io_yield() bool {
+    << task_io_yield_kind(false)
+}
+
+
+pub fn ws_trim_guid_key(key &string) string {
+    kp := desc_ptr(rt_addr(key))
+    n := key.len
+    $lo := 0
+    while lo < n {
+        c := rt_load(kp + lo, 1)
+        if c == 32 || (c >= 9 && c <= 13) {
+            lo += 1
+        } else {
+            <-
+        }
+    }
+    $hi := n
+    while hi > lo {
+        c := rt_load(kp + hi - 1, 1)
+        if c == 32 || (c >= 9 && c <= 13) {
+            hi -= 1
+        } else {
+            <-
+        }
+    }
+    tlen := hi - lo
+    guid := "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    out := make_string_unzeroed(tlen + 36)
+    dp := desc_ptr(rt_addr(&out))
+    if tlen > 0 { mem_copy(dp, kp + lo, tlen) }
+    mem_copy(dp + tlen, desc_ptr(rt_addr(&guid)), 36)
+    << out
+}
+pub fn ws_alloc_frame_hdr(fin bool, rsv1 bool, opcode int, plen int, mask bool, m0 int, m1 int, m2 int, m3 int, out_hlen $&int) string {
+    $hlen := 2
+    if plen > 65535 {
+        hlen = 10
+    } else if plen > 125 {
+        hlen = 4
+    }
+    if mask { hlen += 4 }
+    *out_hlen = hlen
+    out := make_string_unzeroed(hlen + plen)
+    dp := desc_ptr(rt_addr(&out))
+    $b0 := opcode & 15
+    if fin { b0 = b0 | 128 }
+    if rsv1 { b0 = b0 | 64 }
+    rt_store(dp, 1, b0)
+    $mbit := 0
+    if mask { mbit = 128 }
+    $pos := 2
+    if plen <= 125 {
+        rt_store(dp + 1, 1, mbit | plen)
+    } else if plen <= 65535 {
+        rt_store(dp + 1, 1, mbit | 126)
+        rt_store(dp + 2, 1, (plen >> 8) & 255)
+        rt_store(dp + 3, 1, plen & 255)
+        pos = 4
+    } else {
+        rt_store(dp + 1, 1, mbit | 127)
+        rt_store(dp + 2, 1, (plen >> 56) & 255)
+        rt_store(dp + 3, 1, (plen >> 48) & 255)
+        rt_store(dp + 4, 1, (plen >> 40) & 255)
+        rt_store(dp + 5, 1, (plen >> 32) & 255)
+        rt_store(dp + 6, 1, (plen >> 24) & 255)
+        rt_store(dp + 7, 1, (plen >> 16) & 255)
+        rt_store(dp + 8, 1, (plen >> 8) & 255)
+        rt_store(dp + 9, 1, plen & 255)
+        pos = 10
+    }
+    if mask {
+        rt_store(dp + pos, 1, m0 & 255)
+        rt_store(dp + pos + 1, 1, m1 & 255)
+        rt_store(dp + pos + 2, 1, m2 & 255)
+        rt_store(dp + pos + 3, 1, m3 & 255)
+    }
+    << out
+}
+pub fn ws_copy_payload_into(frame $&string, dst_off int, payload &string) {
+    if payload.len > 0 { mem_copy(desc_ptr(rt_addr(frame)) + dst_off, desc_ptr(rt_addr(payload)), payload.len) }
+}
+pub fn ws_alloc_unzeroed_str(n int) string {
+    << make_string_unzeroed(n)
+}
+pub fn ws_xor_mask_into_swar(out $&string, dst_off int, src &string, src_off int, plen int, mask32 int) {
+    if plen <= 0 { << }
+    dp := desc_ptr(rt_addr(out)) + dst_off
+    sp := desc_ptr(rt_addr(src)) + src_off
+    m32 := mask32 & 4294967295
+    ta := xu_target_arch()
+    $i := 0
+    if ta == ARCH_ARM64 || ta == ARCH_X64 || ((dp | sp) & 7) == 0 {
+        m64 := m32 | (m32 << 32)
+        while i + 32 <= plen {
+            rt_store(dp + i, 8, rt_load(sp + i, 8) ^ m64)
+            rt_store(dp + i + 8, 8, rt_load(sp + i + 8, 8) ^ m64)
+            rt_store(dp + i + 16, 8, rt_load(sp + i + 16, 8) ^ m64)
+            rt_store(dp + i + 24, 8, rt_load(sp + i + 24, 8) ^ m64)
+            i += 32
+        }
+        while i + 8 <= plen {
+            rt_store(dp + i, 8, rt_load(sp + i, 8) ^ m64)
+            i += 8
+        }
+    }
+    while i < plen {
+        sh := (i & 3) << 3
+        rt_store(dp + i, 1, (rt_load(sp + i, 1) ^ ((m32 >> sh) & 255)) & 255)
+        i += 1
+    }
+}
+pub fn ws_decode_hdr_raw(raw &string, out_fin $&bool, out_opcode $&int, out_masked $&bool, out_off $&int, out_plen $&int, out_mask32 $&int) int {
+    n := raw.len
+    if n < 2 { << 1 }
+    rp := desc_ptr(rt_addr(raw))
+    b0 := rt_load(rp, 1)
+    b1 := rt_load(rp + 1, 1)
+    if (b0 & 112) != 0 { << 2 }
+    fin := (b0 & 128) != 0
+    opcode := b0 & 15
+    if (opcode >= 3 && opcode <= 7) || opcode >= 11 { << 3 }
+    masked := (b1 & 128) != 0
+    len_code := b1 & 127
+    $offset := 2
+    $plen := len_code
+    if len_code == 126 {
+        if n < 4 { << 4 }
+        plen = (rt_load(rp + 2, 1) << 8) | rt_load(rp + 3, 1)
+        if plen < 126 { << 5 }
+        offset = 4
+    } else if len_code == 127 {
+        if n < 10 { << 6 }
+        if (rt_load(rp + 2, 1) & 128) != 0 { << 7 }
+        $plen64 := 0
+        $k := 0
+        while k < 8 {
+            plen64 = (plen64 << 8) | rt_load(rp + 2 + k, 1)
+            k += 1
+        }
+        if plen64 < 65536 { << 8 }
+        plen = plen64
+        offset = 10
+    }
+    if (opcode & 8) != 0 {
+        if !fin { << 9 }
+        if plen > 125 { << 10 }
+    }
+    $m32 := 0
+    if masked {
+        if n - offset < 4 { << 11 }
+        m0 := rt_load(rp + offset, 1)
+        m1 := rt_load(rp + offset + 1, 1)
+        m2 := rt_load(rp + offset + 2, 1)
+        m3 := rt_load(rp + offset + 3, 1)
+        m32 = m0 | (m1 << 8) | (m2 << 16) | (m3 << 24)
+        offset += 4
+    }
+    if plen < 0 || plen > n - offset { << 12 }
+    *out_fin = fin
+    *out_opcode = opcode
+    *out_masked = masked
+    *out_off = offset
+    *out_plen = plen
+    *out_mask32 = m32
+    << 0
+}
+
+
+fn tar_put_octal_buf(bp int, off int, n int, x int) int {
+    if x < 0 { << 2 }
+    $v := x
+    $dlen := 1
+    if v > 0 {
+        dlen = 0
+        $tmp := v
+        while tmp > 0 {
+            dlen += 1
+            tmp = tmp >> 3
+        }
+    }
+    if dlen > n - 1 { << 3 }
+    pad := n - 1 - dlen
+    $i := 0
+    while i < pad {
+        rt_store(bp + off + i, 1, 48)
+        i += 1
+    }
+    if x == 0 {
+        rt_store(bp + off + pad, 1, 48)
+    } else {
+        $p := off + n - 2
+        while v > 0 {
+            rt_store(bp + p, 1, 48 + (v & 7))
+            v = v >> 3
+            p -= 1
+        }
+    }
+    rt_store(bp + off + n - 1, 1, 0)
+    << 0
+}
+fn tar_put_numeric_buf(bp int, off int, n int, x int) int {
+    if x >= 0 {
+        $dlen := 1
+        if x > 0 {
+            dlen = 0
+            $tmp := x
+            while tmp > 0 {
+                dlen += 1
+                tmp = tmp >> 3
+            }
+        }
+        if dlen <= n - 1 { << tar_put_octal_buf(bp, off, n, x) }
+    }
+    if n < 9 { << 3 }
+    $v := x
+    $i := n - 1
+    while i >= 0 {
+        rt_store(bp + off + i, 1, v & 255)
+        v = v >> 8
+        i -= 1
+    }
+    b0 := rt_load(bp + off, 1) & 63
+    if x >= 0 {
+        rt_store(bp + off, 1, b0 | 128)
+    } else {
+        rt_store(bp + off, 1, b0 | 192)
+    }
+    << 0
+}
+pub fn tar_encode_header_raw(name &string, mode int, uid int, gid int, size int, mtime int, typeflag int, linkname &string, format int, uname &string, gname &string, devmajor int, devminor int, out_hdr $&string) int {
+    if name.len == 0 { << 1 }
+    if name.len > 100 { << 3 }
+    $out := ""
+    intrin_make_string(rt_addr($&out), 512)
+    bp := desc_ptr(rt_addr($&out))
+    mem_copy(bp, desc_ptr(rt_addr(name)), name.len)
+    $rc := tar_put_octal_buf(bp, 100, 8, mode)
+    if rc != 0 { << rc }
+    rc = tar_put_octal_buf(bp, 108, 8, uid)
+    if rc != 0 { << rc }
+    rc = tar_put_octal_buf(bp, 116, 8, gid)
+    if rc != 0 { << rc }
+    rc = tar_put_numeric_buf(bp, 124, 12, size)
+    if rc != 0 { << rc }
+    rc = tar_put_numeric_buf(bp, 136, 12, mtime)
+    if rc != 0 { << rc }
+    $k := 0
+    while k < 8 {
+        rt_store(bp + 148 + k, 1, 32)
+        k += 1
+    }
+    $tf := typeflag
+    if tf == 0 { tf = 48 }
+    rt_store(bp + 156, 1, tf & 255)
+    if linkname.len > 100 { << 3 }
+    if linkname.len > 0 { mem_copy(bp + 157, desc_ptr(rt_addr(linkname)), linkname.len) }
+    rt_store(bp + 257, 1, 117)
+    rt_store(bp + 258, 1, 115)
+    rt_store(bp + 259, 1, 116)
+    rt_store(bp + 260, 1, 97)
+    rt_store(bp + 261, 1, 114)
+    if format == 3 {
+        rt_store(bp + 262, 1, 32)
+        rt_store(bp + 263, 1, 32)
+        rt_store(bp + 264, 1, 0)
+    } else {
+        rt_store(bp + 262, 1, 0)
+        rt_store(bp + 263, 1, 48)
+        rt_store(bp + 264, 1, 48)
+    }
+    if uname.len > 32 { << 3 }
+    if uname.len > 0 { mem_copy(bp + 265, desc_ptr(rt_addr(uname)), uname.len) }
+    if gname.len > 32 { << 3 }
+    if gname.len > 0 { mem_copy(bp + 297, desc_ptr(rt_addr(gname)), gname.len) }
+    if tf == 51 || tf == 52 || devmajor != 0 || devminor != 0 {
+        rc = tar_put_octal_buf(bp, 329, 8, devmajor)
+        if rc != 0 { << rc }
+        rc = tar_put_octal_buf(bp, 337, 8, devminor)
+        if rc != 0 { << rc }
+    }
+    $sum := 0
+    $ci := 0
+    while ci < 512 {
+        sum += rt_load(bp + ci, 1)
+        ci += 1
+    }
+    rc = tar_put_octal_buf(bp, 148, 7, sum)
+    if rc != 0 { << rc }
+    rt_store(bp + 155, 1, 32)
+    *out_hdr = out
+    << 0
+}
+pub fn tar_is_zero_at(src &string, off int) int {
+    if off < 0 || off + 512 > src.len { << -1 }
+    p := desc_ptr(rt_addr(src)) + off
+    ta := xu_target_arch()
+    if ta == ARCH_ARM64 || ta == ARCH_X64 || (p & 7) == 0 {
+        $i := 0
+        while i < 512 {
+            if (rt_load(p + i, 8) | rt_load(p + i + 8, 8) | rt_load(p + i + 16, 8) | rt_load(p + i + 24, 8)) != 0 { << 0 }
+            i += 32
+        }
+        << 1
+    }
+    $j := 0
+    while j < 512 {
+        if rt_load(p + j, 1) != 0 { << 0 }
+        j += 1
+    }
+    << 1
+}
+fn tar_cstr_ptr(bp int, off int, n int) string {
+    $i := 0
+    while i < n {
+        if rt_load(bp + off + i, 1) == 0 { <- }
+        i += 1
+    }
+    if i == 0 { << "" }
+    out := make_string_unzeroed(i)
+    mem_copy(desc_ptr(rt_addr(&out)), bp + off, i)
+    << out
+}
+fn tar_parse_octal_ptr(bp int, off int, n int, out_v $&int) bool {
+    $i := off
+    end := off + n
+    while i < end {
+        c := rt_load(bp + i, 1)
+        if c == 0 || c == 32 { i += 1 } else { <- }
+    }
+    $j := end
+    while j > i {
+        c := rt_load(bp + j - 1, 1)
+        if c == 0 || c == 32 { j -= 1 } else { <- }
+    }
+    $v := 0
+    $p := i
+    while p < j {
+        c := rt_load(bp + p, 1)
+        if c < 48 || c > 55 { << false }
+        v = (v << 3) + (c - 48)
+        p += 1
+    }
+    *out_v = v
+    << true
+}
+fn tar_parse_numeric_ptr(bp int, off int, n int, out_v $&int) bool {
+    b0 := rt_load(bp + off, 1)
+    if n > 0 && (b0 & 128) != 0 {
+        neg := (b0 & 64) != 0
+        $v := b0 & 63
+        if neg { v -= 64 }
+        $i := 1
+        while i < n {
+            if !neg && v > 36028797018963967 { << false }
+            if neg && v < -36028797018963968 { << false }
+            v = (v << 8) | rt_load(bp + off + i, 1)
+            i += 1
+        }
+        *out_v = v
+        << true
+    }
+    << tar_parse_octal_ptr(bp, off, n, out_v)
+}
+pub fn tar_parse_header_at(src &string, off int, out_name $&string, out_link $&string, out_uname $&string, out_gname $&string, out_meta $&[]int) int {
+    z := tar_is_zero_at(src, off)
+    if z < 0 { << 1 }
+    if z == 1 { << 2 }
+    bp := desc_ptr(rt_addr(src)) + off
+    $stored := 0
+    if !tar_parse_octal_ptr(bp, 148, 8, $&stored) { << 3 }
+    $us := 256
+    $ss := 256
+    $i := 0
+    while i < 148 {
+        b := rt_load(bp + i, 1)
+        us += b
+        if b >= 128 { ss += b - 256 } else { ss += b }
+        i += 1
+    }
+    i = 156
+    while i < 512 {
+        b := rt_load(bp + i, 1)
+        us += b
+        if b >= 128 { ss += b - 256 } else { ss += b }
+        i += 1
+    }
+    if stored != us && stored != ss { << 3 }
+    $nm_len := 0
+    while nm_len < 100 && rt_load(bp + nm_len, 1) != 0 { nm_len += 1 }
+    $pf_len := 0
+    while pf_len < 155 && rt_load(bp + 345 + pf_len, 1) != 0 { pf_len += 1 }
+    if pf_len > 0 {
+        comb := make_string_unzeroed(pf_len + 1 + nm_len)
+        cp := desc_ptr(rt_addr(&comb))
+        mem_copy(cp, bp + 345, pf_len)
+        rt_store(cp + pf_len, 1, 47)
+        if nm_len > 0 { mem_copy(cp + pf_len + 1, bp, nm_len) }
+        *out_name = comb
+    } else if nm_len > 0 {
+        nm := make_string_unzeroed(nm_len)
+        mem_copy(desc_ptr(rt_addr(&nm)), bp, nm_len)
+        *out_name = nm
+    } else {
+        *out_name = ""
+    }
+    $mode_r := 0
+    $uid_r := 0
+    $gid_r := 0
+    $size_r := 0
+    $mtime_r := 0
+    $dmaj := 0
+    $dmin := 0
+    if !tar_parse_numeric_ptr(bp, 100, 8, $&mode_r) { << 3 }
+    if !tar_parse_numeric_ptr(bp, 108, 8, $&uid_r) { << 3 }
+    if !tar_parse_numeric_ptr(bp, 116, 8, $&gid_r) { << 3 }
+    if !tar_parse_numeric_ptr(bp, 124, 12, $&size_r) { << 3 }
+    if !tar_parse_numeric_ptr(bp, 136, 12, $&mtime_r) { << 3 }
+    if !tar_parse_numeric_ptr(bp, 329, 8, $&dmaj) { << 3 }
+    if !tar_parse_numeric_ptr(bp, 337, 8, $&dmin) { << 3 }
+    tf := rt_load(bp + 156, 1)
+    *out_link = tar_cstr_ptr(bp, 157, 100)
+    *out_uname = tar_cstr_ptr(bp, 265, 32)
+    *out_gname = tar_cstr_ptr(bp, 297, 32)
+    $fmt := 0
+    if rt_load(bp + 257, 1) == 117 && rt_load(bp + 258, 1) == 115 && rt_load(bp + 259, 1) == 116 && rt_load(bp + 260, 1) == 97 && rt_load(bp + 261, 1) == 114 {
+        m5 := rt_load(bp + 262, 1)
+        v0 := rt_load(bp + 263, 1)
+        v1 := rt_load(bp + 264, 1)
+        if m5 == 32 && v0 == 32 && v1 == 0 {
+            fmt = 3
+        } else {
+            fmt = 1
+        }
+    }
+    mp := desc_ptr(rt_addr(out_meta))
+    rt_store(mp, 8, size_r)
+    rt_store(mp + 8, 8, mode_r)
+    rt_store(mp + 16, 8, tf)
+    rt_store(mp + 24, 8, mtime_r)
+    rt_store(mp + 32, 8, uid_r)
+    rt_store(mp + 40, 8, gid_r)
+    rt_store(mp + 48, 8, dmaj)
+    rt_store(mp + 56, 8, dmin)
+    rt_store(mp + 64, 8, fmt)
+    << 0
+}
+
+
+fn zip_put_u16(p int, v int) {
+    rt_store(p, 1, v & 255)
+    rt_store(p + 1, 1, (v >> 8) & 255)
+}
+fn zip_put_u32(p int, v int) {
+    rt_store(p, 1, v & 255)
+    rt_store(p + 1, 1, (v >> 8) & 255)
+    rt_store(p + 2, 1, (v >> 16) & 255)
+    rt_store(p + 3, 1, (v >> 24) & 255)
+}
+fn zip_put_u64(p int, v int) {
+    zip_put_u32(p, v)
+    zip_put_u32(p + 4, v >> 32)
+}
+pub fn zip_make_ext_time_raw(mtime int) string {
+    if mtime == 0 { << "" }
+    out := make_string_unzeroed(9)
+    p := desc_ptr(rt_addr(&out))
+    zip_put_u16(p, 0x5455)
+    zip_put_u16(p + 2, 5)
+    rt_store(p + 4, 1, 1)
+    zip_put_u32(p + 5, mtime)
+    << out
+}
+pub fn zip_make_zip64_local_raw(usize int, csize int) string {
+    out := make_string_unzeroed(20)
+    p := desc_ptr(rt_addr(&out))
+    zip_put_u16(p, 1)
+    zip_put_u16(p + 2, 16)
+    zip_put_u64(p + 4, usize)
+    zip_put_u64(p + 12, csize)
+    << out
+}
+pub fn zip_make_zip64_cd_raw(usize int, csize int, off int, need_u bool, need_c bool, need_o bool) string {
+    $plen := 0
+    if need_u { plen += 8 }
+    if need_c { plen += 8 }
+    if need_o { plen += 8 }
+    if plen == 0 { << "" }
+    out := make_string_unzeroed(4 + plen)
+    p := desc_ptr(rt_addr(&out))
+    zip_put_u16(p, 1)
+    zip_put_u16(p + 2, plen)
+    $pos := 4
+    if need_u {
+        zip_put_u64(p + pos, usize)
+        pos += 8
+    }
+    if need_c {
+        zip_put_u64(p + pos, csize)
+        pos += 8
+    }
+    if need_o { zip_put_u64(p + pos, off) }
+    << out
+}
+pub fn zip_build_local_hdr_raw(ver int, flags int, method int, dos_time int, dos_date int, crc int, csize int, usize int, nlen int, elen int) string {
+    out := make_string_unzeroed(30)
+    p := desc_ptr(rt_addr(&out))
+    zip_put_u32(p, 0x04034b50)
+    zip_put_u16(p + 4, ver)
+    zip_put_u16(p + 6, flags)
+    zip_put_u16(p + 8, method)
+    zip_put_u16(p + 10, dos_time)
+    zip_put_u16(p + 12, dos_date)
+    zip_put_u32(p + 14, crc)
+    zip_put_u32(p + 18, csize)
+    zip_put_u32(p + 22, usize)
+    zip_put_u16(p + 26, nlen)
+    zip_put_u16(p + 28, elen)
+    << out
+}
+pub fn zip_build_cd_hdr_raw(ver_made int, ver_need int, flags int, method int, dos_time int, dos_date int, crc int, csize int, usize int, nlen int, elen int, clen int, ext_attr int, off int) string {
+    out := make_string_unzeroed(46)
+    p := desc_ptr(rt_addr(&out))
+    zip_put_u32(p, 0x02014b50)
+    zip_put_u16(p + 4, ver_made)
+    zip_put_u16(p + 6, ver_need)
+    zip_put_u16(p + 8, flags)
+    zip_put_u16(p + 10, method)
+    zip_put_u16(p + 12, dos_time)
+    zip_put_u16(p + 14, dos_date)
+    zip_put_u32(p + 16, crc)
+    zip_put_u32(p + 20, csize)
+    zip_put_u32(p + 24, usize)
+    zip_put_u16(p + 28, nlen)
+    zip_put_u16(p + 30, elen)
+    zip_put_u16(p + 32, clen)
+    zip_put_u16(p + 34, 0)
+    zip_put_u16(p + 36, 0)
+    zip_put_u32(p + 38, ext_attr)
+    zip_put_u32(p + 42, off)
+    << out
+}
+pub fn zip_build_zip64_eocd_raw(n int, cd_size int, cd_off int) string {
+    out := make_string_unzeroed(56)
+    p := desc_ptr(rt_addr(&out))
+    zip_put_u32(p, 0x06064b50)
+    zip_put_u64(p + 4, 44)
+    zip_put_u16(p + 12, (3 << 8) | 45)
+    zip_put_u16(p + 14, 45)
+    zip_put_u32(p + 16, 0)
+    zip_put_u32(p + 20, 0)
+    zip_put_u64(p + 24, n)
+    zip_put_u64(p + 32, n)
+    zip_put_u64(p + 40, cd_size)
+    zip_put_u64(p + 48, cd_off)
+    << out
+}
+pub fn zip_build_zip64_locator_raw(eocd64_off int) string {
+    out := make_string_unzeroed(20)
+    p := desc_ptr(rt_addr(&out))
+    zip_put_u32(p, 0x07064b50)
+    zip_put_u32(p + 4, 0)
+    zip_put_u64(p + 8, eocd64_off)
+    zip_put_u32(p + 16, 1)
+    << out
+}
+pub fn zip_build_eocd_raw(n_entries int, cd_size int, cd_off int, clen int) string {
+    out := make_string_unzeroed(22)
+    p := desc_ptr(rt_addr(&out))
+    zip_put_u32(p, 0x06054b50)
+    zip_put_u16(p + 4, 0)
+    zip_put_u16(p + 6, 0)
+    zip_put_u16(p + 8, n_entries)
+    zip_put_u16(p + 10, n_entries)
+    zip_put_u32(p + 12, cd_size)
+    zip_put_u32(p + 16, cd_off)
+    zip_put_u16(p + 20, clen)
+    << out
+}
+pub fn zip_find_eocd_raw(src &string) int {
+    n := src.len
+    if n < 22 { << -1 }
+    sp := desc_ptr(rt_addr(src))
+    $min_off := n - 65557
+    if min_off < 0 { min_off = 0 }
+    $i := n - 22
+    while i >= min_off {
+        if rt_load(sp + i, 1) == 0x50 && rt_load(sp + i + 1, 1) == 0x4b && rt_load(sp + i + 2, 1) == 0x05 && rt_load(sp + i + 3, 1) == 0x06 {
+            clen := rt_load(sp + i + 20, 1) | (rt_load(sp + i + 21, 1) << 8)
+            if clen == n - (i + 22) { << i }
+        }
+        i -= 1
+    }
+    << -1
+}
+pub fn zip_u16_at(s &string, off int) int {
+    p := desc_ptr(rt_addr(s)) + off
+    << rt_load(p, 1) | (rt_load(p + 1, 1) << 8)
+}
+pub fn zip_u32_at(s &string, off int) int {
+    p := desc_ptr(rt_addr(s)) + off
+    << rt_load(p, 1) | (rt_load(p + 1, 1) << 8) | (rt_load(p + 2, 1) << 16) | (rt_load(p + 3, 1) << 24)
+}
+
+
+pub fn bmp_encode_rgb24_raw(pix &[]int, stride int, w int, h int) string {
+    row_stride := ((w * 3 + 3) / 4) * 4
+    pad := row_stride - w * 3
+    pix_bytes := row_stride * h
+    file_size := 54 + pix_bytes
+    out := make_string_unzeroed(file_size)
+    dp := desc_ptr(rt_addr(&out))
+    $k := 0
+    while k < 54 {
+        rt_store(dp + k, 1, 0)
+        k += 1
+    }
+    rt_store(dp, 1, 66)
+    rt_store(dp + 1, 1, 77)
+    rt_store(dp + 2, 4, file_size)
+    rt_store(dp + 10, 4, 54)
+    rt_store(dp + 14, 4, 40)
+    rt_store(dp + 18, 4, w)
+    rt_store(dp + 22, 4, h)
+    rt_store(dp + 26, 2, 1)
+    rt_store(dp + 28, 2, 24)
+    rt_store(dp + 34, 4, pix_bytes)
+    rt_store(dp + 38, 4, 2835)
+    rt_store(dp + 42, 4, 2835)
+    pptr := desc_ptr(rt_addr(pix))
+    plen := pix.len
+    $yi := 0
+    while yi < h {
+        y := h - 1 - yi
+        drow := dp + 54 + yi * row_stride
+        sbase := y * stride
+        $x := 0
+        while x < w {
+            si := sbase + (x << 2)
+            doff := drow + x * 3
+            if si >= 0 && si + 3 < plen {
+                off8 := si << 3
+                r := rt_load(pptr + off8, 8) & 255
+                g := rt_load(pptr + off8 + 8, 8) & 255
+                b := rt_load(pptr + off8 + 16, 8) & 255
+                rt_store(doff, 1, b)
+                rt_store(doff + 1, 1, g)
+                rt_store(doff + 2, 1, r)
+            } else {
+                rt_store(doff, 1, 0)
+                rt_store(doff + 1, 1, 0)
+                rt_store(doff + 2, 1, 0)
+            }
+            x += 1
+        }
+        $pk := 0
+        while pk < pad {
+            rt_store(drow + w * 3 + pk, 1, 0)
+            pk += 1
+        }
+        yi += 1
+    }
+    << out
+}
+pub fn bmp_encode_rgba_raw(pix &[]int, stride int, w int, h int) string {
+    pix_bytes := w * 4 * h
+    file_size := 122 + pix_bytes
+    out := make_string_unzeroed(file_size)
+    dp := desc_ptr(rt_addr(&out))
+    $k := 0
+    while k < 122 {
+        rt_store(dp + k, 1, 0)
+        k += 1
+    }
+    rt_store(dp, 1, 66)
+    rt_store(dp + 1, 1, 77)
+    rt_store(dp + 2, 4, file_size)
+    rt_store(dp + 10, 4, 122)
+    rt_store(dp + 14, 4, 108)
+    rt_store(dp + 18, 4, w)
+    rt_store(dp + 22, 4, h)
+    rt_store(dp + 26, 2, 1)
+    rt_store(dp + 28, 2, 32)
+    rt_store(dp + 30, 4, 3)
+    rt_store(dp + 34, 4, pix_bytes)
+    rt_store(dp + 38, 4, 2835)
+    rt_store(dp + 42, 4, 2835)
+    rt_store(dp + 54, 4, 0x00FF0000)
+    rt_store(dp + 58, 4, 0x0000FF00)
+    rt_store(dp + 62, 4, 0x000000FF)
+    rt_store(dp + 66, 4, 0xFF000000)
+    rt_store(dp + 70, 4, 0x73524742)
+    pptr := desc_ptr(rt_addr(pix))
+    plen := pix.len
+    $yi := 0
+    while yi < h {
+        y := h - 1 - yi
+        drow := dp + 122 + yi * (w << 2)
+        sbase := y * stride
+        $x := 0
+        while x < w {
+            si := sbase + (x << 2)
+            doff := drow + (x << 2)
+            if si >= 0 && si + 3 < plen {
+                off8 := si << 3
+                r := rt_load(pptr + off8, 8) & 255
+                g := rt_load(pptr + off8 + 8, 8) & 255
+                b := rt_load(pptr + off8 + 16, 8) & 255
+                a := rt_load(pptr + off8 + 24, 8) & 255
+                rt_store(doff, 4, b | (g << 8) | (r << 16) | (a << 24))
+            } else {
+                rt_store(doff, 4, 0)
+            }
+            x += 1
+        }
+        yi += 1
+    }
+    << out
+}
+pub fn bmp_decode_24_raw(src &string, pixel_off int, row_stride int, w int, ht int, top_down bool, pix $&[]int, dst_stride int) {
+    sp := desc_ptr(rt_addr(src))
+    dp := desc_ptr(rt_addr(pix))
+    $y := 0
+    while y < ht {
+        $sy := ht - 1 - y
+        if top_down { sy = y }
+        srow := sp + pixel_off + sy * row_stride
+        drow := dp + (y * dst_stride) * 8
+        $x := 0
+        while x < w {
+            si := srow + x * 3
+            doff := drow + (x << 5)
+            rt_store(doff, 8, rt_load(si + 2, 1))
+            rt_store(doff + 8, 8, rt_load(si + 1, 1))
+            rt_store(doff + 16, 8, rt_load(si, 1))
+            rt_store(doff + 24, 8, 255)
+            x += 1
+        }
+        y += 1
+    }
+}
+pub fn bmp_decode_32_raw(src &string, pixel_off int, row_stride int, w int, ht int, top_down bool, pix $&[]int, dst_stride int) {
+    sp := desc_ptr(rt_addr(src))
+    dp := desc_ptr(rt_addr(pix))
+    $any_alpha := false
+    $y := 0
+    while y < ht {
+        $sy := ht - 1 - y
+        if top_down { sy = y }
+        srow := sp + pixel_off + sy * row_stride
+        drow := dp + (y * dst_stride) * 8
+        $x := 0
+        while x < w {
+            si := srow + (x << 2)
+            a := rt_load(si + 3, 1)
+            if a != 0 { any_alpha = true }
+            doff := drow + (x << 5)
+            rt_store(doff, 8, rt_load(si + 2, 1))
+            rt_store(doff + 8, 8, rt_load(si + 1, 1))
+            rt_store(doff + 16, 8, rt_load(si, 1))
+            rt_store(doff + 24, 8, a)
+            x += 1
+        }
+        y += 1
+    }
+    if !any_alpha {
+        total := pix.len
+        $i := 3
+        while i < total {
+            rt_store(dp + (i << 3), 8, 255)
+            i += 4
+        }
+    }
+}
+
+
+fn mp_boundary_line_valid(sp int, n int, after int) bool {
+    $j := after
+    $is_close := false
+    if j + 1 < n && rt_load(sp + j, 1) == 45 && rt_load(sp + j + 1, 1) == 45 {
+        is_close = true
+        j += 2
+    }
+    while j < n {
+        c := rt_load(sp + j, 1)
+        if c == 32 || c == 9 { j += 1 } else { <- }
+    }
+    if j >= n { << is_close }
+    c := rt_load(sp + j, 1)
+    << c == 10 || (c == 13 && j + 1 < n && rt_load(sp + j + 1, 1) == 10)
+}
+pub fn multipart_find_boundary_raw(src &string, bound &string, from int, need_nl bool, out_delim $&int) int {
+    n := src.len
+    m := bound.len
+    if m == 0 || from + m > n {
+        *out_delim = 0
+        << -1
+    }
+    sp := desc_ptr(rt_addr(src))
+    bp := desc_ptr(rt_addr(bound))
+    b0 := rt_load(bp, 1)
+    limit := n - m
+    ta := xu_target_arch()
+    use_swar := ta == ARCH_ARM64 || ta == ARCH_X64
+    pat := b0 * 0x0101010101010101
+    $i := from
+    while i <= limit {
+        if use_swar && i + 8 <= limit + 1 {
+            lanes := byte_match_lanes(rt_load(sp + i, 8), pat)
+            if lanes == 0 {
+                i += 8
+                ->
+            }
+        }
+        if rt_load(sp + i, 1) == b0 && mem_eq(sp + i, bp, m) {
+            $delim := 0
+            $line_ok := false
+            if !need_nl {
+                if i == 0 || rt_load(sp + i - 1, 1) == 10 { line_ok = true }
+            } else {
+                if i >= from + 2 && rt_load(sp + i - 2, 1) == 13 && rt_load(sp + i - 1, 1) == 10 {
+                    line_ok = true
+                    delim = 2
+                } else if i >= from + 1 && rt_load(sp + i - 1, 1) == 10 {
+                    line_ok = true
+                    delim = 1
+                }
+            }
+            if line_ok && mp_boundary_line_valid(sp, n, i + m) {
+                *out_delim = delim
+                << i - delim
+            }
+        }
+        i += 1
+    }
+    *out_delim = 0
+    << -1
+}
+pub fn multipart_skip_line_raw(s &string, i int) int {
+    sp := desc_ptr(rt_addr(s))
+    n := s.len
+    $p := i
+    while p < n {
+        c := rt_load(sp + p, 1)
+        p += 1
+        if c == 10 { << p }
+    }
+    << p
+}
+pub fn multipart_scan_header_kv(data &string, line_start int, line_end int, out_k $&string, out_v $&string) bool {
+    sp := desc_ptr(rt_addr(data))
+    $col := -1
+    $p := line_start
+    while p < line_end {
+        if rt_load(sp + p, 1) == 58 {
+            col = p
+            <-
+        }
+        p += 1
+    }
+    if col <= line_start { << false }
+    $k0 := line_start
+    $k1 := col
+    while k0 < k1 {
+        c := rt_load(sp + k0, 1)
+        if c == 32 || (c >= 9 && c <= 13) { k0 += 1 } else { <- }
+    }
+    while k1 > k0 {
+        c := rt_load(sp + k1 - 1, 1)
+        if c == 32 || (c >= 9 && c <= 13) { k1 -= 1 } else { <- }
+    }
+    $v0 := col + 1
+    $v1 := line_end
+    while v0 < v1 {
+        c := rt_load(sp + v0, 1)
+        if c == 32 || (c >= 9 && c <= 13) { v0 += 1 } else { <- }
+    }
+    while v1 > v0 {
+        c := rt_load(sp + v1 - 1, 1)
+        if c == 32 || (c >= 9 && c <= 13) { v1 -= 1 } else { <- }
+    }
+    *out_k = str_slice_ref(data, k0, k1)
+    *out_v = str_slice_ref(data, v0, v1)
+    << true
+}
+// Phase 28 runtime helpers
+pub fn p28_sym_init_table_raw(tbl $&[]int, cap int) {
+    if cap <= 0 { << }
+    td := rt_addr(tbl)
+    if rt_load(td + 16, 8) > 0 { free_owned(desc_ptr(td)) }
+    buf := alloc_unzeroed(cap * 8)
+    for i in 0:cap { rt_store(buf + i * 8, 8, -1) }
+    set_desc(td, buf, cap, cap)
+}
+fn p28_sym_hash_ptr(p int, n int) int {
+    $h := 5381
+    $i := 0
+    while i + 4 <= n {
+        h = (((h << 5) + h) + rt_load(p + i, 1)) & 2147483647
+        h = (((h << 5) + h) + rt_load(p + i + 1, 1)) & 2147483647
+        h = (((h << 5) + h) + rt_load(p + i + 2, 1)) & 2147483647
+        h = (((h << 5) + h) + rt_load(p + i + 3, 1)) & 2147483647
+        i += 4
+    }
+    while i < n {
+        h = (((h << 5) + h) + rt_load(p + i, 1)) & 2147483647
+        i += 1
+    }
+    << h
+}
+fn p28_sym_bucket_raw(h int, mask int) int {
+    if mask < 0 { << 0 }
+    $m := ((h ^ (h >> 16)) * 73244475) & 2147483647
+    m = ((m ^ (m >> 16)) * 73244475) & 2147483647
+    << (m ^ (m >> 16)) & mask
+}
+pub fn p28_sym_grow_raw(bytes &string, starts &[]int, lens &[]int, table $&[]int, count int, cap_p $&int) {
+    $ncap := (*cap_p) * 2
+    if ncap < 64 { ncap = 64 }
+    nmask := ncap - 1
+    nt := alloc_unzeroed(ncap * 8)
+    for i in 0:ncap { rt_store(nt + i * 8, 8, -1) }
+    bp := str_ptr(bytes)
+    stp := desc_ptr(rt_addr(starts))
+    lp := desc_ptr(rt_addr(lens))
+    for sid in 1:count {
+        st := rt_load(stp + sid * 8, 8)
+        ln := rt_load(lp + sid * 8, 8)
+        $j := p28_sym_bucket_raw(p28_sym_hash_ptr(bp + st, ln), nmask)
+        s0 := j
+        while true {
+            if rt_load(nt + j * 8, 8) < 0 {
+                rt_store(nt + j * 8, 8, sid)
+                <-
+            }
+            j = (j + 1) & nmask
+            if j == s0 { <- }
+        }
+    }
+    td := rt_addr(table)
+    if rt_load(td + 16, 8) > 0 { free_owned(desc_ptr(td)) }
+    set_desc(td, nt, ncap, ncap)
+    *cap_p = ncap
+}

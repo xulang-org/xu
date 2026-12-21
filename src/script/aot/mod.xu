@@ -1,0 +1,742 @@
+@script/aot
+
+bc #script/bytecode
+#errors
+#math
+#strings
+
+pub const AOT_OK = 0
+pub const AOT_ERR_INVALID_ARGS = -1
+pub const AOT_ERR_DIVIDE_ZERO = -2
+pub const AOT_ERR_BUDGET = -3
+pub const AOT_ERR_UNINITIALIZED = -4
+pub const AOT_ERR_SCALAR_RANGE = -5
+pub const AOT_ERR_HOST_BOUND = -6
+pub const AOT_ERR_SIGNAL_LIMIT = -7
+pub const AOT_ERR_NO_RETURN = -8
+pub const AOT_ERR_DEOPT_VM = -9
+pub const AOT_ERR_VECTOR_BOUNDS = -10
+
+pub struct AotBundle {
+    pub fingerprint string
+    pub native_module string
+    pub fn_prefix string
+    pub c_source string
+    pub manifest_json string
+    pub wrapper_xu string
+    pub static_xu string
+}
+
+struct AotFnLayout {
+    bb_starts []int
+    bb_ends []int
+    pc_to_bb []int
+    in_init []bool
+    needs_rt_init []bool
+    used_regs []bool
+    used_fields []bool
+    written_fields []bool
+    used_vecs []bool
+    written_vecs []bool
+    any_field_used bool
+    any_vec_used bool
+    uses_rng bool
+    any_rt_init bool
+    has_emit_signal bool
+    has_deopt_op bool
+}
+
+fn valid_c_ident(s &string) bool {
+    if s.len < 1 || s.len > 64 { << false }
+    for i in 0:s.len {
+        c := s[i]
+        is_alpha := (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+        is_digit := i > 0 && c >= 48 && c <= 57
+        if !is_alpha && !is_digit { << false }
+    }
+    << true
+}
+
+fn u64_hex(bits int) string {
+    digits := "0123456789abcdef"
+    $out := ""
+    $i := 15
+    while i >= 0 {
+        nibble := (bits >> (i * 4)) & 15
+        out.push_byte(digits[nibble])
+        i -= 1
+    }
+    << out
+}
+
+fn f64_hex_expr(v f64) string {
+    bits := math.float64_bits(v)
+    << "xu_bits_to_f64((xu_uint)0x" + u64_hex(bits) + "ULL)"
+}
+
+fn f64_literal_xu(v f64) string {
+    bits := math.float64_bits(v)
+    if bits < 0 {
+        pos_bits := math.float64_bits(-v)
+        << "(-math.float64_from_bits(0x" + u64_hex(pos_bits) + "))"
+    }
+    << "math.float64_from_bits(0x" + u64_hex(bits) + ")"
+}
+
+fn op_writes_dst(op int) bool {
+    << bc.op_writes_reg(op)
+}
+
+fn op_reads_a(op int) bool {
+    << bc.op_reads_reg_a(op)
+}
+
+fn op_reads_b(op int) bool {
+    << bc.op_reads_reg_b(op)
+}
+
+fn module_uses_prng(program &bc.Module) bool {
+    code := program.code_slice()
+    for i in 0:code.len {
+        if code[i].op == bc.RAND_F64 { << true }
+    }
+    << false
+}
+
+fn compute_vec_offsets(program &bc.Module) []int {
+    vec_n := program.vector_count()
+    $offs := []int{}
+    offs.reserve(vec_n)
+    $cur := 0
+    for i in 0:vec_n {
+        offs.push(cur)
+        v := program.vector(i) >>>
+        cur += v.length
+    }
+    << offs
+}
+
+fn analyze_aot_function(program &bc.Module, f &bc.Function) AotFnLayout {
+    code := program.code_slice()
+    code_n := code.len
+    reg_n := program.register_count()
+    field_n := program.field_count()
+    vec_n := program.vector_count()
+
+    $used_regs := []bool{}
+    used_regs.reserve(reg_n)
+    for _ in 0:reg_n { used_regs.push(false) }
+    $used_fields := []bool{}
+    $written_fields := []bool{}
+    used_fields.reserve(field_n)
+    written_fields.reserve(field_n)
+    for _ in 0:field_n {
+        used_fields.push(false)
+        written_fields.push(false)
+    }
+    $used_vecs := []bool{}
+    $written_vecs := []bool{}
+    used_vecs.reserve(vec_n)
+    written_vecs.reserve(vec_n)
+    for _ in 0:vec_n {
+        used_vecs.push(false)
+        written_vecs.push(false)
+    }
+    $any_field_used := false
+    $any_vec_used := false
+    $uses_rng := false
+    $has_deopt := f.kind == bc.COROUTINE_FUNCTION
+
+    $is_leader := []bool{}
+    is_leader.reserve(code_n)
+    for _ in 0:code_n { is_leader.push(false) }
+    is_leader[f.entry] = true
+    $has_emit := false
+    for pc in f.entry:f.end {
+        ins := code[pc]
+        op := ins.op
+        if op >= bc.HOST_ARG && op <= bc.YIELD_SIGNAL {
+            has_deopt = true
+        }
+        if op == bc.RAND_F64 { uses_rng = true }
+        if op == bc.EMIT_SIGNAL { has_emit = true }
+        if op_writes_dst(op) { used_regs[ins.dst] = true }
+        if op_reads_a(op) { used_regs[ins.a] = true }
+        if op_reads_b(op) { used_regs[ins.b] = true }
+        if op == bc.LOAD_FIELD {
+            used_fields[ins.a] = true
+            any_field_used = true
+        } else if op == bc.STORE_FIELD {
+            used_fields[ins.dst] = true
+            written_fields[ins.dst] = true
+            any_field_used = true
+        } else if op == bc.VEC_LEN || op == bc.VEC_LOAD {
+            used_vecs[ins.a] = true
+            any_vec_used = true
+        } else if op == bc.VEC_STORE || op == bc.VEC_FILL {
+            used_vecs[ins.dst] = true
+            written_vecs[ins.dst] = true
+            any_vec_used = true
+        } else if op == bc.VEC_COPY {
+            used_vecs[ins.dst] = true
+            written_vecs[ins.dst] = true
+            used_vecs[ins.a] = true
+            any_vec_used = true
+        } else if op == bc.VEC_DOT {
+            used_vecs[ins.a] = true
+            used_vecs[ins.b] = true
+            any_vec_used = true
+        } else if op == bc.VEC_REDUCE {
+            used_vecs[ins.b] = true
+            any_vec_used = true
+        }
+        if op == bc.JUMP || op == bc.BRANCH_FALSE {
+            is_leader[ins.dst] = true
+            if pc + 1 < f.end { is_leader[pc + 1] = true }
+        } else if op == bc.RETURN || op == bc.CALL_HOST || (op >= bc.YIELD_FRAME && op <= bc.YIELD_SIGNAL) {
+            if pc + 1 < f.end { is_leader[pc + 1] = true }
+        }
+    }
+
+    $pc_to_bb := []int{}
+    pc_to_bb.reserve(code_n)
+    for _ in 0:code_n { pc_to_bb.push(-1) }
+    $bb_starts := []int{}
+    $bb_ends := []int{}
+    for pc in f.entry:f.end {
+        if is_leader[pc] {
+            if bb_starts.len > 0 { bb_ends.push(pc) }
+            bb_starts.push(pc)
+        }
+        pc_to_bb[pc] = bb_starts.len - 1
+    }
+    if bb_starts.len > 0 { bb_ends.push(f.end) }
+    bb_n := bb_starts.len
+
+    $succ0 := []int{}
+    $succ1 := []int{}
+    succ0.reserve(bb_n)
+    succ1.reserve(bb_n)
+    for b in 0:bb_n {
+        last_pc := bb_ends[b] - 1
+        ins := code[last_pc]
+        $s0 := -1
+        $s1 := -1
+        if ins.op == bc.JUMP {
+            s0 = pc_to_bb[ins.dst]
+        } else if ins.op == bc.BRANCH_FALSE {
+            s0 = pc_to_bb[ins.dst]
+            if bb_ends[b] < f.end { s1 = pc_to_bb[bb_ends[b]] }
+        } else if ins.op != bc.RETURN {
+            if bb_ends[b] < f.end { s0 = pc_to_bb[bb_ends[b]] }
+        }
+        succ0.push(s0)
+        succ1.push(s1)
+    }
+
+    $reach := []bool{}
+    reach.reserve(bb_n)
+    for _ in 0:bb_n { reach.push(false) }
+    $q := []int{}
+    if bb_n > 0 {
+        reach[0] = true
+        q.push(0)
+    }
+    $qh := 0
+    while qh < q.len {
+        u := q[qh]
+        qh += 1
+        s0 := succ0[u]
+        if s0 >= 0 && !reach[s0] {
+            reach[s0] = true
+            q.push(s0)
+        }
+        s1 := succ1[u]
+        if s1 >= 0 && !reach[s1] {
+            reach[s1] = true
+            q.push(s1)
+        }
+    }
+
+    total_cells := bb_n * reg_n
+    $in_init := []bool{}
+    $out_init := []bool{}
+    in_init.reserve(total_cells)
+    out_init.reserve(total_cells)
+    for b in 0:bb_n {
+        for r in 0:reg_n {
+            $v := false
+            if b == 0 {
+                v = (r == 0) || (f.kind == bc.PRIMARY_FUNCTION && r == 1)
+            } else if reach[b] {
+                v = true
+            }
+            in_init.push(v)
+            out_init.push(v)
+        }
+    }
+
+    $cur_r := []bool{}
+    cur_r.reserve(reg_n)
+    for _ in 0:reg_n { cur_r.push(false) }
+
+    $changed := true
+    while changed {
+        changed = false
+        for b in 0:bb_n {
+            if !reach[b] { -> }
+            base := b * reg_n
+            if b > 0 {
+                for r in 0:reg_n {
+                    $all_p := true
+                    for p in 0:bb_n {
+                        if !reach[p] { -> }
+                        if succ0[p] == b || succ1[p] == b {
+                            if !out_init[p * reg_n + r] {
+                                all_p = false
+                                <-
+                            }
+                        }
+                    }
+                    if in_init[base + r] != all_p {
+                        in_init[base + r] = all_p
+                        changed = true
+                    }
+                }
+            }
+            for r in 0:reg_n { cur_r[r] = in_init[base + r] }
+            for pc in bb_starts[b]:bb_ends[b] {
+                ins := code[pc]
+                if op_writes_dst(ins.op) {
+                    cur_r[ins.dst] = true
+                }
+            }
+            for r in 0:reg_n {
+                if out_init[base + r] != cur_r[r] {
+                    out_init[base + r] = cur_r[r]
+                    changed = true
+                }
+            }
+        }
+    }
+
+    $needs_rt := []bool{}
+    needs_rt.reserve(reg_n)
+    for _ in 0:reg_n { needs_rt.push(false) }
+    $any_rt := false
+    for b in 0:bb_n {
+        base := b * reg_n
+        for r in 0:reg_n { cur_r[r] = in_init[base + r] }
+        for pc in bb_starts[b]:bb_ends[b] {
+            ins := code[pc]
+            op := ins.op
+            if op_reads_a(op) && !cur_r[ins.a] {
+                needs_rt[ins.a] = true
+                any_rt = true
+            }
+            if op_reads_b(op) && !cur_r[ins.b] {
+                needs_rt[ins.b] = true
+                any_rt = true
+            }
+            if op_writes_dst(op) {
+                cur_r[ins.dst] = true
+            }
+        }
+    }
+
+    << AotFnLayout{
+        bb_starts: bb_starts,
+        bb_ends: bb_ends,
+        pc_to_bb: pc_to_bb,
+        in_init: in_init,
+        needs_rt_init: needs_rt,
+        used_regs: used_regs,
+        used_fields: used_fields,
+        written_fields: written_fields,
+        used_vecs: used_vecs,
+        written_vecs: written_vecs,
+        any_field_used: any_field_used,
+        any_vec_used: any_vec_used,
+        uses_rng: uses_rng,
+        any_rt_init: any_rt,
+        has_emit_signal: has_emit,
+        has_deopt_op: has_deopt
+    }
+}
+
+fn c_err_with_budget(bb_len int, off int, code_str string) string {
+    << "{ if (rem + " + str(bb_len) + " <= " + str(off) + ") { return -3; } return " + code_str + "; }"
+}
+
+fn emit_c_uninit_guard(
+    sb $&strings.ByteBuilder,
+    cur_r &[]bool,
+    check_a bool,
+    ra int,
+    check_b bool,
+    rb int,
+    bb_len int,
+    off int
+) {
+    $need_a := check_a && !cur_r[ra]
+    $need_b := check_b && !cur_r[rb]
+    if !need_a && !need_b { << }
+    $cond := ""
+    if need_a && need_b {
+        cond = "!init" + str(ra) + " || !init" + str(rb)
+    } else if need_a {
+        cond = "!init" + str(ra)
+    } else {
+        cond = "!init" + str(rb)
+    }
+    sb.write_str("    if (XU_UNLIKELY(" + cond + ")) " + c_err_with_budget(bb_len, off, "-4") + "\n")
+}
+
+fn emit_c_function(
+    sb $&strings.ByteBuilder,
+    program &bc.Module,
+    vec_offs &[]int,
+    rng_slot int,
+    fn_idx int,
+    fn_prefix string
+) int {
+    f := program.function(fn_idx) >>>
+    sb.write_str("static xu_int " + fn_prefix + "fn_" + str(fn_idx) + "(\n")
+    sb.write_str("    double arg_a, double arg_b, xu_int budget, double result_limit, xu_int pending_sigs,\n")
+    sb.write_str("    const xu_int* state_in, xu_int* state_out, xu_int* sig_out) {\n")
+    sb.write_str("    (void)arg_a; (void)arg_b; (void)budget; (void)result_limit; (void)pending_sigs; (void)state_in; (void)state_out; (void)sig_out;\n")
+
+    // Coroutine callbacks run on cooperative VM fibers: emit clean Deopt bailout stub so
+    // mixed modules with both scalar/vector hot functions and coroutines compile cleanly!
+    if f.kind == bc.COROUTINE_FUNCTION {
+        sb.write_str("    return -9;\n}\n\n")
+        << 0
+    }
+
+    layout := analyze_aot_function(program, &f) >>>
+    code := program.code_slice()
+    consts := program.constants_slice()
+    reg_n := program.register_count()
+    field_n := program.field_count()
+    vec_n := program.vector_count()
+
+    sb.write_str("    xu_int rem = budget;\n")
+    sb.write_str("    xu_int scount = 0;\n")
+    if layout.uses_rng {
+        sb.write_str("    uint64_t rng_st = ((uint64_t)state_in[" + str(rng_slot) + "]) & 0x0FFFFFFFFFFFFFFFULL;\n")
+    }
+    for k in 0:field_n {
+        if layout.used_fields[k] {
+            sb.write_str("    double s" + str(k) + " = xu_bits_to_f64((xu_uint)state_in[" + str(k) + "]);\n")
+        }
+    }
+    for v in 0:vec_n {
+        if layout.used_vecs[v] {
+            vslot := program.vector(v) >>>
+            vbase := field_n + vec_offs[v]
+            sb.write_str("    double vec" + str(v) + "[" + str(vslot.length) + "];\n")
+            sb.write_str("    for (int k = 0; k < " + str(vslot.length) + "; ++k) { vec" + str(v) + "[k] = xu_bits_to_f64((xu_uint)state_in[" + str(vbase) + " + k]); }\n")
+        }
+    }
+    for k in 0:reg_n {
+        if !layout.used_regs[k] { -> }
+        if k == 0 {
+            sb.write_str("    double r0 = arg_a;\n")
+        } else if k == 1 && f.kind == bc.PRIMARY_FUNCTION {
+            sb.write_str("    double r1 = arg_b;\n")
+        } else {
+            sb.write_str("    double r" + str(k) + " = 0.0;\n")
+        }
+        if layout.needs_rt_init[k] {
+            $iv := "0"
+            if k == 0 || (k == 1 && f.kind == bc.PRIMARY_FUNCTION) { iv = "1" }
+            sb.write_str("    uint8_t init" + str(k) + " = " + iv + ";\n")
+        }
+    }
+
+    $cur_r := []bool{}
+    cur_r.reserve(reg_n)
+    for _ in 0:reg_n { cur_r.push(false) }
+
+    bb_n := layout.bb_starts.len
+    for b in 0:bb_n {
+        b_start := layout.bb_starts[b]
+        b_end := layout.bb_ends[b]
+        bb_len := b_end - b_start
+        base := b * reg_n
+        for r in 0:reg_n { cur_r[r] = layout.in_init[base + r] }
+
+        sb.write_str("BB_" + str(b) + ":;\n")
+        sb.write_str("    rem -= " + str(bb_len) + ";\n")
+
+        for pc in b_start:b_end {
+            off := pc - b_start
+            ins := code[pc]
+            op := ins.op
+            $set_init := ""
+            if op_writes_dst(op) && layout.needs_rt_init[ins.dst] {
+                set_init = " init" + str(ins.dst) + " = 1;"
+            }
+
+            if op == bc.JUMP {
+                sb.write_str("    if (XU_UNLIKELY(rem < 0)) { return -3; }\n")
+                sb.write_str("    goto BB_" + str(layout.pc_to_bb[ins.dst]) + ";\n")
+            } else if op == bc.BRANCH_FALSE {
+                sb.write_str("    if (XU_UNLIKELY(rem < 0)) { return -3; }\n")
+                if !cur_r[ins.a] {
+                    sb.write_str("    if (XU_UNLIKELY(!init" + str(ins.a) + ")) { return -4; }\n")
+                }
+                sb.write_str("    if (r" + str(ins.a) + " == 0.0) { goto BB_" + str(layout.pc_to_bb[ins.dst]) + "; }\n")
+            } else if op == bc.RETURN {
+                sb.write_str("    if (XU_UNLIKELY(rem < 0)) { return -3; }\n")
+                if !cur_r[ins.a] {
+                    sb.write_str("    if (XU_UNLIKELY(!init" + str(ins.a) + ")) { return -4; }\n")
+                }
+                sb.write_str("    { double res = r" + str(ins.a) + ";\n")
+                sb.write_str("      if (XU_UNLIKELY(!xu_valid_scalar(res) || fabs(res) > result_limit)) { return -6; }\n")
+                for k in 0:field_n {
+                    if layout.written_fields[k] {
+                        sb.write_str("      state_out[" + str(k) + "] = xu_f64_to_bits(s" + str(k) + ");\n")
+                    }
+                }
+                for v in 0:vec_n {
+                    if layout.written_vecs[v] {
+                        vslot := program.vector(v) >>>
+                        vbase := field_n + vec_offs[v]
+                        sb.write_str("      for (int k = 0; k < " + str(vslot.length) + "; ++k) { state_out[" + str(vbase) + " + k] = xu_f64_to_bits(vec" + str(v) + "[k]); }\n")
+                    }
+                }
+                if layout.uses_rng {
+                    sb.write_str("      state_out[" + str(rng_slot) + "] = (xu_int)rng_st;\n")
+                }
+                sb.write_str("      sig_out[0] = xu_f64_to_bits(res);\n")
+                sb.write_str("      sig_out[1] = scount;\n")
+                sb.write_str("      return 0; }\n")
+            } else if op >= bc.HOST_ARG && op <= bc.YIELD_SIGNAL {
+                // Dynamic Deopt Bailout: unmutated transactional state_out allows DualTrackRunner
+                // to seamlessly transfer execution of this callback to the VM / Fiber track!
+                if op_reads_a(op) {
+                    emit_c_uninit_guard(sb, &cur_r, true, ins.a, false, 0, bb_len, off)
+                }
+                sb.write_str("    " + c_err_with_budget(bb_len, off, "-9") + "\n")
+            } else if op == bc.EMIT_SIGNAL {
+                sig := program.signal(ins.dst) >>>
+                sb.write_str("    if (XU_UNLIKELY(scount >= 32 || pending_sigs + scount >= 128)) " + c_err_with_budget(bb_len, off, "-7") + "\n")
+                emit_c_uninit_guard(sb, &cur_r, true, ins.a, false, 0, bb_len, off)
+                sb.write_str("    sig_out[2 + scount * 2] = (xu_int)" + str(sig.id) + ";\n")
+                sb.write_str("    sig_out[3 + scount * 2] = xu_f64_to_bits(r" + str(ins.a) + ");\n")
+                sb.write_str("    scount++;\n")
+            } else if op == bc.STORE_FIELD {
+                emit_c_uninit_guard(sb, &cur_r, true, ins.a, false, 0, bb_len, off)
+                sb.write_str("    s" + str(ins.dst) + " = r" + str(ins.a) + ";\n")
+            } else if op == bc.CONSTANT {
+                sb.write_str("    r" + str(ins.dst) + " = " + f64_hex_expr(consts[ins.a]) + ";" + set_init + "\n")
+            } else if op == bc.BOOLEAN {
+                $bval := "0.0"
+                if ins.a != 0 { bval = "1.0" }
+                sb.write_str("    r" + str(ins.dst) + " = " + bval + ";" + set_init + "\n")
+            } else if op == bc.LOAD_FIELD {
+                sb.write_str("    r" + str(ins.dst) + " = s" + str(ins.a) + ";" + set_init + "\n")
+            } else if op == bc.MOVE {
+                emit_c_uninit_guard(sb, &cur_r, true, ins.a, false, 0, bb_len, off)
+                sb.write_str("    r" + str(ins.dst) + " = r" + str(ins.a) + ";" + set_init + "\n")
+            } else if op == bc.NEGATE {
+                emit_c_uninit_guard(sb, &cur_r, true, ins.a, false, 0, bb_len, off)
+                sb.write_str("    { double v = -r" + str(ins.a) + "; if (XU_UNLIKELY(!xu_valid_scalar(v))) " + c_err_with_budget(bb_len, off, "-5") + " r" + str(ins.dst) + " = v;" + set_init + " }\n")
+            } else if op == bc.NOT {
+                emit_c_uninit_guard(sb, &cur_r, true, ins.a, false, 0, bb_len, off)
+                sb.write_str("    r" + str(ins.dst) + " = (r" + str(ins.a) + " == 0.0) ? 1.0 : 0.0;" + set_init + "\n")
+            } else if op == bc.DIVIDE {
+                emit_c_uninit_guard(sb, &cur_r, true, ins.a, true, ins.b, bb_len, off)
+                sb.write_str("    if (XU_UNLIKELY(r" + str(ins.b) + " == 0.0)) " + c_err_with_budget(bb_len, off, "-2") + "\n")
+                sb.write_str("    { double v = r" + str(ins.a) + " / r" + str(ins.b) + "; if (XU_UNLIKELY(!xu_valid_scalar(v))) " + c_err_with_budget(bb_len, off, "-5") + " r" + str(ins.dst) + " = v;" + set_init + " }\n")
+            } else if op == bc.ADD || op == bc.SUBTRACT || op == bc.MULTIPLY {
+                $sym := "+"
+                if op == bc.SUBTRACT { sym = "-" }
+                if op == bc.MULTIPLY { sym = "*" }
+                emit_c_uninit_guard(sb, &cur_r, true, ins.a, true, ins.b, bb_len, off)
+                sb.write_str("    { double v = r" + str(ins.a) + " " + sym + " r" + str(ins.b) + "; if (XU_UNLIKELY(!xu_valid_scalar(v))) " + c_err_with_budget(bb_len, off, "-5") + " r" + str(ins.dst) + " = v;" + set_init + " }\n")
+            } else if op == bc.MATH_UNARY {
+                emit_c_uninit_guard(sb, &cur_r, false, 0, true, ins.b, bb_len, off)
+                if ins.a == bc.MATH_ABS {
+                    sb.write_str("    { double v = fabs(r" + str(ins.b) + "); if (XU_UNLIKELY(!xu_valid_scalar(v))) " + c_err_with_budget(bb_len, off, "-5") + " r" + str(ins.dst) + " = v;" + set_init + " }\n")
+                } else if ins.a == bc.MATH_SQRT {
+                    sb.write_str("    if (XU_UNLIKELY(r" + str(ins.b) + " < 0.0)) " + c_err_with_budget(bb_len, off, "-5") + "\n")
+                    sb.write_str("    { double v = sqrt(r" + str(ins.b) + "); if (XU_UNLIKELY(!xu_valid_scalar(v))) " + c_err_with_budget(bb_len, off, "-5") + " r" + str(ins.dst) + " = v;" + set_init + " }\n")
+                } else {
+                    $mfn := "sin"
+                    if ins.a == bc.MATH_COS { mfn = "cos" }
+                    if ins.a == bc.MATH_FLOOR { mfn = "floor" }
+                    if ins.a == bc.MATH_CEIL { mfn = "ceil" }
+                    sb.write_str("    { double v = " + mfn + "(r" + str(ins.b) + "); if (XU_UNLIKELY(!xu_valid_scalar(v))) " + c_err_with_budget(bb_len, off, "-5") + " r" + str(ins.dst) + " = v;" + set_init + " }\n")
+                }
+            } else if op == bc.MIN || op == bc.MAX {
+                $mfn := "fmin"
+                if op == bc.MAX { mfn = "fmax" }
+                emit_c_uninit_guard(sb, &cur_r, true, ins.a, true, ins.b, bb_len, off)
+                sb.write_str("    { double v = " + mfn + "(r" + str(ins.a) + ", r" + str(ins.b) + "); if (XU_UNLIKELY(!xu_valid_scalar(v))) " + c_err_with_budget(bb_len, off, "-5") + " r" + str(ins.dst) + " = v;" + set_init + " }\n")
+            } else if op >= bc.EQUAL && op <= bc.GREATER_EQUAL {
+                $cmp := "=="
+                if op == bc.NOT_EQUAL { cmp = "!=" }
+                if op == bc.LESS { cmp = "<" }
+                if op == bc.LESS_EQUAL { cmp = "<=" }
+                if op == bc.GREATER { cmp = ">" }
+                if op == bc.GREATER_EQUAL { cmp = ">=" }
+                emit_c_uninit_guard(sb, &cur_r, true, ins.a, true, ins.b, bb_len, off)
+                sb.write_str("    r" + str(ins.dst) + " = (r" + str(ins.a) + " " + cmp + " r" + str(ins.b) + ") ? 1.0 : 0.0;" + set_init + "\n")
+            } else if op == bc.RAND_F64 {
+                sb.write_str("    r" + str(ins.dst) + " = xu_next_prng_f64(&rng_st);" + set_init + "\n")
+            } else if op == bc.VEC_LEN {
+                vslot := program.vector(ins.a) >>>
+                sb.write_str("    r" + str(ins.dst) + " = " + str(vslot.length) + ".0;" + set_init + "\n")
+            } else if op == bc.VEC_LOAD {
+                vslot := program.vector(ins.a) >>>
+                emit_c_uninit_guard(sb, &cur_r, false, 0, true, ins.b, bb_len, off)
+                sb.write_str("    { xu_int vi = xu_check_vec_idx(r" + str(ins.b) + ", " + str(vslot.length) + "); if (XU_UNLIKELY(vi < 0)) " + c_err_with_budget(bb_len, off, "-10") + " r" + str(ins.dst) + " = vec" + str(ins.a) + "[vi];" + set_init + " }\n")
+            } else if op == bc.VEC_STORE {
+                vslot := program.vector(ins.dst) >>>
+                emit_c_uninit_guard(sb, &cur_r, true, ins.a, true, ins.b, bb_len, off)
+                sb.write_str("    { xu_int vi = xu_check_vec_idx(r" + str(ins.a) + ", " + str(vslot.length) + "); if (XU_UNLIKELY(vi < 0)) " + c_err_with_budget(bb_len, off, "-10") + " vec" + str(ins.dst) + "[vi] = r" + str(ins.b) + "; }\n")
+            } else if op == bc.VEC_FILL {
+                vslot := program.vector(ins.dst) >>>
+                emit_c_uninit_guard(sb, &cur_r, true, ins.a, false, 0, bb_len, off)
+                sb.write_str("    for (int k = 0; k < " + str(vslot.length) + "; ++k) { vec" + str(ins.dst) + "[k] = r" + str(ins.a) + "; }\n")
+            } else if op == bc.VEC_COPY {
+                vslot := program.vector(ins.dst) >>>
+                sb.write_str("    for (int k = 0; k < " + str(vslot.length) + "; ++k) { vec" + str(ins.dst) + "[k] = vec" + str(ins.a) + "[k]; }\n")
+            } else if op == bc.VEC_DOT {
+                vslot := program.vector(ins.a) >>>
+                sb.write_str("    { double acc = 0.0; for (int k = 0; k < " + str(vslot.length) + "; ++k) { acc += vec" + str(ins.a) + "[k] * vec" + str(ins.b) + "[k]; } if (XU_UNLIKELY(!xu_valid_scalar(acc))) " + c_err_with_budget(bb_len, off, "-5") + " r" + str(ins.dst) + " = acc;" + set_init + " }\n")
+            } else if op == bc.VEC_REDUCE {
+                vslot := program.vector(ins.b) >>>
+                vlen := str(vslot.length)
+                vn := "vec" + str(ins.b)
+                if ins.a == bc.REDUCE_SUM {
+                    sb.write_str("    { double acc = 0.0; for (int k = 0; k < " + vlen + "; ++k) { acc += " + vn + "[k]; } if (XU_UNLIKELY(!xu_valid_scalar(acc))) " + c_err_with_budget(bb_len, off, "-5") + " r" + str(ins.dst) + " = acc;" + set_init + " }\n")
+                } else if ins.a == bc.REDUCE_MIN {
+                    sb.write_str("    { double m = " + vn + "[0]; for (int k = 1; k < " + vlen + "; ++k) { if (" + vn + "[k] < m) m = " + vn + "[k]; } r" + str(ins.dst) + " = m;" + set_init + " }\n")
+                } else if ins.a == bc.REDUCE_MAX {
+                    sb.write_str("    { double m = " + vn + "[0]; for (int k = 1; k < " + vlen + "; ++k) { if (" + vn + "[k] > m) m = " + vn + "[k]; } r" + str(ins.dst) + " = m;" + set_init + " }\n")
+                } else {
+                    sb.write_str("    { double sq = 0.0; for (int k = 0; k < " + vlen + "; ++k) { sq += " + vn + "[k] * " + vn + "[k]; } if (XU_UNLIKELY(!(sq >= 0.0))) " + c_err_with_budget(bb_len, off, "-5") + " double nr = sqrt(sq); if (XU_UNLIKELY(!xu_valid_scalar(nr))) " + c_err_with_budget(bb_len, off, "-5") + " r" + str(ins.dst) + " = nr;" + set_init + " }\n")
+                }
+            }
+
+            if op_writes_dst(op) {
+                cur_r[ins.dst] = true
+            }
+            if pc == b_end - 1 && op != bc.JUMP && op != bc.BRANCH_FALSE && op != bc.RETURN &&
+                !(op >= bc.HOST_ARG && op <= bc.YIELD_SIGNAL) {
+                sb.write_str("    if (XU_UNLIKELY(rem < 0)) { return -3; }\n")
+            }
+        }
+    }
+    sb.write_str("    return -8;\n")
+    sb.write_str("}\n\n")
+    << 0
+}
+
+fn emit_c_source(program &bc.Module, native_module string, fn_prefix string) string {
+    field_n := program.field_count()
+    vec_elems := program.total_vector_elements()
+    uses_rng := module_uses_prng(program)
+    vec_offs := compute_vec_offsets(program)
+    rng_slot := field_n + vec_elems
+    $min_state_slots := field_n + vec_elems
+    if uses_rng { min_state_slots += 1 }
+    fn_n := program.function_count()
+
+    $sb := strings.new_byte_builder(4096)
+    sb.write_str("/* Generated by xu script/aot; fingerprint=" + program.fingerprint() + " */\n")
+    sb.write_str("#include \"xu_native.h\"\n")
+    sb.write_str("#include <math.h>\n")
+    sb.write_str("#include <stdint.h>\n")
+    sb.write_str("#include <string.h>\n\n")
+    sb.write_str("#if defined(__GNUC__) || defined(__clang__)\n")
+    sb.write_str("#define XU_UNLIKELY(x) __builtin_expect(!!(x), 0)\n")
+    sb.write_str("#else\n#define XU_UNLIKELY(x) (x)\n#endif\n\n")
+    sb.write_str("#define API(name) XU_NATIVE_SYMBOL(xu_" + native_module + "_##name)\n\n")
+    sb.write_str("static inline double xu_bits_to_f64(xu_uint bits) {\n")
+    sb.write_str("    double d = 0.0;\n")
+    sb.write_str("    memcpy(&d, &bits, sizeof(double));\n")
+    sb.write_str("    return d;\n}\n")
+    sb.write_str("static inline xu_int xu_f64_to_bits(double d) {\n")
+    sb.write_str("    xu_int b = 0;\n")
+    sb.write_str("    memcpy(&b, &d, sizeof(double));\n")
+    sb.write_str("    return b;\n}\n")
+    sb.write_str("static inline int xu_valid_scalar(double v) {\n")
+    sb.write_str("    return fabs(v) <= 1000000000.0;\n}\n")
+    sb.write_str("static inline xu_int xu_check_vec_idx(double v, xu_int len) {\n")
+    sb.write_str("    if (XU_UNLIKELY(!xu_valid_scalar(v))) { return -1; }\n")
+    sb.write_str("    xu_int idx = (xu_int)llround(v);\n")
+    sb.write_str("    if (XU_UNLIKELY(fabs(v - (double)idx) > 1e-9 || idx < 0 || idx >= len)) { return -1; }\n")
+    sb.write_str("    return idx;\n}\n")
+    sb.write_str("static inline double xu_next_prng_f64(uint64_t* st) {\n")
+    sb.write_str("    const uint64_t MASK60 = 1152921504606846975ULL;\n")
+    sb.write_str("    uint64_t x = (*st + 679891426236268365ULL) & MASK60;\n")
+    sb.write_str("    if (x == 0) { x = 1; }\n")
+    sb.write_str("    *st = x;\n")
+    sb.write_str("    uint64_t z = (x ^ (x >> 27)) & MASK60;\n")
+    sb.write_str("    uint64_t lo = z & 1073741823ULL;\n")
+    sb.write_str("    uint64_t hi = (z >> 30) & 1073741823ULL;\n")
+    sb.write_str("    uint64_t m1 = ((lo * 69069ULL + hi * 1013904223ULL) ^ (hi << 19) ^ lo) & MASK60;\n")
+    sb.write_str("    uint64_t z2 = m1 ^ (m1 >> 23);\n")
+    sb.write_str("    uint64_t lo2 = z2 & 1073741823ULL;\n")
+    sb.write_str("    uint64_t hi2 = (z2 >> 30) & 1073741823ULL;\n")
+    sb.write_str("    uint64_t mix_hi = ((hi2 * 2246822519ULL) & 134217727ULL) << 26;\n")
+    sb.write_str("    uint64_t m2 = ((lo2 * 2654435761ULL) ^ mix_hi) & MASK60;\n")
+    sb.write_str("    uint64_t mant53 = (m2 >> 7) & 9007199254740991ULL;\n")
+    sb.write_str("    return (double)mant53 * (1.0 / 9007199254740992.0);\n}\n\n")
+
+    for i in 0:fn_n {
+        emit_c_function($&sb, program, &vec_offs, rng_slot, i, fn_prefix) >>>
+    }
+
+    sb.write_str("xu_int API(" + fn_prefix + "call)(\n")
+    sb.write_str("    xu_int fn_index, xu_int arg_a_bits, xu_int arg_b_bits,\n")
+    sb.write_str("    xu_int budget, xu_int limit_bits, xu_int pending_sigs,\n")
+    sb.write_str("    const xu_i64_span_mut *state_bits, const xu_i64_span_mut *sig_out) {\n")
+    sb.write_str("    if (!state_bits || !sig_out || state_bits->len < " + str(min_state_slots) + " || sig_out->len < 66) { return -1; }\n")
+    if min_state_slots > 0 {
+        sb.write_str("    if (!state_bits->data) { return -1; }\n")
+    }
+    sb.write_str("    if (!sig_out->data) { return -1; }\n")
+    sb.write_str("    double a = xu_bits_to_f64((xu_uint)arg_a_bits);\n")
+    sb.write_str("    double b = xu_bits_to_f64((xu_uint)arg_b_bits);\n")
+    sb.write_str("    double lim = xu_bits_to_f64((xu_uint)limit_bits);\n")
+    sb.write_str("    if (!xu_valid_scalar(a) || !xu_valid_scalar(b) || budget < 1 || budget > 100000 || !xu_valid_scalar(lim) || lim <= 0.0) { return -1; }\n")
+    sb.write_str("    switch (fn_index) {\n")
+    for i in 0:fn_n {
+        sb.write_str("        case " + str(i) + ": return " + fn_prefix + "fn_" + str(i) + "(a, b, budget, lim, pending_sigs, state_bits->data, state_bits->data, sig_out->data);\n")
+    }
+    sb.write_str("        default: return -1;\n")
+    sb.write_str("    }\n}\n")
+    << sb.to_string()
+}
+
+fn emit_manifest(native_module string, fn_prefix string) string {
+    << "{\n  \"module\": \"" + native_module + "\",\n  \"abi\": \"xu-c-2\",\n  \"exports\": [\n" +
+       "    {\n      \"name\": \"" + fn_prefix + "call\",\n" +
+       "      \"params\": [\"int\", \"int\", \"int\", \"int\", \"int\", \"int\", \"i64_span_mut\", \"i64_span_mut\"],\n" +
+       "      \"ret\": \"int\"\n    }\n  ]\n}\n"
+}
+
+pub fn compile_aot(program &bc.Module, native_module string, fn_prefix string) AotBundle {
+    program.check() >>>
+    if !valid_c_ident(&native_module) || !valid_c_ident(&fn_prefix) {
+        >> errors.new("XuScript AOT: native_module and fn_prefix must be valid C identifiers")
+    }
+    c_src := emit_c_source(program, native_module + "", fn_prefix + "") >>>
+    man := emit_manifest(native_module + "", fn_prefix + "")
+    wrap := emit_wrapper_xu(program, native_module + "", fn_prefix + "") >>>
+    sxu := emit_static_xu(program, fn_prefix + "") >>>
+    << AotBundle{
+        fingerprint: program.fingerprint(),
+        native_module: native_module,
+        fn_prefix: fn_prefix,
+        c_source: c_src,
+        manifest_json: man,
+        wrapper_xu: wrap,
+        static_xu: sxu
+    }
+}

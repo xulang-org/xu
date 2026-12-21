@@ -1,0 +1,644 @@
+@crypto/gmtls
+
+#errors
+#net
+#crypto/sm3
+#crypto/sm4
+#crypto/x509
+
+// GMTLS/TLCP (GB/T 38636) client subset. Xu addition — Go has no
+// crypto/gmtls. Cipher suites ECC/ECDHE × SM4-GCM/CBC-SM3; dual SM2
+// certs. ECDHE uses GM/T 0003.3 (server=initiator) and requires client
+// dual certs. CBC is TLS 1.1 style (explicit IV, HMAC-SM3 then SM4-CBC).
+// Record/handshake are software; does not use crypto/tls platform ncall.
+// After handshake, Conn.close sends an encrypted close_notify (warning,
+// description 0); Conn.read returns "" (EOF) on a clean close_notify alert
+// (level == 1 && desc == 0). Other alerts still throw "crypto/gmtls: alert".
+// Supports both net.PipeConn and real TCP net.Conn transports.
+//
+// ECC SKE is GM/T 0009 DER SEQUENCE{r,s}; CKE is DER SM2Cipher.
+// ECDHE SKE/CKE carry named curveSM2 (41) + uncompressed point.
+// Peers that still send raw r||s (64) or C1||C3||C2 (leading 0x04) are
+// accepted on the ECC path. Zero C, not a commercial-crypto certification.
+
+pub const VERSION_GMTLS11 = 257
+pub const ECC_SM4_GCM_SM3 = 57427
+pub const ECDHE_SM4_GCM_SM3 = 57425
+pub const ECC_SM4_CBC_SM3 = 57363
+pub const ECDHE_SM4_CBC_SM3 = 57361
+
+// sign_key / enc_key: 32-byte raw d, PKCS#8/SEC1 DER, or PEM
+// (PRIVATE KEY / EC PRIVATE KEY / SM2 PRIVATE KEY).
+// sign_cert / enc_cert: DER or PEM CERTIFICATE / X509 CERTIFICATE.
+// server_name: ClientHello SNI (RFC 6066) when non-empty; client also
+// matches it against the server sign certificate DNS SAN / CN unless
+// empty or insecure_skip_verify.
+// client_name: ECDHE server matches it against the client sign
+// certificate DNS SAN / CN unless empty or insecure_skip_verify
+// (does not check the encryption certificate).
+// ECDHE client Config.sign_cert/enc_cert are the client's dual certs
+// and need not match the server. Conn.peer_sign_cert / peer_enc_cert
+// are the peer's presented dual certs (DER). ECC server leaves them
+// empty (no client certs).
+pub struct Config {
+    pub server_name string
+    pub client_name string
+    pub insecure_skip_verify bool
+    pub sign_cert string
+    pub sign_key string
+    pub enc_cert string
+    pub enc_key string
+    pub cipher_suite int
+    allow_self_signed bool
+}
+
+pub fn new_config(server_name string) Config {
+    << Config{
+        server_name: server_name,
+        client_name: "",
+        insecure_skip_verify: false,
+        sign_cert: "",
+        sign_key: "",
+        enc_cert: "",
+        enc_key: "",
+        cipher_suite: 0,
+        allow_self_signed: false
+    }
+}
+
+pub fn (c $&Config) set_allow_self_signed(allow bool) {
+    c.allow_self_signed = allow
+}
+
+pub fn (c &Config) is_allow_self_signed() bool {
+    << c.allow_self_signed
+}
+
+pub struct Conn {
+    kind int
+    pipe net.PipeConn
+    nc net.Conn
+    rec_buf string
+    hs_buf string
+    pub handshake_complete bool
+    pub cipher_suite int
+    pub server_name string
+    pub peer_sign_cert string
+    pub peer_enc_cert string
+    ver int
+    wkey string
+    rkey string
+    wiv string
+    riv string
+    wmac string
+    rmac string
+    wcip sm4.Cipher
+    rcip sm4.Cipher
+    wgcm sm4.GcmKey
+    rgcm sm4.GcmKey
+    wseq int
+    rseq int
+    sent_close int
+}
+
+fn empty_pipe_conn(p net.PipeConn) Conn {
+    << Conn{
+        kind: 0,
+        pipe: p,
+        nc: net.closed_conn(),
+        rec_buf: "",
+        hs_buf: "",
+        handshake_complete: false,
+        cipher_suite: 0,
+        server_name: "",
+        peer_sign_cert: "",
+        peer_enc_cert: "",
+        ver: 0,
+        wkey: "",
+        rkey: "",
+        wiv: "",
+        riv: "",
+        wmac: "",
+        rmac: "",
+        wcip: sm4.Cipher{rk: []int{}, sbox: []int{}},
+        rcip: sm4.Cipher{rk: []int{}, sbox: []int{}},
+        wgcm: sm4.empty_gcm(),
+        rgcm: sm4.empty_gcm(),
+        wseq: 0,
+        rseq: 0,
+        sent_close: 0
+    }
+}
+
+fn empty_net_conn(nc net.Conn) Conn {
+    << Conn{
+        kind: 1,
+        pipe: net.PipeConn{w: chan string{cap: 1}, r: chan string{cap: 1}, closed: 1},
+        nc: nc,
+        rec_buf: "",
+        hs_buf: "",
+        handshake_complete: false,
+        cipher_suite: 0,
+        server_name: "",
+        peer_sign_cert: "",
+        peer_enc_cert: "",
+        ver: 0,
+        wkey: "",
+        rkey: "",
+        wiv: "",
+        riv: "",
+        wmac: "",
+        rmac: "",
+        wcip: sm4.Cipher{rk: []int{}, sbox: []int{}},
+        rcip: sm4.Cipher{rk: []int{}, sbox: []int{}},
+        wgcm: sm4.empty_gcm(),
+        rgcm: sm4.empty_gcm(),
+        wseq: 0,
+        rseq: 0,
+        sent_close: 0
+    }
+}
+
+fn suite_of(cfg &Config) int {
+    s := cfg.cipher_suite
+    if s == 0 {
+        << ECC_SM4_GCM_SM3
+    }
+    if s != ECC_SM4_GCM_SM3 && s != ECDHE_SM4_GCM_SM3 && s != ECC_SM4_CBC_SM3 && s != ECDHE_SM4_CBC_SM3 {
+        >> errors.new("crypto/gmtls: cipher suite")
+    }
+    << s
+}
+
+fn is_ecdhe(suite int) bool {
+    << suite == ECDHE_SM4_GCM_SM3 || suite == ECDHE_SM4_CBC_SM3
+}
+
+fn is_cbc(suite int) bool {
+    << suite == ECC_SM4_CBC_SM3 || suite == ECDHE_SM4_CBC_SM3
+}
+
+fn split_keys(kb &string, client_write bool) []string {
+    raw := kb + ""
+    ck := raw[0:16] + ""
+    sk := raw[16:32] + ""
+    civ := raw[32:36] + ""
+    siv := raw[36:40] + ""
+    $out := []string{}
+    if client_write {
+        out.push(ck)
+        out.push(sk)
+        out.push(civ)
+        out.push(siv)
+    } else {
+        out.push(sk)
+        out.push(ck)
+        out.push(siv)
+        out.push(civ)
+    }
+    empty := ""
+    out.push(empty + "")
+    out.push(empty + "")
+    << out
+}
+
+fn split_keys_cbc(kb &string, client_write bool) []string {
+    raw := kb + ""
+    cm := raw[0:32] + ""
+    sm := raw[32:64] + ""
+    ck := raw[64:80] + ""
+    sk := raw[80:96] + ""
+    empty := ""
+    $out := []string{}
+    if client_write {
+        out.push(ck)
+        out.push(sk)
+        out.push(empty + "")
+        out.push(empty + "")
+        out.push(cm)
+        out.push(sm)
+    } else {
+        out.push(sk)
+        out.push(ck)
+        out.push(empty + "")
+        out.push(empty + "")
+        out.push(sm)
+        out.push(cm)
+    }
+    << out
+}
+
+fn derive_keys(suite int, ms &string, cr &string, sr &string, client_write bool) []string {
+    if is_cbc(suite) {
+        kb := key_block_n(ms, cr, sr, 96)
+        << split_keys_cbc(&kb, client_write)
+    }
+    kb := key_block(ms, cr, sr)
+    << split_keys(&kb, client_write)
+}
+
+fn finish_handshake(
+    c $&Conn,
+    hs $&sm3.Digest,
+    is_client bool,
+    suite int,
+    ver int,
+    pms &string,
+    cr &string,
+    sr &string,
+    server_name string,
+    peer_sign_cert string,
+    peer_enc_cert string
+) int {
+    ms := master_secret(pms, cr, sr)
+    keys := derive_keys(suite, &ms, cr, sr, is_client)
+    wkey := keys[0] + ""
+    rkey := keys[1] + ""
+    wiv := keys[2] + ""
+    riv := keys[3] + ""
+    wmac := keys[4] + ""
+    rmac := keys[5] + ""
+    wcip := sm4.new_cipher(&wkey) >>>
+    rcip := sm4.new_cipher(&rkey) >>>
+    $wgcm := sm4.empty_gcm()
+    $rgcm := sm4.empty_gcm()
+    if !is_cbc(suite) {
+        wgcm = sm4.new_gcm(sm4.new_cipher(&wkey) >>>) >>>
+        rgcm = sm4.new_gcm(sm4.new_cipher(&rkey) >>>) >>>
+    }
+
+    if is_client {
+        ccs := ccs_rec(ver)
+        io_write(c, ccs) >>>
+
+        th := hs.sum_bytes()
+        clab := "client finished"
+        fin := make_finished(&ms, &clab, &th)
+        erec := rec_seal_fast(suite, &wcip, &wgcm, &wiv, &wmac, 0, REC_HS, ver, &fin) >>>
+        io_write(c, erec) >>>
+        hs.write(&fin)
+
+        expect_ccs(c) >>>
+
+        fpt := read_finished_open(c, suite, &rcip, &rgcm, &riv, &rmac, ver) >>>
+        ft := parse_hs(&fpt) >>>
+        if ft != HS_FIN {
+            >> errors.new("crypto/gmtls: expected finished")
+        }
+        fb := hs_body(&fpt) >>>
+        th2 := hs.sum_bytes()
+        slab := "server finished"
+        parse_finished(fb, &ms, &slab, &th2) >>>
+    } else {
+        expect_ccs(c) >>>
+
+        fpt := read_finished_open(c, suite, &rcip, &rgcm, &riv, &rmac, ver) >>>
+        ft := parse_hs(&fpt) >>>
+        if ft != HS_FIN {
+            >> errors.new("crypto/gmtls: expected finished")
+        }
+        fb := hs_body(&fpt) >>>
+        th := hs.sum_bytes()
+        clab := "client finished"
+        parse_finished(fb, &ms, &clab, &th) >>>
+        hs.write(&fpt)
+
+        ccs := ccs_rec(ver)
+        io_write(c, ccs) >>>
+        th2 := hs.sum_bytes()
+        slab := "server finished"
+        fin := make_finished(&ms, &slab, &th2)
+        erec := rec_seal_fast(suite, &wcip, &wgcm, &wiv, &wmac, 0, REC_HS, ver, &fin) >>>
+        io_write(c, erec) >>>
+    }
+
+    c.handshake_complete = true
+    c.cipher_suite = suite
+    c.server_name = server_name
+    c.peer_sign_cert = peer_sign_cert
+    c.peer_enc_cert = peer_enc_cert
+    c.ver = ver
+    c.wkey = wkey
+    c.rkey = rkey
+    c.wiv = wiv
+    c.riv = riv
+    c.wmac = wmac
+    c.rmac = rmac
+    c.wcip = wcip
+    c.rcip = rcip
+    c.wgcm = wgcm
+    c.rgcm = rgcm
+    c.wseq = 1
+    c.rseq = 1
+    c.sent_close = 0
+    << 0
+}
+
+fn client_impl(c $&Conn, cfg &Config, roots &x509.CertPool, check_roots bool) int {
+    if !cfg.insecure_skip_verify && !cfg.allow_self_signed && (!check_roots || roots.certs.len == 0) {
+        >> errors.new("crypto/gmtls: empty root pool")
+    }
+    suite := suite_of(cfg) >>>
+    if is_ecdhe(suite) {
+        << client_ecdhe_roots(c, cfg, suite, roots, check_roots)
+    }
+    ver := VERSION_GMTLS11
+    skip := cfg.insecure_skip_verify
+    allow_self := cfg.allow_self_signed
+    name := cfg.server_name + ""
+    cr := make_random() >>>
+    ch := make_client_hello(ver, &cr, suite, &name)
+    rec := rec_wrap(REC_HS, ver, &ch) >>>
+    io_write(c, rec) >>>
+    $hs := sm3.new()
+    hs.write(&ch)
+
+    shf := read_hs_frag(c) >>>
+    sht := parse_hs(&shf) >>>
+    if sht != HS_SH {
+        >> errors.new("crypto/gmtls: expected server hello")
+    }
+    shb := hs_body(&shf) >>>
+    sr := parse_server_hello(shb, suite) >>>
+    hs.write(&shf)
+
+    cf := read_hs_frag(c) >>>
+    ct := parse_hs(&cf) >>>
+    if ct != HS_CERT {
+        >> errors.new("crypto/gmtls: expected certificate")
+    }
+    cb := hs_body(&cf) >>>
+    certs := parse_two_certs(cb) >>>
+    hs.write(&cf)
+    sign_der := certs[0] + ""
+    enc_der := certs[1] + ""
+    maybe_verify_cert_roots(&sign_der, roots, skip, check_roots, allow_self) >>>
+    maybe_verify_cert_roots(&enc_der, roots, skip, check_roots, allow_self) >>>
+    verify_server_name(&sign_der, &name, skip) >>>
+    sign_pub := cert_pub(&sign_der) >>>
+    enc_pub := cert_pub(&enc_der) >>>
+
+    kf := read_hs_frag(c) >>>
+    kt := parse_hs(&kf) >>>
+    if kt != HS_SKE {
+        >> errors.new("crypto/gmtls: expected server key exchange")
+    }
+    kbod := hs_body(&kf) >>>
+    parse_ske(kbod, &cr, &sr, &enc_der, &sign_pub) >>>
+    hs.write(&kf)
+
+    df := read_hs_frag(c) >>>
+    dt := parse_hs(&df) >>>
+    if dt != HS_SHD {
+        >> errors.new("crypto/gmtls: expected server hello done")
+    }
+    hs.write(&df)
+
+    pms := make_pms(ver) >>>
+    cke := make_cke(&enc_pub, &pms) >>>
+    crec := rec_wrap(REC_HS, ver, &cke) >>>
+    io_write(c, crec) >>>
+    hs.write(&cke)
+
+    << finish_handshake(c, $&hs, true, suite, ver, &pms, &cr, &sr, name, sign_der, enc_der) >>>
+}
+
+fn client_run(conn $&Conn, cfg &Config) int {
+    if cfg.insecure_skip_verify || cfg.allow_self_signed {
+        empty := x509.new_cert_pool()
+        << client_impl(conn, cfg, &empty, false) >>>
+    }
+    sys_roots := x509.system_cert_pool()
+    << client_impl(conn, cfg, &sys_roots, true) >>>
+}
+
+pub fn client(c net.PipeConn, cfg &Config) Conn {
+    $conn := empty_pipe_conn(c)
+    _ := client_run($&conn, cfg) >>>
+    << conn
+}
+
+pub fn client_with_roots(c net.PipeConn, cfg &Config, roots &x509.CertPool) Conn {
+    $conn := empty_pipe_conn(c)
+    _ := client_impl($&conn, cfg, roots, true) >>>
+    << conn
+}
+
+pub fn client_conn(c net.Conn, cfg &Config) Conn {
+    $conn := empty_net_conn(c)
+    _ := client_run($&conn, cfg) >>>
+    << conn
+}
+
+pub fn client_conn_with_roots(c net.Conn, cfg &Config, roots &x509.CertPool) Conn {
+    $conn := empty_net_conn(c)
+    _ := client_impl($&conn, cfg, roots, true) >>>
+    << conn
+}
+
+pub fn dial(addr string, cfg &Config) Conn {
+    nc := net.dial_to("tcp", addr) >>>
+    $conn := empty_net_conn(nc)
+    client_run($&conn, cfg) >>> (err) {
+        nc2 := $&conn.nc
+        nc2.close() >>> (cerr) { >> err }
+        >> err
+    }
+    << conn
+}
+
+pub fn dial_with_roots(addr string, cfg &Config, roots &x509.CertPool) Conn {
+    nc := net.dial_to("tcp", addr) >>>
+    $conn := empty_net_conn(nc)
+    client_impl($&conn, cfg, roots, true) >>> (err) {
+        nc2 := $&conn.nc
+        nc2.close() >>> (cerr) { >> err }
+        >> err
+    }
+    << conn
+}
+
+fn server_impl(c $&Conn, cfg &Config, roots &x509.CertPool, check_roots bool) int {
+    suite := suite_of(cfg) >>>
+    if is_ecdhe(suite) {
+        if !cfg.insecure_skip_verify && !cfg.allow_self_signed && (!check_roots || roots.certs.len == 0) {
+            >> errors.new("crypto/gmtls: empty root pool")
+        }
+        << server_ecdhe_roots(c, cfg, suite, roots, check_roots)
+    }
+    ver := VERSION_GMTLS11
+    sign_der := decode_sm2_cert(&cfg.sign_cert) >>>
+    enc_der := decode_sm2_cert(&cfg.enc_cert) >>>
+    sign_key := decode_sm2_key(&cfg.sign_key) >>>
+    enc_key := decode_sm2_key(&cfg.enc_key) >>>
+    if sign_der.len == 0 || enc_der.len == 0 || sign_key.len != 32 || enc_key.len != 32 {
+        >> errors.new("crypto/gmtls: server needs dual SM2 certificates and keys")
+    }
+
+    chf := read_hs_frag(c) >>>
+    cht := parse_hs(&chf) >>>
+    if cht != HS_CH {
+        >> errors.new("crypto/gmtls: expected client hello")
+    }
+    chb := hs_body(&chf) >>>
+    hello := parse_client_hello(chb, suite) >>>
+    cr := hello[0] + ""
+    sni := hello[1] + ""
+    $hs := sm3.new()
+    hs.write(&chf)
+
+    sr := make_random() >>>
+    sh := make_server_hello(ver, &sr, suite)
+    io_write(c, rec_wrap(REC_HS, ver, &sh) >>>) >>>
+    hs.write(&sh)
+
+    cert := make_certificate(&sign_der, &enc_der)
+    io_write(c, rec_wrap(REC_HS, ver, &cert) >>>) >>>
+    hs.write(&cert)
+
+    ske := make_ske(&cr, &sr, &enc_der, &sign_key) >>>
+    io_write(c, rec_wrap(REC_HS, ver, &ske) >>>) >>>
+    hs.write(&ske)
+
+    shd := make_shd()
+    io_write(c, rec_wrap(REC_HS, ver, &shd) >>>) >>>
+    hs.write(&shd)
+
+    ckf := read_hs_frag(c) >>>
+    ckt := parse_hs(&ckf) >>>
+    if ckt != HS_CKE {
+        >> errors.new("crypto/gmtls: expected client key exchange")
+    }
+    ckb := hs_body(&ckf) >>>
+    pms := parse_cke(ckb, &enc_key) >>>
+    hs.write(&ckf)
+
+    << finish_handshake(c, $&hs, false, suite, ver, &pms, &cr, &sr, sni, "", "") >>>
+}
+
+fn server_run(conn $&Conn, cfg &Config) int {
+    suite := suite_of(cfg) >>>
+    if !is_ecdhe(suite) || cfg.insecure_skip_verify || cfg.allow_self_signed {
+        empty := x509.new_cert_pool()
+        << server_impl(conn, cfg, &empty, false) >>>
+    }
+    sys_roots := x509.system_cert_pool()
+    << server_impl(conn, cfg, &sys_roots, true) >>>
+}
+
+pub fn server(c net.PipeConn, cfg &Config) Conn {
+    $conn := empty_pipe_conn(c)
+    _ := server_run($&conn, cfg) >>>
+    << conn
+}
+
+pub fn server_with_roots(c net.PipeConn, cfg &Config, roots &x509.CertPool) Conn {
+    $conn := empty_pipe_conn(c)
+    _ := server_impl($&conn, cfg, roots, true) >>>
+    << conn
+}
+
+pub fn server_conn(c net.Conn, cfg &Config) Conn {
+    $conn := empty_net_conn(c)
+    _ := server_run($&conn, cfg) >>>
+    << conn
+}
+
+pub fn server_conn_with_roots(c net.Conn, cfg &Config, roots &x509.CertPool) Conn {
+    $conn := empty_net_conn(c)
+    _ := server_impl($&conn, cfg, roots, true) >>>
+    << conn
+}
+
+pub fn (c $&Conn) write(data &string) int {
+    if !c.handshake_complete {
+        >> errors.new("crypto/gmtls: handshake not complete")
+    }
+    if data.len == 0 {
+        << 0
+    }
+    wiv := c.wiv + ""
+    wmac := c.wmac + ""
+    ver := c.ver
+    suite := c.cipher_suite
+    if data.len <= MAX_PLAINTEXT_LEN {
+        seq := c.wseq
+        check_seq_limit(seq) >>>
+        rec := rec_seal_fast(suite, &c.wcip, &c.wgcm, &wiv, &wmac, seq, REC_APP, ver, data) >>>
+        io_write(c, rec) >>>
+        c.wseq = c.wseq + 1
+        << data.len
+    }
+    $off := 0
+    while off < data.len {
+        $end := off + MAX_PLAINTEXT_LEN
+        if end > data.len {
+            end = data.len
+        }
+        chunk := slice_copy(data, off, end) >>>
+        seq := c.wseq
+        check_seq_limit(seq) >>>
+        rec := rec_seal_fast(suite, &c.wcip, &c.wgcm, &wiv, &wmac, seq, REC_APP, ver, &chunk) >>>
+        io_write(c, rec) >>>
+        c.wseq = c.wseq + 1
+        off = end
+    }
+    << data.len
+}
+
+pub fn (c $&Conn) read() string {
+    if !c.handshake_complete {
+        >> errors.new("crypto/gmtls: handshake not complete")
+    }
+    riv := c.riv + ""
+    rmac := c.rmac + ""
+    seq := c.rseq
+    check_seq_limit(seq) >>>
+    suite := c.cipher_suite
+    raw := io_read_rec(c) >>>
+    typ := parse_rec(&raw) >>>
+    if rec_ver(&raw) != c.ver {
+        >> errors.new("crypto/gmtls: record version")
+    }
+    if typ == REC_ALERT {
+        pt := rec_open_fast(suite, &c.rcip, &c.rgcm, &riv, &rmac, seq, raw) >>>
+        c.rseq = c.rseq + 1
+        if alert_is_close(&pt) {
+            << ""
+        }
+        >> errors.new("crypto/gmtls: alert")
+    }
+    if typ != REC_APP {
+        >> errors.new("crypto/gmtls: expected application data")
+    }
+    pt := rec_open_fast(suite, &c.rcip, &c.rgcm, &riv, &rmac, seq, raw) >>>
+    c.rseq = c.rseq + 1
+    << pt + ""
+}
+
+pub fn (c $&Conn) close() int {
+    if !c.handshake_complete {
+        >> errors.new("crypto/gmtls: handshake not complete")
+    }
+    if c.sent_close == 0 {
+        wiv := c.wiv + ""
+        wmac := c.wmac + ""
+        seq := c.wseq
+        check_seq_limit(seq) >>>
+        ver := c.ver
+        suite := c.cipher_suite
+        body := close_notify_body()
+        rec := rec_seal_fast(suite, &c.wcip, &c.wgcm, &wiv, &wmac, seq, REC_ALERT, ver, &body) >>>
+        io_write(c, rec) >>>
+        c.wseq = c.wseq + 1
+        c.sent_close = 1
+    }
+    if c.kind == 1 {
+        nc_ref := &c.nc
+        if !nc_ref.is_closed() {
+            nc := $&c.nc
+            nc.close() >>>
+        }
+    }
+    << 0
+}
