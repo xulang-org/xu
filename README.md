@@ -10,6 +10,10 @@ Official repository for the **Xu** programming language.
 - Website: [xulang.org](https://xulang.org)
 - Archived beta codebase (read-only): [github.com/xulang-org/xu-beta](https://github.com/xulang-org/xu-beta)
 
+## References & Acknowledgments
+
+Xu builds on foundational research across programming languages, compilers, systems, cryptography, algorithms, and machine learning. See [REFERENCES.md](REFERENCES.md) for the full bibliography of papers, standards, and technical reports (audited and updated before every release).
+
 ## License
 
 Licensed under the [Xu Commercial License 1.0](LICENSE) (`SPDX-License-Identifier: LicenseRef-Xu-Commercial-1.0`).
