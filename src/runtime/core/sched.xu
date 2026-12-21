@@ -170,10 +170,12 @@ const MT_M_OFF = 5376
 const MT_RQ_CAP = 256
 const MT_RQ_MASK = 255
 const MT_RQ_HALF = 128
-// Per-M record (1536 bytes = 12 x 128B cache lines, zero false sharing between Ms
+// Per-M record (1024 bytes = 8 x 128B cache lines, zero false sharing between Ms
 // and distinct 128B cache lines for Chase-Lev deque head (top) and tail (bottom)).
 // Offsets 0 and 8 are read directly by __xu_thread_entry(arg).
-const MT_M_STRIDE = 1536
+const MT_M_STRIDE = 1024
+const MT_MCACHE_OFF = MT_M_OFF + MT_MAX_M * MT_M_STRIDE
+const MT_MCACHE_STRIDE = 512
 const MT_M_GLOBALS = 0
 const MT_M_WID = 8
 const MT_M_G0 = 16
@@ -189,10 +191,10 @@ const MT_M_RAND = 112
 const MT_M_TICK = 120
 const MT_M_RQ_HEAD = 768
 const MT_M_RQ_TAIL = 896
-const MT_M_MCACHE_CUR = 128
-const MT_M_MCACHE_END = 136
-const MT_M_MCACHE_FREE = 1024
-const MT_M_MCACHE_CNT = 1224
+const MT_M_MCACHE_CUR = 0
+const MT_M_MCACHE_END = 8
+const MT_M_MCACHE_FREE = 16
+const MT_M_MCACHE_CNT = 216
 const MT_M_FFI_BLK = 320
 const MT_M_TLS_SELF = 520
 const MT_M_CTID = 528
@@ -220,6 +222,20 @@ const PARK_CHAN_SEND = 6
 const PARK_CHAN_RECV = 7
 const PARK_CHAN_UNBUF = 8
 const PARK_DRAIN_YIELD = 9
+
+fn mcache_slot(mt int, wid int) int {
+    << mt + MT_MCACHE_OFF + wid * MT_MCACHE_STRIDE
+}
+fn rt_mcache_current() int {
+    if !rt_mt_active() { << 0 }
+    s := gword(G_SCHED)
+    if s == 0 { << 0 }
+    mt := ld(s + S_MT_STATE)
+    if mt == 0 { << 0 }
+    ms := current_ms_strict(mt)
+    if ms == 0 { << 0 }
+    << mt + MT_MCACHE_OFF + ((ms - mt - MT_M_OFF) >> 1)
+}
 
 fn ld(addr int) int {
     << rt_load(addr, 8)
@@ -911,6 +927,51 @@ fn chan_notify_epoch_mt(s int, mt int, wid int) {
     }
 }
 
+fn gfree_refill_locked(s int, ms int, g_head_off int, head_off int, cnt_off int, is_full bool, limit int) int {
+    spin_lock(G_SCHED_LOCK)
+    t := ld(s + g_head_off)
+    if t != 0 {
+        st(s + g_head_off, ld(t + T_NEXT))
+        if is_full { st(s + S_FREE_COUNT, ld(s + S_FREE_COUNT) - 1) }
+        st(t + T_NEXT, 0)
+        if ms != 0 {
+            $moved := 0
+            while moved < limit {
+                x := ld(s + g_head_off)
+                if x == 0 { <- }
+                st(s + g_head_off, ld(x + T_NEXT))
+                if is_full { st(s + S_FREE_COUNT, ld(s + S_FREE_COUNT) - 1) }
+                st(x + T_NEXT, ld(ms + head_off))
+                st(ms + head_off, x)
+                st(ms + cnt_off, ld(ms + cnt_off) + 1)
+                moved += 1
+            }
+        }
+    }
+    spin_unlock(G_SCHED_LOCK)
+    << t
+}
+
+fn gfree_spill_batch(ms int, head_off int, cnt_off int, cnt int, limit int, out_tail $&int, out_cnt $&int) int {
+    $spill_head := 0
+    $spill_tail := 0
+    $spill_cnt := 0
+    $cur := ld(ms + head_off)
+    while spill_cnt < limit && cur != 0 {
+        nx := ld(cur + T_NEXT)
+        st(cur + T_NEXT, spill_head)
+        if spill_tail == 0 { spill_tail = cur }
+        spill_head = cur
+        cur = nx
+        spill_cnt += 1
+    }
+    st(ms + head_off, cur)
+    st(ms + cnt_off, cnt - spill_cnt)
+    *out_tail = spill_tail
+    *out_cnt = spill_cnt
+    << spill_head
+}
+
 // Per-M gfree task/stack cache.
 fn gfree_pop_mt(s int, mt int, wid int, tier int) int {
     $g_head_off := S_FREE
@@ -927,49 +988,16 @@ fn gfree_pop_mt(s int, mt int, wid int, tier int) int {
             head_off = MT_M_MED_FREE_HEAD
             cnt_off = MT_M_MED_FREE_CNT
         }
-        $t := ld(ms + head_off)
+        t := ld(ms + head_off)
         if t != 0 {
             st(ms + head_off, ld(t + T_NEXT))
             st(ms + cnt_off, ld(ms + cnt_off) - 1)
             st(t + T_NEXT, 0)
             << t
         }
-        spin_lock(G_SCHED_LOCK)
-        t = ld(s + g_head_off)
-        if t != 0 {
-            st(s + g_head_off, ld(t + T_NEXT))
-            if tier == STACK_TIER_FULL {
-                st(s + S_FREE_COUNT, ld(s + S_FREE_COUNT) - 1)
-            }
-            st(t + T_NEXT, 0)
-            $moved := 0
-            while moved < MT_M_GFREE_BATCH - 1 {
-                x := ld(s + g_head_off)
-                if x == 0 { <- }
-                st(s + g_head_off, ld(x + T_NEXT))
-                if tier == STACK_TIER_FULL {
-                    st(s + S_FREE_COUNT, ld(s + S_FREE_COUNT) - 1)
-                }
-                st(x + T_NEXT, ld(ms + head_off))
-                st(ms + head_off, x)
-                st(ms + cnt_off, ld(ms + cnt_off) + 1)
-                moved += 1
-            }
-        }
-        spin_unlock(G_SCHED_LOCK)
-        << t
+        << gfree_refill_locked(s, ms, g_head_off, head_off, cnt_off, tier == STACK_TIER_FULL, MT_M_GFREE_BATCH - 1)
     }
-    spin_lock(G_SCHED_LOCK)
-    t := ld(s + g_head_off)
-    if t != 0 {
-        st(s + g_head_off, ld(t + T_NEXT))
-        if tier == STACK_TIER_FULL {
-            st(s + S_FREE_COUNT, ld(s + S_FREE_COUNT) - 1)
-        }
-        st(t + T_NEXT, 0)
-    }
-    spin_unlock(G_SCHED_LOCK)
-    << t
+    << gfree_refill_locked(s, 0, g_head_off, 0, 0, tier == STACK_TIER_FULL, 0)
 }
 
 fn gfree_push_mt(s int, mt int, wid int, pt int) {
@@ -1033,20 +1061,9 @@ fn gfree_push_mt(s int, mt int, wid int, pt int) {
     if cnt <= MT_M_GFREE_MAX {
         <<
     }
-    $spill_head := 0
     $spill_tail := 0
     $spill_cnt := 0
-    $cur := ld(ms + head_off)
-    while spill_cnt < MT_M_GFREE_BATCH && cur != 0 {
-        nx := ld(cur + T_NEXT)
-        st(cur + T_NEXT, spill_head)
-        if spill_tail == 0 { spill_tail = cur }
-        spill_head = cur
-        cur = nx
-        spill_cnt += 1
-    }
-    st(ms + head_off, cur)
-    st(ms + cnt_off, cnt - spill_cnt)
+    spill_head := gfree_spill_batch(ms, head_off, cnt_off, cnt, MT_M_GFREE_BATCH, $&spill_tail, $&spill_cnt)
     if spill_cnt == 0 { << }
     if tier == STACK_TIER_FULL {
         $sc := spill_head
