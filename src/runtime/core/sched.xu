@@ -1010,6 +1010,45 @@ fn gfree_evict_list(head int) {
     }
 }
 
+fn gfree_push_global_locked(s int, head int, tail int, cnt int, g_head_off int, is_full bool) int {
+    $evict_head := 0
+    os := xu_target_os()
+    can_evict := is_full && !xuos_stack_slab_enabled() && (os == OS_LINUX || os == OS_MACOS || os == OS_WINDOWS || os == OS_XUOS)
+    spin_lock(G_SCHED_LOCK)
+    if is_full {
+        $gcnt := ld(s + S_FREE_COUNT) + cnt
+        if can_evict {
+            lim := task_stack_cache_limit()
+            while gcnt > lim {
+                old := ld(s + S_FREE)
+                if old == 0 { <- }
+                st(s + S_FREE, ld(old + T_NEXT))
+                st(old + T_NEXT, evict_head)
+                evict_head = old
+                gcnt -= 1
+            }
+        }
+        st(s + S_FREE_COUNT, gcnt)
+    }
+    st(tail + T_NEXT, ld(s + g_head_off))
+    st(s + g_head_off, head)
+    spin_unlock(G_SCHED_LOCK)
+    << evict_head
+}
+
+fn mt_wake_m0_seq(mt int, wid int) {
+    _ := atomic_add(c_ptr(mt + MT_M0_WAKE_SEQ), 1)
+    mt_wake_m0_if_sleeping(mt, wid)
+}
+
+fn mt_finish_drain_locked(mt int, wid int) {
+    atomic_store(c_ptr(mt + MT_DRAIN_WAITER), 0)
+    atomic_store(c_ptr(mt + MT_MAIN_READY), 1)
+    _ := atomic_add(c_ptr(mt + MT_M0_WAKE_SEQ), 1)
+    spin_unlock(G_SCHED_LOCK)
+    mt_wake_m0_if_sleeping(mt, wid)
+}
+
 fn gfree_push_mt(s int, mt int, wid int, pt int) {
     args := ld(pt + T_ARGS)
     if args != 0 && args != s + S_EMPTY_ARGS {
@@ -1033,27 +1072,9 @@ fn gfree_push_mt(s int, mt int, wid int, pt int) {
         if tier == STACK_TIER_FULL {
             sched_stack_shrink_task(s, pt)
         }
-        $evict_t := 0
-        spin_lock(G_SCHED_LOCK)
-        if tier != STACK_TIER_FULL {
-            st(pt + T_NEXT, ld(s + g_head_off))
-            st(s + g_head_off, pt)
-        } else {
-            $head := ld(s + S_FREE)
-            cached := ld(s + S_FREE_COUNT)
-            os := xu_target_os()
-            if cached >= task_stack_cache_limit() && head != 0 && !xuos_stack_slab_enabled() && (os == OS_LINUX || os == OS_MACOS || os == OS_WINDOWS || os == OS_XUOS) {
-                evict_t = head
-                head = ld(head + T_NEXT)
-            } else {
-                st(s + S_FREE_COUNT, cached + 1)
-            }
-            st(pt + T_NEXT, head)
-            st(s + S_FREE, pt)
-        }
-        spin_unlock(G_SCHED_LOCK)
+        st(pt + T_NEXT, 0)
+        evict_t := gfree_push_global_locked(s, pt, pt, 1, g_head_off, tier == STACK_TIER_FULL)
         if evict_t != 0 {
-            st(evict_t + T_NEXT, 0)
             gfree_evict_list(evict_t)
         }
         <<
@@ -1082,28 +1103,7 @@ fn gfree_push_mt(s int, mt int, wid int, pt int) {
             sc = ld(sc + T_NEXT)
         }
     }
-    $evict_head := 0
-    os := xu_target_os()
-    can_evict := tier == STACK_TIER_FULL && !xuos_stack_slab_enabled() && (os == OS_LINUX || os == OS_MACOS || os == OS_WINDOWS || os == OS_XUOS)
-    spin_lock(G_SCHED_LOCK)
-    st(spill_tail + T_NEXT, ld(s + g_head_off))
-    st(s + g_head_off, spill_head)
-    if tier == STACK_TIER_FULL {
-        $gcnt := ld(s + S_FREE_COUNT) + spill_cnt
-        if can_evict {
-            lim := task_stack_cache_limit()
-            while gcnt > lim {
-                old := ld(s + S_FREE)
-                if old == 0 { <- }
-                st(s + S_FREE, ld(old + T_NEXT))
-                st(old + T_NEXT, evict_head)
-                evict_head = old
-                gcnt -= 1
-            }
-        }
-        st(s + S_FREE_COUNT, gcnt)
-    }
-    spin_unlock(G_SCHED_LOCK)
+    evict_head := gfree_push_global_locked(s, spill_head, spill_tail, spill_cnt, g_head_off, tier == STACK_TIER_FULL)
     if evict_head != 0 {
         gfree_evict_list(evict_head)
     }
@@ -1201,11 +1201,7 @@ fn sched_m_loop(wid int) {
                 if atomic_load(c_ptr(mt + MT_DRAIN_WAITER)) != 0 && new_nt <= 1 {
                     spin_lock(G_SCHED_LOCK)
                     if atomic_load(c_ptr(mt + MT_DRAIN_WAITER)) != 0 && atomic_load(c_ptr(s + S_NTASKS)) <= 1 {
-                        atomic_store(c_ptr(mt + MT_DRAIN_WAITER), 0)
-                        atomic_store(c_ptr(mt + MT_MAIN_READY), 1)
-                        _ := atomic_add(c_ptr(mt + MT_M0_WAKE_SEQ), 1)
-                        spin_unlock(G_SCHED_LOCK)
-                        mt_wake_m0_if_sleeping(mt, wid)
+                        mt_finish_drain_locked(mt, wid)
                     } else {
                         spin_unlock(G_SCHED_LOCK)
                     }
@@ -1331,8 +1327,7 @@ fn sched_m_loop(wid int) {
                 }
             }
             if wid > 0 && atomic_load(c_ptr(mt + MT_MAIN_READY)) != 0 && ((atomic_load(c_ptr(mt + MT_IDLE_MASK)) & 1) != 0 || netpoll_blocking_wid(s) == 0) {
-                _ := atomic_add(c_ptr(mt + MT_M0_WAKE_SEQ), 1)
-                mt_wake_m0_if_sleeping(mt, wid)
+                mt_wake_m0_seq(mt, wid)
             }
             rt_syscall(SYS_TASK_SWITCH, g0, nx, 0, 0, 0, 0)
             ->
@@ -1387,11 +1382,7 @@ fn sched_m_loop(wid int) {
         if atomic_load(c_ptr(mt + MT_DRAIN_WAITER)) != 0 {
             nt := atomic_load(c_ptr(s + S_NTASKS))
             if sched_drain_ready(s, mt, nt, 0) {
-                atomic_store(c_ptr(mt + MT_DRAIN_WAITER), 0)
-                atomic_store(c_ptr(mt + MT_MAIN_READY), 1)
-                _ := atomic_add(c_ptr(mt + MT_M0_WAKE_SEQ), 1)
-                spin_unlock(G_SCHED_LOCK)
-                mt_wake_m0_if_sleeping(mt, wid)
+                mt_finish_drain_locked(mt, wid)
                 ->
             }
         }
@@ -1477,17 +1468,11 @@ pub fn task_block() {
     if ld(s + S_NBLOCKED) + wcnt >= ld(s + S_NTASKS) && ld(s + S_DRAIN) == 0 {
         if wcnt > 0 {
             netpoll_poll_st(s, true)
-            queue_push(s, t)
-            switch_to(t, sched_pop_next(s))
-            <<
-        }
-        if rt_signal_has_waiters() {
+        } else if rt_signal_has_waiters() {
             rt_signal_poll(4294967295) // INFINITE
-            queue_push(s, t)
-            switch_to(t, sched_pop_next(s))
-            <<
+        } else {
+            fatal_deadlock()
         }
-        fatal_deadlock()
     }
     queue_push(s, t)
     switch_to(t, sched_pop_next(s))
@@ -1498,17 +1483,8 @@ fn reset_reused_task(t int, tier int) {
     st(t + T_PREV, 0)
     st(t + T_NEXT, 0)
     st(t + T_EPOCH, 0)
-    st(t + T_WAIT_FD, 0)
-    st(t + T_WAIT_EVENTS, 0)
-    st(t + T_WAIT_REVENTS, 0)
-    st(t + T_WAIT_DEADLINE, 0)
-    st(t + T_WAIT_NEXT, 0)
+    mem_zero(t + T_WAIT_FD, 88)
     st(t + T_IS_TINY, tier)
-    st(t + T_SEEN_EPOCH, 0)
-    st(t + T_WAIT_MINE, 0)
-    st(t + T_WAIT_CH_NEXT, 0)
-    st(t + T_TIMER_IDX, 0)
-    st(t + T_WAIT_DIR, 0)
 }
 
 // Pop a recycled task slot or allocate a fresh task record + stack.
