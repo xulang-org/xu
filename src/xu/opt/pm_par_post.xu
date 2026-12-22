@@ -9,12 +9,81 @@
 #xu/mir
 #xu/rtabi
 
-const PAR_POST_MIN_FNS = 64
-const PAR_POST_MAX_WORKERS = 4
+const PAR_POST_MIN_FNS = 4
+const PAR_POST_MIN_INSTRS = 512
+const PAR_POST_MAX_WORKERS = 8
 
 struct ParPostItem {
     fi int
     mf mir.MFn
+}
+
+struct ParUnrollItem {
+    fi int
+    fu_any bool
+    mf mir.MFn
+}
+
+struct ParUnrollBatch {
+    cfg PipelineConfig
+    gvn_w GvnWork
+    items []ParUnrollItem
+}
+
+struct ParUnrollOutBatch {
+    items []ParUnrollItem
+}
+
+// LPT (Longest Processing Time first) greedy bucket assignment: sorts eligible
+// function indices by descending `instrs.len` (stable tie-break by `fi`) and
+// assigns each to the currently lightest worker bucket.
+fn pm_par_lpt_buckets(mir_unit &mir.Mir, eligible &[]int, nworkers int) [][]int {
+    $order := []int{}
+    $lens := []int{}
+    for i in 0:eligible.len {
+        fi := eligible[i]
+        order.push(fi)
+        lens.push(mir_unit.fns[fi].instrs.len)
+    }
+    // Insertion sort descending by lens (small n typically, deterministic stable).
+    for i in 1:order.len {
+        kv_fi := order[i]
+        kv_len := lens[i]
+        $j := i - 1
+        while j >= 0 && lens[j] < kv_len {
+            order[j + 1] = order[j]
+            lens[j + 1] = lens[j]
+            j -= 1
+        }
+        order[j + 1] = kv_fi
+        lens[j + 1] = kv_len
+    }
+    $buckets := [][]int{}
+    $loads := []int{}
+    for _ in 0:nworkers {
+        buckets.push([]int{})
+        loads.push(0)
+    }
+    for i in 0:order.len {
+        $best := 0
+        for w in 1:nworkers {
+            if loads[w] < loads[best] { best = w }
+        }
+        buckets[best].push(order[i])
+        loads[best] = loads[best] + lens[i]
+    }
+    << buckets
+}
+
+fn pm_par_eligible_ok(mir_unit &mir.Mir, eligible &[]int) bool {
+    if eligible.len >= PAR_POST_MIN_FNS { << true }
+    if eligible.len < 2 { << false }
+    $tot := 0
+    for i in 0:eligible.len {
+        tot += mir_unit.fns[eligible[i]].instrs.len
+        if tot >= PAR_POST_MIN_INSTRS { << true }
+    }
+    << false
 }
 
 struct ParPostBatch {
@@ -61,6 +130,10 @@ fn pm_post_dfe_part2_fn(
     has_wfd bool,
     do_vec bool
 ) {
+    if cfg.opt64 && (cfg.is_arm64 || cfg.is_x64) && pm_fn_has_backedge(f) && opt_bit_scan_loops(f) {
+        simplify_cfg(f)
+        pm_par_fold_gvn(cfg, f, fold_w, gvn_w, true)
+    }
     if cfg.opt64 {
         if cfg.do_unroll && cfg.do_licm && opt_fuse_adj_counted_loops(f, licm_w, fold_w, gvn_w, cfg.do_gvn, cfg.do_locals) {
             pm_par_fold_ptr_offs(cfg, f)
@@ -179,27 +252,20 @@ fn pm_run_post_dfe_part2_par(
         if fi < fn_hit.len && fn_hit[fi] { -> }
         eligible.push(fi)
     }
-    if eligible.len < PAR_POST_MIN_FNS {
+    if !pm_par_eligible_ok(mir_unit, &eligible) {
         << false
     }
-    $nworkers := pm.cfg.jobs
-    if nworkers > eligible.len {
-        nworkers = eligible.len
-    }
-    if nworkers > PAR_POST_MAX_WORKERS {
-        nworkers = PAR_POST_MAX_WORKERS
-    }
+    nworkers := pm_par_pick_workers(mir_unit, &eligible, pm.cfg.jobs)
     if nworkers <= 1 {
         << false
     }
+    buckets := pm_par_lpt_buckets(mir_unit, &eligible, nworkers)
     out_ch := chan ParPostOutBatch{cap: nworkers}
     for wid in 0:nworkers {
         $items := []ParPostItem{}
-        $ei := wid
-        while ei < eligible.len {
-            fi := eligible[ei]
+        for ei in 0:buckets[wid].len {
+            fi := buckets[wid][ei]
             items.push(ParPostItem{fi: fi, mf: ~mir_unit.fns[fi]})
-            ei += nworkers
         }
         $w_gvn := gvn_work_clone_effects(&pm.gvn_w)
         $w_cfg := ~pm.cfg
@@ -220,4 +286,1665 @@ fn pm_run_post_dfe_part2_par(
         }
     }
     << true
+}
+
+fn pm_mid_full_unroll_fn(
+    cfg &PipelineConfig,
+    f $&mir.MFn,
+    fold_w $&FoldWork,
+    gvn_w $&GvnWork,
+    licm_w $&LicmWork
+) bool {
+    $fu_any := false
+    $has_be := pm_fn_has_backedge(f)
+    if has_be {
+        for _ in 0:2 {
+            if !opt_unswitch_inv_loop(f) { <- }
+            fu_any = true
+            opt_fold_with(f, fold_w)
+            simplify_cfg(f)
+        }
+    }
+    if opt_const_slice_fold(f) {
+        fu_any = true
+        pm_par_fold_gvn(cfg, f, fold_w, gvn_w, true)
+    }
+    if cfg.is_arm64 || cfg.is_x64 {
+        $pre_fu_swar := false
+        if opt_const_ascii_swar_match(f) { pre_fu_swar = true }
+        if opt_const_str_copy_wide_ex(f, 9) { pre_fu_swar = true }
+        if pre_fu_swar {
+            fu_any = true
+            pm_par_fold_gvn(cfg, f, fold_w, gvn_w, true)
+        }
+    }
+    $fu_gvn_fresh := false
+    if has_be {
+        for _ in 0:3 {
+            $r_chg := false
+            $batch_chg := false
+            for _ in 0:16 {
+                $step_fu := opt_full_unroll_small_dbg_arch(f, cfg.debug_full, cfg.is_x64)
+                if !step_fu {
+                    step_fu = opt_unroll_geom_shift_loops(f)
+                }
+                if !step_fu {
+                    step_fu = opt_unroll_const_step_loops(f)
+                }
+                if !step_fu { <- }
+                r_chg = true
+                batch_chg = true
+                fu_any = true
+                fu_gvn_fresh = false
+                opt_fold_with(f, fold_w)
+                simplify_cfg(f)
+            }
+            if batch_chg {
+                if cfg.do_locals { _ := opt_locals(f) }
+                pm_par_fold_gvn(cfg, f, fold_w, gvn_w, true)
+                fu_gvn_fresh = true
+            }
+            for _ in 0:6 {
+                if !opt_fold_loop_iv_vrp(f) { <- }
+                r_chg = true
+                fu_any = true
+                if cfg.do_locals { _ := opt_locals(f) }
+                pm_par_fold_gvn(cfg, f, fold_w, gvn_w, true)
+                fu_gvn_fresh = true
+            }
+            $span_chg := false
+            for _ in 0:8 {
+                if !opt_unroll_const_span_inner(f) { <- }
+                span_chg = true
+                r_chg = true
+                fu_any = true
+                fu_gvn_fresh = false
+                opt_fold_with(f, fold_w)
+                simplify_cfg(f)
+            }
+            if span_chg {
+                if cfg.do_locals { _ := opt_locals(f) }
+                _ := opt_dse_block_stores(f)
+                pm_par_fold_gvn(cfg, f, fold_w, gvn_w, true)
+                fu_gvn_fresh = true
+            }
+            if (batch_chg || span_chg) && opt_const_slice_fold(f) {
+                r_chg = true
+                fu_any = true
+                pm_par_fold_gvn(cfg, f, fold_w, gvn_w, true)
+                fu_gvn_fresh = true
+            }
+            if !r_chg { <- }
+        }
+    }
+    if fu_any || has_be {
+        if !fu_any && cfg.do_locals && opt_locals(f) {
+            pm_par_fold_gvn(cfg, f, fold_w, gvn_w, true)
+            fu_gvn_fresh = true
+        }
+        if !fu_gvn_fresh && cfg.do_gvn && opt_gvn_with(f, gvn_w) {
+            opt_fold_with(f, fold_w)
+            simplify_cfg(f)
+        }
+        if opt_dse_block_stores(f) {
+            opt_fold_with(f, fold_w)
+        }
+        if pm_fn_has_backedge(f) {
+            for _ in 0:2 {
+                if !opt_unswitch_inv_loop(f) { <- }
+                opt_fold_with(f, fold_w)
+                simplify_cfg(f)
+            }
+            if cfg.do_licm {
+                if opt_licm_typed_with_calls(f, licm_w, gvn_w) {
+                    opt_fold_with(f, fold_w)
+                }
+                pm_par_fold_ptr_offs(cfg, f)
+                if opt_loop_promote_with_calls(f, licm_w, cfg.is_arm64, true, gvn_w) {
+                    opt_fold_with(f, fold_w)
+                }
+            }
+        }
+    }
+    << fu_any
+}
+
+fn pm_par_unroll_worker(batch_in ParUnrollBatch, out_ch chan ParUnrollOutBatch) {
+    $batch := batch_in
+    $fold_w := fold_work_new()
+    $licm_w := licm_work_new()
+    $res := []ParUnrollItem{}
+    res.reserve(batch.items.len)
+    for ji in 0:batch.items.len {
+        fi := batch.items[ji].fi
+        chg := pm_mid_full_unroll_fn(&batch.cfg, $&batch.items[ji].mf, $&fold_w, $&batch.gvn_w, $&licm_w)
+        res.push(ParUnrollItem{fi: fi, fu_any: chg, mf: ~batch.items[ji].mf})
+    }
+    out_ch <- ParUnrollOutBatch{items: ~res}
+}
+
+fn pm_run_mid_unroll_par(pm $&PassManager, mir_unit $&mir.Mir, fn_hit &[]bool) bool {
+    $eligible := []int{}
+    for fi in 0:mir_unit.fns.len {
+        if fi < fn_hit.len && fn_hit[fi] { -> }
+        eligible.push(fi)
+    }
+    $can_par := !pm.cfg.verify_mir && pm.cfg.dump_cfg.len == 0 && pm.cfg.jobs > 1 && pm_par_eligible_ok(mir_unit, &eligible)
+    nworkers := pm_par_pick_workers(mir_unit, &eligible, pm.cfg.jobs)
+    if !can_par || nworkers <= 1 {
+        $any_fu_unit := false
+        for ei in 0:eligible.len {
+            fi := eligible[ei]
+            if pm_mid_full_unroll_fn(&pm.cfg, $&mir_unit.fns[fi], $&pm.fold_w, $&pm.gvn_w, $&pm.licm_w) {
+                any_fu_unit = true
+            }
+        }
+        << any_fu_unit
+    }
+    buckets := pm_par_lpt_buckets(mir_unit, &eligible, nworkers)
+    out_ch := chan ParUnrollOutBatch{cap: nworkers}
+    for wid in 0:nworkers {
+        $items := []ParUnrollItem{}
+        for ei in 0:buckets[wid].len {
+            fi := buckets[wid][ei]
+            items.push(ParUnrollItem{fi: fi, fu_any: false, mf: ~mir_unit.fns[fi]})
+        }
+        $w_gvn := gvn_work_clone_effects(&pm.gvn_w)
+        $w_cfg := ~pm.cfg
+        w_cfg.dump_cfg = ""
+        xu pm_par_unroll_worker(ParUnrollBatch{
+            cfg: ~w_cfg,
+            gvn_w: ~w_gvn,
+            items: ~items
+        }, out_ch)
+    }
+    $any_fu_unit := false
+    for _ in 0:nworkers {
+        done := <-out_ch
+        for di in 0:done.items.len {
+            it := &done.items[di]
+            if it.fu_any { any_fu_unit = true }
+            mir_unit.fns[it.fi] = ~done.items[di].mf
+        }
+    }
+    << any_fu_unit
+}
+
+fn pm_par_gvn_tv(cfg &PipelineConfig, f $&mir.MFn, fold_w $&FoldWork, gvn_w $&GvnWork, tv_failed $&bool) bool {
+    if !cfg.verify_mir {
+        << opt_gvn_with(f, gvn_w)
+    }
+    snap := tv_snap_gvn_bce_fn(f)
+    ch := opt_gvn_with(f, gvn_w)
+    if ch {
+        opt_fold_with(f, fold_w)
+        $errs := []string{}
+        if !tv_verify_gvn_bce_fn(f, &snap, $&errs) {
+            _ := tv_report_errs(&errs)
+            *tv_failed = true
+        }
+    }
+    << ch
+}
+
+fn pm_par_fold_gvn_tv(cfg &PipelineConfig, f $&mir.MFn, fold_w $&FoldWork, gvn_w $&GvnWork, do_cfg bool, tv_failed $&bool) {
+    opt_fold_with(f, fold_w)
+    if cfg.do_gvn && pm_par_gvn_tv(cfg, f, fold_w, gvn_w, tv_failed) {
+        if !cfg.verify_mir {
+            opt_fold_with(f, fold_w)
+        }
+    }
+    if do_cfg {
+        if cfg.opt64 && opt_dispatch_bst_ex(f, true) {
+            fuse_plain(f)
+        }
+        simplify_cfg(f)
+    }
+}
+
+fn pm_par_licm_tv(cfg &PipelineConfig, f $&mir.MFn, licm_w $&LicmWork, gvn_w &GvnWork, tv_failed $&bool) bool {
+    if !cfg.verify_mir {
+        << opt_licm_typed_with_calls(f, licm_w, gvn_w)
+    }
+    snap := tv_snap_licm_fn(f)
+    ch := opt_licm_typed_with_calls(f, licm_w, gvn_w)
+    if ch {
+        $errs := []string{}
+        if !tv_verify_licm_fn(f, &snap, $&errs) {
+            _ := tv_report_errs(&errs)
+            *tv_failed = true
+        }
+    }
+    << ch
+}
+
+fn pm_par_licm_and_promote_tv(cfg &PipelineConfig, f $&mir.MFn, fold_w $&FoldWork, gvn_w $&GvnWork, licm_w $&LicmWork, tv_failed $&bool) {
+    if !cfg.do_licm || !pm_fn_has_backedge(f) { << }
+    if pm_par_licm_tv(cfg, f, licm_w, gvn_w, tv_failed) {
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, false, tv_failed)
+    }
+    if opt_loop_promote_with_arch(f, licm_w, cfg.is_arm64) {
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, false, tv_failed)
+    }
+}
+
+struct ParIfcJtBatch {
+    cfg PipelineConfig
+    vec_ok bool
+    flag_a bool
+    flag_b bool
+    flag_c bool
+    gvn_w GvnWork
+    items []ParPostItem
+}
+
+struct ParLateSwarItem {
+    fi int
+    extra_bss int
+    mf mir.MFn
+}
+
+struct ParLateSwarBatch {
+    cfg PipelineConfig
+    vec_ok bool
+    can_spb_res bool
+    can_bss_unit bool
+    gvn_w GvnWork
+    items []ParLateSwarItem
+}
+
+struct ParLateSwarOutBatch {
+    items []ParLateSwarItem
+}
+
+fn pm_mid_ifc_jt_fn(
+    cfg &PipelineConfig,
+    f $&mir.MFn,
+    fold_w $&FoldWork,
+    gvn_w $&GvnWork,
+    licm_w $&LicmWork,
+    ifc_w $&IfcWork,
+    vec_ok bool,
+    do_za2 bool,
+    has_unz2 bool,
+    tv_failed $&bool
+) {
+    multi_blk := f.blocks.len > 1
+    if multi_blk && cfg.opt64 && cfg.do_jt {
+        if opt_jump_thread(f) {
+            pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+            if cfg.do_push_coalesce && opt_push_coalesce(f) {
+                opt_forward_local_slice_desc(f)
+                opt_fold_with(f, fold_w)
+            } else if opt_forward_local_slice_desc(f) {
+                opt_fold_with(f, fold_w)
+            }
+        }
+    }
+    $has_be := false
+    if multi_blk {
+        has_be = pm_fn_has_backedge(f)
+    }
+    if cfg.do_ifconv {
+        $ifc_changed := false
+        if multi_blk {
+            for _ in 0:12 {
+                if opt_ifconv_with(f, ifc_w) == 0 {
+                    <-
+                }
+                ifc_changed = true
+                opt_fold_with(f, fold_w)
+            }
+        }
+        if ifc_changed {
+            if cfg.do_gvn && opt_gvn_with(f, gvn_w) {
+                opt_fold_with(f, fold_w)
+                for _ in 0:4 {
+                    if opt_ifconv_with(f, ifc_w) == 0 {
+                        <-
+                    }
+                    opt_fold_with(f, fold_w)
+                    if opt_gvn_with(f, gvn_w) {
+                        opt_fold_with(f, fold_w)
+                    }
+                }
+            }
+            if opt_dse_block_stores(f) {
+                opt_fold_with(f, fold_w)
+            }
+            if cfg.do_licm && pm_par_licm_tv(cfg, f, licm_w, gvn_w, tv_failed) {
+                pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, false, tv_failed)
+            }
+            has_be = pm_fn_has_backedge(f)
+        }
+    }
+    if cfg.opt64 {
+        if has_be && opt_post_ifconv_ver_bce(f) {
+            pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+        }
+        if cfg.is_arm64 || cfg.is_x64 {
+            $swar_ch := false
+            if multi_blk && opt_const_ascii_swar_match(f) { swar_ch = true }
+            if has_be && opt_escape_poly_hash_swar(f) { swar_ch = true }
+            if opt_short_slice_eq_fast(f) { swar_ch = true }
+            if swar_ch {
+                pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+            }
+        }
+    }
+    if cfg.opt64 && cfg.do_post_ifc_push && has_be {
+        if opt_post_ifconv_push_loops(f, vec_ok) {
+            opt_forward_local_slice_desc(f)
+            opt_fold_with(f, fold_w)
+            if cfg.do_gvn && opt_gvn_with(f, gvn_w) {
+                opt_fold_with(f, fold_w)
+                if opt_gvn_with(f, gvn_w) {
+                    opt_fold_with(f, fold_w)
+                }
+            }
+            simplify_cfg(f)
+            if opt_version_shift_push_loops(f) {
+                opt_fold_with(f, fold_w)
+            }
+            if opt_promote_push_desc_loops_ex(f, true) {
+                opt_fold_with(f, fold_w)
+            }
+            opt_forward_local_slice_desc(f)
+            opt_dse_block_stores(f)
+            opt_fold_with(f, fold_w)
+            pm_par_licm_and_promote_tv(cfg, f, fold_w, gvn_w, licm_w, tv_failed)
+            if opt_infer_counted_push_slice_len(f) {
+                opt_forward_local_slice_desc(f)
+                opt_dse_block_stores(f)
+                pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+                pm_par_licm_and_promote_tv(cfg, f, fold_w, gvn_w, licm_w, tv_failed)
+            }
+            has_be = pm_fn_has_backedge(f)
+        } else {
+            $p_ch := false
+            if has_be && opt_version_shift_push_loops(f) { p_ch = true }
+            if has_be && opt_promote_push_desc_loops_ex(f, true) { p_ch = true }
+            if has_be && opt_infer_counted_push_slice_len(f) { p_ch = true }
+            if opt_forward_local_slice_desc(f) { p_ch = true }
+            if p_ch {
+                opt_forward_local_slice_desc(f)
+                opt_dse_block_stores(f)
+                opt_fold_with(f, fold_w)
+                simplify_cfg(f)
+                pm_par_licm_and_promote_tv(cfg, f, fold_w, gvn_w, licm_w, tv_failed)
+                has_be = pm_fn_has_backedge(f)
+            }
+        }
+    }
+    if multi_blk && cfg.opt64 && cfg.do_jt {
+        if opt_tail_dup_branch(f) {
+            opt_fold_with(f, fold_w)
+            if opt_jump_thread_ex(f, true) {
+                pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, false, tv_failed)
+            }
+            pm_par_licm_and_promote_tv(cfg, f, fold_w, gvn_w, licm_w, tv_failed)
+            has_be = pm_fn_has_backedge(f)
+        } else if opt_jump_thread(f) {
+            pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, false, tv_failed)
+            has_be = pm_fn_has_backedge(f)
+        }
+    }
+    if cfg.opt64 && cfg.do_post_ifc_push && has_be {
+        if opt_infer_counted_push_slice_len(f) {
+            opt_forward_local_slice_desc(f)
+            opt_dse_block_stores(f)
+            pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+            pm_par_licm_and_promote_tv(cfg, f, fold_w, gvn_w, licm_w, tv_failed)
+        }
+    }
+    if do_za2 && opt_zero_fill_reserve_to_alloc_ex(f, has_unz2) {
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, false, tv_failed)
+    }
+}
+
+fn pm_par_ifc_jt_worker(batch_in ParIfcJtBatch, out_ch chan ParPostOutBatch) {
+    $batch := batch_in
+    $fold_w := fold_work_new()
+    $licm_w := licm_work_new()
+    $ifc_w := ifc_work_new()
+    $tv_failed := false
+    $res := []ParPostItem{}
+    res.reserve(batch.items.len)
+    for ji in 0:batch.items.len {
+        fi := batch.items[ji].fi
+        pm_mid_ifc_jt_fn(&batch.cfg, $&batch.items[ji].mf, $&fold_w, $&batch.gvn_w, $&licm_w, $&ifc_w, batch.vec_ok, batch.flag_a, batch.flag_b, $&tv_failed)
+        res.push(ParPostItem{fi: fi, mf: ~batch.items[ji].mf})
+    }
+    out_ch <- ParPostOutBatch{items: ~res}
+}
+
+fn pm_run_mid_ifc_jt_par(pm $&PassManager, mir_unit $&mir.Mir, fn_hit &[]bool, vec_ok bool, do_za2 bool, has_unz2 bool) {
+    $eligible := []int{}
+    for fi in 0:mir_unit.fns.len {
+        if fi < fn_hit.len && fn_hit[fi] { -> }
+        eligible.push(fi)
+    }
+    $can_par := !pm.cfg.verify_mir && pm.cfg.dump_cfg.len == 0 && pm.cfg.jobs > 1 && pm_par_eligible_ok(mir_unit, &eligible)
+    nworkers := pm_par_pick_workers(mir_unit, &eligible, pm.cfg.jobs)
+    if !can_par || nworkers <= 1 {
+        for ei in 0:eligible.len {
+            fi := eligible[ei]
+            pm_mid_ifc_jt_fn(&pm.cfg, $&mir_unit.fns[fi], $&pm.fold_w, $&pm.gvn_w, $&pm.licm_w, $&pm.ifc_w, vec_ok, do_za2, has_unz2, $&pm.tv_failed)
+        }
+        <<
+    }
+    buckets := pm_par_lpt_buckets(mir_unit, &eligible, nworkers)
+    out_ch := chan ParPostOutBatch{cap: nworkers}
+    for wid in 0:nworkers {
+        $items := []ParPostItem{}
+        for ei in 0:buckets[wid].len {
+            fi := buckets[wid][ei]
+            items.push(ParPostItem{fi: fi, mf: ~mir_unit.fns[fi]})
+        }
+        $w_gvn := gvn_work_clone_effects(&pm.gvn_w)
+        $w_cfg := ~pm.cfg
+        w_cfg.dump_cfg = ""
+        xu pm_par_ifc_jt_worker(ParIfcJtBatch{
+            cfg: ~w_cfg,
+            vec_ok: vec_ok,
+            flag_a: do_za2,
+            flag_b: has_unz2,
+            flag_c: false,
+            gvn_w: ~w_gvn,
+            items: ~items
+        }, out_ch)
+    }
+    for _ in 0:nworkers {
+        done := <-out_ch
+        for di in 0:done.items.len {
+            fi := done.items[di].fi
+            mir_unit.fns[fi] = ~done.items[di].mf
+        }
+    }
+}
+
+fn pm_par_opt_scalar_tv(cfg &PipelineConfig, f $&mir.MFn, fold_w $&FoldWork, gvn_w $&GvnWork, locals_too bool, tv_failed $&bool) {
+    opt_fold_with(f, fold_w)
+    $again := false
+    if cfg.opt64 && cfg.do_recurrence && opt_recurrence(f, gvn_w) {
+        opt_fold_with(f, fold_w)
+        simplify_cfg(f)
+        again = true
+    }
+    if cfg.do_tail && opt_tail(f) {
+        again = true
+    }
+    if cfg.do_locals && (again || locals_too) {
+        opt_locals(f)
+    }
+    if cfg.do_gvn && pm_par_gvn_tv(cfg, f, fold_w, gvn_w, tv_failed) {
+        again = true
+    }
+    if again || locals_too {
+        opt_fold_with(f, fold_w)
+    }
+}
+
+fn pm_pre_scalar_lut_addr_fn(
+    cfg &PipelineConfig,
+    f $&mir.MFn,
+    fold_w $&FoldWork,
+    gvn_w $&GvnWork,
+    ifc_w $&IfcWork,
+    tv_failed $&bool
+) {
+    _ := opt_v128_sroa(f)
+    if cfg.do_rotr && opt_rotr(f) {
+        opt_fold_with(f, fold_w)
+    }
+    pm_par_opt_scalar_tv(cfg, f, fold_w, gvn_w, false, tv_failed)
+    if cfg.opt64 && (cfg.is_arm64 || cfg.is_x64) && pm_fn_has_backedge(f) && opt_bit_scan_loops(f) {
+        simplify_cfg(f)
+        pm_par_opt_scalar_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+    }
+    if cfg.opt64 && opt_tre(f) {
+        opt_fold_with(f, fold_w)
+    }
+    if cfg.do_lut && opt_switch_lut_with(f, ifc_w) {
+        opt_fold_with(f, fold_w)
+    }
+    if cfg.do_sroa && opt_addr(f) {
+        pm_par_opt_scalar_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+    }
+}
+
+fn pm_par_pre_scalar_worker(batch_in ParIfcJtBatch, out_ch chan ParPostOutBatch) {
+    $batch := batch_in
+    $fold_w := fold_work_new()
+    $ifc_w := ifc_work_new()
+    $tv_failed := false
+    $res := []ParPostItem{}
+    res.reserve(batch.items.len)
+    for ji in 0:batch.items.len {
+        fi := batch.items[ji].fi
+        pm_pre_scalar_lut_addr_fn(&batch.cfg, $&batch.items[ji].mf, $&fold_w, $&batch.gvn_w, $&ifc_w, $&tv_failed)
+        res.push(ParPostItem{fi: fi, mf: ~batch.items[ji].mf})
+    }
+    out_ch <- ParPostOutBatch{items: ~res}
+}
+
+pub fn pm_run_pre_scalar_par(pm $&PassManager, mir_unit $&mir.Mir, fn_hit &[]bool) {
+    $eligible := []int{}
+    for fi in 0:mir_unit.fns.len {
+        if fi < fn_hit.len && fn_hit[fi] { -> }
+        eligible.push(fi)
+    }
+    $can_par := !pm.cfg.verify_mir && pm.cfg.dump_cfg.len == 0 && pm.cfg.jobs > 1 && pm_par_eligible_ok(mir_unit, &eligible)
+    nworkers := pm_par_pick_workers(mir_unit, &eligible, pm.cfg.jobs)
+    if !can_par || nworkers <= 1 {
+        for ei in 0:eligible.len {
+            fi := eligible[ei]
+            pm_pre_scalar_lut_addr_fn(&pm.cfg, $&mir_unit.fns[fi], $&pm.fold_w, $&pm.gvn_w, $&pm.ifc_w, $&pm.tv_failed)
+        }
+        <<
+    }
+    buckets := pm_par_lpt_buckets(mir_unit, &eligible, nworkers)
+    out_ch := chan ParPostOutBatch{cap: nworkers}
+    for wid in 0:nworkers {
+        $items := []ParPostItem{}
+        for ei in 0:buckets[wid].len {
+            fi := buckets[wid][ei]
+            items.push(ParPostItem{fi: fi, mf: ~mir_unit.fns[fi]})
+        }
+        $w_gvn := gvn_work_clone_effects(&pm.gvn_w)
+        $w_cfg := ~pm.cfg
+        w_cfg.dump_cfg = ""
+        xu pm_par_pre_scalar_worker(ParIfcJtBatch{
+            cfg: ~w_cfg,
+            vec_ok: false,
+            flag_a: false,
+            flag_b: false,
+            flag_c: false,
+            gvn_w: ~w_gvn,
+            items: ~items
+        }, out_ch)
+    }
+    for _ in 0:nworkers {
+        done := <-out_ch
+        for di in 0:done.items.len {
+            fi := done.items[di].fi
+            mir_unit.fns[fi] = ~done.items[di].mf
+        }
+    }
+}
+
+fn pm_par_post_inl_gvn_worker(batch_in ParIfcJtBatch, out_ch chan ParPostOutBatch) {
+    $batch := batch_in
+    $fold_w := fold_work_new()
+    $res := []ParPostItem{}
+    res.reserve(batch.items.len)
+    for ji in 0:batch.items.len {
+        fi := batch.items[ji].fi
+        if opt_gvn_with($&batch.items[ji].mf, $&batch.gvn_w) {
+            opt_fold_with($&batch.items[ji].mf, $&fold_w)
+        }
+        res.push(ParPostItem{fi: fi, mf: ~batch.items[ji].mf})
+    }
+    out_ch <- ParPostOutBatch{items: ~res}
+}
+
+pub fn pm_run_pre_post_inl_gvn_par(pm $&PassManager, mir_unit $&mir.Mir, fn_hit &[]bool) {
+    $eligible := []int{}
+    for fi in 0:mir_unit.fns.len {
+        if fi < fn_hit.len && fn_hit[fi] { -> }
+        if gvn_fn_has_summarized_call(&mir_unit.fns[fi], &pm.gvn_w) {
+            eligible.push(fi)
+        }
+    }
+    if eligible.len == 0 { << }
+    $can_par := !pm.cfg.verify_mir && pm.cfg.dump_cfg.len == 0 && pm.cfg.jobs > 1 && pm_par_eligible_ok(mir_unit, &eligible)
+    nworkers := pm_par_pick_workers(mir_unit, &eligible, pm.cfg.jobs)
+    if !can_par || nworkers <= 1 {
+        for ei in 0:eligible.len {
+            fi := eligible[ei]
+            if opt_gvn_with($&mir_unit.fns[fi], $&pm.gvn_w) {
+                opt_fold_with($&mir_unit.fns[fi], $&pm.fold_w)
+            }
+        }
+        <<
+    }
+    buckets := pm_par_lpt_buckets(mir_unit, &eligible, nworkers)
+    out_ch := chan ParPostOutBatch{cap: nworkers}
+    for wid in 0:nworkers {
+        $items := []ParPostItem{}
+        for ei in 0:buckets[wid].len {
+            fi := buckets[wid][ei]
+            items.push(ParPostItem{fi: fi, mf: ~mir_unit.fns[fi]})
+        }
+        $w_gvn := gvn_work_clone_effects(&pm.gvn_w)
+        $w_cfg := ~pm.cfg
+        w_cfg.dump_cfg = ""
+        xu pm_par_post_inl_gvn_worker(ParIfcJtBatch{
+            cfg: ~w_cfg,
+            vec_ok: false,
+            flag_a: false,
+            flag_b: false,
+            flag_c: false,
+            gvn_w: ~w_gvn,
+            items: ~items
+        }, out_ch)
+    }
+    for _ in 0:nworkers {
+        done := <-out_ch
+        for di in 0:done.items.len {
+            fi := done.items[di].fi
+            mir_unit.fns[fi] = ~done.items[di].mf
+        }
+    }
+}
+
+struct ParTypedInlItem {
+    fi int
+    kind int
+    mf mir.MFn
+}
+
+struct ParTypedInlBatch {
+    cfg PipelineConfig
+    gvn_w GvnWork
+    items []ParTypedInlItem
+}
+
+fn pm_typed_inl_cleanup_fn(
+    cfg &PipelineConfig,
+    kind int,
+    f $&mir.MFn,
+    fold_w $&FoldWork,
+    gvn_w $&GvnWork,
+    tv_failed $&bool
+) {
+    if kind == 2 {
+        if cfg.do_rotr && opt_rotr(f) {
+            opt_fold_with(f, fold_w)
+        }
+        pm_par_opt_scalar_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+    } else if kind == 1 {
+        if cfg.do_rotr { _ := opt_rotr(f) }
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, false, tv_failed)
+    }
+}
+
+fn pm_par_typed_inl_worker(batch_in ParTypedInlBatch, out_ch chan ParPostOutBatch) {
+    $batch := batch_in
+    $fold_w := fold_work_new()
+    $tv_failed := false
+    $res := []ParPostItem{}
+    res.reserve(batch.items.len)
+    for ji in 0:batch.items.len {
+        fi := batch.items[ji].fi
+        kind := batch.items[ji].kind
+        pm_typed_inl_cleanup_fn(&batch.cfg, kind, $&batch.items[ji].mf, $&fold_w, $&batch.gvn_w, $&tv_failed)
+        res.push(ParPostItem{fi: fi, mf: ~batch.items[ji].mf})
+    }
+    out_ch <- ParPostOutBatch{items: ~res}
+}
+
+pub fn pm_run_typed_inl_cleanup_par(
+    pm $&PassManager,
+    mir_unit $&mir.Mir,
+    fn_hit &[]bool,
+    inl_changed &[]int
+) {
+    $eligible := []int{}
+    for fi in 0:mir_unit.fns.len {
+        if fi < fn_hit.len && fn_hit[fi] { -> }
+        if fi < inl_changed.len && (inl_changed[fi] == 1 || inl_changed[fi] == 2) {
+            eligible.push(fi)
+        }
+    }
+    if eligible.len == 0 { << }
+    $can_par := !pm.cfg.verify_mir && pm.cfg.dump_cfg.len == 0 && pm.cfg.jobs > 1 && pm_par_eligible_ok(mir_unit, &eligible)
+    nworkers := pm_par_pick_workers(mir_unit, &eligible, pm.cfg.jobs)
+    if !can_par || nworkers <= 1 {
+        for ei in 0:eligible.len {
+            fi := eligible[ei]
+            pm_typed_inl_cleanup_fn(&pm.cfg, inl_changed[fi], $&mir_unit.fns[fi], $&pm.fold_w, $&pm.gvn_w, $&pm.tv_failed)
+        }
+        <<
+    }
+    buckets := pm_par_lpt_buckets(mir_unit, &eligible, nworkers)
+    out_ch := chan ParPostOutBatch{cap: nworkers}
+    for wid in 0:nworkers {
+        $items := []ParTypedInlItem{}
+        for ei in 0:buckets[wid].len {
+            fi := buckets[wid][ei]
+            items.push(ParTypedInlItem{fi: fi, kind: inl_changed[fi], mf: ~mir_unit.fns[fi]})
+        }
+        $w_gvn := gvn_work_clone_effects(&pm.gvn_w)
+        $w_cfg := ~pm.cfg
+        w_cfg.dump_cfg = ""
+        xu pm_par_typed_inl_worker(ParTypedInlBatch{
+            cfg: ~w_cfg,
+            gvn_w: ~w_gvn,
+            items: ~items
+        }, out_ch)
+    }
+    for _ in 0:nworkers {
+        done := <-out_ch
+        for di in 0:done.items.len {
+            fi := done.items[di].fi
+            mir_unit.fns[fi] = ~done.items[di].mf
+        }
+    }
+}
+
+fn pm_mid_sroa_addr_fn(
+    cfg &PipelineConfig,
+    f $&mir.MFn,
+    fold_w $&FoldWork,
+    gvn_w $&GvnWork
+) bool {
+    $devirt := false
+    v_sroa_changed := opt_v128_sroa(f)
+    if cfg.do_sroa {
+        ind_before := pm_count_call_ind(f)
+        sroa_changed := opt_sroa(f)
+        if opt_addr(f) || sroa_changed || v_sroa_changed {
+            if cfg.do_locals {
+                opt_locals(f)
+            }
+            if cfg.do_gvn {
+                opt_gvn_with(f, gvn_w)
+            }
+            opt_fold_with(f, fold_w)
+            if cfg.do_inline && ind_before > 0 && pm_count_call_ind(f) < ind_before {
+                devirt = true
+            }
+        }
+    }
+    << devirt
+}
+
+fn pm_par_sroa_addr_worker(batch_in ParUnrollBatch, out_ch chan ParUnrollOutBatch) {
+    $batch := batch_in
+    $fold_w := fold_work_new()
+    $res := []ParUnrollItem{}
+    res.reserve(batch.items.len)
+    for ji in 0:batch.items.len {
+        fi := batch.items[ji].fi
+        dv := pm_mid_sroa_addr_fn(&batch.cfg, $&batch.items[ji].mf, $&fold_w, $&batch.gvn_w)
+        res.push(ParUnrollItem{fi: fi, fu_any: dv, mf: ~batch.items[ji].mf})
+    }
+    out_ch <- ParUnrollOutBatch{items: ~res}
+}
+
+pub fn pm_run_mid_sroa_addr_par(pm $&PassManager, mir_unit $&mir.Mir, fn_hit &[]bool, devirt_skip $&[]bool) bool {
+    $eligible := []int{}
+    for fi in 0:mir_unit.fns.len {
+        if fi < fn_hit.len && fn_hit[fi] { -> }
+        eligible.push(fi)
+    }
+    $can_par := !pm.cfg.verify_mir && pm.cfg.dump_cfg.len == 0 && pm.cfg.jobs > 1 && pm_par_eligible_ok(mir_unit, &eligible)
+    nworkers := pm_par_pick_workers(mir_unit, &eligible, pm.cfg.jobs)
+    if !can_par || nworkers <= 1 {
+        $any_devirt := false
+        for ei in 0:eligible.len {
+            fi := eligible[ei]
+            if pm_mid_sroa_addr_fn(&pm.cfg, $&mir_unit.fns[fi], $&pm.fold_w, $&pm.gvn_w) {
+                any_devirt = true
+                devirt_skip[fi] = false
+            }
+        }
+        << any_devirt
+    }
+    buckets := pm_par_lpt_buckets(mir_unit, &eligible, nworkers)
+    out_ch := chan ParUnrollOutBatch{cap: nworkers}
+    for wid in 0:nworkers {
+        $items := []ParUnrollItem{}
+        for ei in 0:buckets[wid].len {
+            fi := buckets[wid][ei]
+            items.push(ParUnrollItem{fi: fi, fu_any: false, mf: ~mir_unit.fns[fi]})
+        }
+        $w_gvn := gvn_work_clone_effects(&pm.gvn_w)
+        $w_cfg := ~pm.cfg
+        w_cfg.dump_cfg = ""
+        xu pm_par_sroa_addr_worker(ParUnrollBatch{
+            cfg: ~w_cfg,
+            gvn_w: ~w_gvn,
+            items: ~items
+        }, out_ch)
+    }
+    $any_devirt := false
+    for _ in 0:nworkers {
+        done := <-out_ch
+        for di in 0:done.items.len {
+            it := &done.items[di]
+            if it.fu_any {
+                any_devirt = true
+                devirt_skip[it.fi] = false
+            }
+            mir_unit.fns[it.fi] = ~done.items[di].mf
+        }
+    }
+    << any_devirt
+}
+
+fn pm_par_bce_tv(cfg &PipelineConfig, f $&mir.MFn, vec_ok bool, gvn_w &GvnWork, tv_failed $&bool) bool {
+    if !cfg.verify_mir {
+        << opt_bce_with_calls_dbg(f, vec_ok, gvn_w, cfg.debug_bce)
+    }
+    snap := tv_snap_gvn_bce_fn(f)
+    ch := opt_bce_with_calls_dbg(f, vec_ok, gvn_w, cfg.debug_bce)
+    if ch {
+        $errs := []string{}
+        if !tv_verify_gvn_bce_fn(f, &snap, $&errs) {
+            _ := tv_report_errs(&errs)
+            *tv_failed = true
+        }
+    }
+    << ch
+}
+
+fn pm_mid_bce_periodic_fn(
+    cfg &PipelineConfig,
+    f $&mir.MFn,
+    fold_w $&FoldWork,
+    gvn_w $&GvnWork,
+    vec_ok bool,
+    tv_failed $&bool
+) {
+    if cfg.opt64 && cfg.do_unroll && opt_peel_zero_init_loops(f) {
+        if cfg.do_locals {
+            opt_locals(f)
+        }
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+    }
+    if opt_periodic(f) {
+        opt_fold_with(f, fold_w)
+    }
+    if cfg.opt64 && opt_octagon_bce(f) {
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+        simplify_cfg(f)
+    }
+    if pm_par_bce_tv(cfg, f, vec_ok, gvn_w, tv_failed) {
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, false, tv_failed)
+    }
+    if cfg.opt64 && opt_periodic_stride(f) {
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+    }
+    if cfg.opt64 && opt_coalesce_adj_bounds(f, cfg.is_arm64 || cfg.is_x64) {
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+    }
+    if cfg.opt64 && (cfg.is_arm64 || cfg.is_x64) && opt_combine_le_byte_loads_arch(f, cfg.is_arm64) {
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, false, tv_failed)
+    }
+    if cfg.opt64 && (cfg.is_arm64 || cfg.is_x64) && opt_combine_le_byte_stores_arch(f, cfg.is_arm64) {
+        opt_fold_with(f, fold_w)
+    }
+    if cfg.opt64 && !cfg.is_freestanding && opt_chan_elide(f) {
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, false, tv_failed)
+    }
+    if cfg.opt64 && opt_tre(f) {
+        opt_fold_with(f, fold_w)
+    }
+    if cfg.do_rotr && opt_rotr(f) {
+        opt_fold_with(f, fold_w)
+    }
+}
+
+fn pm_par_bce_periodic_worker(batch_in ParIfcJtBatch, out_ch chan ParPostOutBatch) {
+    $batch := batch_in
+    $fold_w := fold_work_new()
+    $tv_failed := false
+    $res := []ParPostItem{}
+    res.reserve(batch.items.len)
+    for ji in 0:batch.items.len {
+        fi := batch.items[ji].fi
+        pm_mid_bce_periodic_fn(&batch.cfg, $&batch.items[ji].mf, $&fold_w, $&batch.gvn_w, batch.vec_ok, $&tv_failed)
+        res.push(ParPostItem{fi: fi, mf: ~batch.items[ji].mf})
+    }
+    out_ch <- ParPostOutBatch{items: ~res}
+}
+
+pub fn pm_run_mid_bce_periodic_par(pm $&PassManager, mir_unit $&mir.Mir, fn_hit &[]bool, vec_ok bool) {
+    $eligible := []int{}
+    for fi in 0:mir_unit.fns.len {
+        if fi < fn_hit.len && fn_hit[fi] { -> }
+        eligible.push(fi)
+    }
+    $can_par := !pm.cfg.verify_mir && pm.cfg.dump_cfg.len == 0 && pm.cfg.jobs > 1 && pm_par_eligible_ok(mir_unit, &eligible)
+    nworkers := pm_par_pick_workers(mir_unit, &eligible, pm.cfg.jobs)
+    if !can_par || nworkers <= 1 {
+        for ei in 0:eligible.len {
+            fi := eligible[ei]
+            pm_mid_bce_periodic_fn(&pm.cfg, $&mir_unit.fns[fi], $&pm.fold_w, $&pm.gvn_w, vec_ok, $&pm.tv_failed)
+        }
+        <<
+    }
+    buckets := pm_par_lpt_buckets(mir_unit, &eligible, nworkers)
+    out_ch := chan ParPostOutBatch{cap: nworkers}
+    for wid in 0:nworkers {
+        $items := []ParPostItem{}
+        for ei in 0:buckets[wid].len {
+            fi := buckets[wid][ei]
+            items.push(ParPostItem{fi: fi, mf: ~mir_unit.fns[fi]})
+        }
+        $w_gvn := gvn_work_clone_effects(&pm.gvn_w)
+        $w_cfg := ~pm.cfg
+        w_cfg.dump_cfg = ""
+        xu pm_par_bce_periodic_worker(ParIfcJtBatch{
+            cfg: ~w_cfg,
+            vec_ok: vec_ok,
+            flag_a: false,
+            flag_b: false,
+            flag_c: false,
+            gvn_w: ~w_gvn,
+            items: ~items
+        }, out_ch)
+    }
+    for _ in 0:nworkers {
+        done := <-out_ch
+        for di in 0:done.items.len {
+            fi := done.items[di].fi
+            mir_unit.fns[fi] = ~done.items[di].mf
+        }
+    }
+}
+
+fn pm_mid_late_swar_fn(
+    cfg &PipelineConfig,
+    f $&mir.MFn,
+    fold_w $&FoldWork,
+    gvn_w $&GvnWork,
+    licm_w $&LicmWork,
+    vec_ok bool,
+    can_spb_res bool,
+    can_bss_unit bool,
+    extra_bss $&int,
+    tv_failed $&bool
+) {
+    $has_be := pm_fn_has_backedge(f)
+    $lmask := pm_late_scan_mask(f)
+    $late_ch := false
+    $r16_push_mod := false
+    $spb_mod := false
+    if has_be {
+        if (lmask & 1) != 0 && opt_sr_unit_iv_mod_const(f) { r16_push_mod = true }
+        if can_spb_res && (lmask & 2) != 0 && opt_prereserve_str_push_byte_loops(f, vec_ok) { r16_push_mod = true  spb_mod = true }
+        if (lmask & 2) != 0 && opt_promote_str_push_byte_loops(f) { r16_push_mod = true  spb_mod = true }
+        if spb_mod && opt_sr_unit_iv_mod_const(f) { r16_push_mod = true }
+    }
+    if r16_push_mod {
+        late_ch = true
+        opt_forward_local_slice_desc(f)
+        if cfg.do_locals {
+            opt_locals(f)
+        }
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+        pm_par_licm_and_promote_tv(cfg, f, fold_w, gvn_w, licm_w, tv_failed)
+        if cfg.do_sroa && opt_coalesce_stack_arena_ex(f, cfg.is_arm64 && !cfg.is_freestanding, can_bss_unit, extra_bss) {
+            _ := opt_addr(f)
+            if cfg.do_locals {
+                _ := opt_locals(f)
+            }
+            _ := opt_dse_block_stores(f)
+            pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+            pm_par_licm_and_promote_tv(cfg, f, fold_w, gvn_w, licm_w, tv_failed)
+        }
+        if (cfg.is_arm64 || cfg.is_x64) && opt_pack_periodic_byte_fill(f) {
+            pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+        }
+        has_be = pm_fn_has_backedge(f)
+        lmask = pm_late_scan_mask(f)
+    }
+    if (!cfg.do_sroa || r16_push_mod) && opt_local_slice_elem_vrp_bce(f) {
+        late_ch = true
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+        simplify_cfg(f)
+        if opt_fold_trivial_nonneg_cmp(f) {
+            pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+        }
+        pm_par_licm_and_promote_tv(cfg, f, fold_w, gvn_w, licm_w, tv_failed)
+        has_be = pm_fn_has_backedge(f)
+        lmask = pm_late_scan_mask(f)
+    }
+    if has_be && opt_fuse_subrange_hdr_bounds(f) {
+        late_ch = true
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+        lmask = pm_late_scan_mask(f)
+    }
+    if has_be && (cfg.is_arm64 || cfg.is_x64) {
+        if opt_late_swar_bundle(f, lmask) {
+            late_ch = true
+            pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+            if f.blocks.len <= 160 {
+                pm_par_licm_and_promote_tv(cfg, f, fold_w, gvn_w, licm_w, tv_failed)
+            }
+            lmask = pm_late_scan_mask(f)
+        }
+    }
+    if (lmask & 32) != 0 {
+        for _ in 0:2 {
+            if !opt_dom_and_ro_buf_const(f) { <- }
+            late_ch = true
+            pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+            if f.blocks.len <= 160 {
+                pm_par_licm_and_promote_tv(cfg, f, fold_w, gvn_w, licm_w, tv_failed)
+            }
+        }
+    }
+    if late_ch {
+        simplify_cfg(f)
+        has_be = pm_fn_has_backedge(f)
+    }
+    if has_be && opt_infer_counted_push_slice_len(f) {
+        opt_forward_local_slice_desc(f)
+        _ := opt_dse_block_stores(f)
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+        simplify_cfg(f)
+    }
+}
+
+fn pm_par_late_swar_worker(batch_in ParLateSwarBatch, out_ch chan ParLateSwarOutBatch) {
+    $batch := batch_in
+    $fold_w := fold_work_new()
+    $licm_w := licm_work_new()
+    $tv_failed := false
+    $res := []ParLateSwarItem{}
+    res.reserve(batch.items.len)
+    for ji in 0:batch.items.len {
+        fi := batch.items[ji].fi
+        $eb := batch.items[ji].extra_bss
+        pm_mid_late_swar_fn(&batch.cfg, $&batch.items[ji].mf, $&fold_w, $&batch.gvn_w, $&licm_w, batch.vec_ok, batch.can_spb_res, batch.can_bss_unit, $&eb, $&tv_failed)
+        res.push(ParLateSwarItem{fi: fi, extra_bss: eb, mf: ~batch.items[ji].mf})
+    }
+    out_ch <- ParLateSwarOutBatch{items: ~res}
+}
+
+fn pm_run_mid_late_swar_par(pm $&PassManager, mir_unit $&mir.Mir, fn_hit &[]bool, vec_ok bool, can_spb_res bool, can_bss_unit bool) {
+    $eligible := []int{}
+    for fi in 0:mir_unit.fns.len {
+        if fi < fn_hit.len && fn_hit[fi] { -> }
+        eligible.push(fi)
+    }
+    $can_par := !pm.cfg.verify_mir && pm.cfg.dump_cfg.len == 0 && pm.cfg.jobs > 1 && pm_par_eligible_ok(mir_unit, &eligible)
+    nworkers := pm_par_pick_workers(mir_unit, &eligible, pm.cfg.jobs)
+    if !can_par || nworkers <= 1 {
+        for ei in 0:eligible.len {
+            fi := eligible[ei]
+            pm_mid_late_swar_fn(&pm.cfg, $&mir_unit.fns[fi], $&pm.fold_w, $&pm.gvn_w, $&pm.licm_w, vec_ok, can_spb_res, can_bss_unit, $&mir_unit.extra_bss_bytes, $&pm.tv_failed)
+        }
+        <<
+    }
+    buckets := pm_par_lpt_buckets(mir_unit, &eligible, nworkers)
+    out_ch := chan ParLateSwarOutBatch{cap: nworkers}
+    for wid in 0:nworkers {
+        $items := []ParLateSwarItem{}
+        for ei in 0:buckets[wid].len {
+            fi := buckets[wid][ei]
+            $eb := 0
+            if mir_unit.fns[fi].label == "_xu_main" { eb = mir_unit.extra_bss_bytes }
+            items.push(ParLateSwarItem{fi: fi, extra_bss: eb, mf: ~mir_unit.fns[fi]})
+        }
+        $w_gvn := gvn_work_clone_effects(&pm.gvn_w)
+        $w_cfg := ~pm.cfg
+        w_cfg.dump_cfg = ""
+        xu pm_par_late_swar_worker(ParLateSwarBatch{
+            cfg: ~w_cfg,
+            vec_ok: vec_ok,
+            can_spb_res: can_spb_res,
+            can_bss_unit: can_bss_unit,
+            gvn_w: ~w_gvn,
+            items: ~items
+        }, out_ch)
+    }
+    for _ in 0:nworkers {
+        done := <-out_ch
+        for di in 0:done.items.len {
+            fi := done.items[di].fi
+            if done.items[di].mf.label == "_xu_main" {
+                mir_unit.extra_bss_bytes = done.items[di].extra_bss
+            }
+            mir_unit.fns[fi] = ~done.items[di].mf
+        }
+    }
+}
+
+fn pm_mid_licm_push_fn(
+    cfg &PipelineConfig,
+    f $&mir.MFn,
+    fold_w $&FoldWork,
+    gvn_w $&GvnWork,
+    licm_w $&LicmWork,
+    vec_ok bool,
+    do_bss2 bool,
+    do_za bool,
+    has_unzeroed bool,
+    tv_failed $&bool
+) {
+    if pm_fn_has_backedge(f) && pm_par_licm_tv(cfg, f, licm_w, gvn_w, tv_failed) {
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, false, tv_failed)
+        if pm_par_bce_tv(cfg, f, vec_ok, gvn_w, tv_failed) {
+            pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+        }
+        if cfg.opt64 && opt_periodic_stride(f) {
+            pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+        }
+    }
+    if do_bss2 || (cfg.opt64 && cfg.do_unroll) {
+        if do_bss2 && opt_byte_scan_simd_post(f) {
+            pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+        }
+        if do_bss2 && opt_byte_pair_scan_swar(f) {
+            pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+        }
+        if cfg.opt64 && cfg.do_unroll && pm_fn_has_backedge(f) && opt_peel_zero_init_loops(f) {
+            if cfg.do_locals {
+                opt_locals(f)
+            }
+            pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+        }
+    }
+    if cfg.opt64 && cfg.do_push_slice {
+        if opt_push_slice_loops(f, vec_ok) {
+            opt_forward_local_slice_desc(f)
+            pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+            if do_za && opt_zero_fill_reserve_to_alloc_ex(f, has_unzeroed) {
+                pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, false, tv_failed)
+            }
+        }
+        if opt_version_shift_push_loops(f) {
+            opt_forward_local_slice_desc(f)
+            opt_dse_block_stores(f)
+            pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+        }
+        if opt_promote_push_desc_loops(f) {
+            opt_forward_local_slice_desc(f)
+            opt_dse_block_stores(f)
+            pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+        }
+    }
+}
+
+fn pm_par_licm_push_worker(batch_in ParIfcJtBatch, out_ch chan ParPostOutBatch) {
+    $batch := batch_in
+    $fold_w := fold_work_new()
+    $licm_w := licm_work_new()
+    $tv_failed := false
+    $res := []ParPostItem{}
+    res.reserve(batch.items.len)
+    for ji in 0:batch.items.len {
+        fi := batch.items[ji].fi
+        pm_mid_licm_push_fn(&batch.cfg, $&batch.items[ji].mf, $&fold_w, $&batch.gvn_w, $&licm_w, batch.vec_ok, batch.flag_a, batch.flag_b, batch.flag_c, $&tv_failed)
+        res.push(ParPostItem{fi: fi, mf: ~batch.items[ji].mf})
+    }
+    out_ch <- ParPostOutBatch{items: ~res}
+}
+
+pub fn pm_run_mid_licm_push_par(pm $&PassManager, mir_unit $&mir.Mir, fn_hit &[]bool, vec_ok bool, do_bss2 bool, do_za bool, has_unzeroed bool) {
+    $eligible := []int{}
+    for fi in 0:mir_unit.fns.len {
+        if fi < fn_hit.len && fn_hit[fi] { -> }
+        eligible.push(fi)
+    }
+    $can_par := !pm.cfg.verify_mir && pm.cfg.dump_cfg.len == 0 && pm.cfg.jobs > 1 && pm_par_eligible_ok(mir_unit, &eligible)
+    nworkers := pm_par_pick_workers(mir_unit, &eligible, pm.cfg.jobs)
+    if !can_par || nworkers <= 1 {
+        for ei in 0:eligible.len {
+            fi := eligible[ei]
+            pm_mid_licm_push_fn(&pm.cfg, $&mir_unit.fns[fi], $&pm.fold_w, $&pm.gvn_w, $&pm.licm_w, vec_ok, do_bss2, do_za, has_unzeroed, $&pm.tv_failed)
+        }
+        <<
+    }
+    buckets := pm_par_lpt_buckets(mir_unit, &eligible, nworkers)
+    out_ch := chan ParPostOutBatch{cap: nworkers}
+    for wid in 0:nworkers {
+        $items := []ParPostItem{}
+        for ei in 0:buckets[wid].len {
+            fi := buckets[wid][ei]
+            items.push(ParPostItem{fi: fi, mf: ~mir_unit.fns[fi]})
+        }
+        $w_gvn := gvn_work_clone_effects(&pm.gvn_w)
+        $w_cfg := ~pm.cfg
+        w_cfg.dump_cfg = ""
+        xu pm_par_licm_push_worker(ParIfcJtBatch{
+            cfg: ~w_cfg,
+            vec_ok: vec_ok,
+            flag_a: do_bss2,
+            flag_b: do_za,
+            flag_c: has_unzeroed,
+            gvn_w: ~w_gvn,
+            items: ~items
+        }, out_ch)
+    }
+    for _ in 0:nworkers {
+        done := <-out_ch
+        for di in 0:done.items.len {
+            fi := done.items[di].fi
+            mir_unit.fns[fi] = ~done.items[di].mf
+        }
+    }
+}
+
+fn pm_mid_promote_carry_fn(
+    cfg &PipelineConfig,
+    f $&mir.MFn,
+    fold_w $&FoldWork,
+    gvn_w $&GvnWork,
+    licm_w $&LicmWork,
+    tv_failed $&bool
+) {
+    if cfg.do_licm && opt_loop_promote_with_calls(f, licm_w, cfg.is_arm64, true, gvn_w) {
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, false, tv_failed)
+    }
+    if cfg.do_carry && opt_loop_carry_with(f, licm_w) {
+        opt_fold_with(f, fold_w)
+    }
+}
+
+fn pm_par_promote_carry_worker(batch_in ParIfcJtBatch, out_ch chan ParPostOutBatch) {
+    $batch := batch_in
+    $fold_w := fold_work_new()
+    $licm_w := licm_work_new()
+    $tv_failed := false
+    $res := []ParPostItem{}
+    res.reserve(batch.items.len)
+    for ji in 0:batch.items.len {
+        fi := batch.items[ji].fi
+        pm_mid_promote_carry_fn(&batch.cfg, $&batch.items[ji].mf, $&fold_w, $&batch.gvn_w, $&licm_w, $&tv_failed)
+        res.push(ParPostItem{fi: fi, mf: ~batch.items[ji].mf})
+    }
+    out_ch <- ParPostOutBatch{items: ~res}
+}
+
+pub fn pm_run_mid_promote_carry_par(pm $&PassManager, mir_unit $&mir.Mir, fn_hit &[]bool) {
+    $eligible := []int{}
+    for fi in 0:mir_unit.fns.len {
+        if fi < fn_hit.len && fn_hit[fi] { -> }
+        eligible.push(fi)
+    }
+    $can_par := !pm.cfg.verify_mir && pm.cfg.dump_cfg.len == 0 && pm.cfg.jobs > 1 && pm_par_eligible_ok(mir_unit, &eligible)
+    nworkers := pm_par_pick_workers(mir_unit, &eligible, pm.cfg.jobs)
+    if !can_par || nworkers <= 1 {
+        for ei in 0:eligible.len {
+            fi := eligible[ei]
+            pm_mid_promote_carry_fn(&pm.cfg, $&mir_unit.fns[fi], $&pm.fold_w, $&pm.gvn_w, $&pm.licm_w, $&pm.tv_failed)
+        }
+        <<
+    }
+    buckets := pm_par_lpt_buckets(mir_unit, &eligible, nworkers)
+    out_ch := chan ParPostOutBatch{cap: nworkers}
+    for wid in 0:nworkers {
+        $items := []ParPostItem{}
+        for ei in 0:buckets[wid].len {
+            fi := buckets[wid][ei]
+            items.push(ParPostItem{fi: fi, mf: ~mir_unit.fns[fi]})
+        }
+        $w_gvn := gvn_work_clone_effects(&pm.gvn_w)
+        $w_cfg := ~pm.cfg
+        w_cfg.dump_cfg = ""
+        xu pm_par_promote_carry_worker(ParIfcJtBatch{
+            cfg: ~w_cfg,
+            vec_ok: false,
+            flag_a: false,
+            flag_b: false,
+            flag_c: false,
+            gvn_w: ~w_gvn,
+            items: ~items
+        }, out_ch)
+    }
+    for _ in 0:nworkers {
+        done := <-out_ch
+        for di in 0:done.items.len {
+            fi := done.items[di].fi
+            mir_unit.fns[fi] = ~done.items[di].mf
+        }
+    }
+}
+
+fn pm_mid_arena_fn(
+    cfg &PipelineConfig,
+    f $&mir.MFn,
+    fold_w $&FoldWork,
+    gvn_w $&GvnWork,
+    licm_w $&LicmWork,
+    can_bss_unit bool,
+    extra_bss $&int,
+    tv_failed $&bool
+) {
+    if opt_pingpong_loop_fixed_slice_ex(f, true) {
+        opt_forward_local_slice_desc(f)
+        pm_par_fold_ptr_offs(cfg, f)
+        _ := opt_dse_block_stores(f)
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+        pm_par_licm_and_promote_tv(cfg, f, fold_w, gvn_w, licm_w, tv_failed)
+        if cfg.do_locals {
+            _ := opt_locals(f)
+        }
+        _ := opt_dse_block_stores(f)
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+    }
+    if opt_local_slice_elem_vrp_bce(f) {
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+        simplify_cfg(f)
+    }
+    if cfg.do_divc && opt_divmod_vrp_trap_elide(f) {
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+        simplify_cfg(f)
+    }
+    if opt_infer_counted_push_slice_len(f) {
+        opt_forward_local_slice_desc(f)
+        _ := opt_dse_block_stores(f)
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+    }
+    _ := opt_dse_block_stores(f)
+    if opt_coalesce_stack_arena_ex(f, cfg.is_arm64 && !cfg.is_freestanding, can_bss_unit, extra_bss) {
+        _ := opt_addr(f)
+        pm_par_fold_ptr_offs(cfg, f)
+        if cfg.do_locals {
+            _ := opt_locals(f)
+        }
+        _ := opt_dse_block_stores(f)
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+        pm_par_licm_and_promote_tv(cfg, f, fold_w, gvn_w, licm_w, tv_failed)
+    }
+    if opt_fold_trivial_nonneg_cmp(f) {
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+    }
+}
+
+fn pm_par_arena_worker(batch_in ParLateSwarBatch, out_ch chan ParLateSwarOutBatch) {
+    $batch := batch_in
+    $fold_w := fold_work_new()
+    $licm_w := licm_work_new()
+    $tv_failed := false
+    $res := []ParLateSwarItem{}
+    res.reserve(batch.items.len)
+    for ji in 0:batch.items.len {
+        fi := batch.items[ji].fi
+        $eb := batch.items[ji].extra_bss
+        pm_mid_arena_fn(&batch.cfg, $&batch.items[ji].mf, $&fold_w, $&batch.gvn_w, $&licm_w, batch.can_bss_unit, $&eb, $&tv_failed)
+        res.push(ParLateSwarItem{fi: fi, extra_bss: eb, mf: ~batch.items[ji].mf})
+    }
+    out_ch <- ParLateSwarOutBatch{items: ~res}
+}
+
+pub fn pm_run_mid_arena_par(pm $&PassManager, mir_unit $&mir.Mir, fn_hit &[]bool, can_bss_unit bool) {
+    $eligible := []int{}
+    for fi in 0:mir_unit.fns.len {
+        if fi < fn_hit.len && fn_hit[fi] { -> }
+        eligible.push(fi)
+    }
+    $can_par := !pm.cfg.verify_mir && pm.cfg.dump_cfg.len == 0 && pm.cfg.jobs > 1 && pm_par_eligible_ok(mir_unit, &eligible)
+    nworkers := pm_par_pick_workers(mir_unit, &eligible, pm.cfg.jobs)
+    if !can_par || nworkers <= 1 {
+        for ei in 0:eligible.len {
+            fi := eligible[ei]
+            pm_mid_arena_fn(&pm.cfg, $&mir_unit.fns[fi], $&pm.fold_w, $&pm.gvn_w, $&pm.licm_w, can_bss_unit, $&mir_unit.extra_bss_bytes, $&pm.tv_failed)
+        }
+        <<
+    }
+    buckets := pm_par_lpt_buckets(mir_unit, &eligible, nworkers)
+    out_ch := chan ParLateSwarOutBatch{cap: nworkers}
+    for wid in 0:nworkers {
+        $items := []ParLateSwarItem{}
+        for ei in 0:buckets[wid].len {
+            fi := buckets[wid][ei]
+            $eb := 0
+            if mir_unit.fns[fi].label == "_xu_main" { eb = mir_unit.extra_bss_bytes }
+            items.push(ParLateSwarItem{fi: fi, extra_bss: eb, mf: ~mir_unit.fns[fi]})
+        }
+        $w_gvn := gvn_work_clone_effects(&pm.gvn_w)
+        $w_cfg := ~pm.cfg
+        w_cfg.dump_cfg = ""
+        xu pm_par_arena_worker(ParLateSwarBatch{
+            cfg: ~w_cfg,
+            vec_ok: false,
+            can_spb_res: false,
+            can_bss_unit: can_bss_unit,
+            gvn_w: ~w_gvn,
+            items: ~items
+        }, out_ch)
+    }
+    for _ in 0:nworkers {
+        done := <-out_ch
+        for di in 0:done.items.len {
+            fi := done.items[di].fi
+            if done.items[di].mf.label == "_xu_main" {
+                mir_unit.extra_bss_bytes = done.items[di].extra_bss
+            }
+            mir_unit.fns[fi] = ~done.items[di].mf
+        }
+    }
+}
+
+fn pm_post_dfe_part1a_fn(
+    cfg &PipelineConfig,
+    f $&mir.MFn,
+    fold_w $&FoldWork,
+    gvn_w $&GvnWork,
+    licm_w $&LicmWork,
+    tv_failed $&bool
+) {
+    if !cfg.opt64 { << }
+    if cfg.do_unroll && opt_split_prefix_cond_loop(f) {
+        if cfg.do_locals {
+            opt_locals(f)
+        }
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+    }
+    if opt_coalesce_adj_bounds(f, cfg.is_arm64 || cfg.is_x64) {
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+    }
+    if (cfg.is_arm64 || cfg.is_x64) && opt_combine_le_byte_stores_arch(f, cfg.is_arm64) {
+        opt_fold_with(f, fold_w)
+    }
+    pm_par_fold_ptr_offs(cfg, f)
+    if cfg.do_ptr_sr && opt_ptr_sr(f) {
+        opt_fold_with(f, fold_w)
+    }
+    if cfg.do_unroll && opt_unroll_jam(f, 4) {
+        if cfg.do_locals {
+            opt_locals(f)
+        }
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+    }
+    if cfg.do_unroll && opt_peel_zero_init_loops(f) {
+        if cfg.do_locals {
+            opt_locals(f)
+        }
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+    }
+    if opt_has_ult_select(f) {
+        if cfg.do_carry && opt_loop_carry_with(f, licm_w) {
+            opt_fold_with(f, fold_w)
+        }
+        if opt_argmin_ult_loop(f) {
+            opt_fold_with(f, fold_w)
+            simplify_cfg(f)
+            if opt_local_slice_elem_vrp_bce(f) {
+                pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+                simplify_cfg(f)
+            }
+        }
+    }
+}
+
+fn pm_par_post_part1a_worker(batch_in ParIfcJtBatch, out_ch chan ParPostOutBatch) {
+    $batch := batch_in
+    $fold_w := fold_work_new()
+    $licm_w := licm_work_new()
+    $tv_failed := false
+    $res := []ParPostItem{}
+    res.reserve(batch.items.len)
+    for ji in 0:batch.items.len {
+        fi := batch.items[ji].fi
+        pm_post_dfe_part1a_fn(&batch.cfg, $&batch.items[ji].mf, $&fold_w, $&batch.gvn_w, $&licm_w, $&tv_failed)
+        res.push(ParPostItem{fi: fi, mf: ~batch.items[ji].mf})
+    }
+    out_ch <- ParPostOutBatch{items: ~res}
+}
+
+pub fn pm_run_post_dfe_part1a_par(pm $&PassManager, mir_unit $&mir.Mir, fn_hit &[]bool) {
+    $eligible := []int{}
+    for fi in 0:mir_unit.fns.len {
+        if fi < fn_hit.len && fn_hit[fi] { -> }
+        eligible.push(fi)
+    }
+    $can_par := !pm.cfg.verify_mir && pm.cfg.dump_cfg.len == 0 && pm.cfg.jobs > 1 && pm_par_eligible_ok(mir_unit, &eligible)
+    nworkers := pm_par_pick_workers(mir_unit, &eligible, pm.cfg.jobs)
+    if !can_par || nworkers <= 1 {
+        for ei in 0:eligible.len {
+            fi := eligible[ei]
+            pm_post_dfe_part1a_fn(&pm.cfg, $&mir_unit.fns[fi], $&pm.fold_w, $&pm.gvn_w, $&pm.licm_w, $&pm.tv_failed)
+        }
+        <<
+    }
+    buckets := pm_par_lpt_buckets(mir_unit, &eligible, nworkers)
+    out_ch := chan ParPostOutBatch{cap: nworkers}
+    for wid in 0:nworkers {
+        $items := []ParPostItem{}
+        for ei in 0:buckets[wid].len {
+            fi := buckets[wid][ei]
+            items.push(ParPostItem{fi: fi, mf: ~mir_unit.fns[fi]})
+        }
+        $w_gvn := gvn_work_clone_effects(&pm.gvn_w)
+        $w_cfg := ~pm.cfg
+        w_cfg.dump_cfg = ""
+        xu pm_par_post_part1a_worker(ParIfcJtBatch{
+            cfg: ~w_cfg,
+            vec_ok: false,
+            flag_a: false,
+            flag_b: false,
+            flag_c: false,
+            gvn_w: ~w_gvn,
+            items: ~items
+        }, out_ch)
+    }
+    for _ in 0:nworkers {
+        done := <-out_ch
+        for di in 0:done.items.len {
+            fi := done.items[di].fi
+            mir_unit.fns[fi] = ~done.items[di].mf
+        }
+    }
+}
+
+fn pm_post_dfe_part1b_fn(
+    cfg &PipelineConfig,
+    f $&mir.MFn,
+    fold_w $&FoldWork,
+    gvn_w $&GvnWork,
+    do_vec bool,
+    can_bss_post bool,
+    extra_bss $&int,
+    tv_failed $&bool
+) {
+    if !cfg.opt64 { << }
+    if cfg.do_unroll && opt_unroll_ex(f, do_vec) {
+        if cfg.do_locals {
+            opt_locals(f)
+        }
+        _ := opt_dse_block_stores(f)
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+        if opt_coalesce_adj_bounds(f, cfg.is_arm64 || cfg.is_x64) {
+            pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+        }
+        if (cfg.is_arm64 || cfg.is_x64) && opt_combine_le_byte_stores_arch(f, cfg.is_arm64) {
+            opt_fold_with(f, fold_w)
+        }
+    }
+    if opt_const_stack_arr(f) {
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+    }
+    if cfg.do_unroll && opt_unroll_periodic_mask_diamond(f) {
+        if cfg.do_locals {
+            opt_locals(f)
+        }
+        _ := opt_dse_block_stores(f)
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+    }
+    if opt_forward_local_slice_desc(f) {
+        opt_fold_with(f, fold_w)
+    }
+    if opt_dse_block_stores(f) {
+        opt_fold_with(f, fold_w)
+    }
+    if cfg.do_sroa && opt_coalesce_stack_arena_ex(f, cfg.is_arm64 && !cfg.is_freestanding, can_bss_post, extra_bss) {
+        _ := opt_addr(f)
+        pm_par_fold_ptr_offs(cfg, f)
+        if cfg.do_locals {
+            _ := opt_locals(f)
+        }
+        _ := opt_dse_block_stores(f)
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+    }
+    if cfg.do_unroll && opt_fold_loop_mod_iv(f) {
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+    }
+    if cfg.do_unroll && opt_flatten_cyclic_mod_chain(f) {
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, true, tv_failed)
+    }
+    if cfg.do_unroll && opt_fold_unrolled_affine_mul(f) {
+        pm_par_fold_gvn_tv(cfg, f, fold_w, gvn_w, false, tv_failed)
+    }
+}
+
+fn pm_par_post_part1b_worker(batch_in ParLateSwarBatch, out_ch chan ParLateSwarOutBatch) {
+    $batch := batch_in
+    $fold_w := fold_work_new()
+    $tv_failed := false
+    $res := []ParLateSwarItem{}
+    res.reserve(batch.items.len)
+    for ji in 0:batch.items.len {
+        fi := batch.items[ji].fi
+        $eb := batch.items[ji].extra_bss
+        pm_post_dfe_part1b_fn(&batch.cfg, $&batch.items[ji].mf, $&fold_w, $&batch.gvn_w, batch.vec_ok, batch.can_bss_unit, $&eb, $&tv_failed)
+        res.push(ParLateSwarItem{fi: fi, extra_bss: eb, mf: ~batch.items[ji].mf})
+    }
+    out_ch <- ParLateSwarOutBatch{items: ~res}
+}
+
+pub fn pm_run_post_dfe_part1b_par(pm $&PassManager, mir_unit $&mir.Mir, fn_hit &[]bool, do_vec bool, can_bss_post bool) {
+    $eligible := []int{}
+    for fi in 0:mir_unit.fns.len {
+        if fi < fn_hit.len && fn_hit[fi] { -> }
+        eligible.push(fi)
+    }
+    $can_par := !pm.cfg.verify_mir && pm.cfg.dump_cfg.len == 0 && pm.cfg.jobs > 1 && pm_par_eligible_ok(mir_unit, &eligible)
+    nworkers := pm_par_pick_workers(mir_unit, &eligible, pm.cfg.jobs)
+    if !can_par || nworkers <= 1 {
+        for ei in 0:eligible.len {
+            fi := eligible[ei]
+            pm_post_dfe_part1b_fn(&pm.cfg, $&mir_unit.fns[fi], $&pm.fold_w, $&pm.gvn_w, do_vec, can_bss_post, $&mir_unit.extra_bss_bytes, $&pm.tv_failed)
+        }
+        <<
+    }
+    buckets := pm_par_lpt_buckets(mir_unit, &eligible, nworkers)
+    out_ch := chan ParLateSwarOutBatch{cap: nworkers}
+    for wid in 0:nworkers {
+        $items := []ParLateSwarItem{}
+        for ei in 0:buckets[wid].len {
+            fi := buckets[wid][ei]
+            $eb := 0
+            if mir_unit.fns[fi].label == "_xu_main" { eb = mir_unit.extra_bss_bytes }
+            items.push(ParLateSwarItem{fi: fi, extra_bss: eb, mf: ~mir_unit.fns[fi]})
+        }
+        $w_gvn := gvn_work_clone_effects(&pm.gvn_w)
+        $w_cfg := ~pm.cfg
+        w_cfg.dump_cfg = ""
+        xu pm_par_post_part1b_worker(ParLateSwarBatch{
+            cfg: ~w_cfg,
+            vec_ok: do_vec,
+            can_spb_res: false,
+            can_bss_unit: can_bss_post,
+            gvn_w: ~w_gvn,
+            items: ~items
+        }, out_ch)
+    }
+    for _ in 0:nworkers {
+        done := <-out_ch
+        for di in 0:done.items.len {
+            fi := done.items[di].fi
+            if done.items[di].mf.label == "_xu_main" {
+                mir_unit.extra_bss_bytes = done.items[di].extra_bss
+            }
+            mir_unit.fns[fi] = ~done.items[di].mf
+        }
+    }
 }
