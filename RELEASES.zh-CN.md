@@ -6,6 +6,28 @@
 
 ---
 
+## Xu 0.20.6
+
+- **编译速度**：
+  - 引入基于最长处理时间（LPT）确定性分桶的函数级并行 MIR 执行，覆盖 14 个中端/后端优化阶段及内联后多轮标量/GVN 清理，并支持按工作量自适应扩展至 8 个工作线程（`src/xu/opt/pm_par_post.xu`、`src/xu/opt/pipeline.xu`、`src/xu/driver/driver.xu`、`src/xu/driver/par_codegen.xu`）：冷自举 `Gen2`/`Gen3` 不动点构建 `50s → 25s`（`-50%`），`cmd/lsp` 冷 `-41.5%` / 热 `-44.4%`，`cmd/doc` 冷 `-40.4%` / 热 `-42.6%`。
+  - 将经过验证的 `.xub` 标准库函数体延迟加载（`LAZY_XUB`）扩展至 56 个无异常抛出标准库包及纯净 `strings` 导入方（`src/xu/driver/ast_cache.xu`、`src/xu/driver/pkg_cache.xu`、`src/xu/checker/checker.xu`）：`regexp` 编译耗时冷 `-47.7%` / 热 `-55.7%`，编译器冷编译峰值 RSS 下降 `31%–51.6%`。
+  - 新增共享单遍解析的 `@xu/frontend` 包（`SemanticBuffer`、`DeclEntry`、`CommentEntry`、`ParseDiag`，位于 `src/xu/frontend/buffer.xu`、`src/xu/frontend/render.xu`），统一复用至 `xu-fmt`、`xu-doc` 与 `xu-lsp`（`src/cmd/doc/main.xu` 精简 607 行）。
+- **文件体积**：
+  - 针对静态 `regexp` 模式引入 `compile_ascii`、`compile_ascii_byte` 与 `compile_utf8_dfa` 特化路径，裁剪不可达的 Unicode 属性、POSIX 字符类与扩展转义表（`src/regexp/`、`src/xu/checker/modules.xu`）：`regexp_log_ops` macOS `-66.0 KB`（`-30.7%`）/ Linux `-70.9 KB`（`-26.3%`），`regexp_search_cap` macOS `-49.5 KB`（`-23.1%`）/ Linux `-51.0 KB`（`-19.1%`）。
+  - 将 `ce_slash_copy_short` 压缩为 8 字节 SWAR 循环加打包 64 位尾部（`src/runtime/core/float.xu`），并去重 `toolpath.real_path` 中的 `..` 路径裁剪逻辑（`src/internal/toolpath/mod.xu`）：`bin/xu-fmt` 缩减 `-16.5 KB`（`132,530 → 116,018` B，`-12.5%`）。
+  - 将 Linux 静态 ELF 代码段偏移对齐从 `4096` 字节压缩至 `16` 字节（`src/xu/obj/elf.xu`），并对齐 `par_codegen.xu` 在 `-j 1` 与 `-j N` 下的 16 字节函数填充（`linux-x64` 最小静态二进制 `15,696 → 4,000` B，`-74.5%`）。
+- **运行效率**：
+  - 新增 ARM64 64 位 `adds`/`subs` + 有符号 `b.pl`/`b.mi`（`>= 0` / `< 0`）分支融合（`src/xu/codegen/arm64_base_helpers.xu`、`src/xu/codegen/arm64_base_stubs.xu`）、ARM64 多用途（`2..6` 次使用）`BIN_SHL -> BIN_ADD` 克隆下沉以折叠移位寄存器 `add`/`ldr`（`src/xu/opt/opt_fold_p3.xu`），以及 `orig_tail` 有界的块内标量归纳变量步进下沉（`opt_sink_local_iv_step`，`src/xu/opt/opt_fold.xu`）：`plb2_nqueen` 退役指令数降至 `5.95B`（自 `7.64B` `-22.2%`）。
+  - 新增等值屏障循环头跳转线程化边界及位代数、GVN 范围、SLP 与切片/drop 复用优化（`src/xu/opt/opt_jump_thread.xu`、`opt_bit_algebra.xu`、`opt_gvn_ranges.xu`、`opt_slp*.xu`、`opt_slice_recycle.xu`、`opt_drop_reuse.xu`）：`ip_radix_lpm` 运行耗时 `-14.7%`（指令数 `-8.9%`），`bm25_search` 指令数 `-11.5%`。
+- **内存占用**：
+  - 在局部切片位宽收窄中新增动态上限偏移归纳变量与读取点界限（`src/xu/opt/opt_local.xu`、`opt_local_narrow_aux.xu`、`opt_local_intervals.xu`、`opt_local_narrow_acc.xu`），并支持跨 BCE 前单臂夹紧菱形与 `MI_SELECT` `x - min(x, y)` 更新的共归纳结构体切片收窄（`src/xu/opt/opt_struct_slice_narrow.xu`、`opt_struct_slice_narrow_vrp.xu`）：`bm25_search` 峰值 RSS `6.64 → 3.48 MiB`（`-47.6%`），`order_book_match` 峰值 RSS `7.58 → 4.06 MiB`（`-46.4%`，`OrderBook.o_qty` 从 `8B` 降至 `1B`），`ip_radix_lpm` 峰值 RSS `5.94 → 3.92 MiB`（`-34.0%`）。
+  - 新增 `release_medium_pages` 物理内存页回收（macOS `MADV_FREE_REUSABLE`、Linux `MADV_DONTNEED`、Windows `MEM_RESET`），当缓存超过 `1 MiB` 时回收 `>= 256 KiB` 中型堆块（`src/runtime/core/core.xu`、`src/runtime/core/heap_release.xu`）。
+- **运行时与正确性加固**：
+  - 集成 OS 级 futex / macOS `ulock` / Windows `WaitOnAddress` 工作线程休眠机制与栈尺寸调整（`src/runtime/core/sched.xu`、`sched_os.xu`、`sched_stack.xu`）、WASI argv/env/path/readdir 边界校验（`src/runtime/core/host_wasi.xu`）及 `host_argc` 快路径（`src/runtime/ABI.json`）。
+  - 修复 `opt_fold_loop_iv_vrp`（`src/xu/opt/opt_loop_vrp.xu`）中 `&f.instrs[aii]` 借用跨越 `shl_prepend_instr` 扩容导致的悬垂指针崩溃问题。
+
+---
+
 ## Xu 0.20.5
 
 - **编译速度**：

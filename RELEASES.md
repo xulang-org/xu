@@ -6,6 +6,28 @@
 
 ---
 
+## Xu 0.20.6
+
+- **Compile Speed**:
+  - Added deterministic Longest-Processing-Time (LPT) function-parallel MIR execution across 14 middle/late optimizer stages and post-inline multi-round scalar/GVN cleanup, with workload-adaptive scaling up to 8 workers (`src/xu/opt/pm_par_post.xu`, `src/xu/opt/pipeline.xu`, `src/xu/driver/driver.xu`, `src/xu/driver/par_codegen.xu`): cold self-hosted `Gen2`/`Gen3` fixed-point build cut `50s → 25s` (`-50%`), `cmd/lsp` cold `-41.5%` / warm `-44.4%`, `cmd/doc` cold `-40.4%` / warm `-42.6%`.
+  - Extended verified lazy `.xub` stdlib function-body deferral (`LAZY_XUB`) across 56 non-throwing stdlib packages and clean `strings` importers (`src/xu/driver/ast_cache.xu`, `src/xu/driver/pkg_cache.xu`, `src/xu/checker/checker.xu`): `regexp` compile time `-47.7%` cold / `-55.7%` warm, compiler cold Peak RSS `-31%` to `-51.6%`.
+  - Introduced the shared single-parse `@xu/frontend` package (`SemanticBuffer`, `DeclEntry`, `CommentEntry`, `ParseDiag` in `src/xu/frontend/buffer.xu`, `src/xu/frontend/render.xu`) reused across `xu-fmt`, `xu-doc`, and `xu-lsp` (`-607` lines in `src/cmd/doc/main.xu`).
+- **Binary Size**:
+  - Specialized static `regexp` patterns via `compile_ascii`, `compile_ascii_byte`, and `compile_utf8_dfa` to prune dead Unicode property, POSIX class, and extended-escape tables (`src/regexp/`, `src/xu/checker/modules.xu`): `regexp_log_ops` `-66.0 KB` (`-30.7%` macOS) / `-70.9 KB` (`-26.3%` Linux), `regexp_search_cap` `-49.5 KB` (`-23.1%` macOS) / `-51.0 KB` (`-19.1%` Linux).
+  - Compacted `ce_slash_copy_short` into an 8-byte SWAR loop with a packed 64-bit tail (`src/runtime/core/float.xu`) and deduplicated `..` path trimming in `toolpath.real_path` (`src/internal/toolpath/mod.xu`): `bin/xu-fmt` reduced `-16.5 KB` (`132,530 → 116,018` B, `-12.5%`).
+  - Compacted Linux static ELF code offset alignment from `4096` to `16` bytes (`src/xu/obj/elf.xu`) and aligned `-j 1` / `-j N` 16-byte function padding in `par_codegen.xu` (`linux-x64` minimal static binary `15,696 → 4,000` B, `-74.5%`).
+- **Runtime Efficiency**:
+  - Added ARM64 64-bit `adds`/`subs` + signed `b.pl`/`b.mi` (`>= 0` / `< 0`) branch fusion (`src/xu/codegen/arm64_base_helpers.xu`, `src/xu/codegen/arm64_base_stubs.xu`), ARM64 multi-use (`2..6` uses) `BIN_SHL -> BIN_ADD` clone-sinking for folded shifted-register `add`/`ldr` (`src/xu/opt/opt_fold_p3.xu`), and `orig_tail`-bounded block-local scalar IV step sinking (`opt_sink_local_iv_step` in `src/xu/opt/opt_fold.xu`): `plb2_nqueen` retired instructions reduced `7.64B → 5.95B` (`-22.2%`).
+  - Added equality-barrier loop-header jump-threading bounds along with bit-algebra, GVN range, SLP, and slice/drop reuse refinements (`src/xu/opt/opt_jump_thread.xu`, `opt_bit_algebra.xu`, `opt_gvn_ranges.xu`, `opt_slp*.xu`, `opt_slice_recycle.xu`, `opt_drop_reuse.xu`): `ip_radix_lpm` `-14.7%` runtime (`-8.9%` instructions), `bm25_search` `-11.5%` instructions.
+- **Memory Footprint**:
+  - Added dynamic-limit offset-IV and read-site bounds in local slice width narrowing (`src/xu/opt/opt_local.xu`, `opt_local_narrow_aux.xu`, `opt_local_intervals.xu`, `opt_local_narrow_acc.xu`) plus co-inductive struct-slice narrowing across pre-BCE 1-arm clamp diamonds and `MI_SELECT` `x - min(x, y)` updates (`src/xu/opt/opt_struct_slice_narrow.xu`, `opt_struct_slice_narrow_vrp.xu`): `bm25_search` Peak RSS `6.64 → 3.48 MiB` (`-47.6%`), `order_book_match` Peak RSS `7.58 → 4.06 MiB` (`-46.4%`, `OrderBook.o_qty` `8B → 1B`), `ip_radix_lpm` Peak RSS `5.94 → 3.92 MiB` (`-34.0%`).
+  - Added `release_medium_pages` OS physical page reclamation (`MADV_FREE_REUSABLE` on macOS, `MADV_DONTNEED` on Linux, `MEM_RESET` on Windows) for cached `>= 256 KiB` medium heap blocks when cache exceeds `1 MiB` (`src/runtime/core/core.xu`, `src/runtime/core/heap_release.xu`).
+- **Runtime & Correctness Hardening**:
+  - Integrated OS-level futex / macOS `ulock` / Windows `WaitOnAddress` worker parking and stack sizing refinements (`src/runtime/core/sched.xu`, `sched_os.xu`, `sched_stack.xu`), WASI argv/env/path/readdir bounds validation (`src/runtime/core/host_wasi.xu`), and `host_argc` fast path (`src/runtime/ABI.json`).
+  - Fixed a dangling `&f.instrs[aii]` borrow across `shl_prepend_instr` reallocation in `opt_fold_loop_iv_vrp` (`src/xu/opt/opt_loop_vrp.xu`).
+
+---
+
 ## Xu 0.20.5
 
 - **Compile Speed**:
