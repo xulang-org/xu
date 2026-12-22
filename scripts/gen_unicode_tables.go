@@ -66,34 +66,40 @@ func main() {
 	}
 
 	// Deduplicate 12-bit masks into class IDs (class 0 = mask 0) and
-	// 16-rune slices into block IDs (block 0 = all-class-0 block).
+	// 16-rune slices into block IDs (block 0 = all-class-0 block, omitted).
 	masks := []uint16{0}
 	maskIDs := map[uint16]byte{0: 0}
 	var blocks bytes.Buffer
 	blockIDs := map[string]uint16{}
-	zeroBlock := make([]byte, 16)
+	var zeroBlock [12]byte
 	for i := range zeroBlock {
 		zeroBlock[i] = 32
 	}
-	blocks.Write(zeroBlock)
-	blockIDs[string(zeroBlock)] = 0
+	blockIDs[string(zeroBlock[:])] = 0
 
-	pageBlocks := make([]uint16, 0, len(pages)*16)
-	for _, page := range pages {
+	pageBlocks := make([]uint16, 0, (len(pages)-1)*16)
+	for _, page := range pages[1:] {
 		for sub := 0; sub < 256; sub += 16 {
-			var blk [16]byte
+			var cids [16]byte
 			for i := 0; i < 16; i++ {
 				m := page[sub+i]
 				cid, ok := maskIDs[m]
 				if !ok {
-					if len(masks) >= 64 {
-						panic("Unicode classification class ID exceeds single printable byte range")
+					if len(masks) >= 16 {
+						panic("Unicode classification class ID exceeds 4-bit range")
 					}
 					cid = byte(len(masks))
 					maskIDs[m] = cid
 					masks = append(masks, m)
 				}
-				blk[i] = 32 + cid
+				cids[i] = cid
+			}
+			var blk [12]byte
+			for g := 0; g < 4; g++ {
+				w16 := uint16(cids[g*4]) | (uint16(cids[g*4+1]) << 4) | (uint16(cids[g*4+2]) << 8) | (uint16(cids[g*4+3]) << 12)
+				blk[g*3] = byte(32 + ((w16 >> 12) & 63))
+				blk[g*3+1] = byte(32 + ((w16 >> 6) & 63))
+				blk[g*3+2] = byte(32 + (w16 & 63))
 			}
 			bkey := string(blk[:])
 			bid, ok := blockIDs[bkey]
@@ -109,7 +115,18 @@ func main() {
 		}
 	}
 
-	indexStr := packed12(index)
+	const lowPageLimit = 804
+	const highVarSelPage = 3585
+	for p := lowPageLimit; p < len(index); p++ {
+		if index[p] != 0 && p != highVarSelPage {
+			panic(fmt.Sprintf("unexpected nonzero Unicode classification page above %d: %d", lowPageLimit-1, p))
+		}
+	}
+	compactIndex := make([]uint16, lowPageLimit+1)
+	copy(compactIndex, index[:lowPageLimit])
+	compactIndex[lowPageLimit] = index[highVarSelPage]
+
+	indexStr := packed12(compactIndex)
 	pageBlocksStr := packed12(pageBlocks)
 	blocksStr := blocks.String()
 	masksStr := packed12(masks)

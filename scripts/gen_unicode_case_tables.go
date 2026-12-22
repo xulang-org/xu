@@ -86,17 +86,18 @@ func buildTables(maps []caseMap) (pageBlocksStr, blocksStr, deltasStr string, nP
 		t.index = index.String()[:last+1]
 	}
 
-	// Delta ID 0 = biased zero delta; block ID 0 = all-zero-delta block.
+	// Delta ID 0 = biased zero delta; block ID 0 = all-zero-delta block (omitted).
 	var deltas bytes.Buffer
 	zeroEnc := encodeDelta(0)
 	deltas.Write(zeroEnc[:])
 	deltaIDs := map[int]uint16{0: 0}
 
 	var blocks bytes.Buffer
-	var zeroBlkVals [blockSize]uint16
-	zeroBlkStr := packed12(zeroBlkVals[:])
-	blocks.WriteString(zeroBlkStr)
-	blockIDs := map[string]uint16{zeroBlkStr: 0}
+	var zeroBlk [24]byte
+	for i := range zeroBlk {
+		zeroBlk[i] = 32
+	}
+	blockIDs := map[string]uint16{string(zeroBlk[:]): 0}
 
 	pageBlocks := make([]uint16, 0, len(pageDeltas)*(pageSize/blockSize))
 	for _, page := range pageDeltas {
@@ -106,8 +107,8 @@ func buildTables(maps []caseMap) (pageBlocksStr, blocksStr, deltasStr string, nP
 				d := page[sub+i]
 				did, ok := deltaIDs[d]
 				if !ok {
-					if len(deltaIDs) >= 4096 {
-						panic("case delta ID exceeds 12 bits")
+					if len(deltaIDs) >= 256 {
+						panic("case delta ID exceeds 8 bits")
 					}
 					did = uint16(len(deltaIDs))
 					deltaIDs[d] = did
@@ -116,7 +117,14 @@ func buildTables(maps []caseMap) (pageBlocksStr, blocksStr, deltasStr string, nP
 				}
 				blkVals[i] = did
 			}
-			bkey := packed12(blkVals[:])
+			var blk [24]byte
+			for g := 0; g < 8; g++ {
+				w16 := blkVals[g*2] | (blkVals[g*2+1] << 8)
+				blk[g*3] = byte(32 + ((w16 >> 12) & 63))
+				blk[g*3+1] = byte(32 + ((w16 >> 6) & 63))
+				blk[g*3+2] = byte(32 + (w16 & 63))
+			}
+			bkey := string(blk[:])
 			bid, ok := blockIDs[bkey]
 			if !ok {
 				if len(blockIDs) >= 4096 {
@@ -124,7 +132,7 @@ func buildTables(maps []caseMap) (pageBlocksStr, blocksStr, deltasStr string, nP
 				}
 				bid = uint16(len(blockIDs))
 				blockIDs[bkey] = bid
-				blocks.WriteString(bkey)
+				blocks.Write(blk[:])
 			}
 			pageBlocks = append(pageBlocks, bid)
 		}
