@@ -4,7 +4,7 @@
 Rules enforced:
   R1  Unidirectional acyclic dependency graph across src/xu modules.
   R2  Middle/backend isolation from frontend (only xu/lower* may import AST & MIR).
-  R3  Parser isolation (only driver, cache, and cmd/* may import xu/parser).
+  R3  Parser isolation (only driver, cache, and frontend may import xu/parser).
   R4  Backend decoupled from target/chips/* and internal/uiabi; chips/* decoupled from xu/mc.
   R5  Runtime ABI single source of truth (no "_xu_runtime_core_" literals outside xu/rtabi).
   R6  Single environment entry point (only xu/driver/options.xu may call os.getenv).
@@ -44,7 +44,7 @@ FILE_LINE_LIMIT = 2000
 def module_layer(mod: str) -> int | None:
     if mod in {"xu/span", "xu/ds", "xu/sym", "xu/rtabi", "xu/mc"}:
         return 0
-    if mod in {"xu/token", "xu/ast", "xu/lexer", "xu/parser", "xu/printer", "xu/format"}:
+    if mod in {"xu/token", "xu/ast", "xu/lexer", "xu/parser", "xu/printer", "xu/format", "xu/frontend"}:
         return 1
     if mod in {"xu/types", "xu/typeenv", "xu/borrow", "xu/ffi", "xu/cbind", "xu/risks", "xu/checker"}:
         return 2
@@ -239,7 +239,7 @@ def evaluate(strict: bool = False) -> dict:
 
     # R3: Parser isolation
     for src_m, dst_m in sorted(edges):
-        if dst_m == "xu/parser" and src_m not in {"xu/driver", "xu/cache"}:
+        if dst_m == "xu/parser" and src_m not in {"xu/driver", "xu/cache", "xu/frontend"}:
             if not strict and (src_m, dst_m) in BASELINE_R3_EDGES:
                 baseline_hits["R3"].append(f"{src_m} -> {dst_m}")
             else:
