@@ -6,6 +6,21 @@
 
 ---
 
+## Xu 0.20.20
+
+- **编译速度**：
+  - 将二次方扫描替换为迭代式 O(B+E) Tarjan SCC 环检测（`src/xu/opt/analysis.xu` 的 `opt_cyclic_blocks`）、O(B+I) 的 `imm_ref_const_prop_ex` 与前向必常长度传播 `const_slice_ref_len_prop_ex`（`src/xu/opt/opt_local_p4.xu`、`opt_local_slice_fold.xu`），引入懒加载 `DomTree`、覆盖 `narrow_slice` / `jump_thread` / `seb_late` 的 2-pass CSR 与 `NarrowLocStores` 线性化（`src/xu/opt/opt_local_narrow.xu`、`opt_local.xu`、`opt_jump_thread.xu`、`opt_nssf_ctx.xu`、`opt_slice_elem_bce.xu`、`opt_struct_slice_narrow.xu`），以及 `mid.ifconv` / `mid.licm` / `loop_carry` / `mid.divc` / `post.slp` / `mid.full_unroll` / `nonneg_cmp` 零分配预扫描：13 项真实 Dogfood 大项目总墙钟缩短 **`-39.04%`**（`91.83 s → 55.98 s`，`nexus` 提速 `2.23×–2.64×`，`xuos/desktop_linux` `-27.2%`，`xu/compile` 冷自举 `-11.2%`），354 目标全量 Dogfood 优化总耗时较 Phase 1 基线下降 **`-15.39%`**（`337,697 → 285,738 ms`）。
+- **文件体积**：
+  - 审计并裁减 29 个真实代码零命中死 Pass 或单横测特化 Pass（整文件移除 8 个失效模块，`src/xu/opt/` 净删约 18.5k 行，`175,573 → 157,040`），并在 x86_64 后端新增 8 字节对齐原始常量池（`align == -8`）与非零浮点常量的 RIP 相对 `vmovsd`/`movsd`（`src/xu/mc/code_buffer.xu`、`src/xu/codegen/x64_base*.xu`）：四平台编译器二进制缩减 **`-6.15% ~ -6.74%`**（`macos-arm64` `10.12 → 9.44 MB`、`macos-x64` `13.34 → 12.49 MB`、`linux-arm64` `10.04 → 9.43 MB`、`linux-x64` `13.26 → 12.42 MB`）。
+- **运行效率与优化器架构**：
+  - 新增默认零开销的 `XU_PASS_STATS=1` 抗窄化审计门禁（`src/xu/opt/pm_timings.xu`、`scripts/audit_pass_stats.py`）与等价扰动悬崖检测（`scripts/audit_perturb_cliffs.py`）；引入循环前导块规范化（`src/xu/opt/opt_loop_canon.xu`）与统一仿射 SCEV + 区间 VRA 基础设施（`src/xu/opt/opt_scev_vra.xu`），融合所有权掩码、`BIN_OR`/`BIN_XOR` 上界、一般化 `BIN_MOD` 符号上界、区间 panic 分支折叠、冗余位掩码消除及非负除模强度削减。
+  - 通用化底部测试循环 BCE 以穿透同块 `MI_COPY` 与非取址局部 `STORE → LOAD`（`src/xu/opt/pm_par_post.xu`、`opt_loop_bce.xu`），将 `dc_compute_nn_ext` 底部测试循环归纳变量守卫扩展至跨块支配 `load`（`src/xu/opt/opt_divc_magic.xu`），并在 x86_64 热循环分支（`depth > 0 && !opt_size`）避免 `cmp/test mem, imm` 以保留宏融合与 `rax` 缓存。
+- **内存占用与运行时**：
+  - 在 `src/xu/opt/opt_drop_reuse.xu` 新增零函数名硬编码的通用覆写提前释放提升 `opt_hoist_overwrite_drops`（同时支持可失败与不可失败调用、SROA 标量对与 3-slot 描述符，基于 `eff == 0 && noesc` 与错误路径 BFS 污点分析严格校验安全性），消除覆写期间旧/新缓冲同时驻留的峰值内存翻倍（`file_roundtrip` 峰值 RSS `-14.22%`，`3,600 → 3,088 KB`）。
+  - 修复 Windows 上 `TINY`（16 KiB）协程栈被误降级为 `MED` 的问题（`src/xu/opt/opt_coro_stack.xu`），恢复单线程中堆物理页归还阈值（`1 MiB` / 上限 `4.5 MiB`，`src/runtime/core/core.xu`），以连续槽位与移位索引重写 4 级 freelist（`src/runtime/core/sched.xu`），编译器自举峰值 RSS 下降 **`-6.1%`**。
+
+---
+
 ## Xu 0.20.7
 
 - **编译速度**：

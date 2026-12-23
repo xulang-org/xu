@@ -6,6 +6,21 @@
 
 ---
 
+## Xu 0.20.20
+
+- **Compile Speed**:
+  - Replaced quadratic scans with iterative O(B+E) Tarjan SCC cycle detection (`opt_cyclic_blocks` in `src/xu/opt/analysis.xu`), O(B+I) `imm_ref_const_prop_ex` and forward must-constant-length `const_slice_ref_len_prop_ex` (`src/xu/opt/opt_local_p4.xu`, `opt_local_slice_fold.xu`), lazy `DomTree` construction, 2-pass CSR and `NarrowLocStores` linearization across `narrow_slice`, `jump_thread`, and `seb_late` (`src/xu/opt/opt_local_narrow.xu`, `opt_local.xu`, `opt_jump_thread.xu`, `opt_nssf_ctx.xu`, `opt_slice_elem_bce.xu`, `opt_struct_slice_narrow.xu`), and zero-alloc pre-scans across `mid.ifconv`, `mid.licm`, `loop_carry`, `mid.divc`, `post.slp`, `mid.full_unroll`, and `nonneg_cmp`: real Dogfood 13-target compile wall time dropped `-39.04%` (`91.83 s → 55.98 s`, `nexus` `2.23×–2.64×` faster, `xuos/desktop_linux` `-27.2%`, `xu/compile` cold `-11.2%`), and full 354-target Dogfood optimizer time dropped `-15.39%` from the Phase 1 baseline (`337,697 → 285,738 ms`).
+- **Binary Size**:
+  - Audited and pruned 29 zero-hit dead or single-benchmark overfit passes (deleting 8 dead files and reducing `src/xu/opt/` by ~18.5k lines, `175,573 → 157,040`), and added an 8-byte aligned raw constant pool (`align == -8`) with RIP-relative `vmovsd`/`movsd` for non-zero FP constants on x86_64 (`src/xu/mc/code_buffer.xu`, `src/xu/codegen/x64_base*.xu`): four-platform compiler binaries shrunk `-6.15%` to `-6.74%` (`macos-arm64` `10.12 → 9.44 MB`, `macos-x64` `13.34 → 12.49 MB`, `linux-arm64` `10.04 → 9.43 MB`, `linux-x64` `13.26 → 12.42 MB`).
+- **Runtime Efficiency & Optimizer Architecture**:
+  - Added the zero-overhead `XU_PASS_STATS=1` anti-overfitting gate (`src/xu/opt/pm_timings.xu`, `scripts/audit_pass_stats.py`) and equivalence perturbation cliff detector (`scripts/audit_perturb_cliffs.py`), introduced canonical loop preheaders (`src/xu/opt/opt_loop_canon.xu`) and unified affine SCEV + interval VRA (`src/xu/opt/opt_scev_vra.xu`) consuming ownership masks with `BIN_OR`/`BIN_XOR` upper bounds, generalized `BIN_MOD` symbolic upper bounds, range-proven panic-branch folding, redundant bitmask removal, and non-negative div/mod strength reduction.
+  - Generalized bottom-tested loop BCE to penetrate intra-block `MI_COPY` and non-address-taken local `STORE → LOAD` (`src/xu/opt/pm_par_post.xu`, `opt_loop_bce.xu`), extended `dc_compute_nn_ext` bottom-tested loop guards to handle cross-block dominating IV loads (`src/xu/opt/opt_divc_magic.xu`), and avoided `cmp/test mem, imm` in hot x86_64 loops (`depth > 0 && !opt_size`) to preserve macro-fusion and `rax` caching.
+- **Memory Footprint & Runtime**:
+  - Added general ownership-based overwrite drop hoisting (`opt_hoist_overwrite_drops` in `src/xu/opt/opt_drop_reuse.xu`) with zero hardcoded function names—handling both fallible and infallible calls across SROA pairs and 3-slot descriptors with strict `eff == 0 && noesc` and error-path BFS taint verification—eliminating overwrite buffer residency spikes (`file_roundtrip` peak RSS `-14.22%`, `3,600 → 3,088 KB`).
+  - Guarded `TIER==2` coroutine stack downgrades with `fv==0` so `TINY` (16 KiB) spawns remain compact on Windows (`src/xu/opt/opt_coro_stack.xu`), restored single-threaded medium-heap page release thresholds (`1 MiB` / `4.5 MiB` cap in `src/runtime/core/core.xu`), compacted 4-tier global/per-M freelist slots with shift indexing (`src/runtime/core/sched.xu`), and cut compiler self-host peak RSS by `-6.1%`.
+
+---
+
 ## Xu 0.20.7
 
 - **Compile Speed**:
