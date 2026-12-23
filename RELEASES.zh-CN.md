@@ -6,6 +6,21 @@
 
 ---
 
+## Xu 0.20.7
+
+- **编译速度**：
+  - 通过 O(1) 所有权转移原语 `core.slice_take#T`、`mir.mfn_take`、`mir.label_index_take` 与 `gvn_work_take` 消除全部 13 个并行优化器工作线程及并行后端代码生成中的每阶段深拷贝（`src/runtime/core/core_extra.xu`、`src/xu/mir/helpers.xu`、`src/xu/opt/opt_gvn.xu`、`src/xu/opt/pm_par_post.xu`、`src/xu/opt/pipeline.xu`、`src/xu/driver/par_codegen.xu`），跳过冗余的第二轮跳转线程化及展开后 LICM/提升轮次，为 `opt_tail_dup_branch` 新增 O(`nb`) 快速预过滤（`src/xu/opt/opt_cfg_layout.xu`）及零分配 DAG 回边早退（`pm_fn_has_backedge`），并将 `LAZY_XUB` 延迟加载扩展至 `crypto/md5` 与 `crypto/sha512`（`src/xu/driver/ast_cache.xu`）：冷自举编译耗时自 `0.20.6` 的 `26.48s` 降至 `20.1–23.0s`（最佳 `20.05s`，完整三代自举 + 11 工具 + 8 跨平台产物 `226s`），`cdcl_sat_solver` 冷编译 `416ms → 305–310ms`，`http_concurrent` 冷编译 arm64 `-12.8%` / x64 `-23.2%`。
+- **文件体积**：
+  - 新增 x86_64 死溢出消除（`x64_prepare_dead_spills`）、溢出临时量立即数/寄存器 `cmpq` 折叠以及 `TKIND_BRANCH` 内存/缓存 `rax` 比较（`src/xu/codegen/x64_base.xu`、`x64_base_bin.xu`、`x64_base_isel.xu`、`x64_base_opt.xu`），并将符号化计数 push 循环切片长度推导推广至带快速路径菱形与纯 LICM preheader，配合外部读取零膨胀过滤（`src/xu/opt/opt_loop_vrp.xu`、`opt_loop_full_helpers.xu`、`opt_licm_extra.xu`）：`cdcl_sat_solver` MIR 边界检查由 `142` 降至 `97`（`-31.7%`），`__text` 缩减 `-2,032 B`（arm64 `-9.78%`）/ `-2,352 B`（x64 `-9.11%`），`scimark_montecarlo` `__text` 缩减 `-704 B` arm64 / `-744 B` x64，`http_concurrent` x64 产物 `285,266 → 277,010 B`（`-8.2 KB`），`bin/xu` 缩减至 `10,063,568 B`（`__text` `10,012,728 B`）。
+- **运行效率**：
+  - 将 HTTP/1.1 响应头与响应体合并至单次预分配数据包（`response_packet_bytes`）并采用快速十进制格式化（`src/net/http/client_extra.xu`、`context.xu`、`server.xu`），将运行时定时器堆下滤（`p26_sift_down_ints_ptr`）切换为 Wegener 自底向上下滤（`src/runtime/core/host_net.xu`），支持 ARM64 `csel` 前提升 `tst`（`src/xu/codegen/arm64_base.xu`、`arm64_base_helpers.xu`、`arm64_base_stubs.xu`），新增被支配可变除数 `a % b → a - (a / b) * b` 重写（`opt_fold_dom_mod`，`src/xu/opt/opt_divc_p3.xu`）、循环递减与 `BIN_XOR`/`BIN_OR` 非负/上界 GVN 范围追踪（`src/xu/opt/opt_gvn.xu`、`opt_gvn_extra.xu`、`opt_gvn_ranges.xu`）以及架构感知的循环向量化与单调用者循环内联（`src/xu/opt/opt_loop_vec.xu`、`opt_inl_body.xu`）：`aes256_encrypt` x64 `34.81 → 24.99 ms`（`-28.2%`），`file_roundtrip` arm64 `33.17 → 10.33 ms`，`scimark_montecarlo` arm64 `-7.0%`，`rans_entropy_codec` arm64 `-2.9%` / x64 `-1.9%`，`cdcl_sat_solver` x64 多轮累计 `-3.9%` / `-1.7%` / `-0.7%`，`regexp_search_cap` arm64 `-2.1%` / x64 `-3.3%`。
+- **内存占用**：
+  - 为无信号的优化有界协程新增共享单保护页的 4 KiB 连续微栈 slab（`STACK_TIER_MICRO`、`sched_stack_map_micro`、`CS_MICRO_LIMIT = 1984`，`src/runtime/core/sched.xu`、`sched_stack.xu`、`src/xu/opt/opt_coro_stack.xu`），在 `host_read_file` 前提前释放待覆写的自有缓冲区以实现中型堆块原地复用（`opt_hoist_drop_before_read_file`，`src/xu/opt/opt_sroa.xu`、`opt_drop_reuse.xu`），调整多线程中型堆块缓存上限与物理页回收阈值（`src/runtime/core/core.xu`），并在代码生成前主动释放检查器与 Pass 管理器冗余内存（`Checker.release_after_check`、`opt.pass_manager_release`，`src/xu/checker/checker.xu`、`src/xu/opt/pipeline.xu`、`src/xu/driver/driver.xu`）：`thread_ring` macOS arm64 峰值 RSS `10.39 → 4.55 MiB`（`-56.2%`），`file_roundtrip` 峰值 RSS arm64 `3.52 → 3.00 MiB`（`-14.8%`）/ x64 `5.20 → 4.70 MiB`（`-9.6%`），冷自举峰值内存占用 `1640.6 → 1534.4 MiB`（`-106.2 MiB`，峰值 RSS `-85.7 MiB`）。
+- **UI 与设计令牌**：
+  - 同步更新 `src/ui/phone/{canvas,design}.xu` 与 `src/ui/widgets/{appearance,design_tokens,mod,style}.xu` 中的 Paper / Obsidian / Cinnabar 明暗调色板、语义徽章与焦点/危险态配色令牌。
+
+---
+
 ## Xu 0.20.6
 
 - **编译速度**：
