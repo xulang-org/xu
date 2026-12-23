@@ -92,7 +92,7 @@ fn lv_check_val_op(f &mir.MFn, lp &mir.LoopInfo, def_cnt &[]int, def_blk &[]int,
     << false
 }
 
-fn lv_match_loop(f &mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, addr_taken &[]bool, def_cnt &[]int, def_blk &[]int, def_ii &[]int, fwds &[]UnrollFwd, reds &[]UnrollRed) LvPlan {
+fn lv_match_loop(f &mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, addr_taken &[]bool, def_cnt &[]int, def_blk &[]int, def_ii &[]int, fwds &[]UnrollFwd, reds &[]UnrollRed, wide_vec_regs bool) LvPlan {
     if !spec.ok || spec.is_down || spec.is_ne || spec.neg_sub { << lv_bad_plan() }
     if !(spec.step.kind == 0 && lp_is_const(f, spec.step.v1) && lp_cval(f, spec.step.v1) == 1) {
         << lv_bad_plan()
@@ -250,17 +250,27 @@ fn lv_match_loop(f &mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, addr_taken &[]b
     }
     if n_val_fwds == 0 && n_ptr_fwds == 0 { << lv_bad_plan() }
 
-    // Choose nvec=4 (VF=8, 4x 128-bit chains) when live vector regs fit cleanly within x64's 14 XMM regs,
-    // breaking 2-cycle SIMD ALU latency on Apple Silicon and maximizing ILP on x64.
+    // Choose nvec=4 (VF=8, 4x 128-bit chains) when live vector regs fit cleanly within target reg file.
+    // Shape A emits lane-major inside `ub`, keeping only 1-2 transient lane temps live at a time.
     n_splats := inv_locals.len + inv_temps.len + inv_consts.len
     $extra_ld := 0
     if reds.len == 0 && n_loads > 0 { extra_ld = 1 }
-    live_v4 := 4 * reds.len + 5 * n_val_fwds + n_splats + extra_ld * 2
-    live_v2 := 2 * reds.len + 3 * n_val_fwds + n_splats + extra_ld
+    $live_v4 := 4 * reds.len + 5 * n_val_fwds + n_splats + extra_ld * 2
+    $live_v2 := 2 * reds.len + 3 * n_val_fwds + n_splats + extra_ld
+    if reds.len > 0 && n_val_fwds > 0 {
+        live_v4 = 4 * reds.len + 4 * n_val_fwds + n_splats + 2
+        live_v2 = 2 * reds.len + 2 * n_val_fwds + n_splats + 2
+    }
+    $lim_v4 := 14
+    $lim_v2 := 13
+    if wide_vec_regs {
+        lim_v4 = 20
+        lim_v2 = 20
+    }
     $nvec := 2
-    if live_v4 <= 11 && max_off <= 207 && n_vec_ops <= 6 {
+    if live_v4 <= lim_v4 && max_off <= 207 && n_vec_ops <= 6 {
         nvec = 4
-    } else if live_v2 > 10 {
+    } else if live_v2 > lim_v2 {
         << lv_bad_plan()
     }
 
@@ -453,6 +463,88 @@ fn lv_emit_loop(f $&mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, fwds &[]UnrollF
     $red_terms := []int{}
     for _ in 0:(reds.len * 4) { red_terms.push(-1) }
 
+    if !plan.is_store_shape && reds.len > 0 {
+        // Lane-major emission for reductions keeps only one lane's intermediate
+        // vector temps live at a time, eliminating XMM spills on 16-reg x86_64.
+        for si in 0:plan.seq_ii.len {
+            if plan.seq_role[si] == 2 {
+                ii := plan.seq_ii[si]
+                ins := ~f.instrs[ii]
+                fi := plan.seq_idx[si]
+                if ins.a >= 0 && ins.a < nt0 && plan.fwd_kind[fi] == 1 {
+                    t_ptr_fi[ins.a] = fi
+                }
+            }
+        }
+        for l in 0:nvec {
+            for si in 0:plan.seq_ii.len {
+                ii := plan.seq_ii[si]
+                role := plan.seq_role[si]
+                ins := ~f.instrs[ii]
+                if role == 1 {
+                    for ri in 0:reds.len {
+                        if reds[ri].add_ii == ii {
+                            red_terms[ri * 4 + l] = lv_resolve_vec(f, reds[ri].term_t, l, nt0, &vmap, &plan.inv_temps, &splat_temps, &plan.inv_consts, &splat_consts)
+                        }
+                    }
+                    ->
+                }
+                if role == 2 {
+                    fi := plan.seq_idx[si]
+                    if ins.a >= 0 && ins.a < nt0 && plan.fwd_kind[fi] == 2 {
+                        vmap[l * nt0 + ins.a] = fwd_vs[fi * 4 + l]
+                    }
+                    ->
+                }
+                if role == 3 { -> }
+                k := ins.kind
+                if k == mir.MI_NOP { -> }
+                if k == mir.MI_LOAD_LOCAL {
+                    li := lv_find_in(&plan.inv_locals, ins.b)
+                    if ins.a >= 0 && ins.a < nt0 {
+                        vmap[l * nt0 + ins.a] = splat_locals[li]
+                    }
+                } else if k == mir.MI_COPY {
+                    if ins.a >= 0 && ins.a < nt0 {
+                        vmap[l * nt0 + ins.a] = lv_resolve_vec(f, ins.b, l, nt0, &vmap, &plan.inv_temps, &splat_temps, &plan.inv_consts, &splat_consts)
+                    }
+                } else if k == mir.MI_LOAD_PTR {
+                    fi := t_ptr_fi[ins.b]
+                    tl := slp_alloc_vtemp(f)
+                    add_instr(f, ub, new_instr(mir.MI_VLOAD128, tl, ptr_cur[fi], ins.c + l * 16, 0, ins.line))
+                    if ins.a >= 0 && ins.a < nt0 {
+                        vmap[l * nt0 + ins.a] = tl
+                    }
+                } else if k == mir.MI_BIN {
+                    cl := lv_resolve_vec(f, ins.c, l, nt0, &vmap, &plan.inv_temps, &splat_temps, &plan.inv_consts, &splat_consts)
+                    dl := lv_resolve_vec(f, ins.d, l, nt0, &vmap, &plan.inv_temps, &splat_temps, &plan.inv_consts, &splat_consts)
+                    tl := slp_alloc_vtemp(f)
+                    add_instr(f, ub, new_instr(mir.MI_VBIN128, tl, ins.b, cl, dl, ins.line))
+                    if ins.a >= 0 && ins.a < nt0 {
+                        vmap[l * nt0 + ins.a] = tl
+                    }
+                }
+            }
+            for ri in 0:reds.len {
+                op := reds[ri].op
+                acc := red_vs[ri * 4 + l]
+                add_instr(f, ub, new_instr(mir.MI_VBIN128, acc, op, acc, red_terms[ri * 4 + l], line))
+            }
+            for fi in 0:fwds.len {
+                if plan.fwd_kind[fi] == 2 {
+                    vfv := fwd_vs[fi * 4 + l]
+                    add_instr(f, ub, new_instr(mir.MI_VBIN128, vfv, mir.BIN_ADD, vfv, fwd_vstep[fi], line))
+                }
+            }
+        }
+        for fi in 0:fwds.len {
+            if plan.fwd_kind[fi] == 1 {
+                pn := mir.alloc_temp(f)
+                add_instr(f, ub, new_instr(mir.MI_BIN, pn, mir.BIN_ADD, ptr_cur[fi], mir.alloc_const(f, ptr_stride), line))
+                add_instr(f, ub, new_instr(mir.MI_STORE_LOCAL, fwds[fi].loc, pn, 0, 0, line))
+            }
+        }
+    } else {
     for si in 0:plan.seq_ii.len {
         ii := plan.seq_ii[si]
         role := plan.seq_role[si]
@@ -547,6 +639,7 @@ fn lv_emit_loop(f $&mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, fwds &[]UnrollF
             add_instr(f, ub, new_instr(mir.MI_STORE_LOCAL, fwds[fi].loc, pn, 0, 0, line))
         }
     }
+    }
 
     // Decrement vector trip counter and loop.
     c0 := mir.alloc_temp(f)
@@ -626,7 +719,7 @@ fn lv_emit_loop(f $&mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, fwds &[]UnrollF
 }
 
 fn loop_vec_eligible(f &mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, addr_taken &[]bool, def_cnt &[]int, def_blk &[]int, def_ii &[]int, use_cnt &[]int, fwds &[]UnrollFwd, reds &[]UnrollRed) bool {
-    plan := lv_match_loop(f, lp, spec, addr_taken, def_cnt, def_blk, def_ii, fwds, reds)
+    plan := lv_match_loop(f, lp, spec, addr_taken, def_cnt, def_blk, def_ii, fwds, reds, false)
     if plan.ok { << true }
     plan16 := lvb16_match_loop(f, lp, spec, addr_taken, def_cnt, def_blk, def_ii, fwds, reds)
     if plan16.ok { << true }
@@ -637,6 +730,10 @@ fn loop_vec_eligible(f &mir.MFn, lp &mir.LoopInfo, spec &UnrollSpec, addr_taken 
 }
 
 pub fn opt_loop_vec_with(f $&mir.MFn, lw $&LicmWork) bool {
+    << opt_loop_vec_with_arch(f, lw, false)
+}
+
+pub fn opt_loop_vec_with_arch(f $&mir.MFn, lw $&LicmWork, wide_vec_regs bool) bool {
     if f.blocks.len == 0 || f.blocks.len > 1500 || f.instrs.len > 24000 {
         << false
     }
@@ -661,7 +758,7 @@ pub fn opt_loop_vec_with(f $&mir.MFn, lw $&LicmWork) bool {
         $fwds := []UnrollFwd{}
         $reds := []UnrollRed{}
         unroll_find_fwd_red(f, lp, &spec, &addr_taken, &ts.def_cnt, &ts.def_blk, &ts.def_ii, &ts.use_cnt, $&fwds, $&reds)
-        plan := lv_match_loop(f, lp, &spec, &addr_taken, &ts.def_cnt, &ts.def_blk, &ts.def_ii, &fwds, &reds)
+        plan := lv_match_loop(f, lp, &spec, &addr_taken, &ts.def_cnt, &ts.def_blk, &ts.def_ii, &fwds, &reds, wide_vec_regs)
         if plan.ok {
             if lv_emit_loop(f, lp, &spec, &fwds, &reds, &plan) {
                 changed = true
