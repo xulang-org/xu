@@ -48,6 +48,21 @@ boundary:
 compiler-layers:
 	$(PYTHON) scripts/check_compiler_layers.py
 
+anti-overfit-contracts:
+	$(PYTHON) scripts/check_anti_overfit_contracts.py
+	$(PYTHON) scripts/test_anti_overfit_gates.py
+
+check-anti-overfit: anti-overfit-contracts
+	$(PYTHON) scripts/audit_pass_stats.py --xu $(CURDIR)/bin/xu --stdlib $(CURDIR)/src --groups xu_fast --jobs 2 --gate
+	$(PYTHON) scripts/audit_perturb_cliffs.py --xu $(CURDIR)/bin/xu --stdlib $(CURDIR)/src --corpus builtin --runs 3 --gate
+
+check-perturb-cliffs:
+	$(PYTHON) scripts/audit_perturb_cliffs.py --xu $(CURDIR)/bin/xu --stdlib $(CURDIR)/src --corpus auto --runs 5 --gate
+
+audit-anti-overfit: anti-overfit-contracts
+	$(PYTHON) scripts/audit_pass_stats.py --xu $(CURDIR)/bin/xu --stdlib $(CURDIR)/src --groups xu,nexus,xuos,bench_arm64,bench_x64 --jobs 4 --gate
+	$(PYTHON) scripts/audit_perturb_cliffs.py --xu $(CURDIR)/bin/xu --stdlib $(CURDIR)/src --corpus auto --runs 5 --gate
+
 equiv-oracle:
 	$(PYTHON) scripts/tools/equiv_oracle.py --base $(BIN)/xu.base --candidate $(XU)
 
@@ -56,5 +71,5 @@ bench-compiler:
 
 # Run the executable policy gate on every CI bundle, even when
 # bin/xu is already up to date and the self-host recipe is not re-evaluated.
-ci-fast: boundary compiler-layers ncall global-slots fixtures
+ci-fast: boundary compiler-layers anti-overfit-contracts ncall global-slots fixtures
 ci: ci-fast safety memsafe-gate v018-test safety-cross safety-embedded verify-gen3

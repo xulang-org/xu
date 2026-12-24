@@ -35,8 +35,15 @@ KV_MS_RE = re.compile(r"(\S+)=(\d+)ms")
 VOID_PASSES = {"fold", "inline_leaf"}
 
 
+DOGFOOD_GROUPS = ("xu", "xu_fast", "nexus", "xuos")
+
+
 def default_targets() -> dict[str, list[tuple[str, list[str], Path]]]:
     groups: dict[str, list[tuple[str, list[str], Path]]] = {
+        "xu_fast": [
+            ("xu/compile", ["build", "src/cmd/compile"], ROOT),
+            ("xu/compile-x64", ["build", "--target", "linux-x64", "src/cmd/compile"], ROOT),
+        ],
         "xu": [
             ("xu/compile", ["build", "src/cmd/compile"], ROOT),
             ("xu/lsp", ["build", "src/cmd/lsp"], ROOT),
@@ -196,14 +203,78 @@ def classify(pnm: str, df_calls: int, df_hits: int, bn_calls: int, bn_hits: int)
     return "core_universal"
 
 
+def evaluate_gate(
+    rows: list[dict],
+    want_groups: set[str],
+    group_skip: dict[str, int],
+    baseline: dict,
+    strict_ratchet: bool = False,
+) -> tuple[list[str], list[str]]:
+    """Evaluate pass-stats rows against a monotonically decreasing ratchet baseline."""
+    failures: list[str] = []
+    ratchet_tips: list[str] = []
+    for g in sorted(want_groups):
+        if group_skip.get(g, 0) > 0:
+            failures.append(f"target compile failure/skip in group {g!r}: {group_skip[g]}")
+    if not rows:
+        failures.append("no pass-stats rows collected")
+        return failures, ratchet_tips
+
+    has_bench = any(g.startswith("bench") for g in want_groups)
+    has_dogfood = any(g in DOGFOOD_GROUPS for g in want_groups)
+    if not has_bench:
+        allow_key = "xu_fast_zero_hit_allowlist" if want_groups == {"xu_fast"} else "xu_zero_hit_allowlist"
+        allow = set(baseline.get(allow_key, []))
+        zero_hits = {
+            r["pass"] for r in rows
+            if r["pass"] not in VOID_PASSES and r["dogfood_hits"] == 0
+        }
+        new_zero = sorted(zero_hits - allow)
+        if new_zero:
+            failures.append(f"new dogfood zero-hit passes ({allow_key}): {new_zero}")
+        removable = sorted(allow - zero_hits)
+        if removable:
+            msg = f"ratchet tightening available ({allow_key} now hitting): {removable}"
+            ratchet_tips.append(msg)
+            if strict_ratchet:
+                failures.append(msg)
+        return failures, ratchet_tips
+
+    if not has_dogfood:
+        failures.append("bench-only gate invocation is invalid; include at least one dogfood group")
+        return failures, ratchet_tips
+
+    checks = [
+        ("bench_only_suspect", "bench_only_allowlist"),
+        ("overfit_skew", "overfit_skew_allowlist"),
+        ("dead_everywhere", "dead_everywhere_allowlist"),
+    ]
+    for category, allow_key in checks:
+        allow = set(baseline.get(allow_key, []))
+        found = {r["pass"] for r in rows if r["category"] == category}
+        new_items = sorted(found - allow)
+        if new_items:
+            failures.append(f"new {category} passes ({allow_key}): {new_items}")
+        removable = sorted(allow - found)
+        if removable:
+            msg = f"ratchet tightening available ({allow_key} no longer {category}): {removable}"
+            ratchet_tips.append(msg)
+            if strict_ratchet:
+                failures.append(msg)
+    return failures, ratchet_tips
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--xu", default=str(ROOT / "bin" / "xu"))
     ap.add_argument("--stdlib", default=str(ROOT / "src"))
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--groups", default="xu,nexus,xuos,bench_arm64,bench_x64")
-    ap.add_argument("--out-md", required=True)
-    ap.add_argument("--out-json", required=True)
+    ap.add_argument("--out-md", default="")
+    ap.add_argument("--out-json", default="")
+    ap.add_argument("--baseline", default=str(ROOT / "scripts" / "anti_overfit_baseline.json"))
+    ap.add_argument("--gate", action="store_true", help="Fail closed against the ratchet baseline.")
+    ap.add_argument("--strict-ratchet", action="store_true", help="Also fail if allowlisted passes can be removed.")
     args = ap.parse_args()
 
     want = set(g.strip() for g in args.groups.split(",") if g.strip())
@@ -262,7 +333,7 @@ def main() -> int:
             agg[g][pnm][0] += c
             agg[g][pnm][1] += h
             if h > 0:
-                if g in ("xu", "nexus", "xuos"):
+                if g in DOGFOOD_GROUPS:
                     if len(pass_df_targets[pnm]) < 5:
                         pass_df_targets[pnm].append(f"{r['label']}({h})")
                 else:
@@ -276,17 +347,19 @@ def main() -> int:
             v = agg[g].get(pnm, [0, 0])
             return v[0], v[1]
         xc, xh = gh("xu")
+        xfc, xfh = gh("xu_fast")
         nc, nh = gh("nexus")
         oc, oh = gh("xuos")
         bac, bah = gh("bench_arm64")
         bxc, bxh = gh("bench_x64")
-        dfc, dfh = xc + nc + oc, xh + nh + oh
+        dfc, dfh = xc + xfc + nc + oc, xh + xfh + nh + oh
         bnc, bnh = bac + bxc, bah + bxh
         cat = classify(pnm, dfc, dfh, bnc, bnh)
         rows.append({
             "pass": pnm,
             "category": cat,
             "xu_calls": xc, "xu_hits": xh,
+            "xu_fast_calls": xfc, "xu_fast_hits": xfh,
             "nexus_calls": nc, "nexus_hits": nh,
             "xuos_calls": oc, "xuos_hits": oh,
             "dogfood_calls": dfc, "dogfood_hits": dfh,
@@ -299,7 +372,7 @@ def main() -> int:
             "bench_examples": pass_bench_targets[pnm],
         })
 
-    # Write JSON
+    # Write JSON (optional)
     payload = {
         "group_ok": dict(group_ok),
         "group_skip": dict(group_skip),
@@ -309,8 +382,9 @@ def main() -> int:
         "opt_file_lines": file_sizes,
         "passes": rows,
     }
-    Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
-    Path(args.out_json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    if args.out_json:
+        Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out_json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
     # Build Markdown report
     by_cat: dict[str, list[dict]] = defaultdict(list)
@@ -322,7 +396,7 @@ def main() -> int:
     md.append("## 1. 语料覆盖统计\n")
     md.append("| 语料组 | 编译成功 | 跳过/失败 | 优化函数总数 (fns) |")
     md.append("|---|---:|---:|---:|")
-    for g in ["xu", "nexus", "xuos", "bench_arm64", "bench_x64"]:
+    for g in ["xu", "xu_fast", "nexus", "xuos", "bench_arm64", "bench_x64"]:
         if g in want:
             md.append(f"| `{g}` | {group_ok[g]} | {group_skip[g]} | {group_fns[g]} |")
     if skipped:
@@ -382,7 +456,7 @@ def main() -> int:
 
     md.append("\n## 8. 编译耗时 Top 15 阶段（`timings-pass-*` 汇总 ms）\n")
     df_t: dict[str, int] = defaultdict(int)
-    for g in ("xu", "nexus", "xuos"):
+    for g in ("xu", "xu_fast", "nexus", "xuos"):
         for k, ms in timings_agg[g].items():
             df_t[k] += ms
     bn_t: dict[str, int] = defaultdict(int)
@@ -401,9 +475,27 @@ def main() -> int:
     for stem, ln in sorted(file_sizes.items(), key=lambda kv: -kv[1])[:15]:
         md.append(f"| `src/xu/opt/{stem}.xu` | {ln} |")
 
-    Path(args.out_md).parent.mkdir(parents=True, exist_ok=True)
-    Path(args.out_md).write_text("\n".join(md) + "\n", encoding="utf-8")
-    print(f"audit_pass_stats: wrote {args.out_md} and {args.out_json}", flush=True)
+    if args.out_md:
+        Path(args.out_md).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out_md).write_text("\n".join(md) + "\n", encoding="utf-8")
+    if args.out_md or args.out_json:
+        print(f"audit_pass_stats: wrote md={args.out_md or '-'} json={args.out_json or '-'}", flush=True)
+
+    if args.gate or args.strict_ratchet:
+        baseline_path = Path(args.baseline)
+        if not baseline_path.is_file():
+            print(f"audit_pass_stats FAIL: baseline not found: {baseline_path}", file=sys.stderr, flush=True)
+            return 1
+        baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+        failures, ratchet_tips = evaluate_gate(rows, want, group_skip, baseline, strict_ratchet=args.strict_ratchet)
+        for tip in ratchet_tips:
+            print(f"audit_pass_stats NOTE: {tip}", flush=True)
+        if failures:
+            print("audit_pass_stats FAIL:", file=sys.stderr, flush=True)
+            for msg in failures:
+                print(f"  - {msg}", file=sys.stderr, flush=True)
+            return 1
+        print(f"audit_pass_stats PASS: {len(rows)} passes across {sorted(want)} within ratchet baseline", flush=True)
     return 0
 
 

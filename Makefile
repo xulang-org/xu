@@ -23,7 +23,7 @@ XU         := $(BIN)/xu$(EXE_SUFFIX)
 	stdlib-matrix stdlib-matrix-check \
 	verify-product-math-x64 verify-product-algorithm-x64 \
 	ci ci-fast doc-test packages-test xacp-test v018-test \
-	boundary compiler-layers equiv-oracle bench-compiler module-path-check release-version-prepare release-version-sync release-version-check \
+	boundary compiler-layers anti-overfit-contracts check-anti-overfit check-perturb-cliffs audit-anti-overfit equiv-oracle bench-compiler module-path-check release-version-prepare release-version-sync release-version-check \
 	clean
 
 help:
@@ -42,7 +42,7 @@ help:
 	@echo
 	@echo "Verification & Gates (see mk/test.mk, mk/gates.mk)"
 	@echo "  make verify-gen3     fixtures-gen3 + programs-gen3 + doc-test on confirmed $(XU)"
-	@echo "  make boundary / compiler-layers / equiv-oracle / bench-compiler / ncall / hardening-gate"
+	@echo "  make boundary / compiler-layers / anti-overfit-contracts / check-anti-overfit / audit-anti-overfit / equiv-oracle / bench-compiler / ncall / hardening-gate"
 	@echo "  make safety / memsafe / memsafe-gate / safety-cross / safety-embedded / safety-escape"
 	@echo "  make platform / cli-platform / wasm-smoke / wasm-ui-smoke / xacp-test / packages-test / v018-test"
 	@echo "  make ci-fast / ci    aggregate policy and regression gates"

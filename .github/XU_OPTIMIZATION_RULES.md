@@ -90,3 +90,20 @@ python3 scripts/check_git_hygiene.py --staged
 ```
 
 审查意见引用 `XU-OPT-xx`，同时给出路径、具体影响、证据与验证方法。规则只要求完成与任务有关的验证，不以新增无关工具、批量重构或重复跑分替代交付。
+
+## 8. 编译器优化防窄化规则
+
+面向横测的窄化特判会在代码轻微改写后制造性能悬崖，并拉高优化管道的维护与编译成本。涉及 `src/xu/opt/` 或 `src/xu/codegen/` 的优化改动还须遵守以下四条硬规则：
+
+- **XU-OPT-31：禁止面向横测窄化特判。** 严禁在 `src/xu/opt/` 与 `src/xu/codegen/` 中硬编码基准名称、基准特有常量或仅命中单个微基准的狭窄形态匹配。优化必须建立在通用分析（CFG 规范化、DomTree、SCEV+VRA、别名/所有权属性、`&T`/`$&T` 不变性等）之上；针对横测短板的改进必须先说明为何等价写法同样受益。
+- **XU-OPT-32：Pass 统计全覆盖与真实代码命中率棘轮门禁。** `src/xu/opt/pipeline.xu`、`src/xu/opt/pm_par_post.xu` 与 `src/xu/driver/driver.xu` 中新增或保留的每个优化 Pass 都必须在 `src/xu/opt/pm_timings.xu` 注册 `PS_*` 并接入 `XU_PASS_STATS=1` 计数。`scripts/anti_overfit_baseline.json` 构成单调收紧的棘轮基线：不得新增 `bench_only_suspect`（真实代码 0 命中、仅横测命中）、`overfit_skew`（`dogfood_hits <= 2 && bench_hits >= 5`，豁免列表必须保持为空）或 `dead_everywhere`（全局 0 命中）Pass，且 `PS_COUNT` 不得高于基线 `max_opt_passes`。
+- **XU-OPT-33：等价扰动无性能悬崖验证。** 新增或修改循环、边界检查消除、标量演化、内联、向量化或强度削减优化时，须通过 `scripts/audit_perturb_cliffs.py --gate` 检查 `runtime_bound`、`struct_wrap`、`branch_swap` 与 `helper_fn` 四类等价变形：语义输出必须完全一致（禁止静默跳过不一致结果），且复测中位数不得出现未豁免的 `CLIFF`（相对耗时 `> +30%` 且绝对增量 `> 5ms`）。
+- **XU-OPT-34：周期清理与单调收紧。** 当基线中某项豁免不再触发（例如 Pass 被删除、合并或泛化为真实代码高频命中），必须在同一批次从 `scripts/anti_overfit_baseline.json` 移除该条目并下调对应上限，不得只增不减。
+
+防窄化门禁入口：
+
+```sh
+make anti-overfit-contracts   # 静态契约 C1–C4 与门禁自测（无需编译器，<1s）
+make check-anti-overfit       # 单仓快速门禁：静态契约 + xu_fast 统计棘轮 + builtin 扰动悬崖
+make audit-anti-overfit       # 全量生态门禁：静态契约 + xu/nexus/xuos/bench 全量统计 + bench 扰动悬崖
+```

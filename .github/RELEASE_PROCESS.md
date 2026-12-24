@@ -54,6 +54,9 @@ flowchart TD
    - 必须使用上一正式发布版本的托管二进制种子实测完成 `seed_to_gen1 -> gen2 -> gen3` 全链自举兼容验证（`Gen2 == Gen3`），确保新编译器与标准库源码可由上一正式版种子无障碍解析与编译。
 4. **更新论文致谢与参考文献清单 `REFERENCES.md`**：
    - 核对本版本新增或调整的算法、论文、RFC 与开放标准，同步更新仓库根 `REFERENCES.md`（含作者、会议/期刊/年份、DOI/arXiv/标准链接与源码模块映射），确保 `README*.md` 保持入口链接，必要时同步 `xulang-org/REFERENCES.md` 总索引。
+5. **防窄化优化门禁（`XU-OPT-31`~`XU-OPT-34`）**：
+   - 执行 `make check-anti-overfit`，确认静态契约 `C1–C4`、`xu_fast` 命中率棘轮与 `builtin` 等价扰动无悬崖全部通过。
+   - 若本版本修改了 `src/xu/opt/` 或 `src/xu/codegen/`，须额外完成 `make audit-anti-overfit`，确认无新增 `bench_only_suspect`、`overfit_skew`、`dead_everywhere` 与 `bench` 等价扰动悬崖；同时清理 `scripts/anti_overfit_baseline.json` 中已不再需要的旧豁免项。
 
 ---
 
@@ -185,6 +188,7 @@ flowchart TD
 - [ ] **[发行说明]** `xu/RELEASES.md` 与 `xu/RELEASES.zh-CN.md` 已完整记录新版本变更、优化、特性与破坏性说明。
 - [ ] **[论文与参考致谢]** 已核对本次发布涉及的全部论文、标准与技术报告，更新仓库根 `REFERENCES.md`（及 `README` 入口链接与 `xulang-org/REFERENCES.md` 总索引）。
 - [ ] **[身份检查]** `python scripts/check_release_identity.py --require-cli` 运行结果为 `PASS`。
+- [ ] **[防窄化门禁]** `make check-anti-overfit` 通过；若本版本改动 `src/xu/opt/` 或 `src/xu/codegen/`，`make audit-anti-overfit` 同样通过且基线豁免只减不增。
 - [ ] **[种子自举兼容]** 已使用上一正式发布版的托管二进制种子实测通过 `seed_to_gen1 -> gen2 -> gen3` 自举链验证（`Gen2 == Gen3`）。
 - [ ] **[版本横测]** 6 大主流目标平台（ARM64/x64）横测数据已完整采纳，`www/benchmarks.json` 已校验，`gen-benchmarks.py` 成功生成多语言基准页面。
 - [ ] **[发布博客]** 官网 `content/en/blog/xu-X-Y-Z.html` 与 `content/zh/blog/xu-X-Y-Z.html` 已撰写完毕，包含深度技术剖析与基准对比数据。
