@@ -6,6 +6,24 @@
 
 ---
 
+## Xu 0.20.24
+
+- **防窄化治理与门禁体系**：
+  - 在 `.github/XU_OPTIMIZATION_RULES.md` 固化四层防窄化/防过拟合规则（`XU-OPT-31`～`XU-OPT-34`），并在 `.github/RELEASE_PROCESS.md` 纳入发布前强制门禁。
+  - 新增静态契约校验（`scripts/check_anti_overfit_contracts.py`：覆盖 `C1` Pass 注册表、`C2` `XU_PASS_STATS=1` 100% 埋点、`C3` 基线格式与无陈旧项、`C4` `src/xu/opt/` 与 `src/xu/codegen/` 零硬编码横测名）、单调收紧棘轮基线（`scripts/anti_overfit_baseline.json`）及正负向单测（`scripts/test_anti_overfit_gates.py`，`11/11`）。
+  - 升级 `scripts/audit_pass_stats.py`（支持 `xu_fast`、`--gate`、`--strict-ratchet`）与 `scripts/audit_perturb_cliffs.py`（`builtin` 与 `bench` 语料上的 4 类等价扰动：`runtime_bound`、`struct_wrap`、`branch_swap`、`helper_fn`，含 9 轮交错复测与 `EQUIV_FAIL` 校验），接入 `Makefile`、`mk/gates.mk` 及 `.github/workflows/ci.yml`（`contracts` 与 `product-gate`）。
+- **统一优化器收敛**：
+  - 将统一 `SCEV+VRA`（`src/xu/opt/opt_scev_vra.xu`，`< 2,000` 行）接入 `opt_divc_fn_full_ub`（`src/xu/opt/opt_divc_slice.xu`），并在 `scev_vra_query_at` 中补齐数组越界防护。
+  - 将局部非负推断（`sv_propagate_nonneg_locals`）+ `select`/`and` 有符号转无符号比较融合、以及偶数步长 IV 位掩码余数折叠吸收进 `src/xu/opt/opt_scev_vra.xu`，并在 `src/xu/opt/pm_par_post.xu`（`pm_post_dfe_part1b_fn`）中新增并行展开后 `opt_scev_vra_simplify_ex` 调用。
+  - 将单块 `OR` 范围守卫折叠（泛化支持 `gt(H, C - x)` 与 `lt(C - x, H)`）吸收进 `fuse_range_checks`（`src/xu/opt/opt_cfg.xu`），将 `"bounds"` 三元组紧凑排列至块尾，并在 `src/xu/opt/opt_gvn_mem.xu` 跳过 `"bounds"` 标记 `BIN_LT`/`BIN_GE` 的 GVN CSE，确保 ARM64/x64 2 指令无符号边界检查融合生效。
+- **死代码/低 ROI/横测特化修剪与体积缩减**：
+  - Phase 11–14 累计移除 13 个失效、低 ROI 或未受测试保护的 `bench_only_suspect` Pass（`PS_COUNT: 113 → 100`，`src/xu/opt/` 降至 `148,219` 行，`bench_only_allowlist: 4 → 2`，`xu_zero_hit_allowlist` 与 `xu_fast_zero_hit_allowlist` 收紧至 `16`，`overfit_skew_allowlist: []`，`known_cliffs: []`），整文件删除 `src/xu/opt/opt_slice_elem_bce.xu` 与 `src/xu/opt/opt_slice_cogrown_bce.xu` 并清扫 24 个孤立死私有辅助函数。
+  - 编译器二进制 `bin/xu`（`macos-arm64`）缩减至 `9,160,688 B`（较正式发布的 `v0.20.20` 二进制 `9,457,744 B` 缩小 `-297,056 B` / `-3.14%`，全部 8 平台体积全面缩小），`src/cmd/compile` 无缓存编译耗时降至 `~36.7s`。
+- **验证**：
+  - `audit_pass_stats.py --strict-ratchet --gate`（`354/354 OK`、`100 passes`、`overfit_skew=0`）、`audit_perturb_cliffs.py`（`builtin` `11/11` 与 `bench` `18/18`，0 悬崖 / 0 语义差异）、`test_opt_guards.py`（`23/23`）、`test_v018_features.py`（`171/171`）、`test_memory_safety.py`（`140/140`）、`programs-gen3`（`90/90`）、`safety-cross`（`42/42`）、`compiler-layers`（`Size >2000 lines`: `src/xu=18/18, src/=21/21`）及 `v0.20.20 → v0.20.24` 托管种子自举（`Gen2 == Gen3`）全部通过。
+
+---
+
 ## Xu 0.20.20
 
 - **编译速度**：

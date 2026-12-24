@@ -6,6 +6,24 @@
 
 ---
 
+## Xu 0.20.24
+
+- **Anti-Overfitting Governance & Gates**:
+  - Formalized the 4-layer anti-narrowing / anti-overfitting compiler rules (`XU-OPT-31`–`XU-OPT-34` in `.github/XU_OPTIMIZATION_RULES.md`) and added the release gate requirement in `.github/RELEASE_PROCESS.md`.
+  - Added static contract enforcement (`scripts/check_anti_overfit_contracts.py` verifying `C1` pass registry, `C2` 100% `XU_PASS_STATS=1` instrumentation coverage, `C3` baseline schema/freshness, and `C4` zero hardcoded benchmark identifiers in `src/xu/opt/` & `src/xu/codegen/`), monotonically decreasing ratchet baseline (`scripts/anti_overfit_baseline.json`), and unit tests (`scripts/test_anti_overfit_gates.py`, `11/11`).
+  - Upgraded `scripts/audit_pass_stats.py` (`xu_fast`, `--gate`, `--strict-ratchet`) and `scripts/audit_perturb_cliffs.py` (4 equivalent perturbations: `runtime_bound`, `struct_wrap`, `branch_swap`, `helper_fn` across `builtin` & `bench` corpora with interleaved 9-run retries and `EQUIV_FAIL` detection), wired into `Makefile`, `mk/gates.mk`, and `.github/workflows/ci.yml` (`contracts` & `product-gate`).
+- **Unified Optimizer Convergence**:
+  - Wired unified `SCEV+VRA` (`src/xu/opt/opt_scev_vra.xu`, `< 2,000` lines) into `opt_divc_fn_full_ub` (`src/xu/opt/opt_divc_slice.xu`), with strict bounds guards in `scev_vra_query_at`.
+  - Absorbed local non-negative inference (`sv_propagate_nonneg_locals`) + `select`/`and` signed-to-unsigned comparison fusion and even-step IV bitmask residue folding into `src/xu/opt/opt_scev_vra.xu`, adding a parallel post-unroll `opt_scev_vra_simplify_ex` pass in `src/xu/opt/pm_par_post.xu` (`pm_post_dfe_part1b_fn`).
+  - Absorbed single-block OR-chain range guard fusion (generalized for both `gt(H, C - x)` and `lt(C - x, H)`) into `fuse_range_checks` (`src/xu/opt/opt_cfg.xu`), compacting `"bounds"`-tagged triples contiguously at block tail, and skipped GVN CSE on `"bounds"`-tagged `BIN_LT`/`BIN_GE` (`src/xu/opt/opt_gvn_mem.xu`) to preserve 2-instruction ARM64/x64 unsigned bounds checks.
+- **Dead / Low-ROI / Bench-Only Pruning & Binary Size**:
+  - Pruned 13 dead, low-ROI, or untested bench-only passes across Phases 11–14 (`PS_COUNT: 113 → 100`, `src/xu/opt/` reduced to `148,219` lines, `bench_only_allowlist: 4 → 2`, `xu_zero_hit_allowlist` & `xu_fast_zero_hit_allowlist` tightened to `16`, `overfit_skew_allowlist: []`, `known_cliffs: []`), deleting whole files `src/xu/opt/opt_slice_elem_bce.xu` and `src/xu/opt/opt_slice_cogrown_bce.xu` plus 24 orphaned dead private helpers.
+  - Compiler binary `bin/xu` (`macos-arm64`) shrank to `9,160,688 B` (down `-297,056 B` / `-3.14%` from the published `v0.20.20` binary `9,457,744 B`), with size reductions across all 8 platform targets; uncached `src/cmd/compile` build time improved to `~36.7s`.
+- **Verification**:
+  - Verified `audit_pass_stats.py --strict-ratchet --gate` (`354/354 OK`, `100 passes`, `overfit_skew=0`), `audit_perturb_cliffs.py` (`builtin` `11/11` & `bench` `18/18`, 0 confirmed cliffs, 0 equiv mismatches), `test_opt_guards.py` (`23/23`), `test_v018_features.py` (`171/171`), `test_memory_safety.py` (`140/140`), `programs-gen3` (`90/90`), `safety-cross` (`42/42`), `compiler-layers` (`Size >2000 lines`: `src/xu=18/18, src/=21/21`), and `v0.20.20 → v0.20.24` hosted seed bootstrap (`Gen2 == Gen3`).
+
+---
+
 ## Xu 0.20.20
 
 - **Compile Speed**:
