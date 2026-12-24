@@ -2,6 +2,14 @@
 // Release grown-out big buffers directly back to the OS on hosts without
 // mremap (macOS/Windows) so they do not stay resident in the medium cache.
 
+const SLAB_SIZE = 4096
+const SLAB_MASK = -4096
+const SLAB_HDR = 64
+const SLAB_MAGIC = 0x5855534c4142344b
+const SLAB_COOKIE = 0x736c616267756172
+const SLAB_ARENA_CHUNK = 262144
+const SLAB_WIN_INIT_CHUNK = 65536
+
 // Without mremap (macOS/Windows), a big buffer replaced by growth is unmapped
 // immediately instead of entering the medium cache, so it stops counting
 // toward resident memory. Linux/XuOS grow in place via mremap.
@@ -99,4 +107,251 @@ fn host_fstat_regular_size(fd int) int {
     mode := rt_load(buf + 4, 1) | (rt_load(buf + 5, 1) << 8)
     if (mode & 61440) != 32768 { << -1 }
     << rt_load(buf + 96, 8)
+}
+
+// 4 KiB aligned 0-byte-header slab allocator for small non-descriptor alloc(1..64)
+// objects (boxed interfaces, closures, errors, small records). Page metadata and a
+// 256-bit liveness bitmap live once per 4 KiB page at base + [0..63].
+fn release_medium_pages(p int, sz int) {
+    adv_start := (p + 8 + 65535) & -65536
+    adv_end := (p - 16 + sz) & -65536
+    if adv_end <= adv_start { << }
+    adv_len := adv_end - adv_start
+    if host_win() {
+        _ := win_call(W_VIRTUAL_ALLOC, adv_start, adv_len, 0x80000, 4, 0, 0)
+    } else if os_code() == OS_MACOS {
+        _ := rt_syscall(75, adv_start, adv_len, 5, 0, 0, 0)
+    } else if os_code() == OS_LINUX {
+        _ := rt_syscall(233, adv_start, adv_len, 4, 0, 0, 0)
+    }
+}
+
+fn mcache_flush_half(mc int, c int) {
+    fslot := mc + MT_M_MCACHE_FREE + c * 8
+    cslot := mc + MT_M_MCACHE_CNT + c * 8
+    $head := rt_load(fslot, 8)
+    $tail := head
+    $k := 1
+    lim := mcache_flush_cnt(c)
+    while k < lim && tail != 0 {
+        nx := rt_load(tail, 8)
+        if nx == 0 { <- }
+        tail = nx
+        k += 1
+    }
+    if tail == 0 { << }
+    rem := rt_load(tail, 8)
+    rt_store(fslot, 8, rem)
+    rt_store(cslot, 8, rt_load(cslot, 8) - k)
+    gslot := rt_globals() + (G_FREE + c) * 8
+    spin_lock(G_HEAP_LOCK)
+    rt_store(tail, 8, rt_load(gslot, 8))
+    rt_store(gslot, 8, head)
+    spin_unlock(G_HEAP_LOCK)
+}
+
+fn mcache_flush_all(mc int) {
+    if mc == 0 { << }
+    g := rt_globals()
+    spin_lock(G_HEAP_LOCK)
+    for c in 0:NCLASS {
+        fslot := mc + MT_M_MCACHE_FREE + c * 8
+        cslot := mc + MT_M_MCACHE_CNT + c * 8
+        head := rt_load(fslot, 8)
+        if head != 0 {
+            $tail := head
+            while rt_load(tail, 8) != 0 {
+                tail = rt_load(tail, 8)
+            }
+            gslot := g + (G_FREE + c) * 8
+            rt_store(tail, 8, rt_load(gslot, 8))
+            rt_store(gslot, 8, head)
+            rt_store(fslot, 8, 0)
+            rt_store(cslot, 8, 0)
+        }
+    }
+    mcache_carve_tail_locked(mc, g)
+    spin_unlock(G_HEAP_LOCK)
+}
+
+fn slab_enabled() bool {
+    os := xu_target_os()
+    << os == OS_MACOS || os == OS_LINUX || os == OS_WINDOWS
+}
+
+fn slab_is_valid(p int) bool {
+    if p == 0 || !slab_enabled() { << false }
+    g := rt_globals()
+    lo := rt_load(g + G_SLAB_LO * 8, 8)
+    if lo == 0 || p < lo || p >= rt_load(g + G_SLAB_HI * 8, 8) { << false }
+    off := p & 4095
+    if off < SLAB_HDR || (off & 15) != 0 { << false }
+    base := p - off
+    << rt_load(base, 8) == SLAB_MAGIC && rt_load(base + 8, 8) == (base ^ SLAB_COOKIE)
+}
+
+fn slab_bit_set_st(base int, p int) {
+    bidx := (p - base - SLAB_HDR) >> 4
+    waddr := base + 32 + ((bidx >> 6) << 3)
+    rt_store(waddr, 8, rt_load(waddr, 8) | (1 << (bidx & 63)))
+}
+
+fn slab_bit_clear_st(base int, p int) bool {
+    bidx := (p - base - SLAB_HDR) >> 4
+    waddr := base + 32 + ((bidx >> 6) << 3)
+    bmask := 1 << (bidx & 63)
+    old := rt_load(waddr, 8)
+    if (old & bmask) == 0 { << false }
+    rt_store(waddr, 8, old ^ bmask)
+    << true
+}
+
+fn slab_bit_set_mt(base int, p int) {
+    bidx := (p - base - SLAB_HDR) >> 4
+    wp := c_ptr(base + 32 + ((bidx >> 6) << 3))
+    bmask := 1 << (bidx & 63)
+    while true {
+        old := atomic_load(wp)
+        if atomic_cas(wp, old, old | bmask) { << }
+    }
+}
+
+fn slab_bit_clear_mt(base int, p int) bool {
+    bidx := (p - base - SLAB_HDR) >> 4
+    wp := c_ptr(base + 32 + ((bidx >> 6) << 3))
+    bmask := 1 << (bidx & 63)
+    while true {
+        old := atomic_load(wp)
+        if (old & bmask) == 0 { << false }
+        if atomic_cas(wp, old, old ^ bmask) { << true }
+    }
+}
+
+fn slab_carve_page_locked(g int, c int) int {
+    $acur := rt_load(g + G_SLAB_ARENA_CUR * 8, 8)
+    $aend := rt_load(g + G_SLAB_ARENA_END * 8, 8)
+    if acur == 0 || acur + SLAB_SIZE > aend {
+        $chunk := SLAB_ARENA_CHUNK
+        if acur == 0 && host_win() { chunk = SLAB_WIN_INIT_CHUNK }
+        acur = map_pages(chunk)
+        aend = acur + chunk
+        rt_store(g + G_SLAB_ARENA_END * 8, 8, aend)
+        cur_lo := rt_load(g + G_SLAB_LO * 8, 8)
+        if cur_lo == 0 || acur < cur_lo { atomic_store(c_ptr(g + G_SLAB_LO * 8), acur) }
+        cur_hi := rt_load(g + G_SLAB_HI * 8, 8)
+        if aend > cur_hi { atomic_store(c_ptr(g + G_SLAB_HI * 8), aend) }
+    }
+    rt_store(g + G_SLAB_ARENA_CUR * 8, 8, acur + SLAB_SIZE)
+    rt_store(acur, 8, SLAB_MAGIC)
+    rt_store(acur + 8, 8, acur ^ SLAB_COOKIE)
+    rt_store(acur + 16, 8, c)
+    rt_store(acur + 24, 8, 0)
+    rt_store(acur + 32, 8, 0)
+    rt_store(acur + 40, 8, 0)
+    rt_store(acur + 48, 8, 0)
+    rt_store(acur + 56, 8, 0)
+    rt_store(g + (G_SLAB_CUR + c) * 8, 8, acur + SLAB_HDR)
+    rt_store(g + (G_SLAB_END + c) * 8, 8, acur + SLAB_SIZE)
+    << acur
+}
+
+fn slab_zero_class(p int, c int) {
+    $i := 0
+    end := (c + 1) << 4
+    while i < end {
+        rt_store(p + i, 8, 0)
+        i += 8
+    }
+}
+
+// Slow path for alloc(1..64): ST bump/refill and MT locked pop/bump.
+fn slab_alloc_slow(c int) int {
+    g := rt_globals()
+    mt := rt_mt_active()
+    fslot := g + (G_SLAB_FREE + c) * 8
+    sz := (c + 1) << 4
+    if mt { spin_lock(G_HEAP_LOCK) }
+    head := rt_load(fslot, 8)
+    if head != 0 {
+        rt_store(fslot, 8, rt_load(head, 8))
+        if mt {
+            slab_bit_set_mt(head & SLAB_MASK, head)
+            spin_unlock(G_HEAP_LOCK)
+        } else {
+            slab_bit_set_st(head & SLAB_MASK, head)
+        }
+        slab_zero_class(head, c)
+        << head
+    }
+    $cur := rt_load(g + (G_SLAB_CUR + c) * 8, 8)
+    end := rt_load(g + (G_SLAB_END + c) * 8, 8)
+    if cur == 0 || cur + sz > end {
+        cur = slab_carve_page_locked(g, c) + SLAB_HDR
+    }
+    rt_store(g + (G_SLAB_CUR + c) * 8, 8, cur + sz)
+    if mt {
+        slab_bit_set_mt(cur & SLAB_MASK, cur)
+        spin_unlock(G_HEAP_LOCK)
+    } else {
+        slab_bit_set_st(cur & SLAB_MASK, cur)
+    }
+    << cur
+}
+
+// Slow path for slab frees: MT release, strict free_checked, and XU_DEBUG_FREE.
+// The live bitmap alone rejects misaligned interior pointers (only aligned slot
+// starts ever have their bit set).
+fn slab_free_slow(p int, strict bool) bool {
+    if !slab_is_valid(p) { << false }
+    base := p & SLAB_MASK
+    c := rt_load(base + 16, 8)
+    if c < 0 || c > 3 {
+        if strict { free_fatal(p) }
+        << true
+    }
+    g := rt_globals()
+    $df_mode := DEBUG_FREE_DISABLED
+    if rt_load(g + G_DEBUG_FREE * 8, 8) != DEBUG_FREE_DISABLED {
+        df_mode = debug_free_mode()
+    }
+    mt := rt_mt_active()
+    fslot := g + (G_SLAB_FREE + c) * 8
+    if df_mode == DEBUG_FREE_DISABLED {
+        $was_live := false
+        if mt {
+            was_live = slab_bit_clear_mt(base, p)
+        } else {
+            was_live = slab_bit_clear_st(base, p)
+        }
+        if !was_live {
+            if strict { free_fatal(p) }
+            << true
+        }
+        if mt { spin_lock(G_HEAP_LOCK) }
+        rt_store(p, 8, rt_load(fslot, 8))
+        rt_store(fslot, 8, p)
+        if mt { spin_unlock(G_HEAP_LOCK) }
+        << true
+    }
+    if mt { spin_lock(G_HEAP_LOCK) }
+    $was_live := false
+    if mt {
+        was_live = slab_bit_clear_mt(base, p)
+    } else {
+        was_live = slab_bit_clear_st(base, p)
+    }
+    if !was_live {
+        if mt { spin_unlock(G_HEAP_LOCK) }
+        free_fatal(p)
+        << true
+    }
+    $pval := POISON_REUSE
+    if df_mode == DEBUG_FREE_ENABLED { pval = POISON_QUARANTINE }
+    mem_poison_val(p, (c + 1) << 4, pval)
+    if df_mode != DEBUG_FREE_ENABLED {
+        rt_store(p, 8, rt_load(fslot, 8))
+        rt_store(fslot, 8, p)
+    }
+    if mt { spin_unlock(G_HEAP_LOCK) }
+    << true
 }

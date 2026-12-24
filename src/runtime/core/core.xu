@@ -42,7 +42,13 @@ const G_FFI_CACHE = 13
 const G_FFI_CAP = 14
 // 1 once a C symbol was resolved: stdio buffers are flushed at exit.
 const G_FFI_USED = 15
-// Words 16..26 reserved/free (G_FREE moved to words 64..88 for 25 size classes).
+// Words 16..25 hold the 4 KiB 0-byte-header slab allocator state (classes 0..3):
+const G_SLAB_FREE = 16
+const G_SLAB_CUR = 20
+const G_SLAB_ARENA_CUR = 24
+const G_SLAB_ARENA_END = 25
+// Word 26/89: mapped slab arena bounds [G_SLAB_LO, G_SLAB_HI) for fast-reject.
+const G_SLAB_LO = 26
 // Words 27..47 are legacy #ffi integer process_ptr slots (PROCESS_SLOT_BASE = 27, COUNT = 21).
 // WASI-only path/preopen state (words 48..55).
 const G_WASI_READY = 48
@@ -55,7 +61,8 @@ const G_WASI_DIRS = 52
 const G_WASI_PPTR = 53
 const G_WASI_PLEN = 54
 const G_WASI_FULL = 55
-// Words 56..59 reserved/free.
+// Words 56..59 hold per-class slab bump ends (classes 0..3).
+const G_SLAB_END = 56
 // A bounded cache for frequently reused medium-size mappings.
 const G_MEDIUM_FREE = 60
 const G_MEDIUM_COUNT = 61
@@ -63,7 +70,8 @@ const G_FD_TIMEO_CAP = 62
 const G_FD_TIMEO = 63
 // Free-list heads, one word per size class (NCLASS = 25 -> words 64..88).
 const G_FREE = 64
-// Words 89..95 reserved/free.
+const G_SLAB_HI = 89
+// Words 90..95 reserved/free.
 const G_IO_SCRATCH = 96
 // Words 97..99 reserved/free.
 const G_SIGNAL_STATE = 100
@@ -339,20 +347,6 @@ fn unmap_pages(p int, size int) {
     }
 }
 
-fn release_medium_pages(p int, sz int) {
-    adv_start := (p + 8 + 65535) & -65536
-    adv_end := (p - 16 + sz) & -65536
-    if adv_end <= adv_start { << }
-    adv_len := adv_end - adv_start
-    if host_win() {
-        _ := win_call(W_VIRTUAL_ALLOC, adv_start, adv_len, 0x80000, 4, 0, 0)
-    } else if os_code() == OS_MACOS {
-        _ := rt_syscall(75, adv_start, adv_len, 5, 0, 0, 0)
-    } else if os_code() == OS_LINUX {
-        _ := rt_syscall(233, adv_start, adv_len, 4, 0, 0, 0)
-    }
-}
-
 fn write_raw_stderr(ptr int, n int) {
     $done := 0
     while done < n {
@@ -542,56 +536,52 @@ fn mcache_refill(mc int, c int, zero bool, n int) int {
     << p
 }
 
-fn mcache_flush_half(mc int, c int) {
-    fslot := mc + MT_M_MCACHE_FREE + c * 8
-    cslot := mc + MT_M_MCACHE_CNT + c * 8
-    $head := rt_load(fslot, 8)
-    $tail := head
-    $k := 1
-    lim := mcache_flush_cnt(c)
-    while k < lim && tail != 0 {
-        nx := rt_load(tail, 8)
-        if nx == 0 { <- }
-        tail = nx
-        k += 1
-    }
-    if tail == 0 { << }
-    rem := rt_load(tail, 8)
-    rt_store(fslot, 8, rem)
-    rt_store(cslot, 8, rt_load(cslot, 8) - k)
-    gslot := rt_globals() + (G_FREE + c) * 8
-    spin_lock(G_HEAP_LOCK)
-    rt_store(tail, 8, rt_load(gslot, 8))
-    rt_store(gslot, 8, head)
-    spin_unlock(G_HEAP_LOCK)
-}
-
-fn mcache_flush_all(mc int) {
-    if mc == 0 { << }
-    g := rt_globals()
-    spin_lock(G_HEAP_LOCK)
-    for c in 0:NCLASS {
-        fslot := mc + MT_M_MCACHE_FREE + c * 8
-        cslot := mc + MT_M_MCACHE_CNT + c * 8
-        head := rt_load(fslot, 8)
-        if head != 0 {
-            $tail := head
-            while rt_load(tail, 8) != 0 {
-                tail = rt_load(tail, 8)
-            }
-            gslot := g + (G_FREE + c) * 8
-            rt_store(tail, 8, rt_load(gslot, 8))
-            rt_store(gslot, 8, head)
-            rt_store(fslot, 8, 0)
-            rt_store(cslot, 8, 0)
-        }
-    }
-    mcache_carve_tail_locked(mc, g)
-    spin_unlock(G_HEAP_LOCK)
-}
-
 // Zeroed, 16-byte aligned block of at least size bytes.
 pub fn alloc(size int) int {
+    $n := size
+    if n < 0 {
+        fatal_no_memory()
+    }
+    if n == 0 {
+        n = 16
+    }
+    if n <= 64 && slab_enabled() {
+        c := (n - 1) >> 4
+        g := rt_globals()
+        if rt_load(g + G_MT_ACTIVE * 8, 8) == 0 {
+            fslot := g + (G_SLAB_FREE + c) * 8
+            head := rt_load(fslot, 8)
+            if head != 0 {
+                rt_store(fslot, 8, rt_load(head, 8))
+                base := head & SLAB_MASK
+                bidx := (head - base - SLAB_HDR) >> 4
+                waddr := base + 32 + ((bidx >> 6) << 3)
+                rt_store(waddr, 8, rt_load(waddr, 8) | (1 << (bidx & 63)))
+                rt_store(head, 8, 0)
+                rt_store(head + 8, 8, 0)
+                if c >= 1 {
+                    rt_store(head + 16, 8, 0)
+                    rt_store(head + 24, 8, 0)
+                }
+                if c >= 2 {
+                    rt_store(head + 32, 8, 0)
+                    rt_store(head + 40, 8, 0)
+                }
+                if c == 3 {
+                    rt_store(head + 48, 8, 0)
+                    rt_store(head + 56, 8, 0)
+                }
+                << head
+            }
+        }
+        << slab_alloc_slow(c)
+    }
+    << alloc_zeroed_tagged(n)
+}
+
+// Zeroed, 16-byte aligned block carrying a 16-byte tagged header (used by
+// descriptor buffers that inspect ptr - 8 / ptr - 16).
+fn alloc_zeroed_tagged(size int) int {
     $n := size
     if n < 0 {
         fatal_no_memory()
@@ -851,6 +841,31 @@ fn free_owned(p int) {
     if p == 0 { << }
     g := rt_globals()
     if rt_load(g + G_DEBUG_FREE * 8, 8) == DEBUG_FREE_DISABLED {
+        if slab_enabled() {
+            lo := rt_load(g + G_SLAB_LO * 8, 8)
+            if lo != 0 && p >= lo && p < rt_load(g + G_SLAB_HI * 8, 8) {
+                base := p & SLAB_MASK
+                if p >= base + SLAB_HDR && (p & 15) == 0 &&
+                   rt_load(base, 8) == SLAB_MAGIC && rt_load(base + 8, 8) == (base ^ SLAB_COOKIE) {
+                    if !rt_mt_active() {
+                        c := rt_load(base + 16, 8)
+                        bidx := (p - base - SLAB_HDR) >> 4
+                        waddr := base + 32 + ((bidx >> 6) << 3)
+                        bmask := 1 << (bidx & 63)
+                        old := rt_load(waddr, 8)
+                        if (old & bmask) != 0 {
+                            rt_store(waddr, 8, old ^ bmask)
+                            fslot := g + (G_SLAB_FREE + c) * 8
+                            rt_store(p, 8, rt_load(fslot, 8))
+                            rt_store(fslot, 8, p)
+                        }
+                        <<
+                    }
+                    _ := slab_free_slow(p, false)
+                    <<
+                }
+            }
+        }
         if rt_load(p - 8, 8) == TAG_LIVE {
             c := rt_load(p - 16, 8)
             if c >= 0 && c < NCLASS {
@@ -890,6 +905,7 @@ fn free_checked(p int, strict bool) {
     if p == 0 {
         <<
     }
+    if slab_free_slow(p, strict) { << }
     g := rt_globals()
     $df_mode := DEBUG_FREE_DISABLED
     if rt_load(g + G_DEBUG_FREE * 8, 8) != DEBUG_FREE_DISABLED {
@@ -994,7 +1010,7 @@ pub fn debug_free_enable() {
 
 fn free_fatal(p int) {
     $msg := "fatal error: free of a block that is not live (double free?)"
-    if rt_load(p - 8, 8) != TAG_FREED {
+    if !slab_is_valid(p) && rt_load(p - 8, 8) != TAG_FREED {
         msg = "fatal error: free of a pointer alloc did not return"
     }
     print_desc(2, rt_addr(&msg), true)
