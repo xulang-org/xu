@@ -6,6 +6,28 @@
 
 ---
 
+## Xu 0.20.25
+
+- **编译速度**：
+  - 修复 `XU_TIMINGS` 解析路径（`src/xu/driver/`），在编译期间跳过非目标平台的 `runtime/core` 文件，在未使用时门控 `iface_cache`，并批量处理互不相交的 `full_unroll` 改写。
+  - 消除多处二次方扫描：预索引 2-store SLP 查找（`src/xu/opt/opt_slp_la.xu`）、快速退出与记忆化循环 BCE（`src/xu/opt/opt_loop_bce.xu`），以及 CSR / 活跃局部变量 / 站点索引 GVN（`src/xu/opt/opt_gvn.xu`、`opt_gvn_p7.xu`、`opt_gvn_mem.xu`、`opt_gvn_ranges.xu`）。
+  - 冷/热编译耗时实测改善：`loop_sum` `-24.2%` / `-6.0%`、`blake3_merkle` `-15.7%` / `-14.8%`、`llama_quant_infer` `-11.2%` / `-10.8%`（`slp` `27ms → 4ms`）、`startup` `-9.8%` / `-5.2%`。
+- **文件体积**：
+  - 将 Winsock 初始化与 `write_fd` 解耦，使非网络 Windows 二进制不再链接 Winsock（`src/runtime/core/`），并扩展 x86_64 死溢出消除与直接 `rax` 右操作数降级（`src/xu/codegen/x64_base*.xu`）。
+  - Windows 目标体积实测缩减：`windows-x64` `startup -35.1%`、`loop_sum -31.6%`；`windows-arm64` `startup -34.4%`、`loop_sum -30.3%`、`osprey_binarytrees -2.9%`、`blake3_merkle -1.8%`。编译器二进制 `bin/xu`（`macos-arm64`）为 `9,177,104 B`。
+- **运行效率**：
+  - 在寄存器分配中新增循环加权保守拷贝合并与多跳提示链（`src/xu/codegen/regalloc_loop.xu`），`read_file` 改为基于 `fstat` 精确预分配（`src/runtime/core/`），并在 x86_64 寄存器与栈溢出上融合 `BIN_AND(x, imm32) -> MI_SELECT`（`x64_test_rsp_imm32` / `x64_emit_test_mode5`，`src/xu/codegen/x64_base*.xu`）。
+  - 运行耗时实测改善：`file_roundtrip` ARM64 `-7.0%`、`aes256_encrypt` 与 `aes128_encrypt` x64 各 `-3.9%`、`blake3_merkle` x64 `-1.4%`。
+- **内存占用与运行时**：
+  - 为小堆分配（`<= 64 B`）引入 4 KiB 零字节头 Slab 分配器（`src/runtime/core/core.xu`），并收紧 Windows 栈提交尺寸。
+  - 峰值 RSS 实测下降：`expr_tree` `-13.4%`（`3.38 → 2.92 MiB`）、`osprey_binarytrees` `-7.7%`（`2.62 → 2.42 MiB`）。
+- **标准库（`database/sqlite`）**：
+  - 新增默认安全加固（`PRAGMA trusted_schema=OFF`、`sqlite3_enable_load_extension(db, 0)`）及流式安全的 LRU 预处理语句缓存（`src/database/sqlite/`）。
+- **验证**：
+  - `make xu`（`Gen2 == Gen3`，11 工具与 8 跨平台产物，`166s`）、`v0.20.24 → v0.20.25` 托管种子自举（`SEED_FIXED_POINT_IDENTICAL`）、`check_release_identity.py --require-cli`（`PASS`）、`boundary --strict-freeze`（`PASS`，408 闭包文件）、`compiler-layers`（`Size >2000 lines`: `src/xu=18/18, src/=21/21`）、`check_ncall_registry`、`check_crypto_constant_time`、`check_const_casing` / `check_const_placement`（`1254/1254`）、`check-anti-overfit`（`builtin 11/11`，0 悬崖）以及基于干净 `xuos HEAD` 的 `audit-anti-overfit`（`354/354 OK`、`100 passes`、`overfit_skew=0`、`bench 18/18`，0 悬崖 / 0 语义差异）全部通过。
+
+---
+
 ## Xu 0.20.24
 
 - **防窄化治理与门禁体系**：

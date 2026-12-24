@@ -6,6 +6,28 @@
 
 ---
 
+## Xu 0.20.25
+
+- **Compile Speed**:
+  - Fixed the `XU_TIMINGS` parse path (`src/xu/driver/`), skipped non-target `runtime/core` files during compilation, gated `iface_cache` when unused, and batched disjoint `full_unroll` rewrites.
+  - Eliminated quadratic scans via pre-indexed 2-store SLP lookup (`src/xu/opt/opt_slp_la.xu`), fast-bail and memoized loop BCE (`src/xu/opt/opt_loop_bce.xu`), and CSR/active-local/site-indexed GVN (`src/xu/opt/opt_gvn.xu`, `opt_gvn_p7.xu`, `opt_gvn_mem.xu`, `opt_gvn_ranges.xu`).
+  - Verified cold/warm compile-time improvements: `loop_sum` `-24.2%` / `-6.0%`, `blake3_merkle` `-15.7%` / `-14.8%`, `llama_quant_infer` `-11.2%` / `-10.8%` (`slp` `27ms → 4ms`), and `startup` `-9.8%` / `-5.2%`.
+- **Binary Size**:
+  - Decoupled Winsock initialization from `write_fd` so non-networking Windows binaries omit Winsock linking (`src/runtime/core/`), and extended x86_64 dead-spill elision and direct `rax` RHS lowering (`src/xu/codegen/x64_base*.xu`).
+  - Verified Windows target size reductions: `windows-x64` `startup -35.1%`, `loop_sum -31.6%`; `windows-arm64` `startup -34.4%`, `loop_sum -30.3%`, `osprey_binarytrees -2.9%`, `blake3_merkle -1.8%`. Compiler binary `bin/xu` (`macos-arm64`) is `9,177,104 B`.
+- **Runtime Efficiency**:
+  - Added loop-weighted conservative copy coalescing and multi-hop hint chaining in register allocation (`src/xu/codegen/regalloc_loop.xu`), `fstat`-sized `read_file` allocation (`src/runtime/core/`), and x86_64 `BIN_AND(x, imm32) -> MI_SELECT` fusion on registers and stack spills (`x64_test_rsp_imm32` / `x64_emit_test_mode5` in `src/xu/codegen/x64_base*.xu`).
+  - Verified runtime improvements: `file_roundtrip` ARM64 `-7.0%`, `aes256_encrypt` & `aes128_encrypt` x64 `-3.9%` each, and `blake3_merkle` x64 `-1.4%`.
+- **Memory Footprint & Runtime**:
+  - Added a 4 KiB 0-byte-header slab allocator for small heap allocations (`<= 64 B`) in `src/runtime/core/core.xu` and tightened Windows stack commit.
+  - Verified Peak RSS reductions: `expr_tree` `-13.4%` (`3.38 → 2.92 MiB`) and `osprey_binarytrees` `-7.7%` (`2.62 → 2.42 MiB`).
+- **Standard Library (`database/sqlite`)**:
+  - Added safe-by-default hardening (`PRAGMA trusted_schema=OFF`, `sqlite3_enable_load_extension(db, 0)`) and a streaming-safe LRU prepared statement cache (`src/database/sqlite/`).
+- **Verification**:
+  - Verified `make xu` (`Gen2 == Gen3`, 11 tools, 8 cross targets, `166s`), `v0.20.24 → v0.20.25` hosted seed bootstrap (`SEED_FIXED_POINT_IDENTICAL`), `check_release_identity.py --require-cli` (`PASS`), `boundary --strict-freeze` (`PASS`, 408 closure files), `compiler-layers` (`Size >2000 lines`: `src/xu=18/18, src/=21/21`), `check_ncall_registry`, `check_crypto_constant_time`, `check_const_casing` / `check_const_placement` (`1254/1254`), `check-anti-overfit` (`builtin 11/11`, 0 cliffs), and `audit-anti-overfit` against clean `xuos HEAD` (`354/354 OK`, `100 passes`, `overfit_skew=0`, `bench 18/18`, 0 confirmed cliffs, 0 equiv mismatches).
+
+---
+
 ## Xu 0.20.24
 
 - **Anti-Overfitting Governance & Gates**:
