@@ -14,6 +14,7 @@ const SQLITE_OK = 0
 const SQLITE_ERROR = 1
 const SQLITE_BUSY = 5
 const SQLITE_INTERRUPT = 9
+const SQLITE_SCHEMA = 17
 const SQLITE_ROW = 100
 const SQLITE_DONE = 101
 
@@ -67,7 +68,9 @@ const OFF_BUSY_TIMEOUT = 232
 const OFF_INTERRUPT = 240
 const OFF_LIBVERSION = 248
 const OFF_FREE = 256
-const BLOB_SIZE = 264
+const OFF_ENABLE_LOAD_EXTENSION = 264
+const OFF_EXTENDED_ERRCODE = 272
+const BLOB_SIZE = 280
 
 extern "C" {
     fn c_sqlite3_open_v2(fn_ptr c_ptr, filename cstr, pp_db c_ptr, flags c_int, z_vfs c_ptr) c_int = dynamic
@@ -101,6 +104,8 @@ extern "C" {
     fn c_sqlite3_interrupt(fn_ptr c_ptr, db c_ptr) = dynamic
     fn c_sqlite3_libversion(fn_ptr c_ptr) c_ptr = dynamic
     fn c_sqlite3_free(fn_ptr c_ptr, p c_ptr) = dynamic
+    fn c_sqlite3_enable_load_extension(fn_ptr c_ptr, db c_ptr, onoff c_int) c_int = dynamic
+    fn c_sqlite3_extended_errcode(fn_ptr c_ptr, db c_ptr) c_int = dynamic
 }
 
 pub struct SqliteDriver {}
@@ -111,10 +116,20 @@ struct SqliteConnector {
     opts OpenOptions
 }
 
+struct CachedStmt {
+    sql string
+    stmt c_ptr
+    last_used int
+}
+
 struct DbState {
     db c_ptr
     refs int
     closed bool
+    stmt_cache []CachedStmt
+    stmt_cache_cap int
+    stmt_cache_clock int
+    schema_gen int
 }
 
 struct DbBox {
@@ -136,6 +151,7 @@ struct SqliteStmt {
     stmt_closed chan int
     num_in int
     err string
+    q string
 }
 
 struct SqliteTx {
@@ -149,6 +165,9 @@ struct SqliteCursor {
     box DbBox
     stmt c_ptr
     owned_stmt bool
+    cache_sql string
+    cache_gen int
+    cache_return bool
     cols []string
     col_types []string
     ncols int
@@ -259,6 +278,10 @@ unsafe fn ensure_sqlite_syms() c_ptr {
             ffi.write_ptr(blob, OFF_INTERRUPT, syms[28])
             ffi.write_ptr(blob, OFF_LIBVERSION, syms[29])
             ffi.write_ptr(blob, OFF_FREE, syms[30])
+            ext_sym_name := "sqlite3_enable_load_extension"
+            errcode_sym_name := "sqlite3_extended_errcode"
+            ffi.write_ptr(blob, OFF_ENABLE_LOAD_EXTENSION, lib.sym(&ext_sym_name))
+            ffi.write_ptr(blob, OFF_EXTENDED_ERRCODE, lib.sym(&errcode_sym_name))
             atomic_store(init_ptr, 2)
             << blob
         }
@@ -329,8 +352,93 @@ fn conn_live_db(c &SqliteConn) c_ptr {
 
 fn empty_db_box() DbBox {
     lock := chan DbState{cap: 1}
-    lock <- DbState{db: ffi.null(), refs: 0, closed: true}
+    lock <- DbState{db: ffi.null(), refs: 0, closed: true, stmt_cache: []CachedStmt{}, stmt_cache_cap: 0, stmt_cache_clock: 0, schema_gen: 0}
     << DbBox{lock: lock, syms: ffi.null()}
+}
+
+fn stmt_cache_invalidate(box &DbBox) {
+    if ffi.is_null(box.syms) { << }
+    $st := <-box.lock
+    st.schema_gen += 1
+    $to_fin := []c_ptr{}
+    for i in 0:st.stmt_cache.len {
+        if !ffi.is_null(st.stmt_cache[i].stmt) {
+            to_fin.push(st.stmt_cache[i].stmt)
+        }
+    }
+    st.stmt_cache = []CachedStmt{}
+    box.lock <- st
+    unsafe {
+        fn_fin := ffi.read_ptr(box.syms, OFF_FINALIZE)
+        for i in 0:to_fin.len {
+            _ := c_sqlite3_finalize(fn_fin, to_fin[i])
+        }
+    }
+}
+
+fn stmt_cache_take(box &DbBox, q &string, gen_out $&int) c_ptr {
+    $st := <-box.lock
+    *gen_out = st.schema_gen
+    if st.closed || st.stmt_cache_cap <= 0 || ffi.is_null(st.db) {
+        box.lock <- st
+        << ffi.null()
+    }
+    $found := -1
+    for i in 0:st.stmt_cache.len {
+        if st.stmt_cache[i].sql == *q {
+            found = i
+            <-
+        }
+    }
+    if found < 0 {
+        box.lock <- st
+        << ffi.null()
+    }
+    stmt := st.stmt_cache[found].stmt
+    $next := []CachedStmt{}
+    for i in 0:st.stmt_cache.len {
+        if i != found {
+            next.push(st.stmt_cache[i])
+        }
+    }
+    st.stmt_cache = next
+    box.lock <- st
+    << stmt
+}
+
+fn stmt_cache_put(box &DbBox, q &string, stmt c_ptr, expected_gen int) {
+    if ffi.is_null(stmt) || ffi.is_null(box.syms) { << }
+    $st := <-box.lock
+    if st.closed || st.stmt_cache_cap <= 0 || ffi.is_null(st.db) || st.schema_gen != expected_gen {
+        box.lock <- st
+        unsafe {
+            _ := c_sqlite3_finalize(ffi.read_ptr(box.syms, OFF_FINALIZE), stmt)
+        }
+        <<
+    }
+    st.stmt_cache_clock += 1
+    stamp := st.stmt_cache_clock
+    $victim := ffi.null()
+    if st.stmt_cache.len >= st.stmt_cache_cap {
+        $vidx := 0
+        $oldest := st.stmt_cache[0].last_used
+        for i in 1:st.stmt_cache.len {
+            if st.stmt_cache[i].last_used < oldest {
+                oldest = st.stmt_cache[i].last_used
+                vidx = i
+            }
+        }
+        victim = st.stmt_cache[vidx].stmt
+        st.stmt_cache[vidx] = CachedStmt{sql: *q + "", stmt: stmt, last_used: stamp}
+    } else {
+        st.stmt_cache.push(CachedStmt{sql: *q + "", stmt: stmt, last_used: stamp})
+    }
+    box.lock <- st
+    if !ffi.is_null(victim) {
+        unsafe {
+            _ := c_sqlite3_finalize(ffi.read_ptr(box.syms, OFF_FINALIZE), victim)
+        }
+    }
 }
 
 fn open_error_conn(msg string) driver.Conn {
@@ -387,6 +495,17 @@ fn open_sqlite_conn_opts(dsn string, base_opts &OpenOptions) driver.Conn {
             << open_error_conn("sqlite: open returned null handle")
         }
         _ := c_sqlite3_busy_timeout(fn_busy, db, i32(bt))
+        fn_ext := ffi.read_ptr(syms, OFF_ENABLE_LOAD_EXTENSION)
+        if !opts.allow_load_extension {
+            if !ffi.is_null(fn_ext) {
+                _ := c_sqlite3_enable_load_extension(fn_ext, db, i32(0))
+            }
+        } else {
+            if ffi.is_null(fn_ext) || int(c_sqlite3_enable_load_extension(fn_ext, db, i32(1))) != SQLITE_OK {
+                _ := c_sqlite3_close_v2(fn_close, db)
+                << open_error_conn("sqlite: enable_load_extension failed")
+            }
+        }
         for pi in 0:pragmas.len {
             p_sql := pragmas[pi] + ""
             p_msg := exec_simple_sql(syms, db, &p_sql, chan int{cap: 1}, false)
@@ -396,7 +515,7 @@ fn open_sqlite_conn_opts(dsn string, base_opts &OpenOptions) driver.Conn {
             }
         }
         lock := chan DbState{cap: 1}
-        lock <- DbState{db: db, refs: 1, closed: false}
+        lock <- DbState{db: db, refs: 1, closed: false, stmt_cache: []CachedStmt{}, stmt_cache_cap: opts.stmt_cache_size, stmt_cache_clock: 0, schema_gen: 0}
         hc := chan int{cap: 1}
         hc <- 0
         << driver.Conn(SqliteConn{
@@ -687,7 +806,7 @@ unsafe fn run_stmt_exec(box &DbBox, stmt c_ptr, args []driver.NamedValue, ctx &c
     << driver.exec_ok(last_id, aff)
 }
 
-unsafe fn start_stmt_query(box &DbBox, stmt c_ptr, owned_stmt bool, args []driver.NamedValue, ctx &context.Context) driver.RowsResult {
+unsafe fn start_stmt_query(box &DbBox, stmt c_ptr, owned_stmt bool, cache_sql string, cache_gen int, cache_return bool, args []driver.NamedValue, ctx &context.Context) driver.RowsResult {
     db := db_get_ptr(box)
     if ffi.is_null(db) {
         if owned_stmt {
@@ -727,7 +846,13 @@ unsafe fn start_stmt_query(box &DbBox, stmt c_ptr, owned_stmt bool, args []drive
             }
         }
         if owned_stmt {
-            _ := c_sqlite3_finalize(ffi.read_ptr(box.syms, OFF_FINALIZE), stmt)
+            if cache_return && err_msg.len == 0 {
+                _ := c_sqlite3_reset(ffi.read_ptr(box.syms, OFF_RESET), stmt)
+                _ := c_sqlite3_clear_bindings(ffi.read_ptr(box.syms, OFF_CLEAR_BINDINGS), stmt)
+                stmt_cache_put(box, &cache_sql, stmt, cache_gen)
+            } else {
+                _ := c_sqlite3_finalize(ffi.read_ptr(box.syms, OFF_FINALIZE), stmt)
+            }
         } else {
             _ := c_sqlite3_reset(ffi.read_ptr(box.syms, OFF_RESET), stmt)
             _ := c_sqlite3_clear_bindings(ffi.read_ptr(box.syms, OFF_CLEAR_BINDINGS), stmt)
@@ -743,6 +868,9 @@ unsafe fn start_stmt_query(box &DbBox, stmt c_ptr, owned_stmt bool, args []drive
         box: box.dup_ref(),
         stmt: stmt,
         owned_stmt: owned_stmt,
+        cache_sql: cache_sql,
+        cache_gen: cache_gen,
+        cache_return: cache_return,
         cols: clone_strs(&cols),
         col_types: clone_strs(&col_types),
         ncols: ncols,
@@ -845,7 +973,11 @@ fn (cur SqliteCursor) close() string {
         << ""
     }
     unsafe {
-        if cur.owned_stmt {
+        if cur.cache_return {
+            _ := c_sqlite3_reset(ffi.read_ptr(cur.box.syms, OFF_RESET), cur.stmt)
+            _ := c_sqlite3_clear_bindings(ffi.read_ptr(cur.box.syms, OFF_CLEAR_BINDINGS), cur.stmt)
+            stmt_cache_put(&cur.box, &cur.cache_sql, cur.stmt, cur.cache_gen)
+        } else if cur.owned_stmt {
             _ := c_sqlite3_finalize(ffi.read_ptr(cur.box.syms, OFF_FINALIZE), cur.stmt)
         } else {
             _ := c_sqlite3_reset(ffi.read_ptr(cur.box.syms, OFF_RESET), cur.stmt)
@@ -876,6 +1008,10 @@ fn (s SqliteStmt) exec_context(ctx &context.Context, args []driver.NamedValue) d
     unsafe {
         _ := c_sqlite3_reset(ffi.read_ptr(s.box.syms, OFF_RESET), s.stmt)
         _ := c_sqlite3_clear_bindings(ffi.read_ptr(s.box.syms, OFF_CLEAR_BINDINGS), s.stmt)
+        skw := sqlite_first_kw_upper(&s.q)
+        if is_schema_mutating_kw(&skw) {
+            stmt_cache_invalidate(&s.box)
+        }
         << run_stmt_exec(&s.box, s.stmt, args, ctx, true)
     }
 }
@@ -896,7 +1032,7 @@ fn (s SqliteStmt) query_context(ctx &context.Context, args []driver.NamedValue) 
     unsafe {
         _ := c_sqlite3_reset(ffi.read_ptr(s.box.syms, OFF_RESET), s.stmt)
         _ := c_sqlite3_clear_bindings(ffi.read_ptr(s.box.syms, OFF_CLEAR_BINDINGS), s.stmt)
-        << start_stmt_query(&s.box, s.stmt, false, args, ctx)
+        << start_stmt_query(&s.box, s.stmt, false, "", 0, false, args, ctx)
     }
 }
 
@@ -982,6 +1118,11 @@ fn (c SqliteConn) exec_context(ctx &context.Context, q string, args []driver.Nam
     db := conn_live_db(&c)
     if ffi.is_null(db) { << driver.exec_err(driver.err_bad_conn()) }
     unsafe {
+        kw := sqlite_first_kw_upper(&q)
+        has_semi := sqlite_has_semicolon(&q)
+        if is_schema_mutating_kw(&kw) || (args.len == 0 && has_semi) {
+            stmt_cache_invalidate(&c.box)
+        }
         if args.len == 0 {
             msg := exec_simple_sql(c.box.syms, db, &q, ctx.done, ctx.has_cancel())
             if msg.len > 0 {
@@ -995,12 +1136,32 @@ fn (c SqliteConn) exec_context(ctx &context.Context, q string, args []driver.Nam
             aff := int(c_sqlite3_changes(ffi.read_ptr(c.box.syms, OFF_CHANGES), db))
             << driver.exec_ok(last_id, aff)
         }
-        $perr := ""
-        stmt := prepare_stmt_ptr(c.box.syms, db, &q, $&perr)
-        if perr.len > 0 { << driver.exec_err(perr) }
-        if ffi.is_null(stmt) { << driver.exec_ok(0, 0) }
-        res := run_stmt_exec(&c.box, stmt, args, ctx, false)
-        _ := c_sqlite3_finalize(ffi.read_ptr(c.box.syms, OFF_FINALIZE), stmt)
+        can_cache := q.len > 0 && q.len <= 8192 && !has_semi && is_cacheable_stmt_kw(&kw)
+        $cache_gen := 0
+        $stmt := ffi.null()
+        if can_cache {
+            stmt = stmt_cache_take(&c.box, &q, $&cache_gen)
+            if !ffi.is_null(stmt) {
+                _ := c_sqlite3_reset(ffi.read_ptr(c.box.syms, OFF_RESET), stmt)
+                _ := c_sqlite3_clear_bindings(ffi.read_ptr(c.box.syms, OFF_CLEAR_BINDINGS), stmt)
+            }
+        }
+        if ffi.is_null(stmt) {
+            $perr := ""
+            stmt = prepare_stmt_ptr(c.box.syms, db, &q, $&perr)
+            if perr.len > 0 { << driver.exec_err(perr) }
+            if ffi.is_null(stmt) { << driver.exec_ok(0, 0) }
+        }
+        res := run_stmt_exec(&c.box, stmt, args, ctx, can_cache)
+        if can_cache && res.err.len == 0 {
+            stmt_cache_put(&c.box, &q, stmt, cache_gen)
+        } else {
+            fn_ext_ec := ffi.read_ptr(c.box.syms, OFF_EXTENDED_ERRCODE)
+            if res.err.len > 0 && !ffi.is_null(fn_ext_ec) && (int(c_sqlite3_extended_errcode(fn_ext_ec, db)) & 255) == SQLITE_SCHEMA {
+                stmt_cache_invalidate(&c.box)
+            }
+            _ := c_sqlite3_finalize(ffi.read_ptr(c.box.syms, OFF_FINALIZE), stmt)
+        }
         << res
     }
 }
@@ -1017,11 +1178,28 @@ fn (c SqliteConn) query_context(ctx &context.Context, q string, args []driver.Na
     db := conn_live_db(&c)
     if ffi.is_null(db) { << driver.rows_err(driver.err_bad_conn()) }
     unsafe {
-        $perr := ""
-        stmt := prepare_stmt_ptr(c.box.syms, db, &q, $&perr)
-        if perr.len > 0 { << driver.rows_err(perr) }
-        if ffi.is_null(stmt) { << driver.rows_ok([]string{}, []string{}, 0) }
-        << start_stmt_query(&c.box, stmt, true, args, ctx)
+        kw := sqlite_first_kw_upper(&q)
+        has_semi := sqlite_has_semicolon(&q)
+        if is_schema_mutating_kw(&kw) {
+            stmt_cache_invalidate(&c.box)
+        }
+        can_cache := q.len > 0 && q.len <= 8192 && !has_semi && is_cacheable_stmt_kw(&kw)
+        $cache_gen := 0
+        $stmt := ffi.null()
+        if can_cache {
+            stmt = stmt_cache_take(&c.box, &q, $&cache_gen)
+            if !ffi.is_null(stmt) {
+                _ := c_sqlite3_reset(ffi.read_ptr(c.box.syms, OFF_RESET), stmt)
+                _ := c_sqlite3_clear_bindings(ffi.read_ptr(c.box.syms, OFF_CLEAR_BINDINGS), stmt)
+            }
+        }
+        if ffi.is_null(stmt) {
+            $perr := ""
+            stmt = prepare_stmt_ptr(c.box.syms, db, &q, $&perr)
+            if perr.len > 0 { << driver.rows_err(perr) }
+            if ffi.is_null(stmt) { << driver.rows_ok([]string{}, []string{}, 0) }
+        }
+        << start_stmt_query(&c.box, stmt, true, q + "", cache_gen, can_cache, args, ctx)
     }
 }
 
@@ -1038,14 +1216,25 @@ fn (c SqliteConn) close() string {
         st.refs = st.refs - 1
     }
     $db_to_close := ffi.null()
+    $to_fin := []c_ptr{}
     if st.refs == 0 && !st.closed && !ffi.is_null(st.db) {
         st.closed = true
         db_to_close = st.db
         st.db = ffi.null()
+        for i in 0:st.stmt_cache.len {
+            if !ffi.is_null(st.stmt_cache[i].stmt) {
+                to_fin.push(st.stmt_cache[i].stmt)
+            }
+        }
+        st.stmt_cache = []CachedStmt{}
     }
     c.box.lock <- st
     if !ffi.is_null(db_to_close) {
         unsafe {
+            fn_fin := ffi.read_ptr(c.box.syms, OFF_FINALIZE)
+            for i in 0:to_fin.len {
+                _ := c_sqlite3_finalize(fn_fin, to_fin[i])
+            }
             rc := int(c_sqlite3_close_v2(ffi.read_ptr(c.box.syms, OFF_CLOSE_V2), db_to_close))
             if rc != SQLITE_OK {
                 << "sqlite: close error code " + str(rc)
@@ -1085,7 +1274,7 @@ fn (c SqliteConn) dup() driver.Conn {
 fn err_stmt(msg string) driver.Stmt {
     sc := chan int{cap: 1}
     sc <- 1
-    << driver.Stmt(SqliteStmt{box: empty_db_box(), stmt: ffi.null(), stmt_closed: sc, num_in: 0, err: msg + ""})
+    << driver.Stmt(SqliteStmt{box: empty_db_box(), stmt: ffi.null(), stmt_closed: sc, num_in: 0, err: msg + "", q: ""})
 }
 
 fn (c SqliteConn) prepare(q string) driver.Stmt {
@@ -1109,7 +1298,7 @@ fn (c SqliteConn) prepare_context(ctx &context.Context, q string) driver.Stmt {
         }
         sc := chan int{cap: 1}
         sc <- 0
-        << driver.Stmt(SqliteStmt{box: c.box.dup_ref(), stmt: stmt, stmt_closed: sc, num_in: nin, err: ""})
+        << driver.Stmt(SqliteStmt{box: c.box.dup_ref(), stmt: stmt, stmt_closed: sc, num_in: nin, err: "", q: q + ""})
     }
 }
 
