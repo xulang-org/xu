@@ -6,6 +6,23 @@
 
 ---
 
+## Xu 0.20.28
+
+- **编译速度与编译器内存（第一至三轮）**：
+  - 新增 MIR 死槽压缩（`src/xu/mir/mir.xu` 中的 `mfn_compact_dead` / `mfn_compact_instrs_live`）与哈希池释放（`src/xu/opt/pipeline.xu` 复用 `mir.mfn_release_pools`），并在 `mfn_copy`（`src/xu/mir/helpers.xu`）补齐越界防护。
+  - 新增基于 `mfn_take` 零拷贝往返的并行 `divc` IPO（`src/xu/opt/opt_divc_slice.xu` 的 `dc_run_ipo_stage_par`、`opt_divc_p3.xu`）及确定性 LPT 并行中端清理（`src/xu/opt/pm_par_mid.xu`、`pm_par_post.xu`）。
+  - 以紧凑工作表、O(1) 支配累加界、按局部 IV CSR 与 `is_nn` 快路径替代二次扫描（`src/xu/opt/opt_local_narrow.xu`、`opt_local_p4.xu`、`opt_local_slice_fold.xu`、`opt_licm_extra.xu`），并消除内联局部变量拼接字符串开销（`src/xu/opt/opt_inl.xu`）。
+  - 无缓存交错 A/B 实测（对比 `7ebf0f4e`）：`src/cmd/compile/main.xu -j 8` 墙钟 **`-17.15%`**（`32.679s → 27.075s`，`mid` `-23.36%`）、Max RSS **`-13.77%`**（`1366.8 → 1178.5 MiB`）、峰值内存占用 **`-15.52%`**（`1387.9 → 1172.5 MiB`，`-j 1` 峰值占用 `-17.07%`），`src/cmd/lsp` 编译 **`-6.99%`**（`1.539s → 1.431s`）。
+- **代码生成、运行效率与文件体积**：
+  - 新增硬件浮点舍入、x86_64 死溢出消除与加载下沉、智能 16 字节函数对齐（`x64_fn_align`）及 `x64_fbin_direct_ex` 的 RIP 相对 f64 常量折叠（`src/xu/codegen/x64_base_opt.xu`、`x64_base_helpers.xu`、`x64_base_isel.xu`、`src/xu/driver/driver.xu`、`par_codegen.xu`），`llama_quant_infer` x64 的 `vmovsd(%rip)` 加载从 `93` 降至 `42`（折叠 `51` 条算术/比较指令）。
+  - 扩展冷 panic 块与双字常量返回块去重（`src/xu/opt/opt_size.xu`），10 项 `macos-x64` 基准 `__text` 全面缩减（`-0.10%` ~ `-0.74%`），`xu-lsp` `__text` 缩减（`arm64` `-16 B`、`x64` `-288 B`）。
+- **调试信息、运行时安全与规范**：
+  - 新增原生 PE32+ DWARF v4（`-g`）输出（`src/xu/obj/dwarf.xu`、`src/xu/obj/pe.xu`）、Windows Slab 守卫、栈回溯加固（`make debug-backtrace`）、微栈隔离、`crypto/gmtls` 擦除审计、`SPEC.md`/`SECURITY.md`/`STABILITY.md` 同步及编译器差分模糊测试门禁（`make diff-fuzz`）。
+- **CLI、工具链与编译器架构**：
+  - 统一 30 个子命令的 help/version JSON 对齐、`xu-doc`/`xu-map` 跳过 vendor 目录、新增 `make subcommands-test` 端到端门禁，并拆分 15 个编译器单体文件（`> 2,000` 行文件数：`src/xu/` `18 → 3`、`src/` `21 → 6`）。
+
+---
+
 ## Xu 0.20.25
 
 - **编译速度**：

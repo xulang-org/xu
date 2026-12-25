@@ -6,6 +6,23 @@
 
 ---
 
+## Xu 0.20.28
+
+- **Compile Speed & Compiler Memory (Rounds 1–3)**:
+  - Added MIR dead-slot compaction (`mfn_compact_dead` / `mfn_compact_instrs_live` in `src/xu/mir/mir.xu`) and pool release (`mir.mfn_release_pools` in `src/xu/opt/pipeline.xu`), plus bounds guards in `mfn_copy` (`src/xu/mir/helpers.xu`).
+  - Added zero-copy `mfn_take` parallel divc IPO (`dc_run_ipo_stage_par` in `src/xu/opt/opt_divc_slice.xu`, `opt_divc_p3.xu`) and deterministic LPT parallel mid-pipeline cleanup (`src/xu/opt/pm_par_mid.xu`, `pm_par_post.xu`).
+  - Replaced quadratic scans with compact worklists, O(1) dominance accumulator bounds, per-local IV CSR, and `is_nn` fast-paths (`src/xu/opt/opt_local_narrow.xu`, `opt_local_p4.xu`, `opt_local_slice_fold.xu`, `opt_licm_extra.xu`), and eliminated inlined local-name string churn (`src/xu/opt/opt_inl.xu`).
+  - Verified uncached interleaved A/B improvements vs `7ebf0f4e`: `src/cmd/compile/main.xu -j 8` wall `-17.15%` (`32.679s → 27.075s`, `mid` `-23.36%`), Max RSS `-13.77%` (`1366.8 → 1178.5 MiB`), Peak Footprint `-15.52%` (`1387.9 → 1172.5 MiB`; `-j 1` Peak Footprint `-17.07%`), and `src/cmd/lsp` compile `-6.99%` (`1.539s → 1.431s`).
+- **Codegen, Runtime & Binary Size**:
+  - Added hardware FP rounding, x86_64 dead-spill and load sinking, smart 16-byte function alignment (`x64_fn_align`), and RIP-relative f64 constant folding in `x64_fbin_direct_ex` (`src/xu/codegen/x64_base_opt.xu`, `x64_base_helpers.xu`, `x64_base_isel.xu`, `src/xu/driver/driver.xu`, `par_codegen.xu`), reducing `vmovsd(%rip)` loads on `llama_quant_infer` x64 from `93 → 42` (`51` folded ops).
+  - Extended cold panic-block and 2-word constant-return block deduplication (`src/xu/opt/opt_size.xu`), shrinking `__text` across all 10 tested `macos-x64` benchmarks (`-0.10%` to `-0.74%`) and `xu-lsp` (`arm64` `-16 B`, `x64` `-288 B`).
+- **Debug Info, Runtime Safety & Specification**:
+  - Added native PE32+ DWARF v4 (`-g`) emission (`src/xu/obj/dwarf.xu`, `src/xu/obj/pe.xu`), Windows slab guards, backtrace hardening (`make debug-backtrace`), tiny-stack isolation, `crypto/gmtls` wipe audit, `SPEC.md`/`SECURITY.md`/`STABILITY.md` synchronization, and the compiler differential-fuzzing gate (`make diff-fuzz`).
+- **CLI, Tooling & Compiler Architecture**:
+  - Standardized help/version JSON parity across 30 subcommands, skipped vendor directories in `xu-doc`/`xu-map`, added `make subcommands-test` E2E gate, and split 15 compiler monoliths (files `> 2,000` lines reduced `18 → 3` in `src/xu/`, `21 → 6` in `src/`).
+
+---
+
 ## Xu 0.20.25
 
 - **Compile Speed**:
