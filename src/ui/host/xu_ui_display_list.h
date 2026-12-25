@@ -3,8 +3,8 @@
 // its pen/state. Background-clearing commands are not allowed in fragments.
 #pragma once
 #include "xu_draw_frame.h"
-#define XU_UI_LIST_MAX_COUNT 64u
-#define XU_UI_LIST_MAX_COST (64u * 1024u * 1024u)
+#define XU_UI_LIST_MAX_COUNT 256u
+#define XU_UI_LIST_MAX_COST (128u * 1024u * 1024u)
 #define XU_UI_LIST_SINGLE_COST (16u * 1024u * 1024u)
 #define XU_UI_LIST_MAX_NESTING 16u
 #ifdef __cplusplus

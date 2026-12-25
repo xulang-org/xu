@@ -5,6 +5,7 @@
 #include "xu_ui_display_list.h"
 #include "xu_ui_requests.h"
 #include "xu_ui_files.h"
+#include "xu_ui_a11y.h"
 
 #include <stdint.h>
 #include <limits.h>
@@ -765,7 +766,7 @@ static bool draw_prepare_paths(XuUiFrameLease *frame) {
     while(cursor<frame->len) {
       unsigned offset=cursor;
       if(xdf_next(frame->body,frame->len,&cursor,&command)!=1) return false;
-      if(command.opcode!=XDF_PATH) continue;
+      if(command.opcode!=XDF_PATH && command.opcode!=XDF_CLIP_PATH) continue;
       XuFramePath path; path.offset=offset; path.length=command.text_len;
       if(!xu_path::prepare(command.text,command.text_len,path.prepared,work) || path.prepared.size()>XU_DRAW_FRAME_MAX_BYTES-bytes) return false;
       bytes+=(unsigned)path.prepared.size(); frame->paths.push_back(std::move(path));
@@ -1146,6 +1147,8 @@ unsigned xu_ui_canvas_open(unsigned window_id, unsigned canvas_id) {
   return generation;
 }
 
+static void a11y_close_canvas(unsigned canvas_id, unsigned generation);
+
 void xu_ui_canvas_close(unsigned canvas_id, unsigned generation) {
   if (!canvas_id || !generation) return;
   lock_w();
@@ -1156,6 +1159,7 @@ void xu_ui_canvas_close(unsigned canvas_id, unsigned generation) {
     image_close_canvas(canvas_id, generation);
     text_close_canvas(canvas_id, generation);
     input_close_canvas(canvas_id, generation);
+    a11y_close_canvas(canvas_id, generation);
     for (auto &frame : g_draw_pending) {
       if (frame.canvas_id == canvas_id && (!frame.generation || frame.generation == generation)) {
         xu_ui_frame_release(frame.lease); frame = {};
@@ -1623,6 +1627,7 @@ static bool asset_lookup(const char *path, bool *exists_query, const unsigned ch
 }
 
 #include "xu_ui_xacp.inc"
+#include "xu_ui_a11y.inc"
 
 int xu_ui_mem_try_write(const char *path_z, const void *data, unsigned data_len, unsigned *out_n) {
   char tb[160];
@@ -1787,6 +1792,16 @@ int xu_ui_mem_try_write(const char *path_z, const void *data, unsigned data_len,
     }
     if(!strcmp(key,"__surface_composite")) {
       int ok=composite_upload(data,data_len);if(out_n)*out_n=ok?data_len:0;return 1;
+    }
+    if (strcmp(key, "__a11y_tree") == 0) {
+      int ok = a11y_store_tree(data, data_len) ? 1 : 0;
+      if (out_n) *out_n = ok ? data_len : 0;
+      return 1;
+    }
+    if (strcmp(key, "__a11y_announce") == 0) {
+      int ok = a11y_store_announcement(data, data_len) ? 1 : 0;
+      if (out_n) *out_n = ok ? data_len : 0;
+      return 1;
     }
     if (strcmp(key, "__gradient_upload") == 0) {
       int ok=gradient_upload(data,data_len);

@@ -16,7 +16,9 @@ enum XuDrawOpcode {
   XDF_BACKGROUND = 1, XDF_COLOR, XDF_FILL, XDF_STROKE, XDF_WIDTH,
   XDF_SAVE, XDF_RESTORE, XDF_ORIGIN, XDF_TRANSLATE, XDF_ROTATE, XDF_SCALE,
   XDF_CLIP_RECT, XDF_RECT, XDF_RECT_LINE, XDF_FILL_RECT, XDF_STROKE_RECT,
-  XDF_LINE, XDF_TEXT, XDF_CIRCLE, XDF_ELLIPSE, XDF_TRIANGLE, XDF_IMAGE, XDF_TEXT_LAYOUT, XDF_PATH, XDF_DISPLAY_LIST
+  XDF_LINE, XDF_TEXT, XDF_CIRCLE, XDF_ELLIPSE, XDF_TRIANGLE, XDF_IMAGE, XDF_TEXT_LAYOUT, XDF_PATH, XDF_DISPLAY_LIST,
+  XDF_CLIP_ROUND_RECT = 26, XDF_CLIP_PATH, XDF_SET_ALPHA, XDF_SET_BLEND, XDF_SHADOW,
+  XDF_FILL_ROUND_RECT, XDF_STROKE_ROUND_RECT, XDF_LINEAR_GRADIENT_RECT, XDF_RADIAL_GRADIENT_RECT, XDF_BLUR_RECT
 };
 
 typedef struct XuDrawCommand {
@@ -155,6 +157,37 @@ static inline int xup_validate(const void *data,unsigned len) {
   return cursor==len && cursor-first<=XU_DRAW_PATH_MAX_BYTES;
 }
 
+// Gradient rect payload (80 + stop_count * 16 bytes):
+// 9 f64 (x, y, w, h, radius, x0/cx, y0/cy, x1/r0, y1/r1) + u32 spread (0..2) +
+// u32 stop_count (2..32) + stop_count * (f64 offset, u32 rgba, u32 pad0).
+static inline int xdf_validate_gradient_rect(const void *data, unsigned len, int is_radial) {
+  if (!data || len < 80 + 2 * 16 || len > 80 + 32 * 16) return 0;
+  const unsigned char *p = (const unsigned char *)data;
+  double vals[9];
+  for (unsigned i = 0; i < 9; ++i) {
+    vals[i] = xdf_f64(p + i * 8);
+    if (!isfinite(vals[i]) || fabs(vals[i]) > 1.0e9) return 0;
+  }
+  if (vals[2] < 0 || vals[3] < 0 || vals[4] < 0) return 0;
+  if (is_radial) {
+    if (vals[7] < 0 || vals[8] <= 0 || vals[8] < vals[7]) return 0;
+  } else {
+    double dx = vals[7] - vals[5], dy = vals[8] - vals[6];
+    if (dx * dx + dy * dy < 1.0e-12) return 0;
+  }
+  unsigned spread = xdf_u32(p + 72), stops = xdf_u32(p + 76);
+  if (spread > 2u || stops < 2u || stops > 32u || len != 80u + stops * 16u) return 0;
+  double prev = -1.0;
+  for (unsigned i = 0; i < stops; ++i) {
+    double off = xdf_f64(p + 80u + i * 16u);
+    unsigned pad = xdf_u32(p + 80u + i * 16u + 12u);
+    if (!isfinite(off) || off < 0.0 || off > 1.0 || off <= prev || pad != 0u) return 0;
+    prev = off;
+  }
+  if (xdf_f64(p + 80u) != 0.0 || xdf_f64(p + 80u + (stops - 1u) * 16u) != 1.0) return 0;
+  return 1;
+}
+
 // Cursor starts at 32. Returns 1, 0 at end, or -1 for an invalid record.
 static inline int xdf_next(const void *data, unsigned len, unsigned *cursor, XuDrawCommand *out) {
   if (!data || !cursor || !out || *cursor < 32 || *cursor > len) return -1;
@@ -168,9 +201,19 @@ static inline int xdf_next(const void *data, unsigned len, unsigned *cursor, XuD
     memset(out,0,sizeof(*out)); out->opcode=op; out->rgba=xdf_u32(p+12);
     out->text=(const char *)p+8; out->text_len=size-8; *cursor+=size; return 1;
   }
+  if (op == XDF_CLIP_PATH) {
+    if (!xup_validate(p + 8, size - 8) || (xdf_u32(p + 8) & 1u) != 0u) return -1;
+    memset(out, 0, sizeof(*out)); out->opcode = op; out->rgba = xdf_u32(p + 8);
+    out->text = (const char *)p + 8; out->text_len = size - 8; *cursor += size; return 1;
+  }
+  if (op == XDF_LINEAR_GRADIENT_RECT || op == XDF_RADIAL_GRADIENT_RECT) {
+    if (!xdf_validate_gradient_rect(p + 8, size - 8, op == XDF_RADIAL_GRADIENT_RECT)) return -1;
+    memset(out, 0, sizeof(*out)); out->opcode = op;
+    out->text = (const char *)p + 8; out->text_len = size - 8; *cursor += size; return 1;
+  }
   switch (op) {
-    case XDF_BACKGROUND: case XDF_COLOR: case XDF_FILL: case XDF_STROKE: color = 1; break;
-    case XDF_WIDTH: case XDF_ROTATE: nv = 1; break;
+    case XDF_BACKGROUND: case XDF_COLOR: case XDF_FILL: case XDF_STROKE: case XDF_SET_BLEND: color = 1; break;
+    case XDF_WIDTH: case XDF_ROTATE: case XDF_SET_ALPHA: nv = 1; break;
     case XDF_SAVE: case XDF_RESTORE: case XDF_ORIGIN: break;
     case XDF_TRANSLATE: case XDF_SCALE: nv = 2; break;
     case XDF_CLIP_RECT: case XDF_RECT: case XDF_RECT_LINE: case XDF_ELLIPSE: nv = 4; break;
@@ -182,6 +225,11 @@ static inline int xdf_next(const void *data, unsigned len, unsigned *cursor, XuD
     case XDF_IMAGE: nv = 8; color = 1; image = 1; break;
     case XDF_TEXT_LAYOUT: nv = 2; color = 1; image = 1; break;
     case XDF_DISPLAY_LIST: image = 1; break;
+    case XDF_CLIP_ROUND_RECT: nv = 5; break;
+    case XDF_SHADOW: nv = 3; color = 1; break;
+    case XDF_FILL_ROUND_RECT: nv = 5; color = 1; break;
+    case XDF_STROKE_ROUND_RECT: nv = 6; color = 1; break;
+    case XDF_BLUR_RECT: nv = 6; color = 1; break;
     default: return -1;
   }
   unsigned fixed = 8 + image * 8 + nv * 8 + color * 4;
@@ -214,7 +262,14 @@ static inline int xdf_next(const void *data, unsigned len, unsigned *cursor, XuD
       ((op == XDF_CLIP_RECT || op == XDF_RECT || op == XDF_RECT_LINE ||
         op == XDF_ELLIPSE || op == XDF_FILL_RECT || op == XDF_STROKE_RECT) &&
        (out->values[2] < 0 || out->values[3] < 0)) ||
-      (op == XDF_SCALE && (fabs(out->values[0]) < 1.0e-9 || fabs(out->values[1]) < 1.0e-9))) return -1;
+      (op == XDF_SCALE && (fabs(out->values[0]) < 1.0e-9 || fabs(out->values[1]) < 1.0e-9)) ||
+      (op == XDF_CLIP_ROUND_RECT && (out->values[2] < 0 || out->values[3] < 0 || out->values[4] < 0)) ||
+      (op == XDF_SET_ALPHA && (out->values[0] < 0.0 || out->values[0] > 1.0)) ||
+      (op == XDF_SET_BLEND && out->rgba > 7u) ||
+      (op == XDF_SHADOW && (out->values[2] < 0.0 || out->values[2] > 256.0)) ||
+      (op == XDF_FILL_ROUND_RECT && (out->values[2] < 0 || out->values[3] < 0 || out->values[4] < 0)) ||
+      (op == XDF_STROKE_ROUND_RECT && (out->values[2] < 0 || out->values[3] < 0 || out->values[4] < 0 || out->values[5] <= 0)) ||
+      (op == XDF_BLUR_RECT && (out->values[2] < 0 || out->values[3] < 0 || out->values[4] < 0 || out->values[5] < 0.0 || out->values[5] > 64.0))) return -1;
   // A large angle is valid, but converting it directly to a native float can
   // lose whole degrees. All interpreters receive the same reduced angle.
   if (op == XDF_ROTATE) out->values[0] = fmod(out->values[0], 360.0);

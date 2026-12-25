@@ -8,12 +8,32 @@
 #include "xu_ui_input.h"
 #include "xu_ui_requests.h"
 #include "xu_ui_images.h"
+#include "xu_ui_a11y.h"
+#ifndef EVENT_OBJECT_LIVEREGIONCHANGED
+#define EVENT_OBJECT_LIVEREGIONCHANGED 0x8019
+#endif
+#ifndef RRF_RT_REG_DWORD
+#define RRF_RT_REG_DWORD 0x00000010
+#endif
+#ifndef WM_GESTURE
+#define WM_GESTURE 0x0119
+#endif
+#ifndef GID_ZOOM
+#define GID_ZOOM 3
+#endif
+#ifndef GID_ROTATE
+#define GID_ROTATE 5
+#endif
+#ifndef GF_BEGIN
+#define GF_BEGIN 0x00000001
+#endif
 #include "xu_ui_text_input.h"
 #include "xu_ui_text_input_native.h"
 #include <memory>
 #include <unordered_map>
 
 #include <windows.h>
+#include <shellapi.h>
 #include <imm.h>
 #include "xu_ui_dpi.h"
 #include <gdiplus.h>
@@ -51,7 +71,17 @@ enum OpKind {
   OP_IMAGE,
   OP_TEXT_LAYOUT,
   OP_PATH,
-  OP_DISPLAY_LIST
+  OP_DISPLAY_LIST,
+  OP_CLIP_ROUND_RECT,
+  OP_CLIP_PATH,
+  OP_SET_ALPHA,
+  OP_SET_BLEND,
+  OP_SHADOW,
+  OP_FILL_ROUND_RECT,
+  OP_STROKE_ROUND_RECT,
+  OP_LINEAR_GRADIENT_RECT,
+  OP_RADIAL_GRADIENT_RECT,
+  OP_BLUR_RECT
 };
 
 struct DrawColor {
@@ -72,17 +102,24 @@ struct DrawImage {
   ~DrawImage() { native.reset(); xu_ui_bitmap_release(bitmap); }
 };
 
+struct GradientStopData {
+  double offset;
+  DrawColor color;
+};
+
 struct Op {
   int kind;
   double x, y, w, h, x2, y2, x3, y3, radius, a0, a1, lw, size;
   DrawColor fill, stroke;
   std::string text;
   std::vector<double> pts;
+  std::vector<GradientStopData> stops;
   std::shared_ptr<DrawImage> image;
   std::shared_ptr<XuUiText> layout;
   std::shared_ptr<DrawPath> path;
   std::shared_ptr<XuUiDisplayList> list;
   unsigned image_flags = 0;
+  unsigned spread = 0;
 };
 
 struct DrawPen {
@@ -120,6 +157,8 @@ struct XuContentPlugin {
   int input_enabled, pointer_inside, cursor;
   unsigned buttons;
   double input_x, input_y;
+  unsigned gesture_last_zoom = 0;
+  double gesture_last_angle = 0.0;
   unsigned canvas_generation;
   double device_scale;
   int metrics_width, metrics_height;
@@ -137,6 +176,7 @@ struct XuContentPlugin {
   int back_h = 0;
 };
 
+static void publish_windows_preferences(XuContentPlugin *p);
 static void draw_metrics(XuContentPlugin *p, int width, int height, double scale) {
   if (p->closing || width < 0 || height < 0 || !isfinite(scale) || scale <= 0) return;
   p->device_scale = scale;
@@ -362,21 +402,52 @@ static int show_prompt(XuContentPlugin *p, uint64_t id) {
   return 1;
 }
 
+struct WinEffectState {
+  double alpha = 1.0;
+  unsigned blend = 0;
+  double shadow_ox = 0.0, shadow_oy = 0.0, shadow_blur = 0.0;
+  DrawColor shadow_color = {0, 0, 0, 0, 0};
+};
+
+static void build_round_rect_path(GraphicsPath &path, double x, double y, double w, double h, double r) {
+  if (w <= 0 || h <= 0) return;
+  if (r < 0) r = 0;
+  if (r * 2 > w) r = w * 0.5;
+  if (r * 2 > h) r = h * 0.5;
+  if (r <= 0.0) {
+    path.AddRectangle(RectF((REAL)x, (REAL)y, (REAL)w, (REAL)h));
+  } else {
+    REAL d = (REAL)(r * 2.0);
+    path.AddArc((REAL)x, (REAL)y, d, d, 180, 90);
+    path.AddArc((REAL)(x + w - d), (REAL)y, d, d, 270, 90);
+    path.AddArc((REAL)(x + w - d), (REAL)(y + h - d), d, d, 0, 90);
+    path.AddArc((REAL)x, (REAL)(y + h - d), d, d, 90, 90);
+    path.CloseFigure();
+  }
+}
+
 static void paint_ops(XuContentPlugin *p,Graphics &g) {
   std::vector<GraphicsState> stack;
+  WinEffectState fx;
+  std::vector<WinEffectState> fx_stack;
   double scale = p->display_logical ? p->device_scale : 1.0;
   g.ScaleTransform((REAL)scale, (REAL)scale);
   g.TranslateTransform((REAL)(-p->cam_x / scale), (REAL)(-p->cam_y / scale));
   Matrix canvas_base;
   g.GetTransform(&canvas_base);
+  auto eff_gp = [&](DrawColor c) -> Color {
+    return Color((BYTE)(c.a * fx.alpha), c.r, c.g, c.b);
+  };
   for (size_t i = 0; i < p->display_ops.size(); i++) {
     Op &o = p->display_ops[i];
     if (o.kind == OP_PUSH) {
       stack.push_back(g.Save());
+      fx_stack.push_back(fx);
     } else if (o.kind == OP_POP) {
       if (!stack.empty()) {
         g.Restore(stack.back());
         stack.pop_back();
+        if (!fx_stack.empty()) { fx = fx_stack.back(); fx_stack.pop_back(); }
       }
     } else if (o.kind == OP_ORIGIN) {
       g.SetTransform(&canvas_base);
@@ -388,6 +459,88 @@ static void paint_ops(XuContentPlugin *p,Graphics &g) {
       g.ScaleTransform((REAL)o.x, (REAL)o.y);
     } else if (o.kind == OP_CLIP_RECT) {
       g.SetClip(RectF((REAL)o.x, (REAL)o.y, (REAL)o.w, (REAL)o.h), CombineModeIntersect);
+    } else if (o.kind == OP_CLIP_ROUND_RECT) {
+      GraphicsPath rp;
+      build_round_rect_path(rp, o.x, o.y, o.w, o.h, o.radius);
+      g.SetClip(&rp, CombineModeIntersect);
+    } else if (o.kind == OP_CLIP_PATH && o.path && o.path->native->GetPointCount()) {
+      g.SetClip(o.path->native.get(), CombineModeIntersect);
+    } else if (o.kind == OP_SET_ALPHA) {
+      fx.alpha = o.a0;
+    } else if (o.kind == OP_SET_BLEND) {
+      fx.blend = o.image_flags;
+      g.SetCompositingMode(fx.blend == 1 ? CompositingModeSourceCopy : CompositingModeSourceOver);
+    } else if (o.kind == OP_SHADOW) {
+      fx.shadow_ox = o.x; fx.shadow_oy = o.y; fx.shadow_blur = o.radius; fx.shadow_color = o.fill;
+    } else if (o.kind == OP_FILL_ROUND_RECT) {
+      if (fx.shadow_color.on && fx.shadow_color.a > 0 && fx.shadow_blur > 0) {
+        int layers = (int)(fx.shadow_blur * 0.25);
+        if (layers < 1) layers = 1;
+        if (layers > 6) layers = 6;
+        for (int s = layers; s >= 1; --s) {
+          double spread = fx.shadow_blur * (double)s / (double)layers;
+          BYTE sa = (BYTE)((double)fx.shadow_color.a * fx.alpha * (0.28 / (double)layers));
+          SolidBrush sbr(Color(sa, fx.shadow_color.r, fx.shadow_color.g, fx.shadow_color.b));
+          GraphicsPath sp;
+          build_round_rect_path(sp, o.x + fx.shadow_ox - spread * 0.5, o.y + fx.shadow_oy - spread * 0.5,
+                                o.w + spread, o.h + spread, o.radius + spread * 0.5);
+          g.FillPath(&sbr, &sp);
+        }
+      }
+      GraphicsPath rp;
+      build_round_rect_path(rp, o.x, o.y, o.w, o.h, o.radius);
+      SolidBrush br(eff_gp(o.fill));
+      g.FillPath(&br, &rp);
+    } else if (o.kind == OP_STROKE_ROUND_RECT) {
+      GraphicsPath rp;
+      build_round_rect_path(rp, o.x, o.y, o.w, o.h, o.radius);
+      Pen pen(eff_gp(o.stroke), (REAL)o.lw);
+      g.DrawPath(&pen, &rp);
+    } else if (o.kind == OP_LINEAR_GRADIENT_RECT && o.stops.size() >= 2) {
+      GraphicsState st = g.Save();
+      GraphicsPath rp;
+      build_round_rect_path(rp, o.x, o.y, o.w, o.h, o.radius);
+      g.SetClip(&rp, CombineModeIntersect);
+      LinearGradientBrush br(PointF((REAL)o.x2, (REAL)o.y2), PointF((REAL)o.x3, (REAL)o.y3),
+                             eff_gp(o.stops.front().color), eff_gp(o.stops.back().color));
+      std::vector<Color> cols;
+      std::vector<REAL> pos;
+      for (const auto &s : o.stops) { cols.push_back(eff_gp(s.color)); pos.push_back((REAL)s.offset); }
+      br.SetInterpolationColors(cols.data(), pos.data(), (INT)cols.size());
+      br.SetWrapMode(o.spread == 1 ? WrapModeTile : o.spread == 2 ? WrapModeTileFlipXY : WrapModeClamp);
+      g.FillPath(&br, &rp);
+      g.Restore(st);
+    } else if (o.kind == OP_RADIAL_GRADIENT_RECT && o.stops.size() >= 2) {
+      GraphicsState st = g.Save();
+      GraphicsPath rp;
+      build_round_rect_path(rp, o.x, o.y, o.w, o.h, o.radius);
+      g.SetClip(&rp, CombineModeIntersect);
+      GraphicsPath circle;
+      circle.AddEllipse((REAL)(o.x2 - o.a1), (REAL)(o.y2 - o.a1), (REAL)(o.a1 * 2.0), (REAL)(o.a1 * 2.0));
+      PathGradientBrush br(&circle);
+      br.SetCenterPoint(PointF((REAL)o.x2, (REAL)o.y2));
+      std::vector<Color> cols;
+      std::vector<REAL> pos;
+      for (size_t si = o.stops.size(); si > 0; --si) {
+        cols.push_back(eff_gp(o.stops[si - 1].color));
+        pos.push_back((REAL)(1.0 - o.stops[si - 1].offset));
+      }
+      br.SetInterpolationColors(cols.data(), pos.data(), (INT)cols.size());
+      g.FillPath(&br, &rp);
+      g.Restore(st);
+    } else if (o.kind == OP_BLUR_RECT) {
+      GraphicsState st = g.Save();
+      GraphicsPath rp;
+      build_round_rect_path(rp, o.x, o.y, o.w, o.h, o.radius);
+      g.SetClip(&rp, CombineModeIntersect);
+      double base_a = (double)o.fill.a / 255.0;
+      double frosted_a = base_a > (0.38 + o.size * 0.015) ? base_a : (0.38 + o.size * 0.015);
+      if (frosted_a > 0.88) frosted_a = 0.88;
+      SolidBrush br(Color((BYTE)(frosted_a * fx.alpha * 255.0), o.fill.r, o.fill.g, o.fill.b));
+      g.FillPath(&br, &rp);
+      Pen hi(Color((BYTE)(41.0 * fx.alpha), 255, 255, 255), 1.0f);
+      g.DrawPath(&hi, &rp);
+      g.Restore(st);
     } else if(o.kind==OP_DISPLAY_LIST) {
       auto *scene=(XuContentPlugin *)xu_ui_display_list_native(o.list.get());
       std::lock_guard<std::mutex> lock(scene->scene_mutex);
@@ -620,6 +773,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
     return DefWindowProcW(hwnd, msg, wp, lp);
   }
+  if (p && msg == WM_SETTINGCHANGE) {
+    publish_windows_preferences(p);
+  }
   if (p && (msg == WM_SIZE || msg == WM_DPICHANGED_AFTERPARENT)) {
     RECT rect; GetClientRect(hwnd, &rect);
     draw_metrics(p, rect.right, rect.bottom, xu_ui_window_scale(hwnd));
@@ -627,10 +783,37 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto client = p->text_input; if (client) client->refresh();
   }
   if (p && msg == WM_SETFOCUS) draw_text_input_focus(p);
+  if (p && msg == WM_DROPFILES) {
+    HDROP drop = (HDROP)wp;
+    UINT n = DragQueryFileW(drop, 0xFFFFFFFFu, NULL, 0);
+    if (n > 256) n = 256;
+    std::string joined;
+    for (UINT i = 0; i < n; ++i) {
+      wchar_t wpath[2048];
+      UINT len = DragQueryFileW(drop, i, wpath, 2048);
+      if (len == 0) continue;
+      int needed = WideCharToMultiByte(CP_UTF8, 0, wpath, -1, NULL, 0, NULL, NULL);
+      if (needed <= 1) continue;
+      std::string u((size_t)(needed - 1), '\0');
+      WideCharToMultiByte(CP_UTF8, 0, wpath, -1, &u[0], needed, NULL, NULL);
+      if (!joined.empty()) joined.push_back('\t');
+      joined += u;
+    }
+    DragFinish(drop);
+    if (!joined.empty() && p->host.append_shell_event) {
+      std::string ev = "file_drop\t" + joined;
+      xu_content_event(&p->host, ev.c_str());
+    }
+    return 0;
+  }
   if (p && p->input_enabled && msg == WM_GETDLGCODE) return DLGC_WANTALLKEYS | DLGC_WANTCHARS;
   if (p && msg == WM_SETCURSOR && LOWORD(lp) == HTCLIENT) {
-    const unsigned cursors[] = {32512, 32513, 32515, 32649, 32644, 32645};
-    SetCursor(LoadCursorW(NULL, MAKEINTRESOURCEW(cursors[p->cursor])));
+    const unsigned cursors[] = {
+      32512, 32513, 32515, 32649, 32644, 32645,
+      32643, 32642, 32646, 32649, 32649, 32648,
+      32514, 32515, 32515
+    };
+    SetCursor(LoadCursorW(NULL, MAKEINTRESOURCEW(cursors[p->cursor < 15 ? p->cursor : 0])));
     return TRUE;
   }
   // A redundant SetCapture can notify this window that capture still belongs
@@ -715,6 +898,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   if (msg == WM_MOUSEWHEEL && p) {
     int d = GET_WHEEL_DELTA_WPARAM(wp);
     if (d == 0) return 0;
+    if ((GET_KEYSTATE_WPARAM(wp) & MK_CONTROL) != 0 && p->input_enabled) {
+      double scale = p->device_scale > 0 ? p->device_scale : 1.0;
+      xu_ui_input_emit(&p->host, 85, p->input_x / scale, p->input_y / scale,
+                       (double)d / 1200.0, 0, 0, p->buttons, input_modifiers(), 0, 0, 0);
+      return 0;
+    }
     int dy = -(d / 6);
     if (dy == 0) dy = d > 0 ? -8 : 8;
     if (p->pan_enabled) {
@@ -737,6 +926,58 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     raw_pointer(p, XUI_POINTER_SCROLL, p->input_x, p->input_y, dx, 0);
     report_scroll(p, dx, 0);
     return 0;
+  }
+  if (msg == WM_GESTURE && p && p->input_enabled) {
+    struct XuGestureInfo {
+      UINT cbSize;
+      DWORD dwFlags;
+      DWORD dwID;
+      HWND hwndTarget;
+      POINTS ptsLocation;
+      DWORD dwInstanceID;
+      DWORD dwSequenceID;
+      ULONGLONG ullArguments;
+      UINT cbExtraArgs;
+    };
+    typedef BOOL (WINAPI *GetGestureInfoFn)(HANDLE, XuGestureInfo *);
+    typedef BOOL (WINAPI *CloseGestureInfoHandleFn)(HANDLE);
+    static GetGestureInfoFn pGetGI = (GetGestureInfoFn)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetGestureInfo");
+    static CloseGestureInfoHandleFn pCloseGI = (CloseGestureInfoHandleFn)GetProcAddress(GetModuleHandleW(L"user32.dll"), "CloseGestureInfoHandle");
+    if (pGetGI) {
+      XuGestureInfo gi{};
+      gi.cbSize = sizeof(gi);
+      if (pGetGI((HANDLE)lp, &gi)) {
+        double scale = p->device_scale > 0 ? p->device_scale : 1.0;
+        double gx = (double)gi.ptsLocation.x / scale;
+        double gy = (double)gi.ptsLocation.y / scale;
+        if (gi.dwID == GID_ZOOM) {
+          unsigned dist = (unsigned)(gi.ullArguments & 0xFFFFFFFFu);
+          if ((gi.dwFlags & GF_BEGIN) || p->gesture_last_zoom == 0) {
+            p->gesture_last_zoom = dist;
+          } else if (dist > 0) {
+            double mag = ((double)dist - (double)p->gesture_last_zoom) / (double)p->gesture_last_zoom;
+            p->gesture_last_zoom = dist;
+            xu_ui_input_emit(&p->host, 85, gx, gy, mag, 0, 0, p->buttons, input_modifiers(), 0, 0, 0);
+          }
+          if (pCloseGI) pCloseGI((HANDLE)lp);
+          return 0;
+        }
+        if (gi.dwID == GID_ROTATE) {
+          unsigned short raw = (unsigned short)(gi.ullArguments & 0xFFFFu);
+          double rad = ((double)raw / 65535.0) * 6.283185307179586 - 3.141592653589793;
+          if (gi.dwFlags & GF_BEGIN) {
+            p->gesture_last_angle = rad;
+          } else {
+            double deg = (rad - p->gesture_last_angle) * 57.29577951308232;
+            p->gesture_last_angle = rad;
+            xu_ui_input_emit(&p->host, 86, gx, gy, deg, 0, 0, p->buttons, input_modifiers(), 0, 0, 0);
+          }
+          if (pCloseGI) pCloseGI((HANDLE)lp);
+          return 0;
+        }
+      }
+      if (pCloseGI) pCloseGI((HANDLE)lp);
+    }
   }
   if (msg == WM_PAINT && p) {
     PAINTSTRUCT ps;
@@ -815,6 +1056,7 @@ static void draw_install(XuContentPlugin *p) {
                             GetModuleHandleW(NULL), NULL);
   SetWindowLongPtrW(p->hwnd, GWLP_USERDATA, (LONG_PTR)p);
   if (p->hwnd) {
+    DragAcceptFiles(p->hwnd, TRUE);
     xu_ui_canvas_event(&p->host, true);
     RECT actual; GetClientRect(p->hwnd, &actual);
     draw_metrics(p, actual.right, actual.bottom, xu_ui_window_scale(p->hwnd));
@@ -928,6 +1170,43 @@ static int draw_apply_frame(XuContentPlugin *p, const void *data, unsigned len, 
         o.path=std::make_shared<DrawPath>(payload);if(!o.path->valid) return 0;
         o.kind=OP_PATH;o.fill=frame_color(c.rgba);break;
       }
+      case XDF_CLIP_ROUND_RECT:
+        o.kind = OP_CLIP_ROUND_RECT; o.x = v[0]; o.y = v[1]; o.w = v[2]; o.h = v[3]; o.radius = v[4]; break;
+      case XDF_CLIP_PATH: {
+        unsigned size = 0; auto *payload = (const unsigned char *)xu_ui_frame_path(lease, offset, &size);
+        if (!payload || !xup_validate(payload, size) || (xdf_u32(payload) & 1u)) return 0;
+        o.path = std::make_shared<DrawPath>(payload); if (!o.path->valid) return 0;
+        o.kind = OP_CLIP_PATH; break;
+      }
+      case XDF_SET_ALPHA: o.kind = OP_SET_ALPHA; o.a0 = v[0]; break;
+      case XDF_SET_BLEND: o.kind = OP_SET_BLEND; o.image_flags = c.rgba; break;
+      case XDF_SHADOW: o.kind = OP_SHADOW; o.x = v[0]; o.y = v[1]; o.radius = v[2]; o.fill = frame_color(c.rgba); break;
+      case XDF_FILL_ROUND_RECT:
+        o.kind = OP_FILL_ROUND_RECT; o.x = v[0]; o.y = v[1]; o.w = v[2]; o.h = v[3]; o.radius = v[4];
+        o.fill = frame_color(c.rgba); break;
+      case XDF_STROKE_ROUND_RECT:
+        o.kind = OP_STROKE_ROUND_RECT; o.x = v[0]; o.y = v[1]; o.w = v[2]; o.h = v[3]; o.radius = v[4]; o.lw = v[5];
+        o.stroke = frame_color(c.rgba); break;
+      case XDF_LINEAR_GRADIENT_RECT:
+      case XDF_RADIAL_GRADIENT_RECT: {
+        const unsigned char *gp = (const unsigned char *)c.text;
+        o.kind = c.opcode == XDF_LINEAR_GRADIENT_RECT ? OP_LINEAR_GRADIENT_RECT : OP_RADIAL_GRADIENT_RECT;
+        o.x = xdf_f64(gp); o.y = xdf_f64(gp + 8); o.w = xdf_f64(gp + 16); o.h = xdf_f64(gp + 24);
+        o.radius = xdf_f64(gp + 32);
+        o.x2 = xdf_f64(gp + 40); o.y2 = xdf_f64(gp + 48);
+        if (o.kind == OP_LINEAR_GRADIENT_RECT) { o.x3 = xdf_f64(gp + 56); o.y3 = xdf_f64(gp + 64); }
+        else { o.a0 = xdf_f64(gp + 56); o.a1 = xdf_f64(gp + 64); }
+        o.spread = xdf_u32(gp + 72);
+        unsigned nstops = xdf_u32(gp + 76);
+        o.stops.reserve(nstops);
+        for (unsigned si = 0; si < nstops; ++si) {
+          o.stops.push_back({xdf_f64(gp + 80 + si * 16), frame_color(xdf_u32(gp + 80 + si * 16 + 8))});
+        }
+        break;
+      }
+      case XDF_BLUR_RECT:
+        o.kind = OP_BLUR_RECT; o.x = v[0]; o.y = v[1]; o.w = v[2]; o.h = v[3]; o.radius = v[4]; o.size = v[5];
+        o.fill = frame_color(c.rgba); break;
       default: return 0;
     }
     next.push_back(std::move(o));
@@ -999,18 +1278,20 @@ static int draw_handle(XuContentPlugin *p, const char *cmd) {
     return 1;
   }
   if (strcmp(cmd, "motion_preferences") == 0) {
-    BOOL animations = TRUE;
-    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
-    char event[128];
-    snprintf(event, sizeof(event), "canvas_preferences\t%u\t%u\t%u\t%d", p->host.window_id, p->host.canvas_id, p->canvas_generation, animations ? 0 : 1);
-    xu_content_event(&p->host, event);
+    publish_windows_preferences(p);
     return 1;
   }
   if (strncmp(cmd, "cursor\t", 7) == 0) {
-    if (cmd[7] < '0' || cmd[7] > '5' || cmd[8]) return 0;
-    p->cursor = cmd[7] - '0';
+    char *endp = NULL;
+    long idx = strtol(cmd + 7, &endp, 10);
+    if (!cmd[7] || (endp && *endp) || idx < 0 || idx > 14) return 0;
+    p->cursor = (int)idx;
     if (p->pointer_inside) {
-      const unsigned cursors[] = {32512, 32513, 32515, 32649, 32644, 32645};
+      const unsigned cursors[] = {
+        32512, 32513, 32515, 32649, 32644, 32645,
+        32643, 32642, 32646, 32649, 32649, 32648,
+        32514, 32515, 32515
+      };
       SetCursor(LoadCursorW(NULL, MAKEINTRESOURCEW(cursors[p->cursor])));
     }
     return 1;
@@ -1368,10 +1649,39 @@ static int draw_handle(XuContentPlugin *p, const char *cmd) {
   return 0;
 }
 
+static void publish_windows_preferences(XuContentPlugin *p) {
+  if (!p || !p->canvas_generation) return;
+  BOOL animations = TRUE;
+  SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
+  int dark = 0, contrast = 0;
+  HIGHCONTRASTW hc{}; hc.cbSize = sizeof(hc);
+  if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON)) contrast = 1;
+  DWORD light_val = 1, sz = sizeof(DWORD);
+  if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                   L"AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &light_val, &sz) == ERROR_SUCCESS && light_val == 0) dark = 1;
+  double fscale = 1.0;
+  DWORD ts = 100; sz = sizeof(DWORD);
+  if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Accessibility",
+                   L"TextScaleFactor", RRF_RT_REG_DWORD, NULL, &ts, &sz) == ERROR_SUCCESS && ts >= 50 && ts <= 400) {
+    fscale = (double)ts / 100.0;
+  }
+  char event[192];
+  snprintf(event, sizeof(event), "canvas_preferences\t%u\t%u\t%u\t%d\t%d\t%d\t%.3f",
+           p->host.window_id, p->host.canvas_id, p->canvas_generation, animations ? 0 : 1, dark, contrast, fscale);
+  xu_content_event(&p->host, event);
+}
+
 static void draw_poll(XuContentPlugin *p) {
   xu_ui_text_input_poll();
   draw_text_input_poll(p);
   xu_ui_request_poll();
+  if (p->hwnd && p->canvas_generation) {
+    unsigned live = 0;
+    char msg[4096];
+    while (xu_ui_a11y_take_announcement(p->host.canvas_id, p->canvas_generation, &live, msg, sizeof(msg)) > 0) {
+      NotifyWinEvent(EVENT_OBJECT_LIVEREGIONCHANGED, p->hwnd, OBJID_CLIENT, CHILDID_SELF);
+    }
+  }
   if (p->prompt && !xu_ui_request_alive(p->prompt->id)) finish_prompt(p->prompt, XU_REQUEST_CANCELLED);
 }
 static void draw_sync(XuContentPlugin *p) {

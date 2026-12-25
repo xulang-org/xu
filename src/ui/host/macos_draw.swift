@@ -3,6 +3,113 @@ import CoreText
 
 @_silgen_name("xu_ui_input_now_ns")
 private func xuInputNowNS() -> Int64
+@_silgen_name("xu_ui_a11y_revision")
+private func xuA11yRevision(_ canvas: UInt32, _ generation: UInt32) -> UInt64
+@_silgen_name("xu_ui_a11y_copy_nodes")
+private func xuA11yCopyNodes(_ canvas: UInt32, _ generation: UInt32,
+                             _ outNodes: UnsafeMutableRawPointer?, _ maxNodes: UInt32,
+                             _ outStrings: UnsafeMutablePointer<CChar>?, _ maxStrings: UInt32,
+                             _ outRevision: UnsafeMutablePointer<UInt64>?) -> UInt32
+@_silgen_name("xu_ui_a11y_take_announcement")
+private func xuA11yTakeAnnouncement(_ canvas: UInt32, _ generation: UInt32,
+                                    _ outLive: UnsafeMutablePointer<UInt32>?,
+                                    _ outBuf: UnsafeMutablePointer<CChar>?, _ maxBuf: UInt32) -> UInt32
+@_silgen_name("xu_ui_a11y_post_action")
+private func xuA11yPostAction(_ window: UInt32, _ canvas: UInt32, _ generation: UInt32,
+                              _ nodeId: Int32, _ actionKind: UInt32)
+
+private struct SwiftA11yNodeInfo {
+  var id: Int32 = 0
+  var parent: Int32 = 0
+  var role: UInt32 = 0
+  var states: UInt32 = 0
+  var live: UInt32 = 0
+  var x: Double = 0; var y: Double = 0; var width: Double = 0; var height: Double = 0
+  var valueMin: Double = 0; var valueMax: Double = 0; var valueNow: Double = 0
+  var nameOff: UInt32 = 0; var nameLen: UInt32 = 0
+  var descOff: UInt32 = 0; var descLen: UInt32 = 0
+  var valueOff: UInt32 = 0; var valueLen: UInt32 = 0
+}
+
+private final class XuAccessibilityNodeElement: NSAccessibilityElement {
+  weak var owner: DrawCanvasView?
+  let nodeId: Int32
+  let nodeRole: UInt32
+  let nodeStates: UInt32
+  let nodeFrame: NSRect
+  let nodeLabel: String
+  let nodeHelp: String
+  let nodeValue: String
+
+  init(owner: DrawCanvasView, info: SwiftA11yNodeInfo, label: String, help: String, value: String) {
+    self.owner = owner
+    self.nodeId = info.id
+    self.nodeRole = info.role
+    self.nodeStates = info.states
+    self.nodeFrame = NSRect(x: info.x, y: info.y, width: info.width, height: info.height)
+    self.nodeLabel = label
+    self.nodeHelp = help
+    self.nodeValue = value
+    super.init()
+    setAccessibilityParent(owner)
+    setAccessibilityLabel(label)
+    if !help.isEmpty { setAccessibilityHelp(help) }
+    setAccessibilityEnabled((info.states & 1) == 0)
+    setAccessibilityFocused((info.states & 2) != 0)
+    let mapped: NSAccessibility.Role
+    switch info.role {
+    case 3: mapped = .button
+    case 4, 5: mapped = .checkBox
+    case 6, 13: mapped = .radioButton
+    case 7, 44: mapped = .textField
+    case 8: mapped = .textArea
+    case 9, 34: mapped = .staticText
+    case 10, 11: mapped = .slider
+    case 12: mapped = .tabGroup
+    case 15, 41: mapped = .comboBox
+    case 16: mapped = .list
+    case 18: mapped = .table
+    case 19: mapped = .row
+    case 20: mapped = .cell
+    case 22: mapped = .outline
+    case 24: mapped = .progressIndicator
+    case 25: mapped = .splitter
+    case 26: mapped = .menu
+    case 27: mapped = .menuItem
+    case 28: mapped = .sheet
+    case 29: mapped = .helpTag
+    case 30: mapped = .toolbar
+    case 31: mapped = .scrollBar
+    case 33: mapped = .link
+    case 42: mapped = .splitGroup
+    case 45: mapped = .popover
+    case 47: mapped = .image
+    default: mapped = .group
+    }
+    setAccessibilityRole(mapped)
+  }
+  override func accessibilityFrame() -> NSRect {
+    guard let owner, let win = owner.window else { return .zero }
+    let inWin = owner.convert(nodeFrame, to: nil)
+    return win.convertToScreen(inWin)
+  }
+  override func accessibilityValue() -> Any? { nodeValue.isEmpty ? nil : nodeValue }
+  override func accessibilityPerformPress() -> Bool {
+    guard let owner else { return false }
+    xuA11yPostAction(owner.windowID, owner.canvasID, owner.generation, nodeId, 1)
+    return true
+  }
+  override func accessibilityPerformIncrement() -> Bool {
+    guard let owner else { return false }
+    xuA11yPostAction(owner.windowID, owner.canvasID, owner.generation, nodeId, 3)
+    return true
+  }
+  override func accessibilityPerformDecrement() -> Bool {
+    guard let owner else { return false }
+    xuA11yPostAction(owner.windowID, owner.canvasID, owner.generation, nodeId, 4)
+    return true
+  }
+}
 
 private typealias ListCompile = @convention(c) (UnsafeRawPointer?) -> UnsafeMutableRawPointer?
 private typealias ListDestroy = @convention(c) (UnsafeMutableRawPointer?) -> Void
@@ -864,6 +971,57 @@ private func decodeFrame(_ lease: UnsafeRawPointer, _ data: UnsafeRawPointer, _ 
         var size: UInt32 = 0
         guard let payload = xuFramePath(lease, offset, &size), let path = DrawVectorPath(payload, size) else { return nil }
         next.append(.path(path, color(meta[1])))
+      case 26:
+        next.append(.clipRoundRect(box, CGFloat(v[4])))
+      case 27:
+        guard let text else { return nil }
+        let bytes = UnsafeRawBufferPointer(start: text, count: Int(textLen))
+        let flags = bytes.loadUnaligned(fromByteOffset: 0, as: UInt32.self).littleEndian
+        guard let path = DrawVectorPath(text, textLen) else { return nil }
+        next.append(.clipPath(path, (flags & 2) != 0))
+      case 28:
+        next.append(.setAlpha(CGFloat(v[0])))
+      case 29:
+        next.append(.setBlend(meta[1]))
+      case 30:
+        next.append(.shadow(CGFloat(v[0]), CGFloat(v[1]), CGFloat(v[2]), color(meta[1])))
+      case 31:
+        next.append(.fillRoundRect(box, CGFloat(v[4]), color(meta[1])))
+      case 32:
+        next.append(.strokeRoundRect(box, CGFloat(v[4]), color(meta[1]), CGFloat(v[5])))
+      case 33, 34:
+        guard let text, textLen >= 80 else { return nil }
+        let bytes = UnsafeRawBufferPointer(start: text, count: Int(textLen))
+        func f64(_ off: Int) -> CGFloat {
+          let bits = bytes.loadUnaligned(fromByteOffset: off, as: UInt64.self).littleEndian
+          return CGFloat(Double(bitPattern: bits))
+        }
+        func u32(_ off: Int) -> UInt32 {
+          bytes.loadUnaligned(fromByteOffset: off, as: UInt32.self).littleEndian
+        }
+        let rect = CGRect(x: f64(0), y: f64(8), width: f64(16), height: f64(24))
+        let radius = f64(32)
+        let p0 = CGPoint(x: f64(40), y: f64(48))
+        let p1 = CGPoint(x: f64(56), y: f64(64))
+        let spread = u32(72)
+        let stopCount = Int(u32(76))
+        guard stopCount >= 2, textLen == UInt32(80 + stopCount * 16) else { return nil }
+        var locs: [CGFloat] = []
+        var cols: [NSColor] = []
+        locs.reserveCapacity(stopCount)
+        cols.reserveCapacity(stopCount)
+        for i in 0..<stopCount {
+          let base = 80 + i * 16
+          locs.append(f64(base))
+          cols.append(color(u32(base + 8)))
+        }
+        if meta[0] == 33 {
+          next.append(.linearGradientRect(rect, radius, p0, p1, spread, locs, cols))
+        } else {
+          next.append(.radialGradientRect(rect, radius, p0, p1.x, p1.y, spread, locs, cols))
+        }
+      case 35:
+        next.append(.blurRect(box, CGFloat(v[4]), CGFloat(v[5]), color(meta[1])))
       default: return nil
       }
     }
@@ -894,6 +1052,75 @@ private func paintDrawOps(_ displayOps: [DrawOp],_ ctx: CGContext) {
         ctx.scaleBy(x: sx, y: sy)
       case .clipRect(let r):
         ctx.clip(to: r)
+      case .clipRoundRect(let r, let rad):
+        let cr = min(rad, min(r.width, r.height) * 0.5)
+        let p = CGPath(roundedRect: r, cornerWidth: max(0, cr), cornerHeight: max(0, cr), transform: nil)
+        ctx.addPath(p); ctx.clip()
+      case .clipPath(let vp, let evenOdd):
+        ctx.beginPath(); ctx.addPath(vp.path)
+        ctx.clip(using: evenOdd ? .evenOdd : .winding)
+      case .setAlpha(let a):
+        ctx.setAlpha(a)
+      case .setBlend(let mode):
+        let cgMode: CGBlendMode
+        switch mode {
+        case 1: cgMode = .copy
+        case 2: cgMode = .destinationIn
+        case 3: cgMode = .destinationOut
+        case 4: cgMode = .multiply
+        case 5: cgMode = .screen
+        case 6: cgMode = .plusLighter
+        case 7: cgMode = .xor
+        default: cgMode = .normal
+        }
+        ctx.setBlendMode(cgMode)
+      case .shadow(let ox, let oy, let blur, let col):
+        if blur <= 0 && col.alphaComponent <= 0 {
+          ctx.setShadow(offset: .zero, blur: 0, color: nil)
+        } else {
+          ctx.setShadow(offset: CGSize(width: ox, height: oy), blur: blur, color: col.cgColor)
+        }
+      case .fillRoundRect(let r, let rad, let c):
+        let cr = min(rad, min(r.width, r.height) * 0.5)
+        let p = CGPath(roundedRect: r, cornerWidth: max(0, cr), cornerHeight: max(0, cr), transform: nil)
+        ctx.setFillColor(c.cgColor); ctx.addPath(p); ctx.fillPath()
+      case .strokeRoundRect(let r, let rad, let c, let w):
+        let cr = min(rad, min(r.width, r.height) * 0.5)
+        let p = CGPath(roundedRect: r, cornerWidth: max(0, cr), cornerHeight: max(0, cr), transform: nil)
+        ctx.setStrokeColor(c.cgColor); ctx.setLineWidth(w); ctx.addPath(p); ctx.strokePath()
+      case .linearGradientRect(let r, let rad, let p0, let p1, _, let locs, let cols):
+        if let space = CGColorSpace(name: CGColorSpace.sRGB),
+           let grad = CGGradient(colorsSpace: space, colors: cols.map { $0.cgColor } as CFArray, locations: locs) {
+          ctx.saveGState()
+          let cr = min(rad, min(r.width, r.height) * 0.5)
+          let p = CGPath(roundedRect: r, cornerWidth: max(0, cr), cornerHeight: max(0, cr), transform: nil)
+          ctx.addPath(p); ctx.clip()
+          ctx.drawLinearGradient(grad, start: p0, end: p1, options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+          ctx.restoreGState()
+        }
+      case .radialGradientRect(let r, let rad, let center, let r0, let r1, _, let locs, let cols):
+        if let space = CGColorSpace(name: CGColorSpace.sRGB),
+           let grad = CGGradient(colorsSpace: space, colors: cols.map { $0.cgColor } as CFArray, locations: locs) {
+          ctx.saveGState()
+          let cr = min(rad, min(r.width, r.height) * 0.5)
+          let p = CGPath(roundedRect: r, cornerWidth: max(0, cr), cornerHeight: max(0, cr), transform: nil)
+          ctx.addPath(p); ctx.clip()
+          ctx.drawRadialGradient(grad, startCenter: center, startRadius: r0, endCenter: center, endRadius: r1,
+                                 options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+          ctx.restoreGState()
+        }
+      case .blurRect(let r, let rad, let sigma, let tint):
+        let cr = min(rad, min(r.width, r.height) * 0.5)
+        let p = CGPath(roundedRect: r, cornerWidth: max(0, cr), cornerHeight: max(0, cr), transform: nil)
+        ctx.saveGState()
+        ctx.addPath(p); ctx.clip()
+        let frostedAlpha = max(tint.alphaComponent, min(0.88, 0.38 + sigma * 0.015))
+        ctx.setFillColor(tint.withAlphaComponent(frostedAlpha).cgColor)
+        ctx.fill(r)
+        ctx.setStrokeColor(NSColor(white: 1.0, alpha: 0.16).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.addPath(p); ctx.strokePath()
+        ctx.restoreGState()
       case .textLayout(let layout, let origin, let color):
         layout.draw(ctx, origin, color)
       case .displayList(let list):
@@ -992,6 +1219,16 @@ enum DrawOp {
   case rotate(CGFloat)
   case scale(CGFloat, CGFloat)
   case clipRect(CGRect)
+  case clipRoundRect(CGRect, CGFloat)
+  case clipPath(DrawVectorPath, Bool)
+  case setAlpha(CGFloat)
+  case setBlend(UInt32)
+  case shadow(CGFloat, CGFloat, CGFloat, NSColor)
+  case fillRoundRect(CGRect, CGFloat, NSColor)
+  case strokeRoundRect(CGRect, CGFloat, NSColor, CGFloat)
+  case linearGradientRect(CGRect, CGFloat, CGPoint, CGPoint, UInt32, [CGFloat], [NSColor])
+  case radialGradientRect(CGRect, CGFloat, CGPoint, CGFloat, CGFloat, UInt32, [CGFloat], [NSColor])
+  case blurRect(CGRect, CGFloat, CGFloat, NSColor)
   case image(DrawImage, CGRect, CGRect, UInt32)
   case textLayout(DrawText, CGPoint, NSColor)
   case path(DrawVectorPath, NSColor)
@@ -1027,7 +1264,63 @@ final class DrawCanvasView: NSView {
   var canvasID: UInt32 = 1
   var generation: UInt32 = 0
   var onMetrics: ((String) -> Void)?
+  var onPreferences: ((String) -> Void)?
+  var onFileDrop: (([String]) -> Void)?
   var lastMetrics = ""
+  var prefObserver: NSObjectProtocol?
+  var a11yRevision: UInt64 = 0
+  private var a11yElements: [XuAccessibilityNodeElement] = []
+
+  func refreshAccessibility() {
+    guard generation != 0 else { return }
+    let rev = xuA11yRevision(canvasID, generation)
+    if rev != a11yRevision && rev > 0 {
+      a11yRevision = rev
+      let maxNodes = 4096
+      let maxStrings = 262144
+      var nodes = [SwiftA11yNodeInfo](repeating: SwiftA11yNodeInfo(), count: maxNodes)
+      var strings = [CChar](repeating: 0, count: maxStrings)
+      var outRev: UInt64 = 0
+      let count = Int(min(UInt32(maxNodes), xuA11yCopyNodes(canvasID, generation, &nodes, UInt32(maxNodes), &strings, UInt32(maxStrings), &outRev)))
+      let strData = strings.withUnsafeBufferPointer { Data(bytes: $0.baseAddress!, count: maxStrings) }
+      func slice(_ off: UInt32, _ len: UInt32) -> String {
+        let start = Int(off), end = start + Int(len)
+        guard len > 0, start >= 0, end <= maxStrings else { return "" }
+        return String(data: strData.subdata(in: start..<end), encoding: .utf8) ?? ""
+      }
+      var next: [XuAccessibilityNodeElement] = []
+      next.reserveCapacity(count)
+      for i in 0..<count {
+        let n = nodes[i]
+        next.append(XuAccessibilityNodeElement(owner: self, info: n,
+          label: slice(n.nameOff, n.nameLen), help: slice(n.descOff, n.descLen), value: slice(n.valueOff, n.valueLen)))
+      }
+      a11yElements = next
+    }
+    var live: UInt32 = 0
+    var msgBuf = [CChar](repeating: 0, count: 4096)
+    while xuA11yTakeAnnouncement(canvasID, generation, &live, &msgBuf, 4096) > 0 {
+      let msg = String(cString: msgBuf)
+      let prio: NSAccessibilityPriorityLevel = live == 2 ? .high : .medium
+      NSAccessibility.post(element: self, notification: .announcementRequested,
+                           userInfo: [.announcement: msg, .priority: prio.rawValue])
+    }
+  }
+  override func accessibilityChildren() -> [Any]? {
+    refreshAccessibility()
+    return a11yElements
+  }
+  func preferencesLine() -> String {
+    let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 1 : 0
+    let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? 1 : 0
+    let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 1 : 0
+    let fscale = max(0.5, min(4.0, Double(NSFont.systemFontSize) / 13.0))
+    return "canvas_preferences\t\(windowID)\t\(canvasID)\t\(generation)\t\(reduced)\t\(dark)\t\(contrast)\t\(fscale)"
+  }
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    if generation != 0 { onPreferences?(preferencesLine()) }
+  }
 
   override var inputContext: NSTextInputContext? { textInputClient?.context }
   func blurTextInput() {
@@ -1055,6 +1348,7 @@ final class DrawCanvasView: NSView {
     if textInputID != 0 && xuInputActive(textInputID) == 0 { detachTextInput() }
     if window?.firstResponder !== self || window?.isKeyWindow != true { blurTextInput() }
     else { focusTextInput(); textInputClient?.refresh() }
+    refreshAccessibility()
   }
 
   func publishMetrics() {
@@ -1067,6 +1361,21 @@ final class DrawCanvasView: NSView {
   }
 
   override func setFrameSize(_ size: NSSize) { super.setFrameSize(size); publishMetrics() }
+  override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+    sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) ? .copy : []
+  }
+  override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+    draggingEntered(sender)
+  }
+  override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+    guard let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] else {
+      return false
+    }
+    let paths = urls.map { $0.path }.filter { !$0.isEmpty }
+    if paths.isEmpty { return false }
+    onFileDrop?(paths)
+    return true
+  }
   override func viewDidChangeBackingProperties() {
     super.viewDidChangeBackingProperties()
     publishMetrics(); needsDisplay = true
@@ -1085,8 +1394,10 @@ final class DrawCanvasView: NSView {
     blurTextInput()
     if let focusObserver { NotificationCenter.default.removeObserver(focusObserver) }
     if let focusGainObserver { NotificationCenter.default.removeObserver(focusGainObserver) }
+    if let prefObserver { NSWorkspace.shared.notificationCenter.removeObserver(prefObserver) }
     focusObserver = nil
     focusGainObserver = nil
+    prefObserver = nil
     window?.acceptsMouseMovedEvents = true
     if window == nil { cancelInput() }
     if let window {
@@ -1094,6 +1405,12 @@ final class DrawCanvasView: NSView {
         object: window, queue: .main) { [weak self] _ in self?.blurTextInput(); self?.cancelInput() }
       focusGainObserver = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification,
         object: window, queue: .main) { [weak self] _ in self?.focusTextInput() }
+      prefObserver = NSWorkspace.shared.notificationCenter.addObserver(
+        forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main) {
+        [weak self] _ in
+        guard let self, self.generation != 0 else { return }
+        self.onPreferences?(self.preferencesLine())
+      }
     }
     publishMetrics()
   }
@@ -1101,13 +1418,18 @@ final class DrawCanvasView: NSView {
     textInputClient?.shutdown()
     if let focusObserver { NotificationCenter.default.removeObserver(focusObserver) }
     if let focusGainObserver { NotificationCenter.default.removeObserver(focusGainObserver) }
+    if let prefObserver { NSWorkspace.shared.notificationCenter.removeObserver(prefObserver) }
   }
   override func becomeFirstResponder() -> Bool {
     DispatchQueue.main.async { [weak self] in self?.focusTextInput() }
     return true
   }
   override func resignFirstResponder() -> Bool { blurTextInput(); cancelInput(); return true }
-  private static let hostCursors: [NSCursor] = [.arrow, .iBeam, .crosshair, .pointingHand, .resizeLeftRight, .resizeUpDown]
+  private static let hostCursors: [NSCursor] = [
+    .arrow, .iBeam, .crosshair, .pointingHand, .resizeLeftRight, .resizeUpDown,
+    .crosshair, .crosshair, .openHand, .openHand, .closedHand, .operationNotAllowed,
+    .arrow, .crosshair, .crosshair
+  ]
   func currentCursor() -> NSCursor {
     Self.hostCursors[max(0, min(cursorIndex, Self.hostCursors.count - 1))]
   }
@@ -1276,6 +1598,14 @@ final class DrawCanvasView: NSView {
     didPan = false
   }
 
+  override func magnify(with event: NSEvent) {
+    let p = convert(event.locationInWindow, from: nil)
+    emitInput(85, p, NSPoint(x: event.magnification, y: 0), modifiers: inputModifiers(event))
+  }
+  override func rotate(with event: NSEvent) {
+    let p = convert(event.locationInWindow, from: nil)
+    emitInput(86, p, NSPoint(x: CGFloat(event.rotation), y: 0), modifiers: inputModifiers(event))
+  }
   override func scrollWheel(with event: NSEvent) {
     var dx = event.scrollingDeltaX
     var dy = event.scrollingDeltaY
@@ -1352,6 +1682,9 @@ final class XuDrawPlugin: NSObject, XuContentPlugin {
     self.canvas = canvas
     host.appendShellFile("canvas_ready\t\(host.windowID)\t\(host.canvasID)\t\(generation)")
     canvas.onMetrics = { [weak self] line in self?.shell.appendShellFile(line) }
+    canvas.onPreferences = { [weak self] line in self?.shell.appendShellFile(line) }
+    canvas.registerForDraggedTypes([.fileURL])
+    canvas.onFileDrop = { [weak self] paths in self?.onFilesDropped(paths) }
     canvas.publishMetrics()
   }
 
@@ -1366,7 +1699,7 @@ final class XuDrawPlugin: NSObject, XuContentPlugin {
     generation = 0
     canvas?.ops.removeAll()
     canvas?.displayOps.removeAll()
-    canvas?.onMetrics = nil; canvas?.onInput = nil; canvas?.generation = 0
+    canvas?.onMetrics = nil; canvas?.onPreferences = nil; canvas?.onFileDrop = nil; canvas?.onInput = nil; canvas?.generation = 0
     canvas?.removeFromSuperview()
     canvas = nil
   }
@@ -1422,12 +1755,11 @@ final class XuDrawPlugin: NSObject, XuContentPlugin {
       return true
     }
     if s == "motion_preferences" {
-      let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 1 : 0
-      shell.appendShellFile("canvas_preferences\t\(canvas.windowID)\t\(canvas.canvasID)\t\(generation)\t\(reduced)")
+      shell.appendShellFile(canvas.preferencesLine())
       return true
     }
     if s.hasPrefix("cursor\t") {
-      guard let index = Int(s.dropFirst(7)), (0...5).contains(index) else { return false }
+      guard let index = Int(s.dropFirst(7)), (0...14).contains(index) else { return false }
       if canvas.cursorIndex != index {
         canvas.cursorIndex = index
         canvas.window?.invalidateCursorRects(for: canvas)

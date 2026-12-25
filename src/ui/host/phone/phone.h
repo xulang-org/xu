@@ -13,6 +13,8 @@ void xu_phone_system_appearance(int dark);
 void xu_phone_font_scale(double scale);
 void xu_phone_input(int kind, double x, double y, int buttons);
 void xu_phone_input_event(int kind, double x, double y, int button, int buttons, int modifiers, int click_count);
+void xu_phone_gesture_event(int kind, double x, double y, double dx, double dy, int modifiers);
+char *xu_phone_a11y_tree_json(void);
 void xu_phone_active(int active);
 void xu_phone_wake(void);
 void xu_phone_renderer_reset(void);

@@ -8,6 +8,7 @@
 #include "../xu_ui_grapheme.h"
 #include "../xu_ui_images.h"
 #include "../xu_ui_display_list.h"
+#include "../xu_ui_a11y.h"
 #include <algorithm>
 #include <atomic>
 #include <climits>
@@ -367,6 +368,21 @@ static std::string frame(const XuUiFrameLease *lease, unsigned depth, std::unord
       for(unsigned i=0;i<n;++i){if(i)out+=',';unsigned verb=xdf_u32(p+pos);pos+=4;out+='['+std::to_string(verb);
         for(unsigned j=0;j<xup_values(verb);++j){out+=','+number(xdf_f64(p+pos));pos+=8;}out+=']';}
       out+="]]";
+    } else if(c.opcode==XDF_CLIP_PATH) {
+      const auto *p=(const unsigned char *)c.text;
+      unsigned flags=xdf_u32(p), n=xdf_u32(p+8), dashes=xdf_u32(p+12), pos=48+dashes*8;
+      out+=",["+std::to_string(flags)+",[";
+      for(unsigned i=0;i<n;++i){if(i)out+=',';unsigned verb=xdf_u32(p+pos);pos+=4;out+='['+std::to_string(verb);
+        for(unsigned j=0;j<xup_values(verb);++j){out+=','+number(xdf_f64(p+pos));pos+=8;}out+=']';}
+      out+="]]";
+    } else if(c.opcode==XDF_LINEAR_GRADIENT_RECT || c.opcode==XDF_RADIAL_GRADIENT_RECT) {
+      const auto *p=(const unsigned char *)c.text;
+      unsigned spread=xdf_u32(p+72), nstops=xdf_u32(p+76);
+      out+=",[";
+      for(unsigned i=0;i<9;++i){if(i)out+=',';out+=number(xdf_f64(p+i*8));}
+      out+=','+std::to_string(spread)+",[";
+      for(unsigned i=0;i<nstops;++i){if(i)out+=',';out+='['+number(xdf_f64(p+80+i*16))+','+std::to_string(xdf_u32(p+80+i*16+8))+']';}
+      out+="]]";
     } else if(c.opcode==XDF_DISPLAY_LIST) {
       auto *list=xu_ui_frame_list(lease,c.image_id);
       auto *native=list?(std::string *)xu_ui_display_list_native(list):nullptr;
@@ -415,7 +431,7 @@ static std::string frame(const XuUiFrameLease *lease, unsigned depth, std::unord
     }
     if(!evicted.empty()) {
       if(!first)out+=',';
-      out+="[26,0,0,0,0,0,0,0,0,0,[";
+      out+="[255,0,0,0,0,0,0,0,0,0,[";
       for(size_t i=0;i<evicted.size();++i) {
         if(i)out+=',';
         out+=std::to_string(evicted[i]);
@@ -444,13 +460,18 @@ extern "C" void xu_phone_insets(double top,double bottom,double left,double righ
   xu_ui_mem_set("phone_insets",encoded.c_str());
   if(changed&&generation){xu_ui_canvas_metrics(&content,width,height,(unsigned)(width*scale),(unsigned)(height*scale),scale,scale);xu_phone_wake();}
 }
+static std::string phone_preferences_line(unsigned gen) {
+  return "canvas_preferences\t1\t1\t" + std::to_string(gen) +
+         (reduced_motion ? "\t1" : "\t0") +
+         (system_dark ? "\t1" : "\t0") + "\t0\t" + number(font_scale_val);
+}
 extern "C" void xu_phone_reduced_motion(int enabled) {
   bool on=enabled!=0;
   std::lock_guard<std::mutex> guard(host_lock);
   bool changed=on!=reduced_motion;
   reduced_motion=on;
   xu_ui_mem_set("phone_reduced_motion",on?"1":"0");
-  if(changed&&generation)event(("canvas_preferences\t1\t1\t"+std::to_string(generation)+(on?"\t1":"\t0")).c_str());
+  if(changed&&generation)event(phone_preferences_line(generation).c_str());
 }
 extern "C" void xu_phone_system_appearance(int dark) {
   bool on=dark!=0;
@@ -458,7 +479,7 @@ extern "C" void xu_phone_system_appearance(int dark) {
   bool changed=on!=system_dark;
   system_dark=on;
   xu_ui_mem_set("phone_system_dark",on?"1":"0");
-  if(changed&&generation)event(("canvas_preferences\t1\t1\t"+std::to_string(generation)+(reduced_motion?"\t1":"\t0")).c_str());
+  if(changed&&generation)event(phone_preferences_line(generation).c_str());
 }
 extern "C" void xu_phone_font_scale(double s) {
   double v=(!std::isfinite(s)||s<=0.0)?1.0:std::max(0.5,std::min(3.0,s));
@@ -469,8 +490,48 @@ extern "C" void xu_phone_font_scale(double s) {
   xu_ui_mem_set("phone_font_scale",number(v).c_str());
   if(changed&&generation){
     xu_ui_canvas_metrics(&content,width,height,(unsigned)(width*scale),(unsigned)(height*scale),scale,scale);
-    event(("canvas_preferences\t1\t1\t"+std::to_string(generation)+(reduced_motion?"\t1":"\t0")).c_str());
+    event(phone_preferences_line(generation).c_str());
   }
+}
+extern "C" void xu_phone_gesture_event(int kind, double x, double y, double dx, double dy, int modifiers) {
+  std::lock_guard<std::mutex> guard(host_lock);
+  if (input_enabled && generation && (kind == 85 || kind == 86)) {
+    xu_ui_input_emit(&content, (unsigned)kind, x, y, dx, dy, 0, 0, (unsigned)modifiers, 0, 0, 0, 0);
+    xu_phone_wake();
+  }
+}
+extern "C" char *xu_phone_a11y_tree_json() {
+  unsigned gen = 0;
+  {
+    std::lock_guard<std::mutex> guard(host_lock);
+    gen = generation;
+  }
+  if (!gen) return strdup("[]");
+  std::vector<XuA11yNodeInfo> nodes(XU_UI_A11Y_MAX_NODES);
+  std::vector<char> strings(262144);
+  uint64_t rev = 0;
+  unsigned count = xu_ui_a11y_copy_nodes(1, gen, nodes.data(), (unsigned)nodes.size(),
+                                         strings.data(), (unsigned)strings.size(), &rev);
+  if (count > nodes.size()) count = (unsigned)nodes.size();
+  std::string out = "[";
+  for (unsigned i = 0; i < count; ++i) {
+    if (i) out += ',';
+    const auto &n = nodes[i];
+    std::string nm = (n.name_off + n.name_len <= strings.size()) ? std::string(strings.data() + n.name_off, n.name_len) : "";
+    std::string ds = (n.desc_off + n.desc_len <= strings.size()) ? std::string(strings.data() + n.desc_off, n.desc_len) : "";
+    std::string vl = (n.value_off + n.value_len <= strings.size()) ? std::string(strings.data() + n.value_off, n.value_len) : "";
+    out += "{\"id\":" + std::to_string(n.id) +
+           ",\"parent\":" + std::to_string(n.parent) +
+           ",\"role\":" + std::to_string(n.role) +
+           ",\"states\":" + std::to_string(n.states) +
+           ",\"x\":" + number(n.x) + ",\"y\":" + number(n.y) +
+           ",\"w\":" + number(n.width) + ",\"h\":" + number(n.height) +
+           ",\"name\":" + quote(nm.data(), (unsigned)nm.size()) +
+           ",\"desc\":" + quote(ds.data(), (unsigned)ds.size()) +
+           ",\"value\":" + quote(vl.data(), (unsigned)vl.size()) + "}";
+  }
+  out += ']';
+  return strdup(out.c_str());
 }
 extern "C" void xu_phone_input_event(int kind,double x,double y,int button,int buttons,int modifiers,int click_count) {
   std::lock_guard<std::mutex> guard(host_lock);
@@ -889,7 +950,7 @@ extern "C" char *xu_phone_poll() {
         }
       }
       else if(!strcmp(command,"close")||!strcmp(command,"quit_app")){active_input_id=0;xu_phone_stop();}
-      else if(!strcmp(command,"motion_preferences"))event(("canvas_preferences\t1\t1\t"+std::to_string(generation)+(reduced_motion?"\t1":"\t0")).c_str());
+      else if(!strcmp(command,"motion_preferences"))event(phone_preferences_line(generation).c_str());
       else if(!strncmp(command,"__window_open\t1\t",16)||!strncmp(command,"__window_bind\t1\t",16)||!strncmp(command,"cursor\t",7)||!strncmp(command,"pan_enabled\t",12)||!strcmp(command,"show")){}
       else if(!line.empty())xu_ui_window_event(1,generation,"command_unsupported");
     }

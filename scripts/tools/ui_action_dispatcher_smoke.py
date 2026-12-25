@@ -76,7 +76,7 @@ fn smoke() int {
         assert(reject_any(id,$&d))
         assert(!(d.dispatch(&action(id,widgets.ACTION_CHANGE),$&ctx,$&screen) >>>))
     }
-    for kind in [-1,widgets.ACTION_NONE,10,29,34,39,44,2147483647] {
+    for kind in [-1,widgets.ACTION_NONE,10,29,34,39,60,2147483647] {
         assert(reject_exact(12,kind,$&d))
         assert(!(d.dispatch(&action(12,kind),$&ctx,$&screen) >>>))
     }

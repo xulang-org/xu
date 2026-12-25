@@ -8,6 +8,7 @@
 #include "xu_ui_input.h"
 #include "xu_ui_requests.h"
 #include "xu_ui_images.h"
+#include "xu_ui_a11y.h"
 #include "xu_ui_text_input.h"
 #include "xu_ui_text_input_native.h"
 #include <memory>
@@ -53,7 +54,17 @@ enum OpKind {
   OP_IMAGE,
   OP_TEXT_LAYOUT,
   OP_PATH,
-  OP_DISPLAY_LIST
+  OP_DISPLAY_LIST,
+  OP_CLIP_ROUND_RECT,
+  OP_CLIP_PATH,
+  OP_SET_ALPHA,
+  OP_SET_BLEND,
+  OP_SHADOW,
+  OP_FILL_ROUND_RECT,
+  OP_STROKE_ROUND_RECT,
+  OP_LINEAR_GRADIENT_RECT,
+  OP_RADIAL_GRADIENT_RECT,
+  OP_BLUR_RECT
 };
 
 struct Color {
@@ -74,17 +85,24 @@ struct DrawImage {
   ~DrawImage() { cairo_surface_destroy(surface); xu_ui_bitmap_release(bitmap); }
 };
 
+struct GradientStopData {
+  double offset;
+  Color color;
+};
+
 struct Op {
   int kind;
   double x, y, w, h, x2, y2, x3, y3, radius, a0, a1, lw, size;
   Color fill, stroke;
   std::string text;
   std::vector<double> pts;
+  std::vector<GradientStopData> stops;
   std::shared_ptr<DrawImage> image;
   std::shared_ptr<XuUiText> layout;
   std::shared_ptr<DrawPath> path;
   std::shared_ptr<XuUiDisplayList> list;
   unsigned image_flags = 0;
+  unsigned spread = 0;
 };
 
 struct DrawPen {
@@ -314,20 +332,48 @@ static void round_path(cairo_t *cr, double x, double y, double w, double h, doub
   cairo_close_path(cr);
 }
 
+struct PaintEffectState {
+  double alpha = 1.0;
+  unsigned blend = 0;
+  double shadow_ox = 0.0, shadow_oy = 0.0, shadow_blur = 0.0;
+  Color shadow_color = {0, 0, 0, 0, 0};
+};
+
+static cairo_operator_t cairo_blend_op(unsigned mode) {
+  switch (mode) {
+    case 1: return CAIRO_OPERATOR_SOURCE;
+    case 2: return CAIRO_OPERATOR_DEST_IN;
+    case 3: return CAIRO_OPERATOR_DEST_OUT;
+    case 4: return CAIRO_OPERATOR_MULTIPLY;
+    case 5: return CAIRO_OPERATOR_SCREEN;
+    case 6: return CAIRO_OPERATOR_ADD;
+    case 7: return CAIRO_OPERATOR_XOR;
+    default: return CAIRO_OPERATOR_OVER;
+  }
+}
+
 static void paint_ops(XuContentPlugin *p,cairo_t *cr) {
   cairo_save(cr);
   int depth = 0;
+  PaintEffectState fx;
+  std::vector<PaintEffectState> fx_stack;
   cairo_translate(cr, -p->cam_x, -p->cam_y);
   cairo_matrix_t canvas_base;
   cairo_get_matrix(cr, &canvas_base);
+  auto eff_color = [&](Color c) -> Color {
+    c.a *= fx.alpha;
+    return c;
+  };
   for (size_t i = 0; i < p->display_ops.size(); i++) {
     Op &o = p->display_ops[i];
     if (o.kind == OP_PUSH) {
       cairo_save(cr);
+      fx_stack.push_back(fx);
       depth++;
     } else if (o.kind == OP_POP) {
       if (depth > 0) {
         cairo_restore(cr);
+        if (!fx_stack.empty()) { fx = fx_stack.back(); fx_stack.pop_back(); }
         depth--;
       }
     } else if (o.kind == OP_ORIGIN) {
@@ -341,6 +387,70 @@ static void paint_ops(XuContentPlugin *p,cairo_t *cr) {
     } else if (o.kind == OP_CLIP_RECT) {
       cairo_rectangle(cr, o.x, o.y, o.w, o.h);
       cairo_clip(cr);
+    } else if (o.kind == OP_CLIP_ROUND_RECT) {
+      round_path(cr, o.x, o.y, o.w, o.h, o.radius);
+      cairo_clip(cr);
+    } else if (o.kind == OP_CLIP_PATH && o.path) {
+      cairo_new_path(cr);
+      cairo_append_path(cr, &o.path->native);
+      cairo_set_fill_rule(cr, (o.path->flags & 2) ? CAIRO_FILL_RULE_EVEN_ODD : CAIRO_FILL_RULE_WINDING);
+      cairo_clip(cr);
+    } else if (o.kind == OP_SET_ALPHA) {
+      fx.alpha = o.a0;
+    } else if (o.kind == OP_SET_BLEND) {
+      fx.blend = o.image_flags;
+      cairo_set_operator(cr, cairo_blend_op(fx.blend));
+    } else if (o.kind == OP_SHADOW) {
+      fx.shadow_ox = o.x; fx.shadow_oy = o.y; fx.shadow_blur = o.radius; fx.shadow_color = o.fill;
+    } else if (o.kind == OP_FILL_ROUND_RECT) {
+      if (fx.shadow_color.on && fx.shadow_color.a > 0 && fx.shadow_blur > 0) {
+        int layers = std::max(1, std::min(6, (int)(fx.shadow_blur * 0.25)));
+        for (int s = layers; s >= 1; --s) {
+          double spread = fx.shadow_blur * (double)s / (double)layers;
+          Color sc = fx.shadow_color;
+          sc.a *= fx.alpha * (0.28 / (double)layers);
+          cairo_color(cr, sc);
+          round_path(cr, o.x + fx.shadow_ox - spread * 0.5, o.y + fx.shadow_oy - spread * 0.5,
+                     o.w + spread, o.h + spread, o.radius + spread * 0.5);
+          cairo_fill(cr);
+        }
+      }
+      cairo_color(cr, eff_color(o.fill));
+      round_path(cr, o.x, o.y, o.w, o.h, o.radius);
+      cairo_fill(cr);
+    } else if (o.kind == OP_STROKE_ROUND_RECT) {
+      cairo_color(cr, eff_color(o.stroke));
+      cairo_set_line_width(cr, o.lw);
+      round_path(cr, o.x, o.y, o.w, o.h, o.radius);
+      cairo_stroke(cr);
+    } else if (o.kind == OP_LINEAR_GRADIENT_RECT || o.kind == OP_RADIAL_GRADIENT_RECT) {
+      cairo_save(cr);
+      round_path(cr, o.x, o.y, o.w, o.h, o.radius);
+      cairo_clip(cr);
+      cairo_pattern_t *pat = (o.kind == OP_LINEAR_GRADIENT_RECT)
+        ? cairo_pattern_create_linear(o.x2, o.y2, o.x3, o.y3)
+        : cairo_pattern_create_radial(o.x2, o.y2, o.a0, o.x2, o.y2, o.a1);
+      cairo_pattern_set_extend(pat, o.spread == 1 ? CAIRO_EXTEND_REPEAT : o.spread == 2 ? CAIRO_EXTEND_REFLECT : CAIRO_EXTEND_PAD);
+      for (const auto &st : o.stops) {
+        cairo_pattern_add_color_stop_rgba(pat, st.offset, st.color.r, st.color.g, st.color.b, st.color.a * fx.alpha);
+      }
+      cairo_set_source(cr, pat);
+      cairo_paint(cr);
+      cairo_pattern_destroy(pat);
+      cairo_restore(cr);
+    } else if (o.kind == OP_BLUR_RECT) {
+      cairo_save(cr);
+      round_path(cr, o.x, o.y, o.w, o.h, o.radius);
+      cairo_clip(cr);
+      Color tint = o.fill;
+      tint.a = std::max(tint.a, std::min(0.88, 0.38 + o.size * 0.015)) * fx.alpha;
+      cairo_color(cr, tint);
+      cairo_paint(cr);
+      cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.16 * fx.alpha);
+      cairo_set_line_width(cr, 1.0);
+      round_path(cr, o.x, o.y, o.w, o.h, o.radius);
+      cairo_stroke(cr);
+      cairo_restore(cr);
     } else if(o.kind==OP_DISPLAY_LIST) {
       paint_ops((XuContentPlugin *)xu_ui_display_list_native(o.list.get()),cr);
     } else if(o.kind==OP_PATH) {
@@ -704,6 +814,31 @@ static void draw_destroy(XuContentPlugin *p) {
   delete p;
 }
 
+static gboolean on_draw_file_drop(GtkDropTarget *target, const GValue *value, gdouble x, gdouble y,
+                                  gpointer ud) {
+  (void)target;
+  (void)x;
+  (void)y;
+  XuContentPlugin *p = (XuContentPlugin *)ud;
+  if (!p || !G_VALUE_HOLDS(value, GDK_TYPE_FILE_LIST)) return FALSE;
+  GSList *files = (GSList *)g_value_get_boxed(value);
+  std::string joined;
+  unsigned count = 0;
+  for (GSList *it = files; it && count < 256; it = it->next) {
+    GFile *f = (GFile *)it->data;
+    char *path = g_file_get_path(f);
+    if (!path) continue;
+    if (!joined.empty()) joined.push_back('\t');
+    joined += path;
+    g_free(path);
+    ++count;
+  }
+  if (joined.empty() || !p->host.append_shell_event) return FALSE;
+  std::string ev = "file_drop\t" + joined;
+  xu_content_event(&p->host, ev.c_str());
+  return TRUE;
+}
+
 static void draw_install(XuContentPlugin *p) {
   if (p->area) return;
   GtkWidget *parent = (GtkWidget *)p->host.content_parent;
@@ -738,6 +873,28 @@ static void draw_install(XuContentPlugin *p) {
   gtk_widget_add_controller(p->area, GTK_EVENT_CONTROLLER(click));
   p->controllers.push_back(GTK_EVENT_CONTROLLER(click));
   gtk_gesture_group(drag, click);
+  GtkGesture *zoom = gtk_gesture_zoom_new();
+  g_signal_connect(zoom, "scale-changed", G_CALLBACK(+[](GtkGestureZoom *, double scale, gpointer ud) {
+    auto *pl = (XuContentPlugin *)ud;
+    if (pl && pl->input_enabled && pl->canvas_generation) {
+      double delta = scale - 1.0;
+      if (fabs(delta) > 0.001) {
+        xu_ui_input_emit(&pl->host, 85, pl->input_x, pl->input_y, delta, 0, 0, pl->buttons, 0, 0, 0, 0, 0);
+      }
+    }
+  }), p);
+  gtk_widget_add_controller(p->area, GTK_EVENT_CONTROLLER(zoom));
+  p->controllers.push_back(GTK_EVENT_CONTROLLER(zoom));
+  GtkGesture *rotate = gtk_gesture_rotate_new();
+  g_signal_connect(rotate, "angle-changed", G_CALLBACK(+[](GtkGestureRotate *, double angle, double angle_delta, gpointer ud) {
+    (void)angle;
+    auto *pl = (XuContentPlugin *)ud;
+    if (pl && pl->input_enabled && pl->canvas_generation && fabs(angle_delta) > 0.001) {
+      xu_ui_input_emit(&pl->host, 86, pl->input_x, pl->input_y, angle_delta * (180.0 / M_PI), 0, 0, pl->buttons, 0, 0, 0, 0, 0);
+    }
+  }), p);
+  gtk_widget_add_controller(p->area, GTK_EVENT_CONTROLLER(rotate));
+  p->controllers.push_back(GTK_EVENT_CONTROLLER(rotate));
   GtkEventController *keys = gtk_event_controller_key_new();
   g_signal_connect(keys, "key-pressed", G_CALLBACK(input_key_pressed), p);
   g_signal_connect(keys, "key-released", G_CALLBACK(input_key_released), p);
@@ -748,6 +905,10 @@ static void draw_install(XuContentPlugin *p) {
   g_signal_connect(focus, "leave", G_CALLBACK(input_focus_leave), p);
   gtk_widget_add_controller(p->area, focus);
   p->controllers.push_back(focus);
+  GtkDropTarget *drop = gtk_drop_target_new(GDK_TYPE_FILE_LIST, GDK_ACTION_COPY);
+  g_signal_connect(drop, "drop", G_CALLBACK(on_draw_file_drop), p);
+  gtk_widget_add_controller(p->area, GTK_EVENT_CONTROLLER(drop));
+  p->controllers.push_back(GTK_EVENT_CONTROLLER(drop));
   gtk_box_append(GTK_BOX(parent), p->area);
   xu_ui_canvas_event(&p->host, true);
 }
@@ -860,6 +1021,42 @@ static int draw_apply_frame(XuContentPlugin *p, const void *data, unsigned len, 
         if(!payload || !xup_validate(payload,size) || xdf_u32(payload+12)) return 0;
         o.path=std::make_shared<DrawPath>(payload);o.kind=OP_PATH;o.fill=frame_color(c.rgba);break;
       }
+      case XDF_CLIP_ROUND_RECT:
+        o.kind = OP_CLIP_ROUND_RECT; o.x = v[0]; o.y = v[1]; o.w = v[2]; o.h = v[3]; o.radius = v[4]; break;
+      case XDF_CLIP_PATH: {
+        unsigned size = 0; auto *payload = (const unsigned char *)xu_ui_frame_path(lease, offset, &size);
+        if (!payload || !xup_validate(payload, size) || (xdf_u32(payload) & 1u)) return 0;
+        o.path = std::make_shared<DrawPath>(payload); o.kind = OP_CLIP_PATH; break;
+      }
+      case XDF_SET_ALPHA: o.kind = OP_SET_ALPHA; o.a0 = v[0]; break;
+      case XDF_SET_BLEND: o.kind = OP_SET_BLEND; o.image_flags = c.rgba; break;
+      case XDF_SHADOW: o.kind = OP_SHADOW; o.x = v[0]; o.y = v[1]; o.radius = v[2]; o.fill = frame_color(c.rgba); break;
+      case XDF_FILL_ROUND_RECT:
+        o.kind = OP_FILL_ROUND_RECT; o.x = v[0]; o.y = v[1]; o.w = v[2]; o.h = v[3]; o.radius = v[4];
+        o.fill = frame_color(c.rgba); break;
+      case XDF_STROKE_ROUND_RECT:
+        o.kind = OP_STROKE_ROUND_RECT; o.x = v[0]; o.y = v[1]; o.w = v[2]; o.h = v[3]; o.radius = v[4]; o.lw = v[5];
+        o.stroke = frame_color(c.rgba); break;
+      case XDF_LINEAR_GRADIENT_RECT:
+      case XDF_RADIAL_GRADIENT_RECT: {
+        const unsigned char *gp = (const unsigned char *)c.text;
+        o.kind = c.opcode == XDF_LINEAR_GRADIENT_RECT ? OP_LINEAR_GRADIENT_RECT : OP_RADIAL_GRADIENT_RECT;
+        o.x = xdf_f64(gp); o.y = xdf_f64(gp + 8); o.w = xdf_f64(gp + 16); o.h = xdf_f64(gp + 24);
+        o.radius = xdf_f64(gp + 32);
+        o.x2 = xdf_f64(gp + 40); o.y2 = xdf_f64(gp + 48);
+        if (o.kind == OP_LINEAR_GRADIENT_RECT) { o.x3 = xdf_f64(gp + 56); o.y3 = xdf_f64(gp + 64); }
+        else { o.a0 = xdf_f64(gp + 56); o.a1 = xdf_f64(gp + 64); }
+        o.spread = xdf_u32(gp + 72);
+        unsigned nstops = xdf_u32(gp + 76);
+        o.stops.reserve(nstops);
+        for (unsigned si = 0; si < nstops; ++si) {
+          o.stops.push_back({xdf_f64(gp + 80 + si * 16), frame_color(xdf_u32(gp + 80 + si * 16 + 8))});
+        }
+        break;
+      }
+      case XDF_BLUR_RECT:
+        o.kind = OP_BLUR_RECT; o.x = v[0]; o.y = v[1]; o.w = v[2]; o.h = v[3]; o.radius = v[4]; o.size = v[5];
+        o.fill = frame_color(c.rgba); break;
       default: return 0;
     }
     next.push_back(std::move(o));
@@ -916,6 +1113,46 @@ static int draw_take_frame(XuContentPlugin *p, const char *cmd) {
   return ok;
 }
 
+static void publish_linux_preferences(XuContentPlugin *p) {
+  if (!p) return;
+  gboolean animations = TRUE, prefer_dark = FALSE;
+  gchar *theme_name = NULL;
+  gint xft_dpi = -1;
+  GtkSettings *settings = p->area ? gtk_widget_get_settings(p->area) : gtk_settings_get_default();
+  if (settings) {
+    g_object_get(settings, "gtk-enable-animations", &animations,
+                 "gtk-application-prefer-dark-theme", &prefer_dark,
+                 "gtk-theme-name", &theme_name, "gtk-xft-dpi", &xft_dpi, NULL);
+  }
+  int dark = prefer_dark ? 1 : 0;
+  int contrast = 0;
+  if (theme_name) {
+    if (!dark && (strstr(theme_name, "dark") || strstr(theme_name, "Dark"))) dark = 1;
+    if (strstr(theme_name, "HighContrast")) contrast = 1;
+    g_free(theme_name);
+  }
+  double fscale = (xft_dpi > 0) ? ((double)xft_dpi / (96.0 * 1024.0)) : 1.0;
+  if (fscale < 0.5) fscale = 0.5;
+  if (fscale > 4.0) fscale = 4.0;
+  char event[192];
+  snprintf(event, sizeof(event), "canvas_preferences\t%u\t%u\t%u\t%d\t%d\t%d\t%.3f",
+           p->host.window_id, p->host.canvas_id, p->canvas_generation,
+           animations ? 0 : 1, dark, contrast, fscale);
+  xu_content_event(&p->host, event);
+}
+
+static void poll_linux_a11y(XuContentPlugin *p) {
+  if (!p || !p->area || !p->canvas_generation) return;
+  unsigned live = 0;
+  char msg[4096];
+  while (xu_ui_a11y_take_announcement(p->host.canvas_id, p->canvas_generation, &live, msg, sizeof(msg)) > 0) {
+#if GTK_CHECK_VERSION(4, 14, 0)
+    gtk_accessible_announce(GTK_ACCESSIBLE(p->area), msg,
+                            live == 2 ? GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_HIGH : GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+#endif
+  }
+}
+
 static int draw_handle(XuContentPlugin *p, const char *cmd) {
   if (!cmd) return 0;
   uint64_t request = 0;
@@ -927,18 +1164,19 @@ static int draw_handle(XuContentPlugin *p, const char *cmd) {
     return 1;
   }
   if (strcmp(cmd, "motion_preferences") == 0) {
-    gboolean animations = TRUE;
-    GtkSettings *settings = p->area ? gtk_widget_get_settings(p->area) : gtk_settings_get_default();
-    if (settings) g_object_get(settings, "gtk-enable-animations", &animations, NULL);
-    char event[128];
-    snprintf(event, sizeof(event), "canvas_preferences\t%u\t%u\t%u\t%d", p->host.window_id, p->host.canvas_id, p->canvas_generation, animations ? 0 : 1);
-    xu_content_event(&p->host, event);
+    publish_linux_preferences(p);
     return 1;
   }
   if (strncmp(cmd, "cursor\t", 7) == 0) {
-    if (cmd[7] < '0' || cmd[7] > '5' || cmd[8]) return 0;
-    const char *cursors[] = {"default", "text", "crosshair", "pointer", "ew-resize", "ns-resize"};
-    p->cursor = cmd[7] - '0';
+    char *endp = NULL;
+    long idx = strtol(cmd + 7, &endp, 10);
+    if (!cmd[7] || (endp && *endp) || idx < 0 || idx > 14) return 0;
+    const char *cursors[] = {
+      "default", "text", "crosshair", "pointer", "ew-resize", "ns-resize",
+      "nesw-resize", "nwse-resize", "move", "grab", "grabbing", "not-allowed",
+      "wait", "zoom-in", "zoom-out"
+    };
+    p->cursor = (int)idx;
     if (p->area) gtk_widget_set_cursor_from_name(p->area, cursors[p->cursor]);
     return 1;
   }
@@ -1292,6 +1530,7 @@ static void draw_poll(XuContentPlugin *p) {
   xu_ui_text_input_poll();
   draw_text_input_poll(p);
   xu_ui_request_poll();
+  poll_linux_a11y(p);
   if (p->prompt && !xu_ui_request_alive(p->prompt->id)) finish_prompt(p->prompt, XU_REQUEST_CANCELLED);
 }
 static void draw_sync(XuContentPlugin *p) { (void)p; }
