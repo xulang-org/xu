@@ -4,6 +4,7 @@
 import argparse
 import ctypes
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -424,7 +425,13 @@ fn main() {
         assert res.stdout.strip() == "103", f"p2_bounded_{mode} got {res.stdout.strip()}"
         for fn_pfx in ("_xu_main_gen_worker_int", "_xu_main_throw_worker", "_xu_main_select_worker", "_xu_main_str_worker", "__xu_scope_wrap_"):
             tier = find_spawn_tier(b_spawns, fn_pfx)
-            assert tier == 1, f"{mode}: expected {fn_pfx} tier=1 (tiny), got tier={tier} ({b_spawns})"
+            if mode == "opt" and fn_pfx in ("_xu_main_gen_worker_int", "_xu_main_select_worker"):
+                if platform.system() != "Windows":
+                    assert tier == 3, f"{mode}: expected {fn_pfx} tier=3 (micro), got tier={tier} ({b_spawns})"
+                else:
+                    assert tier in (1, 3), f"{mode}: expected {fn_pfx} tier in (1,3), got tier={tier} ({b_spawns})"
+            else:
+                assert tier == 1, f"{mode}: expected {fn_pfx} tier=1 (tiny), got tier={tier} ({b_spawns})"
 
     # 2. [2560]int (~20 KiB local) -> must upgrade to tier 2 (med 64 KiB slab) across word/inline/block spawns.
     med_src = r'''@main

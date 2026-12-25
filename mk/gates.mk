@@ -36,6 +36,12 @@ diff-fuzz: xu
 debug-backtrace: xu
 	$(PYTHON) scripts/test_debug_and_backtrace.py --compiler $(CURDIR)/bin/xu
 
+coro-stack: xu
+	$(PYTHON) scripts/test_coro_elastic_stack.py --compiler $(CURDIR)/bin/xu
+
+subcommands-test: xu
+	$(PYTHON) scripts/test_all_subcommands.py --compiler $(CURDIR)/bin/xu
+
 safety-cross: xu
 	./scripts/safety_cross_target.sh
 
