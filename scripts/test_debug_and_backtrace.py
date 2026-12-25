@@ -410,6 +410,100 @@ def run_part2_dwarf(compiler: Path, work: Path) -> None:
     else:
         print("SKIP lldb frame variable inspection", flush=True)
 
+    for pe_target in ("windows-x64", "windows-arm64"):
+        verify_windows_pe_dwarf(compiler, work, src, pe_target)
+
+
+def verify_windows_pe_dwarf(compiler: Path, work: Path, src: Path, target: str) -> None:
+    exe_path = work / f"dwarf_types_{target}.exe"
+    build_res = subprocess.run(
+        [str(compiler), "build", "-g", "--target", target, "-o", str(exe_path), str(src)],
+        cwd=work,
+        env=compiler_env(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if build_res.returncode != 0:
+        raise AssertionError(
+            f"Windows PE DWARF -g build failed for {target}:\n{build_res.stdout}\n{build_res.stderr}"
+        )
+
+    raw = exe_path.read_bytes()
+    if raw[:2] != b"MZ":
+        raise AssertionError(f"{target}: bad DOS magic")
+    e_lfanew = struct.unpack_from("<I", raw, 0x3C)[0]
+    if raw[e_lfanew : e_lfanew + 4] != b"PE\0\0":
+        raise AssertionError(f"{target}: bad PE signature")
+    _mach, nsec, _ts, ptr_symtab, num_syms, opt_sz, _ch = struct.unpack_from(
+        "<HHIIIHH", raw, e_lfanew + 4
+    )
+    if ptr_symtab <= 0 or num_syms != 0:
+        raise AssertionError(
+            f"{target}: expected PointerToSymbolTable > 0 and NumberOfSymbols == 0, got {ptr_symtab}, {num_syms}"
+        )
+    strtab_sz = struct.unpack_from("<I", raw, ptr_symtab)[0]
+    strtab = raw[ptr_symtab : ptr_symtab + strtab_sz]
+    opt = e_lfanew + 24
+    tbl = opt + opt_sz
+    sec_chars: dict[str, int] = {}
+    for i in range(nsec):
+        at = tbl + i * 40
+        raw_name = raw[at : at + 8].split(b"\0", 1)[0].decode("ascii", "replace")
+        chars = struct.unpack_from("<I", raw, at + 36)[0]
+        if (chars & 0xA0000000) == 0xA0000000:
+            raise AssertionError(f"{target}: W^X violation in section {raw_name}: {hex(chars)}")
+        if raw_name.startswith("/"):
+            off = int(raw_name[1:])
+            end = strtab.find(b"\0", off)
+            sec_name = strtab[off:end].decode("ascii", "replace") if end != -1 else raw_name
+        else:
+            sec_name = raw_name
+        sec_chars[sec_name] = chars
+
+    for req_sec in (".debug_line", ".debug_info", ".debug_abbrev", ".debug_str"):
+        if req_sec not in sec_chars:
+            raise AssertionError(f"{target}: missing PE DWARF section {req_sec}; got {sorted(sec_chars)}")
+        if sec_chars[req_sec] != 0x42000040:
+            raise AssertionError(
+                f"{target}: unexpected characteristics for {req_sec}: {hex(sec_chars[req_sec])}"
+            )
+
+    dwarfdump = shutil.which("dwarfdump") or shutil.which("llvm-dwarfdump")
+    if dwarfdump:
+        verify_res = subprocess.run([dwarfdump, "--verify", str(exe_path)], capture_output=True, text=True, timeout=60)
+        if verify_res.returncode != 0:
+            raise AssertionError(
+                f"{target}: dwarfdump --verify failed rc={verify_res.returncode}:\n{verify_res.stdout}\n{verify_res.stderr}"
+            )
+        info_res = subprocess.run([dwarfdump, "--debug-info", str(exe_path)], capture_output=True, text=True, timeout=60)
+        if info_res.returncode != 0:
+            raise AssertionError(f"{target}: dwarfdump --debug-info failed:\n{info_res.stderr}")
+        info = info_res.stdout
+        required_tokens = (
+            "Point",
+            "Rect",
+            "DW_TAG_structure_type",
+            "DW_TAG_member",
+            "origin",
+            "label",
+            "ptr",
+            "len",
+            "cap",
+            "DW_TAG_array_type",
+        )
+        missing = [tok for tok in required_tokens if tok not in info]
+        if missing:
+            raise AssertionError(f"{target}: dwarfdump --debug-info missing tokens {missing}:\n{info[:4000]}")
+        line_res = subprocess.run([dwarfdump, "--debug-line", str(exe_path)], capture_output=True, text=True, timeout=60)
+        if line_res.returncode != 0:
+            raise AssertionError(f"{target}: dwarfdump --debug-line failed:\n{line_res.stderr}")
+        if "dwarf_types.xu" not in line_res.stdout:
+            raise AssertionError(f"{target}: dwarfdump --debug-line missing dwarf_types.xu")
+        print(f"PASS PE32+ DWARF v4 {target} (W^X + dwarfdump --verify/--debug-info/--debug-line)", flush=True)
+    else:
+        print(f"PASS PE32+ DWARF v4 {target} (W^X + COFF sections; dwarfdump unavailable)", flush=True)
+
 
 PRETTY_SOURCE = r"""@main
 

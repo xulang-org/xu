@@ -33,6 +33,9 @@ memsafe-gate: xu
 diff-fuzz: xu
 	$(PYTHON) scripts/test_compiler_diff_fuzz.py --compiler $(CURDIR)/bin/xu --count 40 --crash-count 40
 
+debug-backtrace: xu
+	$(PYTHON) scripts/test_debug_and_backtrace.py --compiler $(CURDIR)/bin/xu
+
 safety-cross: xu
 	./scripts/safety_cross_target.sh
 

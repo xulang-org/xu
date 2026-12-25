@@ -18,7 +18,7 @@ XU         := $(BIN)/xu$(EXE_SUFFIX)
 	server-remote-restart server-remote-stop server-remote-rollback \
 	check test selfhost product-selfhost wasm-smoke wasm-ui-smoke \
 	ncall fixtures fixtures-gen3 programs-gen3 verify-gen3 \
-	safety safety-cross safety-embedded safety-escape hardening-gate diff-fuzz \
+	safety safety-cross safety-embedded safety-escape hardening-gate diff-fuzz debug-backtrace \
 	platform gen1-platform cli-platform bench bench-runtime bench-stdlib bench-opt-levels bench-nbody-residency bench-opt-full bench-crosslang bench-language eval bench-game \
 	stdlib-matrix stdlib-matrix-check \
 	verify-product-math-x64 verify-product-algorithm-x64 \

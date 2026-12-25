@@ -66,7 +66,7 @@ Xu provides M:N cooperative/multi-core goroutine-style tasks (`xu f(...)`) and t
 
 ## 5. Coroutine Stack Tiers & C FFI Safety Contract
 
-- **Default Full Stack**: Spawned coroutines default to a **1 MiB** virtual stack protected by a **16 KiB** guard page on Unix (`mprotect`) and `PAGE_GUARD` + TEB lazy-commit growth on Windows (`XU_CORO_STACK_SIZE` configures full stack size within runtime bounds `[64 KiB, 64 MiB]`).
+- **Default Full Stack**: Spawned coroutines default to a **1 MiB** virtual stack protected by a **16 KiB** guard page on Unix (`mprotect`) and `PAGE_GUARD` + TEB lazy-commit growth on Windows (`XU_CORO_STACK_SIZE` configures full stack size within runtime bounds `[64 KiB, 64 MiB]`). Windows tiny (`16 KiB`) and med (`64 KiB`) slabs likewise reserve per-stack `4 KiB PAGE_NOACCESS` guard pages underneath each committed stack slot.
 - **Tiny Stack Opt-In (Compiler-Proven Only)**: The compiler may assign a coroutine to a `16 KiB` bounded slab (`task_spawn_tiny`) **only** when static call-graph analysis proves all of the following hold (`src/xu/lower/lower_chan.xu`):
   - No recursion or unknown/indirect/interface/function-value call targets;
   - Estimated transitive frame + local aggregate + channel headroom bound `<= 6,144 B` (leaving `> 10 KiB` margin inside `16 KiB`);
@@ -100,5 +100,5 @@ Before tagging `v1.0.0`, the following items must be finalized explicitly by the
 
 1. **License Model**: Confirm whether the core compiler, runtime, and Stable Core stdlib remain under `Xu Commercial License 1.0` (with published commercial licensing/SLA terms) or transition to an OSI-approved open-source license.
 2. **Production TLS & Cryptography Provider**: Decide whether `1.0.0` defaults production TLS/asymmetric crypto to an audited system/native provider (e.g., OS TLS stacks / audited library bindings) while keeping pure-Xu protocols experimental, or completes full constant-time implementation + external audit.
-3. **Tier-1 Debug & Diagnostics Completeness**: Windows PE CodeView/PDB debug info and unified symbolicated panic/stack-overflow backtraces across all six Tier-1 platforms (Wave 2).
+3. **Tier-1 Debug & Diagnostics Completeness**: Windows PE32+ (`windows-x64`, `windows-arm64`) discardable W^X-safe DWARF v4 debug sections under `-g` and hardened `backtrace` frame-pointer guards are implemented; native Windows PDB/CodeView output and unified OS signal/SEH crash handlers remain tracked prior to `1.0.0`.
 4. **Tier-1 Full Native CI Matrix**: Complete language, stdlib, concurrency, FFI, and self-host bootstrap verification across all six Tier-1 native runners (`macos`/`linux`/`windows` × `arm64`/`x64`).
