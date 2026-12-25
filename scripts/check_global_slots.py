@@ -109,6 +109,7 @@ def check_runtime_layout(errors: list[str]) -> set[str]:
         ('arm64_base_p6.xu', re.compile(r'0x9130038A')),
         ('x64_base_runtime.xu', re.compile(r'x64_(?:modrm_mem\([^\)]*,\s*848\)|lea\([^\)]*,\s*3072\))')),
         ('rv64_base.xu', re.compile(r'rv_li\([^\)]*,\s*3072\)')),
+        ('rv64_base_stubs.xu', re.compile(r'rv_li\([^\)]*,\s*3072\)')),
         ('la64_base.xu', re.compile(r'la_li\([^\)]*,\s*3072\)')),
     ]
     for fname, pat in cg_forbidden:

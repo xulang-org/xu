@@ -40,7 +40,7 @@ def build_bin(xu: Path, work: Path, name: str, source: str, flags=(), extra_env=
 
 
 def test_p0_macos_phys_shrink(xu: Path, work: Path):
-    if os.uname().sysname != "Darwin":
+    if platform.system() != "Darwin":
         print("SKIP test_p0_macos_phys_shrink (non-macOS)")
         return
 
