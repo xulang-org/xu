@@ -304,12 +304,17 @@ fn scope_set_flag(flag $&int, v int) {
     *flag = v
 }
 
-fn shared_worker(out chan int, sh sync.Shared#[]int) {
+fn shared_sum_consume(sh sync.Shared#[]int) int {
     r := sh.get()
     $acc := 0
     for i in 0:r.len {
         acc += r[i]
     }
+    << acc
+}
+
+fn shared_worker(out chan int, sh sync.Shared#[]int) {
+    acc := shared_sum_consume(sh)
     out <- acc
 }
 
