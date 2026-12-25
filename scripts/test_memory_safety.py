@@ -2566,6 +2566,36 @@ fn main() int {
 """,
         expect_stdout="srv_err:1\n",
     ),
+    PosCase(
+        name="W1_dead_addr_noframe_tail_call",
+        code="""@main
+fn always_true() bool { << true }
+@noinline
+fn target_add(a int, b int) int {
+    $s := a + b
+    for i in 0:5 { s += i }
+    << s
+}
+@noinline
+fn write_ref(p $&int, v int) int {
+    *p = v
+    << *p
+}
+@noinline
+fn dead_addr_tail(x int) int {
+    if always_true() {
+        << target_add(x, 7)
+    }
+    $local_v := 0
+    << write_ref($&local_v, x)
+}
+fn main() {
+    println(dead_addr_tail(10))
+}
+""",
+        expect_stdout="27\n",
+        test_no_opt=True,
+    ),
 ]
 
 

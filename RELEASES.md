@@ -16,6 +16,7 @@
 - **Codegen, Runtime & Binary Size**:
   - Added hardware FP rounding, x86_64 dead-spill and load sinking, smart 16-byte function alignment (`x64_fn_align`), and RIP-relative f64 constant folding in `x64_fbin_direct_ex` (`src/xu/codegen/x64_base_opt.xu`, `x64_base_helpers.xu`, `x64_base_isel.xu`, `src/xu/driver/driver.xu`, `par_codegen.xu`), reducing `vmovsd(%rip)` loads on `llama_quant_infer` x64 from `93 → 42` (`51` folded ops).
   - Extended cold panic-block and 2-word constant-return block deduplication (`src/xu/opt/opt_size.xu`), shrinking `__text` across all 10 tested `macos-x64` benchmarks (`-0.10%` to `-0.74%`) and `xu-lsp` (`arm64` `-16 B`, `x64` `-288 B`).
+  - Fixed ARM64/x86-64 unreachable-`MI_ADDR` frameless tail-call mismatch via `mir.mfn_reach_has_addr` (`src/xu/mir/helpers.xu`, `src/xu/codegen/arm64_base_helpers.xu`, `arm64_base_stubs.xu`, `x64_base_isel.xu`), preventing `bl; ret` without saving `x30` on functions with dead address-taken branches such as `linux-arm64` `host_fork`.
 - **Debug Info, Runtime Safety & Specification**:
   - Added native PE32+ DWARF v4 (`-g`) emission (`src/xu/obj/dwarf.xu`, `src/xu/obj/pe.xu`), Windows slab guards, backtrace hardening (`make debug-backtrace`), tiny-stack isolation, `crypto/gmtls` wipe audit, `SPEC.md`/`SECURITY.md`/`STABILITY.md` synchronization, and the compiler differential-fuzzing gate (`make diff-fuzz`).
 - **CLI, Tooling & Compiler Architecture**:

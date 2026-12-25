@@ -16,6 +16,7 @@
 - **代码生成、运行效率与文件体积**：
   - 新增硬件浮点舍入、x86_64 死溢出消除与加载下沉、智能 16 字节函数对齐（`x64_fn_align`）及 `x64_fbin_direct_ex` 的 RIP 相对 f64 常量折叠（`src/xu/codegen/x64_base_opt.xu`、`x64_base_helpers.xu`、`x64_base_isel.xu`、`src/xu/driver/driver.xu`、`par_codegen.xu`），`llama_quant_infer` x64 的 `vmovsd(%rip)` 加载从 `93` 降至 `42`（折叠 `51` 条算术/比较指令）。
   - 扩展冷 panic 块与双字常量返回块去重（`src/xu/opt/opt_size.xu`），10 项 `macos-x64` 基准 `__text` 全面缩减（`-0.10%` ~ `-0.74%`），`xu-lsp` `__text` 缩减（`arm64` `-16 B`、`x64` `-288 B`）。
+  - 修复 ARM64/x86-64 不可达 `MI_ADDR` 导致的无栈帧尾调用不一致问题（新增 `mir.mfn_reach_has_addr`，修改 `src/xu/mir/helpers.xu`、`src/xu/codegen/arm64_base_helpers.xu`、`arm64_base_stubs.xu`、`x64_base_isel.xu`），避免 `linux-arm64` `host_fork` 等含死取地址分支的函数生成未保存 `x30` 的 `bl; ret` 死循环。
 - **调试信息、运行时安全与规范**：
   - 新增原生 PE32+ DWARF v4（`-g`）输出（`src/xu/obj/dwarf.xu`、`src/xu/obj/pe.xu`）、Windows Slab 守卫、栈回溯加固（`make debug-backtrace`）、微栈隔离、`crypto/gmtls` 擦除审计、`SPEC.md`/`SECURITY.md`/`STABILITY.md` 同步及编译器差分模糊测试门禁（`make diff-fuzz`）。
 - **CLI、工具链与编译器架构**：
