@@ -961,6 +961,57 @@ fn main() {
 """,
         expect_substrings=("borrow", "cannot"),
     ),
+    NegCase(
+        name="W1_xu_detached_imm_borrow_escape",
+        code="""@main
+fn worker(p &int) { println(*p) }
+fn main() {
+    x := 1
+    xu worker(&x)
+}
+""",
+        expect_substrings=("xu argument cannot be a reference type",),
+    ),
+    NegCase(
+        name="W1_xu_detached_mut_borrow_escape",
+        code="""@main
+fn worker(p $&int) { *p = 2 }
+fn main() {
+    $x := 1
+    xu worker($&x)
+}
+""",
+        expect_substrings=("xu argument cannot be a reference type",),
+    ),
+    NegCase(
+        name="W1_xu_scope_loop_mut_borrow",
+        code="""@main
+fn worker(p $&int) { *p = 2 }
+fn main() {
+    $x := 1
+    xu.scope {
+        for _ in 0:2 {
+            xu worker($&x)
+        }
+    }
+}
+""",
+        expect_substrings=("cannot pass mutable borrow to scoped xu task inside a loop inside xu.scope",),
+    ),
+    NegCase(
+        name="W1_return_struct_holding_local_ref",
+        code="""@main
+struct Holder { r &int }
+fn bad() Holder {
+    x := 1
+    << Holder{r: &x}
+}
+fn main() {
+    _ := bad()
+}
+""",
+        expect_substrings=("cannot return type containing references",),
+    ),
 ]
 
 
@@ -2401,6 +2452,119 @@ fn main() {
 """,
         expect_stdout="15\n",
         test_no_opt=True,
+    ),
+    PosCase(
+        name="W1_xu_unsafe_deep_stack_full_tier",
+        code="""@main
+@noinline
+fn deep_stack(n int) int {
+    $buf := [64]int{}
+    buf[0] = n
+    buf[63] = n * 2
+    if n <= 0 {
+        << buf[0] + buf[63]
+    }
+    << deep_stack(n - 1) + (buf[0] & 1)
+}
+fn worker(done chan int) {
+    $v := 0
+    unsafe {
+        v = deep_stack(200)
+    }
+    done <- v
+}
+fn main() {
+    done := chan int{cap: 1}
+    xu worker(done)
+    println(<-done)
+}
+""",
+        expect_stdout="100\n",
+        test_no_opt=True,
+    ),
+    PosCase(
+        name="W1_throw_catch_drop_exact",
+        code="""@main
+#errors
+struct Guard {
+    id int
+}
+fn (g $&Guard) drop() {
+    println("drop:" + str(g.id))
+}
+fn may_fail(flag bool) int {
+    g := Guard{id: 42}
+    if flag {
+        >> errors.new("boom")
+    }
+    << g.id
+}
+fn run_it() int {
+    << may_fail(true) >>> (err) {
+        println(err.msg())
+        << -1
+    }
+}
+fn main() {
+    println(run_it())
+}
+""",
+        expect_stdout="drop:42\nboom\n-1\n",
+        test_no_opt=True,
+    ),
+    PosCase(
+        name="W1_gmtls_failed_handshake_no_deadlock",
+        code="""@main
+#net
+#crypto/gmtls
+fn cli_try(c net.PipeConn, cfg gmtls.Config, done chan int) {
+    $cc := gmtls.client(c, &cfg) >>> (err) {
+        done <- 1
+        <<
+    }
+    _ := cc.cipher_suite
+    done <- 0
+}
+fn main() int {
+    sign_pem := "-----BEGIN CERTIFICATE-----\\nMIIBwzCCAWmgAwIBAgIULV3gUyDKjH2+ehom1cPgPi/QO8cwCgYIKoEcz1UBg3Uw\\nNzELMAkGA1UEBhMCQ04xCzAJBgNVBAoMAlh1MRswGQYDVQQDDBJnbXRscy1zaWdu\\nLmV4YW1wbGUwHhcNMjYwODI1MDc1MzIxWhcNMzYwODIyMDc1MzIxWjA3MQswCQYD\\nVQQGEwJDTjELMAkGA1UECgwCWHUxGzAZBgNVBAMMEmdtdGxzLXNpZ24uZXhhbXBs\\nZTBZMBMGByqGSM49AgEGCCqBHM9VAYItA0IABKYKXZPbLENNptofd9GyyKMmz81d\\nPketmWsT+gNFPBZJwxDiBCRAQQKA/Fq+kh3EtoSVzO5Qs6f6lZMJa6ZWl3ujUzBR\\nMB0GA1UdDgQWBBRu8w7Gd1kH6L7ur/8WNecSEPsQaTAfBgNVHSMEGDAWgBRu8w7G\\nd1kH6L7ur/8WNecSEPsQaTAPBgNVHRMBAf8EBTADAQH/MAoGCCqBHM9VAYN1A0gA\\nMEUCIQDI/+07v4wkV4f77aqvmmCMYAUmT5A/oCrs2ofT9ymZcQIgHDOK0euAvdUd\\nAln6TEe423BLmhrpYfz8aF5fu18Y1SA=\\n-----END CERTIFICATE-----\\n"
+    enc_pem := "-----BEGIN CERTIFICATE-----\\nMIIBwDCCAWegAwIBAgIUQknAJ5G3Kf9s51R2TJAlGzHienQwCgYIKoEcz1UBg3Uw\\nNjELMAkGA1UEBhMCQ04xCzAJBgNVBAoMAlh1MRowGAYDVQQDDBFnbXRscy1lbmMu\\nZXhhbXBsZTAeFw0yNjA4MjUwNzUzMjFaFw0zNjA4MjIwNzUzMjFaMDYxCzAJBgNV\\nBAYTAkNOMQswCQYDVQQKDAJYdTEaMBgGA1UEAwwRZ210bHMtZW5jLmV4YW1wbGUw\\nWTATBgcqhkjOPQIBBggqgRzPVQGCLQNCAASlovSgWAQ6rsYyxZ1o3R/3LmeOOTJI\\nlUeRlZ90PD0EaBkwSIcIkxZ8BqflAKq5Az5XCPv3QA8L6f9Z2go0n1sQo1MwUTAd\\nBgNVHQ4EFgQUrlc6bxZs8q5k+j7VKa4wvZThzAMwHwYDVR0jBBgwFoAUrlc6bxZs\\n8q5k+j7VKa4wvZThzAMwDwYDVR0TAQH/BAUwAwEB/zAKBggqgRzPVQGDdQNHADBE\\nAiBokH5BDE98HkZVhbsZvt2EOrvGyDnFmi9hSmLV04Z/FwIgbm286FpOXVoxTC5a\\nP25CtB8R8qJGD8nXiVcIDHk6bac=\\n-----END CERTIFICATE-----\\n"
+    sk := "-----BEGIN PRIVATE KEY-----\\nMEECAQAwEwYHKoZIzj0CAQYIKoEcz1UBgi0EJzAlAgEBBCAW35Y6Vre9y4BK5rw1\\nFhBcYgAoRFneJGR1EUYwxhoVGA==\\n-----END PRIVATE KEY-----\\n"
+    ek := "-----BEGIN PRIVATE KEY-----\\nMEECAQAwEwYHKoZIzj0CAQYIKoEcz1UBgi0EJzAlAgEBBCApvkfwCxzHV2ubI6ET\\nCjvlLm8xs8tPWlvTg9abTcZAjQ==\\n-----END PRIVATE KEY-----\\n"
+    cfg_srv := gmtls.Config{
+        server_name: "gmtls-sign.example",
+        client_name: "nope.example",
+        insecure_skip_verify: false,
+        sign_cert: sign_pem + "",
+        sign_key: sk + "",
+        enc_cert: enc_pem + "",
+        enc_key: ek + "",
+        cipher_suite: gmtls.ECDHE_SM4_GCM_SM3
+    }
+    cfg_cli := gmtls.Config{
+        server_name: "gmtls-sign.example",
+        client_name: "",
+        insecure_skip_verify: false,
+        sign_cert: sign_pem + "",
+        sign_key: sk + "",
+        enc_cert: enc_pem + "",
+        enc_key: ek + "",
+        cipher_suite: gmtls.ECDHE_SM4_GCM_SM3
+    }
+    pair := net.pipe()
+    done := chan int{cap: 1}
+    xu cli_try(pair.c1, cfg_cli, done)
+    $sc := gmtls.server(pair.c2, &cfg_srv) >>> (err) {
+        c_res := <-done
+        println("srv_err:" + str(c_res))
+        << 0
+    }
+    _ := sc.cipher_suite
+    _ := <-done
+    println("unexpected_ok")
+    << 1
+}
+""",
+        expect_stdout="srv_err:1\n",
     ),
 ]
 

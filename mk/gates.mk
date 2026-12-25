@@ -30,6 +30,9 @@ memsafe:
 memsafe-gate: xu
 	$(PYTHON) scripts/test_memory_safety.py --xu $(CURDIR)/bin/xu
 
+diff-fuzz: xu
+	$(PYTHON) scripts/test_compiler_diff_fuzz.py --compiler $(CURDIR)/bin/xu --count 40 --crash-count 40
+
 safety-cross: xu
 	./scripts/safety_cross_target.sh
 

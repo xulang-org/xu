@@ -113,6 +113,7 @@ def gen_valid_program(rng: random.Random, idx: int) -> str:
     # Randomized feature subset mix while staying 100% deterministic & leak/overflow-safe.
     return f"""@main
 #errors
+#math
 
 const FUZZ_CONST_{idx} = {const_tag}
 
@@ -174,7 +175,25 @@ fn fp_calc(p int, q int) int {{
     }} else {{
         fx = fx + 2.25
     }}
-    << int(fx * 100.0)
+    r_fl := int(math.floor(fx))
+    r_cl := int(math.ceil(fx))
+    r_tr := int(math.trunc(0.0 - fx))
+    r_rn := int(math.round_to_even(fx))
+    << int(fx * 100.0) + r_fl * 3 + r_cl * 5 + r_tr * 7 + r_rn * 11
+}}
+
+fn mutate_slice(xs $&[]int, delta int) {{
+    if xs.len > 0 {{
+        xs[0] = (xs[0] + delta) % 997
+    }}
+}}
+
+fn fixed_arr_sum(seed int) int {{
+    $arr := [4]int{{seed, seed + 2, seed - 1, seed * 2}}
+    for i in 0:4 {{
+        arr[i] = (arr[i] ^ (i + 1)) % 101
+    }}
+    << arr[0] + arr[1] + arr[2] + arr[3]
 }}
 
 fn main() int {{
@@ -212,10 +231,12 @@ fn main() int {{
         acc = (acc + v) % 100000
     }}
 
+    mutate_slice($&nums, a - b)
     $slice_sum := 0
     for i in 0:nums.len {{
         slice_sum += nums[i]
     }}
+    arr_res := fixed_arr_sum(acc % 31)
 
     $msg := st.tag + "-ok"
     if nums.len > 4 {{
@@ -241,6 +262,7 @@ fn main() int {{
     println(e_val)
     println(gen_res)
     println(fp_res)
+    println(arr_res)
     println(msg)
     << 0
 }}

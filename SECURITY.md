@@ -2,15 +2,15 @@
 
 ## Supported Versions
 
-The Xu Programming Language is preparing for the `1.x` release line while maintaining the current `0.14.x` pre-1.0 series (`VERSION` `0.14.3`). Security fixes are backported to the active supported branches listed below:
+The Xu Programming Language is preparing for the `1.x` release line while maintaining the current `0.20.x` pre-1.0 series (`VERSION` `0.20.27`). Security fixes are backported to the active supported branches listed below:
 
 | Version Line | Status | Security Support |
 | :--- | :--- | :--- |
 | `1.x` | Upcoming v1.0 release line | Active security fixes and advisories upon release |
-| `0.14.x` | Current pre-1.0 series (`0.14.3`) | Active security fixes until `1.0.0` stabilization |
-| `< 0.14` | End of life | Unsupported; please upgrade to `0.14.x` |
+| `0.20.x` | Current pre-1.0 series (`0.20.27`) | Active security fixes until `1.0.0` stabilization |
+| `< 0.20` | End of life | Unsupported; please upgrade to `0.20.x` |
 
-See [STABILITY.md](STABILITY.md) for compatibility guarantees and platform support tiers.
+See [SPEC.md](SPEC.md) for language/runtime safety contracts and [STABILITY.md](STABILITY.md) for compatibility guarantees and platform support tiers.
 
 ## Reporting a Vulnerability
 
@@ -49,5 +49,10 @@ Compiled executables and SDK artifacts apply platform-native hardening defaults:
 ### 4. Constant-Time Cryptography Boundary (`XU-CT-CONTRACT v1`)
 - The `#crypto/subtle` module defines the explicit **`XU-CT-CONTRACT v1`** boundary (`XU-CT-CLASS: constant-time-contracted`).
 - **Contracted primitives**: `constant_time_compare`, `constant_time_byte_eq`, `constant_time_eq`, and `constant_time_select` are implemented with fixed iteration counts and branchless result selection for caller-provided public shapes. Note that a length mismatch in `constant_time_compare` is public-shape validation and may return early.
+- **Zeroization verification**: `wipe_bytes` and `wipe_ints` are marked `@noinline @used` and verified by `scripts/check_crypto_constant_time_codegen.py` on both `linux-x64` and `linux-arm64` (default and `--no-opt`) to ensure non-stack memory store instructions remain emitted and are not eliminated by DSE/DCE.
 - **Explicit exclusions**: `xor_bytes` is **not** in the contracted constant-time set.
-- **Scope boundary**: `XU-CT-CONTRACT v1` applies strictly to the contracted `#crypto/subtle` primitives; it does **not** make AES, `big.Int`, RSA, ECDSA/ECDH, or other higher-level cryptographic consumers constant-time.
+- **Scope boundary & 1.0 production policy**: `XU-CT-CONTRACT v1` applies strictly to the contracted `#crypto/subtle` primitives; it does **not** make AES, `big.Int`, RSA, ECDSA/ECDH, SM2/SM3/SM4/SM9, or pure-Xu TLS/GMTLS constant-time. Higher-level pure-Xu cryptographic and TLS packages are **not constant-time-certified** until externally audited or backed by an audited system TLS/crypto provider.
+
+### 5. Coroutine Stack Isolation & C FFI Safety
+- Spawned coroutines default to **1 MiB** virtual stacks with **16 KiB** guard pages on Unix (`mprotect`) and `PAGE_GUARD` + TEB lazy-commit growth on Windows.
+- The compiler's static tiny-stack analysis (`src/xu/lower/lower_chan.xu`) restricts `16 KiB` bounded slab allocation strictly to provably non-recursive, non-throwing, bounded-frame pure-Xu leaf/small-call graphs; any coroutine containing `unsafe { ... }`, `unsafe fn`, `extern` / C FFI declarations, `#ffi` calls, `runtime/core` OS/FFI bridges (`ffi_call`, `ffi_call2`, `ffi_open_lib`, `ffi_sym`, `ffi_sym_in`, `win_call`), indirect/interface calls, `xu.scope`, `select`, or `drop`-hooked types is statically excluded and runs on a full-tier guarded stack.

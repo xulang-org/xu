@@ -44,6 +44,24 @@ fn main() int {
 }
 """
 
+WIPE_PROBE_SOURCE = """@main
+#crypto/subtle
+
+fn main() int {
+    $buf_u8 := [u8(1), u8(2), u8(3), u8(4)]
+    subtle.wipe_bytes($&buf_u8)
+    $buf_i64 := [11, 22, 33, 44]
+    subtle.wipe_ints($&buf_i64)
+    println(int(buf_u8[0]) + buf_i64[0])
+    << 0
+}
+"""
+
+WIPE_FUNCTIONS = {
+    "wipe-bytes": "_xu_crypto_subtle_wipe_bytes",
+    "wipe-ints": "_xu_crypto_subtle_wipe_ints",
+}
+
 FUNCTIONS = {
     "compare": ("_xu_crypto_subtle_constant_time_compare", {"xor", "sub", "or", "shift"}, False),
     "byte-eq": ("_xu_crypto_subtle_constant_time_byte_eq", {"xor", "sub", "or", "shift"}, True),
@@ -218,6 +236,18 @@ def decode_arm64(chunk: bytes) -> tuple[list[tuple[int, int, str]], set[str]]:
             prims.add("xor")
         if (ins & 0x7F800000) in (0x13000000, 0x53000000) or (ins & 0x7FE0FC00) in (0x1AC02000, 0x1AC02400, 0x1AC02800):
             prims.add("shift")
+        is_store = (
+            (ins & 0x3BC00000) == 0x39000000  # STR/STRB/STRH unsigned imm
+            or (ins & 0x3BE00C00) == 0x38200800  # STR/STRB/STRH reg offset
+            or (ins & 0x3BE00C00) == 0x38000000  # STUR/STURB/STURH
+            or (ins & 0x3BE00400) == 0x38000400  # STR pre/post index
+            or (ins & 0x3E400000) == 0x28000000  # STP
+            or (ins & 0x3BC00000) == 0x3D000000  # SIMD/FP STR
+        )
+        if is_store:
+            rn = (ins >> 5) & 0x1F
+            if rn not in (29, 31):  # exclude frame-pointer/SP spills
+                prims.add("heap_store")
     return branches, prims
 
 
@@ -290,9 +320,17 @@ def decode_x64(chunk: bytes) -> tuple[list[tuple[int, int, str]], set[str], int]
             else:
                 fail(f"unrecognized x64 0F opcode 0x0f {op2:#04x} at offset {start:#x}")
         elif op in (0x01, 0x03, 0x09, 0x0B, 0x21, 0x23, 0x29, 0x2B, 0x31, 0x33,
-                    0x39, 0x3B, 0x85, 0x87, 0x89, 0x8B, 0x8D, 0xD1, 0xD3):
-            reg_field = (chunk[pos] >> 3) & 7
+                    0x39, 0x3B, 0x85, 0x87, 0x88, 0x89, 0x8A, 0x8B, 0x8D, 0xD1, 0xD3):
+            modrm = chunk[pos]
+            mod = (modrm >> 6) & 3
+            rm = modrm & 7
+            reg_field = (modrm >> 3) & 7
+            sib_base = chunk[pos + 1] & 7 if (mod != 3 and rm == 4 and pos + 1 < n) else -1
             pos = _skip_modrm(chunk, pos)
+            if op in (0x88, 0x89) and mod != 3:
+                is_stack = (rm == 5 and mod != 0) or (rm == 4 and sib_base in (4, 5))
+                if not is_stack:
+                    prims.add("heap_store")
             if op in (0x09, 0x0B):
                 prims.add("or")
             elif op in (0x21, 0x23):
@@ -304,8 +342,16 @@ def decode_x64(chunk: bytes) -> tuple[list[tuple[int, int, str]], set[str], int]
             elif op in (0xD1, 0xD3) and reg_field in (4, 5, 7):
                 prims.add("shift")
         elif op in (0x83, 0xC1, 0xC6):
-            reg_field = (chunk[pos] >> 3) & 7
+            modrm = chunk[pos]
+            mod = (modrm >> 6) & 3
+            rm = modrm & 7
+            reg_field = (modrm >> 3) & 7
+            sib_base = chunk[pos + 1] & 7 if (mod != 3 and rm == 4 and pos + 1 < n) else -1
             pos = _skip_modrm(chunk, pos) + 1
+            if op == 0xC6 and mod != 3:
+                is_stack = (rm == 5 and mod != 0) or (rm == 4 and sib_base in (4, 5))
+                if not is_stack:
+                    prims.add("heap_store")
             if op == 0x83:
                 if reg_field == 1: prims.add("or")
                 elif reg_field == 4: prims.add("and")
@@ -314,13 +360,23 @@ def decode_x64(chunk: bytes) -> tuple[list[tuple[int, int, str]], set[str], int]
             elif op == 0xC1 and reg_field in (4, 5, 7):
                 prims.add("shift")
         elif op in (0x81, 0xC7):
-            reg_field = (chunk[pos] >> 3) & 7
+            modrm = chunk[pos]
+            mod = (modrm >> 6) & 3
+            rm = modrm & 7
+            reg_field = (modrm >> 3) & 7
+            sib_base = chunk[pos + 1] & 7 if (mod != 3 and rm == 4 and pos + 1 < n) else -1
             pos = _skip_modrm(chunk, pos) + (2 if has_66 else 4)
+            if op == 0xC7 and mod != 3:
+                is_stack = (rm == 5 and mod != 0) or (rm == 4 and sib_base in (4, 5))
+                if not is_stack:
+                    prims.add("heap_store")
             if op == 0x81:
                 if reg_field == 1: prims.add("or")
                 elif reg_field == 4: prims.add("and")
                 elif reg_field == 5: prims.add("sub")
                 elif reg_field == 6: prims.add("xor")
+        elif op in (0xAA, 0xAB):
+            prims.add("heap_store")
         elif op == 0xF7:
             reg_field = (chunk[pos] >> 3) & 7
             if reg_field == 2:  # NOT r/m (constant-time bitwise invert)
@@ -340,7 +396,7 @@ def decode_x64(chunk: bytes) -> tuple[list[tuple[int, int, str]], set[str], int]
     return branches, prims, ops_tail_start
 
 
-def audit_elf(target: str, opt: str, elf: Path, symmap_path: Path) -> None:
+def _extract_elf_fn_ranges(target: str, opt: str, elf: Path, symmap_path: Path) -> dict[str, bytes]:
     raw = elf.read_bytes()
     if raw[:4] != b"\x7fELF":
         fail(f"{elf.name} is not an ELF binary")
@@ -377,6 +433,11 @@ def audit_elf(target: str, opt: str, elf: Path, symmap_path: Path) -> None:
     for i, (off, name) in enumerate(fn_offsets):
         nxt = fn_offsets[i + 1][0] if i + 1 < len(fn_offsets) else code_end_off
         ranges[name] = raw[code_base + off : code_base + nxt]
+    return ranges
+
+
+def audit_elf(target: str, opt: str, elf: Path, symmap_path: Path) -> None:
+    ranges = _extract_elf_fn_ranges(target, opt, elf, symmap_path)
 
     for label, (sym, required, strictly_branchless) in FUNCTIONS.items():
         if sym not in ranges:
@@ -410,6 +471,145 @@ def audit_elf(target: str, opt: str, elf: Path, symmap_path: Path) -> None:
             fail(f"{target}/{opt}/{label} is missing branchless primitives: {sorted(missing)}")
 
 
+def decode_x64_wipe(chunk: bytes) -> set[str]:
+    """Decode x64 instructions emitted for wipe_bytes/wipe_ints (incl. VEX SIMD stores)."""
+    prims: set[str] = set()
+    pos = 0
+    n = len(chunk)
+    while pos < n:
+        start = pos
+        has_66 = False
+        rex = 0
+        while pos < n and chunk[pos] in (0x66, 0x67, 0xF2, 0xF3):
+            if chunk[pos] == 0x66:
+                has_66 = True
+            pos += 1
+        if pos >= n:
+            fail(f"truncated x64 wipe instruction at offset {start:#x}")
+        op = chunk[pos]
+        if op == 0xC5 and pos + 2 < n:
+            # 2-byte VEX prefix: C5 [RvvvvLpp] opcode modrm...
+            vex_op = chunk[pos + 2]
+            pos += 3
+            modrm = chunk[pos]
+            mod = (modrm >> 6) & 3
+            rm = modrm & 7
+            sib_base = chunk[pos + 1] & 7 if (mod != 3 and rm == 4 and pos + 1 < n) else -1
+            pos = _skip_modrm(chunk, pos)
+            if vex_op in (0x11, 0x29, 0x7F, 0xD6) and mod != 3:
+                is_stack = (rm == 5 and mod != 0) or (rm == 4 and sib_base in (4, 5))
+                if not is_stack:
+                    prims.add("heap_store")
+            continue
+        if op == 0xC4 and pos + 3 < n:
+            # 3-byte VEX prefix: C4 [RXBmmmmm] [WvvvvLpp] opcode modrm...
+            vex_op = chunk[pos + 3]
+            pos += 4
+            modrm = chunk[pos]
+            mod = (modrm >> 6) & 3
+            rm = modrm & 7
+            sib_base = chunk[pos + 1] & 7 if (mod != 3 and rm == 4 and pos + 1 < n) else -1
+            pos = _skip_modrm(chunk, pos)
+            if vex_op in (0x11, 0x29, 0x7F, 0xD6) and mod != 3:
+                is_stack = (rm == 5 and mod != 0) or (rm == 4 and sib_base in (4, 5))
+                if not is_stack:
+                    prims.add("heap_store")
+            continue
+        if 0x40 <= op <= 0x4F:
+            rex = op
+            pos += 1
+            if pos >= n:
+                fail(f"truncated x64 wipe instruction at offset {start:#x}")
+            op = chunk[pos]
+        rex_w = (rex & 0x08) != 0
+        pos += 1
+        if (0x50 <= op <= 0x5F) or op in (0x90, 0xC3, 0xC9):
+            pass
+        elif (0x70 <= op <= 0x7F) or (0xE0 <= op <= 0xE3) or op == 0xEB:
+            pos += 1
+        elif op in (0xE8, 0xE9):
+            pos += 4
+        elif 0xB8 <= op <= 0xBF:
+            pos += 8 if rex_w else 4
+        elif op == 0x0F:
+            op2 = chunk[pos]
+            pos += 1
+            if 0x80 <= op2 <= 0x8F:
+                pos += 4
+            elif 0x90 <= op2 <= 0x9F or op2 in (0x11, 0x29, 0x7F, 0xB6, 0xB7, 0xBE, 0xBF, 0xAF, 0xEF):
+                modrm = chunk[pos]
+                mod = (modrm >> 6) & 3
+                rm = modrm & 7
+                sib_base = chunk[pos + 1] & 7 if (mod != 3 and rm == 4 and pos + 1 < n) else -1
+                pos = _skip_modrm(chunk, pos)
+                if op2 in (0x11, 0x29, 0x7F) and mod != 3:
+                    is_stack = (rm == 5 and mod != 0) or (rm == 4 and sib_base in (4, 5))
+                    if not is_stack:
+                        prims.add("heap_store")
+            elif op2 == 0x1E and pos < n and chunk[pos] == 0xFA:
+                pos += 1
+            else:
+                fail(f"unrecognized x64 wipe 0F opcode 0x0f {op2:#04x} at offset {start:#x}")
+        elif op in (0x01, 0x03, 0x09, 0x0B, 0x21, 0x23, 0x29, 0x2B, 0x31, 0x33,
+                    0x39, 0x3B, 0x85, 0x87, 0x88, 0x89, 0x8A, 0x8B, 0x8D, 0xD1, 0xD3):
+            modrm = chunk[pos]
+            mod = (modrm >> 6) & 3
+            rm = modrm & 7
+            sib_base = chunk[pos + 1] & 7 if (mod != 3 and rm == 4 and pos + 1 < n) else -1
+            pos = _skip_modrm(chunk, pos)
+            if op in (0x88, 0x89) and mod != 3:
+                is_stack = (rm == 5 and mod != 0) or (rm == 4 and sib_base in (4, 5))
+                if not is_stack:
+                    prims.add("heap_store")
+        elif op in (0x83, 0xC1, 0xC6):
+            modrm = chunk[pos]
+            mod = (modrm >> 6) & 3
+            rm = modrm & 7
+            sib_base = chunk[pos + 1] & 7 if (mod != 3 and rm == 4 and pos + 1 < n) else -1
+            pos = _skip_modrm(chunk, pos) + 1
+            if op == 0xC6 and mod != 3:
+                is_stack = (rm == 5 and mod != 0) or (rm == 4 and sib_base in (4, 5))
+                if not is_stack:
+                    prims.add("heap_store")
+        elif op in (0x81, 0xC7):
+            modrm = chunk[pos]
+            mod = (modrm >> 6) & 3
+            rm = modrm & 7
+            sib_base = chunk[pos + 1] & 7 if (mod != 3 and rm == 4 and pos + 1 < n) else -1
+            pos = _skip_modrm(chunk, pos) + (2 if has_66 else 4)
+            if op == 0xC7 and mod != 3:
+                is_stack = (rm == 5 and mod != 0) or (rm == 4 and sib_base in (4, 5))
+                if not is_stack:
+                    prims.add("heap_store")
+        elif op in (0xAA, 0xAB):
+            prims.add("heap_store")
+        elif op == 0xF7:
+            reg_field = (chunk[pos] >> 3) & 7
+            if reg_field in (2, 3):
+                pos = _skip_modrm(chunk, pos)
+            else:
+                fail(f"disallowed x64 wipe 0xF7 /{reg_field} opcode at offset {start:#x}")
+        else:
+            fail(f"unrecognized x64 wipe opcode {op:#04x} at offset {start:#x} (bytes={chunk[start:start+8].hex()})")
+    return prims
+
+
+def audit_wipe_elf(target: str, opt: str, elf: Path, symmap_path: Path) -> None:
+    ranges = _extract_elf_fn_ranges(target, opt, elf, symmap_path)
+    for label, sym in WIPE_FUNCTIONS.items():
+        if sym not in ranges:
+            fail(f"{target}/{opt}: missing subtle wipe symbol {sym} in XU_SYMMAP")
+        chunk = ranges[sym]
+        if not chunk:
+            fail(f"{target}/{opt}/{label}: emitted empty function body")
+        if target == "linux-arm64":
+            _branches, prims = decode_arm64(chunk)
+        else:
+            prims = decode_x64_wipe(chunk)
+        if "heap_store" not in prims:
+            fail(f"{target}/{opt}/{label}: no non-stack memory store found (possible DSE/DCE of secret wipe); prims={sorted(prims)}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -432,6 +632,8 @@ def main() -> int:
         else:
             src_path = temp / "crypto_subtle_probe.xu"
             src_path.write_text(PROBE_SOURCE, encoding="utf-8")
+        wipe_src_path = temp / "crypto_subtle_wipe_probe.xu"
+        wipe_src_path.write_text(WIPE_PROBE_SOURCE, encoding="utf-8")
 
         for target in ("linux-x64", "linux-arm64"):
             for opt in ("default", "no-opt"):
@@ -450,6 +652,13 @@ def main() -> int:
                 run(compile_argv(xu, lane, target, opt, elf, src_path=src_path, emit_obj=False), env=env)
                 audit_elf(target, opt, elf, symmap_path)
 
+                wipe_symmap = temp / f"{target}-{opt}-wipe.sym"
+                wipe_elf = temp / f"{target}-{opt}-wipe.elf"
+                env_wipe = env.copy()
+                env_wipe["XU_SYMMAP"] = str(wipe_symmap)
+                run(compile_argv(xu, lane, target, opt, wipe_elf, src_path=wipe_src_path, emit_obj=False), env=env_wipe)
+                audit_wipe_elf(target, opt, wipe_elf, wipe_symmap)
+
                 # Also keep checking app XUOBJ -> ELF .o conversion sanity.
                 env_obj = env.copy()
                 env_obj.pop("XU_SYMMAP", None)
@@ -459,7 +668,7 @@ def main() -> int:
                 run([sys.executable, str(CONVERTER), str(xuobj), str(elf_o)])
                 print(f"PASS {target}/{opt}")
     evidence = "product evidence"
-    print(f"crypto constant-time codegen: PASS (x64/ARM64 default and no-opt; lane={lane}; {evidence})")
+    print(f"crypto constant-time + wipe codegen: PASS (x64/ARM64 default and no-opt; lane={lane}; {evidence})")
     return 0
 
 
