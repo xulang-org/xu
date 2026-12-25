@@ -1,0 +1,164 @@
+@xu/opt
+// Deterministic function-level parallel post-pass cleanups for pm_run_mid_pipeline
+// and pm_run_post_dfe. Each worker uses private scratch state and merges results
+// in ascending function index order so -j 1 and -j N emit identical bytes.
+
+core #runtime/core
+#xu/mir
+#xu/rtabi
+
+struct ParMidCleanupBatch {
+    mode int // 0=fold_gvn(do_cfg=flag_a), 1=csl_cleanup, 2=imm_cleanup(vec_ok=flag_a), 3=post_rotr
+    cfg PipelineConfig
+    flag_a bool
+    gvn_w GvnWork
+    items []ParPostItem
+}
+
+fn pm_mid_cleanup_fn(
+    mode int,
+    cfg &PipelineConfig,
+    flag_a bool,
+    f $&mir.MFn,
+    fold_w $&FoldWork,
+    gvn_w $&GvnWork,
+    licm_w $&LicmWork,
+    tv_failed $&bool,
+    ps $&PmPassStats
+) {
+    if mode == 0 {
+        pm_par_fold_gvn(cfg, f, fold_w, gvn_w, flag_a, ps)
+    } else if mode == 1 {
+        _ := pm_ps_b(ps, PS_DSE_BLOCK_STORES, opt_dse_block_stores(f))
+        pm_par_fold_gvn(cfg, f, fold_w, gvn_w, true, ps)
+        simplify_cfg(f)
+        pm_par_licm_and_promote_tv(cfg, f, fold_w, gvn_w, licm_w, tv_failed, ps)
+    } else if mode == 2 {
+        _ := pm_ps_b(ps, PS_DSE_BLOCK_STORES, opt_dse_block_stores(f))
+        pm_par_fold_gvn(cfg, f, fold_w, gvn_w, true, ps)
+        if pm_ps_b(ps, PS_FOLD_LOOP_IV_VRP, opt_fold_loop_iv_vrp(f)) {
+            pm_par_fold_gvn(cfg, f, fold_w, gvn_w, true, ps)
+        }
+        if cfg.do_push_slice && pm_ps_b(ps, PS_PUSH_SLICE_LOOPS, opt_push_slice_loops(f, flag_a)) {
+            pm_par_fold_gvn(cfg, f, fold_w, gvn_w, true, ps)
+            simplify_cfg(f)
+            if pm_ps_b(ps, PS_PROMOTE_PUSH_DESC_LOOPS, opt_promote_push_desc_loops_ex(f, true)) {
+                _ := pm_ps_b(ps, PS_DSE_BLOCK_STORES, opt_dse_block_stores(f))
+                pm_par_fold_gvn(cfg, f, fold_w, gvn_w, true, ps)
+            }
+        }
+        pm_par_licm_and_promote_tv(cfg, f, fold_w, gvn_w, licm_w, tv_failed, ps)
+    } else {
+        if cfg.do_rotr && pm_ps_b(ps, PS_ROTR, opt_rotr(f)) {
+            opt_fold_with(f, fold_w)  pm_ps_u_add(ps, PS_FOLD, 1, 0)
+        }
+        pm_par_fold_ptr_offs(cfg, f, ps)
+    }
+}
+
+fn pm_par_mid_cleanup_worker(batch_in ParMidCleanupBatch, out_ch chan ParPostOutBatch) {
+    $no_ps := pm_ps_new(false)
+    $batch := batch_in
+    $fold_w := fold_work_new()
+    $licm_w := licm_work_new()
+    $tv_failed := false
+    for ji in 0:batch.items.len {
+        pm_mid_cleanup_fn(batch.mode, &batch.cfg, batch.flag_a, $&batch.items[ji].mf, $&fold_w, $&batch.gvn_w, $&licm_w, $&tv_failed, $&no_ps)
+    }
+    out_ch <- ParPostOutBatch{gvn_w: gvn_work_take($&batch.gvn_w), items: core.slice_take($&batch.items)}
+}
+
+fn pm_run_eligible_cleanup_par(
+    pm $&PassManager,
+    mir_unit $&mir.Mir,
+    eligible &[]int,
+    mode int,
+    flag_a bool
+) {
+    if eligible.len == 0 { << }
+    $can_par := !pm.cfg.verify_mir && pm.cfg.dump_cfg.len == 0 && !pm.cfg.pass_stats &&
+                pm.cfg.jobs > 1 && pm_par_eligible_ok(mir_unit, eligible)
+    nworkers := pm_par_pick_workers(mir_unit, eligible, pm.cfg.jobs)
+    if !can_par || nworkers <= 1 {
+        for ei in 0:eligible.len {
+            fi := eligible[ei]
+            pm_mid_cleanup_fn(mode, &pm.cfg, flag_a, $&mir_unit.fns[fi], $&pm.fold_w, $&pm.gvn_w, $&pm.licm_w, $&pm.tv_failed, $&pm.stats)
+        }
+        <<
+    }
+    buckets := pm_par_lpt_buckets(mir_unit, eligible, nworkers)
+    out_ch := chan ParPostOutBatch{cap: nworkers}
+    for wid in 0:nworkers {
+        $items := []ParPostItem{}
+        items.reserve(buckets[wid].len)
+        for ei in 0:buckets[wid].len {
+            fi := buckets[wid][ei]
+            items.push(ParPostItem{fi: fi, mf: mir.mfn_take($&mir_unit.fns[fi])})
+        }
+        $w_gvn := gvn_work_new()
+        if mode != 3 {
+            w_gvn = pm_take_par_gvn(pm)
+        }
+        $w_cfg := ~pm.cfg
+        w_cfg.dump_cfg = ""
+        xu pm_par_mid_cleanup_worker(ParMidCleanupBatch{
+            mode: mode,
+            cfg: w_cfg,
+            flag_a: flag_a,
+            gvn_w: w_gvn,
+            items: items
+        }, out_ch)
+    }
+    for _ in 0:nworkers {
+        $done := <-out_ch
+        if mode != 3 {
+            pm_put_par_gvn(pm, gvn_work_take($&done.gvn_w))
+        }
+        for di in 0:done.items.len {
+            fi := done.items[di].fi
+            mir_unit.fns[fi] = mir.mfn_take($&done.items[di].mf)
+        }
+    }
+}
+
+pub fn pm_run_changed_fold_gvn_par(pm $&PassManager, mir_unit $&mir.Mir, fn_hit &[]bool, changed &[]bool, do_cfg bool) {
+    $eligible := []int{}
+    for fi in 0:mir_unit.fns.len {
+        if fi < fn_hit.len && fn_hit[fi] { -> }
+        if fi < changed.len && changed[fi] {
+            eligible.push(fi)
+        }
+    }
+    pm_run_eligible_cleanup_par(pm, mir_unit, &eligible, 0, do_cfg)
+}
+
+pub fn pm_run_changed_csl_cleanup_par(pm $&PassManager, mir_unit $&mir.Mir, fn_hit &[]bool, changed &[]bool) {
+    $eligible := []int{}
+    for fi in 0:mir_unit.fns.len {
+        if fi < fn_hit.len && fn_hit[fi] { -> }
+        if fi < changed.len && changed[fi] {
+            eligible.push(fi)
+        }
+    }
+    pm_run_eligible_cleanup_par(pm, mir_unit, &eligible, 1, false)
+}
+
+pub fn pm_run_changed_imm_cleanup_par(pm $&PassManager, mir_unit $&mir.Mir, fn_hit &[]bool, imm_ch &[]bool, csl_ch &[]bool, vec_ok bool) {
+    $eligible := []int{}
+    for fi in 0:mir_unit.fns.len {
+        if fi < fn_hit.len && fn_hit[fi] { -> }
+        if (fi < imm_ch.len && imm_ch[fi]) || (fi < csl_ch.len && csl_ch[fi]) {
+            eligible.push(fi)
+        }
+    }
+    pm_run_eligible_cleanup_par(pm, mir_unit, &eligible, 2, vec_ok)
+}
+
+pub fn pm_run_post_rotr_par(pm $&PassManager, mir_unit $&mir.Mir, fn_hit &[]bool) {
+    $eligible := []int{}
+    for fi in 0:mir_unit.fns.len {
+        if fi < fn_hit.len && fn_hit[fi] { -> }
+        eligible.push(fi)
+    }
+    pm_run_eligible_cleanup_par(pm, mir_unit, &eligible, 3, false)
+}
